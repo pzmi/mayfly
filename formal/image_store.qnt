@@ -24,14 +24,27 @@
  * last image listing the data plane sent on the link (protocol 1.5, beside a complete
  * inventory). The listing lists the base only while it is Ready and passes the clone proof
  * (`TartImageStore::list`), and lists the VM under the name whatever its state (the
- * inventory). `link` holds the data plane's session (its run epoch), the session the pending
- * directive was sent in, and a ghost count of the directives issued. Observations are not
- * ordered on the link (plan §3.2: no sequence number), so a listing may be read long after it
+ * inventory). `link` holds the data plane's session (its run epoch: one session per run of
+ * `mayflyd`), whether its run's recovery trusted the journal, whether the pending directive was
+ * sent, the session it was sent in, and a ghost count of the directives issued. A new trusted
+ * run (`newRun`) makes a directive an older run sent and left in flight `Unknown` at once
+ * (owner, 2026-12-21, DP-08's decision B): no answer to it can come, since the data plane
+ * answers only in the session it ran in, and a sent directive is not sent again in a later run
+ * (recovery makes it `Unknown` before the relay starts; within a run the relay does re-send on
+ * redelivery). A directive issued and not yet sent (held: safe
+ * mode or no session) stays in flight, and the relay sends it under the new run (`send`). Two
+ * exceptions keep the deadline rule, as in the Rust, which records the `Unknown` only in a
+ * trusted recovery pass: a run in safe mode (`newSafeRun`; the invariant is scoped to trusted
+ * runs) and a send recorded without its epoch (`PlacementDirectiveSent` v1, not modelled).
+ * Observations are not ordered on the link (plan §3.2: no sequence number), so a listing may be read long after it
  * was taken, even after the base it shows Ready was evicted and a new materialisation of the
  * same name issued (`cpEvicted` closes that cycle). The inbox therefore resolves an `Unknown`
  * outcome to materialised only from a listing of a later session than the send, which comes
  * after both the directive's effect and any removal: a session that ends has finished or lost
- * every effect it ran (a child that survives a killed data plane cannot write Ready), and an
+ * every effect it ran as far as the registry goes (a child that survives a killed data plane
+ * cannot write Ready; it can still be running as a Tart process, DP-08's residual: a half-done
+ * pull or clone of a killed `mayflyd` is not reaped, and a directive issued again after the new
+ * run records it not applied can overlap it), and an
  * eviction that removed an earlier base was resolved before this directive was issued (the
  * control plane issues nothing while a directive is pending). Neither the base nor a VM under its name listed
  * is `RecordNotApplied`, from any listing; anything else resolves nothing (ADR 0025: no outcome
@@ -78,9 +91,11 @@ module image_store {
   /// A materialisation the control plane recorded: the facts of the observation it rests on,
   /// and whether that observation was made after the directive it resolves was issued.
   type Materialisation = { at: Facts, fresh: bool }
-  /// The data plane's session (its run epoch), the session the pending directive was sent in,
-  /// and how many directives were issued (ghost: it feeds no guard, only `fresh`).
-  type Link = { session: int, sentIn: int, issues: int }
+  /// The data plane's session (its run epoch), whether its run's recovery trusted the journal
+  /// (a run in safe mode records nothing at start-up), whether the pending directive was sent,
+  /// the session it was sent in, and how many directives were issued (ghost: it feeds no guard,
+  /// only `fresh`).
+  type Link = { session: int, trusted: bool, sent: bool, sentIn: int, issues: int }
   /// One image listing as the data plane sent it: whether it lists the base (Ready and proven),
   /// whether the inventory beside it lists a VM under the name, and the facts when it was taken.
   type Listing = {
@@ -130,7 +145,7 @@ module image_store {
     seen' = {
       taken: false, listed: false, vmListed: false, at: NO_FACTS, session: 0, issue: 0,
     },
-    link' = { session: 0, sentIn: 0, issues: 0 },
+    link' = { session: 0, trusted: true, sent: false, sentIn: 0, issues: 0 },
   }
 
   action unchangedClones = all { clones' = clones, intents' = intents }
@@ -379,28 +394,58 @@ module image_store {
     rec' = rec, vm' = vm, clones' = clones, intents' = intents,
   }
 
-  /// The placement manager issues `MaterialiseImage`: never while an outcome is unknown (P7).
+  /// The placement manager issues `MaterialiseImage` and the relay sends it at once: never
+  /// while an outcome is unknown (P7).
   action issue = all {
     cp.in(Set(CP_IDLE, CP_NOT_APPLIED)),
     cp' = CP_IN_FLIGHT,
     g' = { ...g, issuedWhileUnknown: g.issuedWhileUnknown or cp == CP_UNKNOWN },
-    link' = { ...link, sentIn: link.session, issues: link.issues + 1 },
+    link' = { ...link, sent: true, sentIn: link.session, issues: link.issues + 1 },
     seen' = seen, unchangedStore,
   }
 
-  /// The outcome becomes unknown: today only once the directive's deadline passed unanswered
-  /// (a directive sent before a restart waits for its deadline; how a restart should make it
-  /// unknown is the owner's pending choice, DP-08). Whether it took effect is not known.
+  /// The placement manager issues `MaterialiseImage` and the relay holds it unsent (safe mode,
+  /// or no session yet): it did nothing, and it cannot time out (ADR 0025).
+  action issueHeld = all {
+    cp.in(Set(CP_IDLE, CP_NOT_APPLIED)),
+    cp' = CP_IN_FLIGHT,
+    g' = { ...g, issuedWhileUnknown: g.issuedWhileUnknown or cp == CP_UNKNOWN },
+    link' = { ...link, sent: false, issues: link.issues + 1 },
+    seen' = seen, unchangedStore,
+  }
+
+  /// The relay sends a held directive, in the current session (`RecordSent` records its epoch).
+  action send = all {
+    cp == CP_IN_FLIGHT, not(link.sent),
+    link' = { ...link, sent: true, sentIn: link.session },
+    cp' = cp, g' = g, seen' = seen, unchangedStore,
+  }
+
+  /// The outcome of a sent directive becomes unknown once its deadline passed unanswered (I10).
+  /// Whether it took effect is not known.
   action answerLost = all {
-    cp == CP_IN_FLIGHT,
+    cp == CP_IN_FLIGHT, link.sent,
     cp' = CP_UNKNOWN,
     g' = g, seen' = seen, link' = link, unchangedStore,
   }
 
-  /// The session ends and a new one opens (a reconnect or a restart): the data plane's
-  /// effects of the old one finished or were lost with it, and the run epoch rises.
-  action newSession = all {
-    link' = { ...link, session: link.session + 1 },
+  /// The run ends and a new trusted one opens its session: the old session's writes to the
+  /// registry ended with it (an orphaned Tart process may still run: DP-08's residual), and the
+  /// run epoch rises. A directive the old run sent and
+  /// left in flight is `Unknown` at once (DP-08's decision B, as CP-04D's adoption does for an
+  /// attempt's directive): its answer cannot come. One held unsent stays in flight for `send`.
+  action newRun = all {
+    link' = { ...link, session: link.session + 1, trusted: true },
+    cp' = if (cp == CP_IN_FLIGHT and link.sent) CP_UNKNOWN else cp,
+    g' = g, seen' = seen, unchangedStore,
+  }
+
+  /// A new run whose recovery found the journal untrusted (safe mode): recovery returns before
+  /// its pass, so it records nothing, and a directive the old run sent stays in flight until its
+  /// deadline (`answerLost`) or a later trusted run (`newRun`). The Rust does the same
+  /// (`Startup::recover` returns `SafeMode` before `pass`).
+  action newSafeRun = all {
+    link' = { ...link, session: link.session + 1, trusted: false },
     cp' = cp, g' = g, seen' = seen, unchangedStore,
   }
 
@@ -412,9 +457,10 @@ module image_store {
     g' = g, seen' = seen, link' = link, unchangedStore,
   }
 
-  /// The data plane's own answer, sent once its build is Ready (or a late one).
+  /// The data plane's own answer to a directive it was sent, once its build is Ready (or a late
+  /// one).
   action answer = all {
-    cp.in(Set(CP_IN_FLIGHT, CP_UNKNOWN)), listingNow.listed,
+    cp.in(Set(CP_IN_FLIGHT, CP_UNKNOWN)), link.sent, listingNow.listed,
     cp' = CP_MATERIALISED,
     g' = { ...g, materialisedWith: g.materialisedWith.union(Set({ at: facts, fresh: true })) },
     seen' = seen, link' = link, unchangedStore,
@@ -456,7 +502,8 @@ module image_store {
       recoverUnproven, recoverRetry, recoverStop, retire, recoverAbsent, recoverChanged,
       quarantineTampered,
       foreignCreate, replace, tamper, foreignRemove, operatorResolves,
-      issue, answerLost, answer, observe, resolve, newSession, cpEvicted,
+      issue, issueHeld, send, answerLost, answer, observe, resolve, newRun, newSafeRun,
+      cpEvicted,
     }
   }
 
@@ -483,6 +530,14 @@ module image_store {
   /// P7: no `MaterialiseImage` is issued while the previous one's outcome is unknown.
   val noDirectiveWhileUnknown = not(g.issuedWhileUnknown)
 
+  /// DP-08's decision B: in a run whose recovery trusted the journal, no directive sent in an
+  /// earlier run is still in flight, waiting for an answer that cannot come; it is `Unknown`,
+  /// resolvable by the new run's listing. Scoped to trusted runs as the Rust is: a run in safe
+  /// mode records nothing at start-up (`newSafeRun`). A send recorded without its epoch
+  /// (`PlacementDirectiveSent` v1) keeps the deadline rule in the Rust; the model has no such send.
+  val noSentDirectiveOutlivesItsRun =
+    not(link.trusted and cp == CP_IN_FLIGHT and link.sent and link.sentIn != link.session)
+
   // Every invariant of the model, so a new one cannot be left out of a stage.
   val allInvariants = and {
     cloneAllowedOnlyWhenOwnedReadyIntact,
@@ -490,6 +545,7 @@ module image_store {
     clonesRecorded,
     materialisedOnlyFromReady,
     noDirectiveWhileUnknown,
+    noSentDirectiveOutlivesItsRun,
   }
 
   // ---- scenarios ----------------------------------------------------------------------------
@@ -574,10 +630,10 @@ module image_store {
 
   // The answer lost after the build reached Ready: a listing of a later session resolves the
   // unknown outcome to materialised, with no new directive. (`answerLost` is the outcome
-  // becoming unknown, today at the deadline; restart handling is the owner's pending choice.)
+  // becoming unknown at the deadline.)
   run listedReadyResolvesTest = {
     init.then(issue).then(toReady).then(answerLost).expect(cp == CP_UNKNOWN)
-      .then(newSession).then(observe).then(resolve)
+      .then(newRun).then(observe).then(resolve)
       .expect(cp == CP_MATERIALISED and allInvariants)
   }
 
@@ -624,11 +680,59 @@ module image_store {
   // it. (`answerLost` stands for the outcome becoming unknown, as above.)
   run crashMidBuildTest = {
     init.then(issue).then(reserve).then(beginClone).then(cloneEffect).then(prove).then(boot)
-      .then(answerLost).then(newSession).then(recoverStop).then(retire).then(observe)
+      .then(answerLost).then(newRun).then(recoverStop).then(retire).then(observe)
       .then(resolve)
       .expect(cp == CP_NOT_APPLIED)
       .then(issue).then(toReady).then(answer)
       .expect(cp == CP_MATERIALISED and allInvariants)
+  }
+
+  // DP-08's decision B (owner, 2026-12-21): a materialisation sent when the run ended, whose
+  // build reached Ready, is Unknown at the new run, before its deadline, and the new run's first
+  // listing resolves it to materialised, with no new directive.
+  run sentAtRestartListedResolvesTest = {
+    init.then(issue).then(toReady).then(newRun)
+      .expect(cp == CP_UNKNOWN and allInvariants)
+      .then(observe).then(resolve)
+      .expect(cp == CP_MATERIALISED and link.issues == 1 and allInvariants)
+  }
+
+  // Decision B: a materialisation sent when the run ended that never took effect is Unknown at
+  // the new run; the listing shows neither the base nor a VM under its name, so it was not
+  // applied, and only then is it issued again.
+  run sentAtRestartAbsentNotAppliedTest = {
+    init.then(issue).then(newRun).expect(cp == CP_UNKNOWN)
+      .then(observe).then(resolve).expect(cp == CP_NOT_APPLIED)
+      .then(issue).expect(cp == CP_IN_FLIGHT and link.issues == 2 and allInvariants)
+  }
+
+  // Decision B: a materialisation issued and held unsent when the run ended did nothing; it
+  // stays in flight at the new run, the relay sends it under the new run's epoch, and its own
+  // answer is recorded.
+  run heldAtRestartSentUnderNewRunTest = {
+    init.then(issueHeld).then(newRun)
+      .expect(cp == CP_IN_FLIGHT and not(link.sent) and allInvariants)
+      .then(send).expect(link.sentIn == link.session)
+      .then(toReady).then(answer)
+      .expect(cp == CP_MATERIALISED and link.issues == 1 and allInvariants)
+  }
+
+  // Decision B: the new run's listing taken while the base is still being built (a child of the
+  // killed run cannot finish it) resolves nothing: the outcome stays unknown.
+  run sentAtRestartNotReadyResolvesNothingTest = {
+    init.then(issue).then(reserve).then(beginClone).then(cloneEffect).then(newRun)
+      .then(recoverUnproven).then(observe)
+      .expect(cp == CP_UNKNOWN and seen.vmListed and not(seen.listed))
+      .then(resolve.fail())
+  }
+
+  // Decision B's exception: a run in safe mode records nothing at start-up, so a directive the
+  // old run sent stays in flight (the invariant is scoped to trusted runs) until the next
+  // trusted run makes it unknown.
+  run safeRunKeepsSentInFlightTest = {
+    init.then(issue).then(newSafeRun)
+      .expect(cp == CP_IN_FLIGHT and link.sent and not(link.trusted) and allInvariants)
+      .then(newRun).expect(cp == CP_UNKNOWN and allInvariants)
   }
 
   // ---- negative controls: a guard dropped is caught by its invariant ------------------------
@@ -688,12 +792,19 @@ module image_store {
     seen' = seen, link' = link, unchangedStore,
   }
 
+  /// A new run that keeps a sent directive in flight (before DP-08's decision B): it waits for
+  /// an answer that cannot come, and no listing resolves it until its deadline.
+  action restartKeepingInFlight = all {
+    link' = { ...link, session: link.session + 1, trusted: true },
+    cp' = cp, g' = g, seen' = seen, unchangedStore,
+  }
+
   /// An issue that ignores an unknown outcome.
   action issueIgnoringUnknown = all {
     cp.in(Set(CP_IDLE, CP_NOT_APPLIED, CP_UNKNOWN)),
     cp' = CP_IN_FLIGHT,
     g' = { ...g, issuedWhileUnknown: g.issuedWhileUnknown or cp == CP_UNKNOWN },
-    link' = { ...link, sentIn: link.session, issues: link.issues + 1 },
+    link' = { ...link, sent: true, sentIn: link.session, issues: link.issues + 1 },
     seen' = seen, unchangedStore,
   }
 
@@ -701,7 +812,7 @@ module image_store {
   // materialised.
   run listingBeforeReadyIsFlaggedTest = {
     init.then(issue).then(reserve).then(beginClone).then(cloneEffect).then(answerLost)
-      .then(newSession).then(observeAnyBase).then(resolve)
+      .then(newRun).then(observeAnyBase).then(resolve)
       .expect(cp == CP_MATERIALISED and not(materialisedOnlyFromReady))
   }
 
@@ -712,6 +823,15 @@ module image_store {
       .then(issue).then(answerLost)
       .then(resolveIgnoringSession)
       .expect(cp == CP_MATERIALISED and not(materialisedOnlyFromReady))
+  }
+
+  // A restart that keeps a sent directive in flight: flagged, and the new run's listing, though
+  // it shows the base Ready, never resolves it.
+  run restartKeepingInFlightIsFlaggedTest = {
+    init.then(issue).then(toReady).then(restartKeepingInFlight)
+      .expect(cp == CP_IN_FLIGHT and not(noSentDirectiveOutlivesItsRun))
+      .then(observe).expect(seen.listed)
+      .then(resolve.fail())
   }
 
   run issueWhileUnknownIsFlaggedTest = {
@@ -738,4 +858,58 @@ module image_store {
     init.then(toReady).then(tamper).then(cloneIgnoringIntegrity(1))
       .expect(not(cloneAllowedOnlyWhenOwnedReadyIntact))
   }
+}
+
+/**
+ * The regression scripts of DP-08's decision B (owner, 2026-12-21), exported as traces under
+ * `formal/traces/regression/` (`main = "image_store_traces"`, `init = "tinit"`; see the
+ * manifest). Each script takes exactly the actions of the `run` of the same name
+ * (`<script>Test`), one step per action, so a scenario and its trace cannot drift. The image
+ * store has no conformance driver yet (`mayfly-conformance`'s `DRIVEN`): its traces are decoded
+ * and checked against `allInvariants` while they are made, not replayed.
+ */
+module image_store_traces {
+  import image_store as S
+
+  /// The `allInvariants` of the model, checked on every exported state.
+  val allInvariants = S::allInvariants
+
+  /// The script's position: the action it takes next.
+  var pc: int
+
+  pure val TO_READY = [
+    "reserve", "beginClone", "cloneEffect", "prove", "boot", "installAndStop", "markReady",
+  ]
+  pure val SENT_AT_RESTART_LISTED_RESOLVES =
+    ["issue"].concat(TO_READY).concat(["newRun", "observe", "resolve"])
+  pure val SENT_AT_RESTART_ABSENT_NOT_APPLIED =
+    ["issue", "newRun", "observe", "resolve", "issue"]
+  pure val HELD_AT_RESTART_SENT_UNDER_NEW_RUN =
+    ["issueHeld", "newRun", "send"].concat(TO_READY).concat(["answer"])
+
+  action tinit = all { S::init, pc' = 0 }
+
+  /// One action of the model, by name.
+  action recorded(kind: str): bool = any {
+    all { kind == "reserve", S::reserve },
+    all { kind == "beginClone", S::beginClone },
+    all { kind == "cloneEffect", S::cloneEffect },
+    all { kind == "prove", S::prove },
+    all { kind == "boot", S::boot },
+    all { kind == "installAndStop", S::installAndStop },
+    all { kind == "markReady", S::markReady },
+    all { kind == "issue", S::issue },
+    all { kind == "issueHeld", S::issueHeld },
+    all { kind == "send", S::send },
+    all { kind == "answer", S::answer },
+    all { kind == "newRun", S::newRun },
+    all { kind == "observe", S::observe },
+    all { kind == "resolve", S::resolve },
+  }
+
+  action script(L: List[str]): bool = all { pc < L.length(), recorded(L[pc]), pc' = pc + 1 }
+
+  action sentAtRestartListedResolves = script(SENT_AT_RESTART_LISTED_RESOLVES)
+  action sentAtRestartAbsentNotApplied = script(SENT_AT_RESTART_ABSENT_NOT_APPLIED)
+  action heldAtRestartSentUnderNewRun = script(HELD_AT_RESTART_SENT_UNDER_NEW_RUN)
 }

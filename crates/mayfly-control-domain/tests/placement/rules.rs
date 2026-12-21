@@ -3,10 +3,11 @@
 //! `Materialised`, the base pointer with its previous base for rollback, unknown outcomes (I10)
 //! and the run-epoch fence (I18).
 
+use mayfly_control_domain::Aggregate as _;
 use mayfly_control_domain::image::base_name;
 use mayfly_control_domain::placement::{
-    EvictionScope, PendingOutcome, PlacementCommand, PlacementDirective, PlacementEvent,
-    PlacementPhase, placement_instance,
+    EvictionScope, ImagePlacement, PendingOutcome, PlacementCommand, PlacementDirective,
+    PlacementEvent, PlacementPhase, placement_instance,
 };
 use mayfly_domain::HostId;
 use mayfly_domain::Sample;
@@ -257,6 +258,93 @@ fn should_leave_unknown_only_on_an_observation_when_a_pull_times_out() {
     );
     assert_eq!(answered.phase, PlacementPhase::Pulled);
     assert_eq!(answered.pending, None);
+}
+
+#[test]
+fn should_make_a_sent_directive_unknown_when_a_later_run_records_it() {
+    // given: a pull and a materialisation, each sent in run epoch 1, before their deadlines
+    let pull = reach([auto(request()), auto(issue()), auto(sent())]);
+    let materialisation = reach([
+        auto(request()),
+        auto(issue()),
+        auto(pulled()),
+        auto(issue()),
+        auto(sent()),
+    ]);
+
+    // when: the next run (epoch 2) records their outcomes unknown before the deadline
+    let (pull_unknown, pull_events) =
+        apply(&pull, at(2, EARLY, unknown())).unwrap_or_else(|r| panic!("{r:?}"));
+    let (materialisation_unknown, _) =
+        apply(&materialisation, at(2, EARLY, unknown())).unwrap_or_else(|r| panic!("{r:?}"));
+    let same_run = outcome(&pull, at(1, EARLY, unknown()));
+
+    // then: DP-08's decision B: no answer can come from the run that ended, so the outcome is
+    // unknown at once, and only an observation makes it known again
+    assert_eq!(same_run, "deadline_not_passed");
+    assert!(matches!(
+        pull_events.as_slice(),
+        [
+            PlacementEvent::PlacementEpochAdvanced(_),
+            PlacementEvent::PlacementOutcomeUnknown(_)
+        ]
+    ));
+    for state in [&pull_unknown, &materialisation_unknown] {
+        assert_eq!(
+            state.pending.map(|p| p.outcome),
+            Some(PendingOutcome::Unknown {
+                since: mayfly_domain::Millis::new(EARLY)
+            })
+        );
+        assert_eq!(outcome(state, at(2, EARLY, issue())), "directive_pending");
+    }
+    assert_eq!(pull_unknown.phase, PlacementPhase::Pulling);
+    assert_eq!(materialisation_unknown.phase, PlacementPhase::Pulled);
+}
+
+#[test]
+fn should_refuse_an_unknown_outcome_at_a_later_run_when_the_directive_was_held() {
+    // given: a pull issued in run epoch 1 and never sent (held: safe mode, or no session)
+    let held = reach([auto(request()), auto(issue())]);
+
+    // when
+    let at_later_run = outcome(&held, at(2, EARLY, unknown()));
+    let (resent, _) = apply(&held, at(2, EARLY, sent())).unwrap_or_else(|r| panic!("{r:?}"));
+
+    // then: it did nothing, so it stays in flight, and the relay's send under the new run
+    // records that run's epoch
+    assert_eq!(at_later_run, "not_sent");
+    let pending = resent
+        .pending
+        .unwrap_or_else(|| panic!("no pending directive"));
+    assert_eq!(pending.outcome, PendingOutcome::InFlight);
+    assert_eq!(pending.sent_epoch, Some(mayfly_domain::Epoch::new(2)));
+    assert_eq!(
+        outcome(&resent, at(2, EARLY, unknown())),
+        "deadline_not_passed"
+    );
+}
+
+#[test]
+fn should_wait_for_the_deadline_at_a_later_run_when_the_send_recorded_no_epoch() {
+    // given: a pull whose send was recorded by `PlacementDirectiveSent` v1 (the committed golden
+    // payload, upcast on load to no recorded epoch), before its deadline at 60 s
+    let issued = reach([auto(request()), auto(issue())]);
+    let v1 = include_str!("../fixtures/events/placement_directive_sent/v1.json");
+    let sent: PlacementEvent = mayfly_testkit::golden::decode("placement_directive_sent", 1, v1)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let sent_v1 = ImagePlacement::evolve(issued, &sent);
+
+    // when
+    let at_later_run = outcome(&sent_v1, at(2, EARLY, unknown()));
+    let past_deadline = outcome(&sent_v1, at(2, LATE, unknown()));
+
+    // then: with no epoch to tell the send older than the run, DP-08's decision B does not
+    // apply, and the outcome becomes unknown only at the deadline, as before DP-08
+    assert_eq!(sent_v1.pending.and_then(|p| p.sent_epoch), None);
+    assert!(sent_v1.pending.is_some_and(|p| p.sent));
+    assert_eq!(at_later_run, "deadline_not_passed");
+    assert_eq!(past_deadline, "accepted");
 }
 
 #[test]

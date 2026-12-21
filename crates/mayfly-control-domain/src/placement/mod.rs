@@ -22,10 +22,12 @@
 //!   (`tests/placement/rules.rs::should_keep_the_previous_base_when_a_refresh_is_materialised`,
 //!   `tests/placement/rules.rs::should_point_back_at_the_previous_base_when_rolled_back`,
 //!   `tests/placement/rules.rs::should_refuse_a_refresh_when_the_previous_base_is_kept`).
-//! - **I10**: a directive's outcome becomes unknown only once it was sent and its deadline
-//!   passed (a directive held unsent did nothing, ADR 0025), and leaves unknown
-//!   only on an observation
-//!   (`tests/placement/rules.rs::should_leave_unknown_only_on_an_observation_when_a_pull_times_out`).
+//! - **I10**: a directive's outcome becomes unknown only once it was sent (a directive held
+//!   unsent did nothing, ADR 0025) and its deadline passed, or a later run than the one that sent
+//!   it records it (DP-08's decision B, owner 2026-12-21: no answer to it can come), and leaves
+//!   unknown only on an observation
+//!   (`tests/placement/rules.rs::should_leave_unknown_only_on_an_observation_when_a_pull_times_out`,
+//!   `should_make_a_sent_directive_unknown_when_a_later_run_records_it`).
 //! - **I18**: an older run epoch is refused (`stale_run`); a newer one is recorded as
 //!   `PlacementEpochAdvanced` ahead of the command's events
 //!   (`tests/placement/rules.rs::should_refuse_an_older_run_epoch_when_a_newer_one_was_accepted`).

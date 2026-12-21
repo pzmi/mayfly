@@ -128,18 +128,30 @@ pub fn pools(view: &FleetView) -> Vec<PoolStatus> {
     out
 }
 
-/// Every host of `view`, by id.
+/// Every host of `view`, by id, with its placements of unknown outcome counted. Pinned by
+/// `tests::should_count_a_hosts_placements_of_unknown_outcome_when_hosts_are_mapped`.
 #[must_use]
 pub fn hosts(view: &FleetView) -> Vec<HostStatus> {
     let mut out: Vec<HostStatus> = view
         .hosts
         .iter()
         .filter_map(|(key, row)| {
+            let host = instance_of::<Host>(key)?;
+            let unknown = view
+                .placements
+                .values()
+                .filter(|p| p.host_id.as_str() == host)
+                .filter(|p| {
+                    p.pending
+                        .is_some_and(|pending| pending.unknown_since.is_some())
+                })
+                .count();
             Some(HostStatus {
-                host: instance_of::<Host>(key)?.to_owned(),
+                host: host.to_owned(),
                 admission_open: row.admission_open,
                 drain: row.drain.clone(),
                 leases: u32::try_from(view.leases.get(key).map_or(0, Vec::len)).unwrap_or(u32::MAX),
+                unknown_placements: u32::try_from(unknown).unwrap_or(u32::MAX),
             })
         })
         .collect();
@@ -310,6 +322,35 @@ mod tests {
         assert_eq!(admitted[0].name, PoolName::sample().as_str());
         assert_eq!(admitted[0].hosts, [on_host(true, "materialised", 1)]);
         assert_eq!(pulling[0].hosts, [on_host(false, "pulling", 0)]);
+    }
+
+    #[test]
+    fn should_count_a_hosts_placements_of_unknown_outcome_when_hosts_are_mapped() {
+        // given: the host's placement with its pull unknown, then in flight
+        let pending = |unknown_since| {
+            Some(mayfly_control::projection::views::PlacementPendingRow {
+                directive_id: mayfly_domain::DirectiveId::from_u128(7),
+                directive: mayfly_control_domain::placement::PlacementDirective::PullImage,
+                deadline: mayfly_domain::Deadline::at(Millis::new(9)),
+                sent: true,
+                unknown_since,
+            })
+        };
+        let mut unknown = view(true, "pulling", 0);
+        let mut in_flight = unknown.clone();
+        for (fleet, since) in [(&mut unknown, Some(Millis::new(5))), (&mut in_flight, None)] {
+            for row in fleet.placements.values_mut() {
+                row.pending = pending(since);
+            }
+        }
+
+        // when
+        let (unknown, in_flight) = (hosts(&unknown), hosts(&in_flight));
+
+        // then
+        assert_eq!(unknown.len(), 1);
+        assert_eq!(unknown[0].unknown_placements, 1);
+        assert_eq!(in_flight[0].unknown_placements, 0);
     }
 
     #[test]

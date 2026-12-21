@@ -134,6 +134,7 @@ fn status() -> Status {
             admission_open: false,
             drain: "draining".to_owned(),
             leases: 1,
+            unknown_placements: 1,
         }],
         attempts: AttemptStatus {
             by_phase: BTreeMap::new(),
@@ -237,7 +238,7 @@ fn should_print_each_answer_for_a_person_when_the_daemon_serves_it() {
     for line in [
         "pool mac: active, image none, breaker tripped for sha256:cd\n",
         "  on host h1: terms closed, placement none, leases 0\n",
-        "host h1: admission closed, drain draining, leases 1\n",
+        "host h1: admission closed, drain draining, leases 1, unknown placements 1\n",
         "attempts: none; unknown effects 1\n",
         "desync: attempt a1 (pool mac, vm mf-1): vanished\n",
         "sizing: vm_slots=unknown (measured, cpus_unreadable), macos_guests=2 (apple_limit)\n",

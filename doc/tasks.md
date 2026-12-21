@@ -1311,9 +1311,9 @@ restart) therefore stays `Unknown`, and its pool not admissible on that host, un
 arrives; no new directive is issued while it is unknown (P7), and no operator asserts its outcome
 (ADR 0025). The fix is DP-08: a protocol minor carrying the data plane's image listing (pulled
 images verified against their digests, `Ready` bases of the owned-base registry), from which the
-inbox resolves it. (DP-08 built the listing and the resolution of an `Unknown` outcome; a
-directive sent before a restart becomes `Unknown` only at its deadline, which DP-08's intake note
-puts to the owner.) A failed placement is not requested again (P17's
+inbox resolves it. (DP-08 built the listing and the resolution of an `Unknown` outcome; since the
+owner's decision B of 2026-12-21, a directive sent before a restart becomes `Unknown` at the new
+run and is settled from that run's first listing, DP-08's restart note.) A failed placement is not requested again (P17's
 failure path); the operator path is OPS-06's `mayfly image refresh <pool>`, which requests the
 pool's placements again, a failed one included (planned there), or a new pin. P18: `Pool`'s new `TripBreaker{digest, reason, at}` (`PoolBreakerTripped` v2 with
 an optional `reason`; v1 upcast to `None`); the manager trips under a command id derived from
@@ -1355,6 +1355,16 @@ scheduling model's placement, whichever the resolution's safety rests on, with a
 Accept: over fake-tart, `mayflyd` restarted mid-pull resolves the placement from the listing
 without a new directive, and the pool becomes admissible once the base is `Ready`; a listed base
 that is not `Ready` resolves nothing; a 1.4 session is written without the listing.
+Amended (owner decision, 2026-12-21): the restart part of the Accept reads: over fake-tart, a pull
+interrupted by a `mayflyd` restart is settled at the new run as not applied and placed again, and
+the pool becomes admissible once the base is `Ready`
+(`tests/daemon.rs::placement::should_settle_a_pull_sent_before_a_kill_at_the_restart_and_place_the_base_when_the_listing_omits_it`);
+a pull that completed but whose answer was lost is settled from the listing with no new directive,
+pinned at component level
+(`mayfly-control`'s `tests/store/placement/restart.rs::should_resolve_a_pull_sent_before_the_restart_from_the_recovery_listing_when_its_image_is_listed`).
+A half-finished pull is never listed (the data plane lists an image only once its pull returned and
+was verified into its registry, ADR 0087), so "without a new directive" cannot hold for it; no
+daemon-level fault seam is needed now.
 Note (CP-08): the `mayflyd` part of this Accept needs a registry `mayflyd` can pull from, which
 VER-09 builds; until then nothing serves `mayflyd` an image.
 Note (VER-09): built: `mayfly-fake-registry` (ver §7.5); VER-09's note says how a test starts one,
@@ -1403,9 +1413,10 @@ materialisation that never happened, admitting the pool on a host without its ba
 `PlacementDirectiveSent` v2 records the run epoch the frame was stamped with
 (`Pending::sent_epoch`; v1 upcast to `None`, which no listing resolves positively), and a
 materialisation or a pull is read as completed only from a listing of a later epoch, which comes
-after both the effect and any removal: the session that sent the directive ended, and every effect
-it ran finished or was lost with it (a child that survives a killed data plane cannot write the
-registry's Ready or a verified image), and an eviction that removed an earlier base was resolved
+after both the effect and any removal: the session that sent the directive ended, and every
+registry write it could make ended with it (a child that survives a killed data plane cannot write
+the registry's Ready or a verified image; it may still be running as a Tart process, which the
+restart note's residual names), and an eviction that removed an earlier base was resolved
 before this directive was issued (no directive is issued while one is pending). Pulls take the same
 rule because a listed image can go too: a later pull's failed check deletes the cache entry Tart
 linked it to, which may be another verified digest's, and a change outside mayfly can alter an
@@ -1421,6 +1432,72 @@ returns before any registry fetch
 and the materialisation of a `Ready` base from the same digest and runner is done. The
 inventory-based resolution of CP-07 carries the same window; the model reaches it and claims no
 exactness for a not-applied outcome.
+Note (DP-08, owner decision B, 2026-12-21): of the intake note's options the owner chose to
+record the outcome unknown at the new run, because no answer can come: when a run starts, each
+placement directive an older run *sent* that is still in flight becomes `Unknown`, as CP-04D made
+an attempt's in-flight action `Unknown` at adoption. Only a directive recorded sent qualifies: one
+issued but not yet sent stays in flight and the relay sends it under the new epoch. The `Unknown`
+is then settled by the listing resolution above from the new run's first image listing, of a later
+epoch than the send; an observation, never a command, settles it (I10, ADR 0025; ADR 0025's
+amendment of 2026-12-21 records the decision).
+Note (DP-08, restart, as built): model first, `formal/image_store.qnt`'s link records whether the
+directive was sent and in which run (`issueHeld`, `send`), `newSession` becomes `newRun`, which
+makes a sent, in-flight directive `Unknown`; the new invariant `noSentDirectiveOutlivesItsRun`
+joins `allInvariants` beside `materialisedOnlyFromReady` and `noDirectiveWhileUnknown`; scenarios
+`sentAtRestartListedResolvesTest`, `sentAtRestartAbsentNotAppliedTest`,
+`heldAtRestartSentUnderNewRunTest`, `sentAtRestartNotReadyResolvesNothingTest`, the negative
+control `restartKeepingInFlightIsFlaggedTest` (a restart that keeps a sent directive in flight),
+the scope scenario `safeRunKeepsSentInFlightTest` (`newSafeRun`: the invariant holds in trusted
+runs, as the Rust records the `Unknown` only in a trusted pass),
+and three regression traces (`image_store-sentAtRestart*`, `image_store-heldAtRestartSentUnderNewRun`).
+The image store has no conformance driver (the driven models are the lifecycle's), so the traces
+are decoded and checked, not replayed against the Rust code. No event is added: `decide` accepts
+`RecordOutcomeUnknown` before the deadline once the send's recorded epoch is older than the
+command's run epoch (`mayfly-control-domain`'s
+`tests/placement/rules.rs::should_make_a_sent_directive_unknown_when_a_later_run_records_it`,
+`should_refuse_an_unknown_outcome_at_a_later_run_when_the_directive_was_held`; determinism cases
+`pull_unknown_at_a_later_run`, `materialise_unknown_at_a_later_run`,
+`held_not_unknown_at_a_later_run`). Two exceptions keep the deadline rule: a v1 send (no recorded
+epoch; `should_wait_for_the_deadline_at_a_later_run_when_the_send_recorded_no_epoch`, which folds
+the committed v1 golden), and a run in safe mode, whose `Startup::recover` returns before its
+pass and records nothing. Recovery
+(`Startup::pass`) records it under `Actor::Startup` before the recovery inventory goes through the
+inbox, which settles it from that inventory's listing at once; `Startup::open` fills the placement
+index from the `placements` projection, and `mayflyd` hands the same index to the session's
+manager (`mayfly-control`'s `tests/store/placement/restart.rs`:
+`should_resolve_a_pull_sent_before_the_restart_from_the_recovery_listing_when_its_image_is_listed`,
+`should_resolve_a_pull_sent_before_the_restart_as_not_applied_when_the_recovery_listing_omits_it`,
+`should_resolve_a_materialisation_sent_before_the_restart_when_the_recovery_listing_shows_its_base_ready`,
+`should_resolve_a_materialisation_sent_before_the_restart_as_not_applied_when_its_base_is_absent`,
+`should_keep_a_pull_sent_before_the_restart_unknown_and_counted_when_the_recovery_inventory_has_no_listing`,
+`should_send_a_held_pull_under_the_new_epoch_when_the_first_run_never_sent_it`,
+`should_record_the_unknown_once_and_resolve_it_at_a_later_restart_when_the_first_restart_had_no_listing`:
+two passes in one run and a second restart record the `Unknown` once). `mayfly status`
+counts a host's `Unknown` placements (`hosts[].unknown_placements`, an added field, `0` from an
+older daemon;
+`operator/status.rs::should_count_a_hosts_placements_of_unknown_outcome_when_hosts_are_mapped`,
+`operator/wire.rs::should_read_no_unknown_placements_when_an_older_daemon_omits_the_field`).
+Over fake-tart, `mayflyd` killed mid-pull settles the pull at the restart, not at its deadline, and
+the pool is admitted once the base is `Ready`
+(`tests/daemon.rs::placement::should_settle_a_pull_sent_before_a_kill_at_the_restart_and_place_the_base_when_the_listing_omits_it`).
+**Residual (review, 2026-12-21; the owner chose on 2026-12-21 to land with it documented, behaviour unchanged):**
+a `tart pull` or `tart clone` started by a killed `mayflyd` keeps running: SIGKILL does not reach
+its children, which run in process groups of their own, and nothing reaps them. The run that ended
+writes the image store's registry no more, but the Tart process may still be working. Since decision
+B the new run makes its directive `Unknown` at once; the listing omits a half-done pull, so
+`RecordNotApplied` follows and the pull issued again can overlap the orphan, a window that opened
+only at the deadline before. Worst case: the orphaned pull and the new pull run at once; if Tart
+does not serialise two pulls of one reference, both of the new pull's verifications (`PULL_TRIES`
+= 2, `mayfly-adapter-tart`'s `images.rs` `pull`) can fail and answer `Definite`, so the placement
+becomes `Failed`, which P17 does not request again until a new pin or OPS-06's `mayfly image
+refresh`. An availability risk, not a safety one: nothing unverified is listed and ownership is
+untouched. A materialisation is mostly unchanged by B: an orphaned clone is quarantined as
+`clone_unproven`, as before. Follow-ups, proposed tasks (owner, 2026-12-21; not built, no id
+reserved yet): (1) during HW-01, observe two concurrent `tart pull`s of one reference on real Tart
+(does Tart serialise them, and what do the verifications see); (2) in `mayfly-adapter-tart`, a
+cross-run single flight per digest, and per base, through a `flock` handed to the Tart child as its
+stdin, so a run's pull or materialisation waits for an orphan of a killed run to end; adapter only,
+with no reaping of orphaned processes, so decision 2a stands.
 
 #### DP-09 Observe a runner's exit: `RunnerExited` from the guest's runner status
 Cites: plan §3.2, §6, §8; dm P11, P12, I14, I21; ADRs 0038, 0082; `formal/lifecycle.qnt`. Found at

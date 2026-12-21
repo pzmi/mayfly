@@ -1001,7 +1001,9 @@ Quarantined --case resolved--> Deleting;  Quarantined --observed absence--> Lost
 - **As built (KER-11):** event types are unique in the registry, so the directive bookkeeping is
   `PlacementDirectiveIssued{PullImage|MaterialiseImage{runner}|EvictImage{runner}}`,
   `PlacementDirectiveSent{deadline}` (the relay put it on the link), `PlacementOutcomeUnknown`
-  (only once sent and past the deadline: a directive held unsent did nothing, ADR 0025), `PlacementDirectiveNotApplied` (only from
+  (only once sent, and past the deadline or, since the owner's decision B of 2026-12-21 (DP-08,
+  ADR 0025 amended), at a later run's trusted recovery than the one it was sent in, a v1 send
+  without its epoch excepted: a directive held unsent did nothing, ADR 0025), `PlacementDirectiveNotApplied` (only from
   unknown, on a complete listing) and `PlacementDirectiveRefused{reason}`; a refused pull or first
   materialisation, or a drift, adds `PlacementFailed{}`, and a new `PlacementRequested` starts
   again (as after `Evicted`). `ImagePulled` carries no byte count: disk is the data plane's ledger
@@ -1016,7 +1018,9 @@ Quarantined --case resolved--> Deleting;  Quarantined --observed absence--> Lost
   (`base_referenced`), and evicts the previous base first. The digest's pin and its previous
   digest stay the `Pool`'s (`ImagePinned{digest, previous}`).
 - **As built (CP-07):** P17's manager places every pool's pin on every host, issues each
-  placement's due directive, records a sent directive past its deadline as unknown, and evicts a
+  placement's due directive, records a sent directive past its deadline as unknown (and, since
+  DP-08's decision B of 2026-12-21, start-up recovery records one an earlier run sent as unknown
+  at the new run), and evicts a
   materialised base no pool pins and no live lease references; a failed placement is not
   requested again. A pool is admissible on a host only once its pin is materialised there: the
   reconciler's check (`reconcile::HostView::placed`), not `Host`'s. P18 trips the pin's breaker

@@ -10,7 +10,8 @@
       "admission_open": true,
       "drain": "open",
       "host": "<host>",
-      "leases": 0
+      "leases": 0,
+      "unknown_placements": 0
     }
   ],
   "pools": [

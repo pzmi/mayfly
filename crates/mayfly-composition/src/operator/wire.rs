@@ -296,6 +296,16 @@ pub struct HostStatus {
     pub drain: String,
     /// Its live leases.
     pub leases: u32,
+    /// Its image placements whose pending pull, materialisation or eviction has an unknown
+    /// outcome (I10): its deadline passed unanswered, or the run that sent it ended (DP-08), until
+    /// an observation resolves it. A pool is admissible on a host only once its pin's base is
+    /// materialised there, so an unknown pull or first materialisation keeps it out
+    /// (`mayfly-control-domain`'s
+    /// `tests/reconcile.rs::should_start_a_reserved_lease_only_when_its_host_admits_and_its_pin_is_placed`).
+    /// `0` from a daemon older than this field
+    /// (`tests::should_read_no_unknown_placements_when_an_older_daemon_omits_the_field`).
+    #[serde(default)]
+    pub unknown_placements: u32,
 }
 
 /// The attempts of a [`Status`].
@@ -504,4 +514,22 @@ pub struct UnrecognisedRunner {
     /// Its scale set's id, when the listing said.
     #[serde(default)]
     pub scale_set: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_read_no_unknown_placements_when_an_older_daemon_omits_the_field() {
+        // given: a host as a daemon older than DP-08's restart wrote it
+        let older = r#"{"host":"h1","admission_open":true,"drain":"open","leases":1}"#;
+
+        // when
+        let host: HostStatus = serde_json::from_str(older).unwrap_or_else(|e| panic!("{e}"));
+
+        // then
+        assert_eq!(host.unknown_placements, 0);
+        assert_eq!(host.leases, 1);
+    }
 }

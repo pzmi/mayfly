@@ -48,6 +48,8 @@ use mayfly_testkit::journal::MemoryJournal;
 use crate::recovery_kit::{kit, stream};
 use crate::scripted::BeforeAppend;
 
+mod restart;
+
 const BASE: &str = "mfb-000000000000-r2-330-0";
 
 /// The link's sending half: records each frame.

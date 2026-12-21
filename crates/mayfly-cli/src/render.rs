@@ -75,9 +75,14 @@ fn status(s: &Status, out: &mut dyn Write) {
         } else {
             "closed"
         };
+        let unknown = if host.unknown_placements > 0 {
+            format!(", unknown placements {}", host.unknown_placements)
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
-            "host {}: admission {admission}, drain {}, leases {}",
+            "host {}: admission {admission}, drain {}, leases {}{unknown}",
             host.host, host.drain, host.leases
         );
     }

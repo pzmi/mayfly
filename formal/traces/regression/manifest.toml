@@ -26,7 +26,11 @@
 # convergence; KER-04G's (`retirementInBackoffWaitsForDeregistration`,
 # `stageFailureHoldingRegistrationWaitsForDeregistration`) pin deregister-before-stop in Backoff;
 # DEC-06's (`quarantineStopWaitsForDeregistration`, `quarantineStopBusyKeepsRunning`) pin it for
-# the quarantine stop (ADR 0076).
+# the quarantine stop (ADR 0076). The image store's scripts are `image_store_traces` in
+# `formal/image_store.qnt` (`main = "image_store_traces"`, `init = "tinit"`), one model action per
+# step: DP-08's decision B (`sentAtRestartListedResolves`, `sentAtRestartAbsentNotApplied`,
+# `heldAtRestartSentUnderNewRun`); the image store has no driver yet, so they are decoded and
+# checked, not replayed.
 # Every
 # `*.itf.json` here has exactly one entry.
 
@@ -688,5 +692,35 @@ main = "lifecycle_traces"
 init = "tinit"
 step = "quarantineStopBusyKeepsRunning"
 max_steps = 16
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "image_store-sentAtRestartListedResolves.itf.json"
+model = "image_store.qnt"
+main = "image_store_traces"
+init = "tinit"
+step = "sentAtRestartListedResolves"
+max_steps = 11
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "image_store-sentAtRestartAbsentNotApplied.itf.json"
+model = "image_store.qnt"
+main = "image_store_traces"
+init = "tinit"
+step = "sentAtRestartAbsentNotApplied"
+max_steps = 5
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "image_store-heldAtRestartSentUnderNewRun.itf.json"
+model = "image_store.qnt"
+main = "image_store_traces"
+init = "tinit"
+step = "heldAtRestartSentUnderNewRun"
+max_steps = 11
 seed = "0x5ce1"
 invariant = "allInvariants"

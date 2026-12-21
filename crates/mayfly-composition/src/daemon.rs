@@ -949,6 +949,8 @@ struct Daemon<'a> {
 struct Session<'r, 's, D, O> {
     startup: &'r Startup<'s, Journal, SystemClock, OsRng, Notifier>,
     sessions: &'r HostSessions,
+    /// The placement directives pending, filled by recovery (the `startup`'s index).
+    placements: PlacementIndex,
     epoch: Epoch,
     mode: Mode,
     directives: D,
@@ -1158,6 +1160,9 @@ impl Daemon<'_> {
         cut: &SessionCut,
     ) -> Result<RunEnd, DaemonError> {
         let sessions = HostSessions::new();
+        // one index of the placement directives pending for the run: recovery fills it and
+        // settles the directives an older run sent (DP-08), the manager, relay and inbox share it
+        let placements = PlacementIndex::default();
         let startup = Startup::new(
             &self.store,
             sessions.clone(),
@@ -1168,7 +1173,8 @@ impl Daemon<'_> {
                 reserves: self.reserves,
                 crash_loop: false,
             },
-        );
+        )
+        .with_placements(placements.clone());
         let (dp_link, cp_link) = inproc::link(
             inproc::DEFAULT_CAPACITY,
             SUPPORTED.to_vec(),
@@ -1221,6 +1227,7 @@ impl Daemon<'_> {
             Session {
                 startup: &startup,
                 sessions: &sessions,
+                placements,
                 epoch: opened.epoch,
                 mode: opened.mode,
                 directives: cp_directives,
@@ -1434,6 +1441,7 @@ impl Daemon<'_> {
         let Session {
             startup,
             sessions,
+            placements: index,
             epoch,
             mode,
             directives,
@@ -1450,7 +1458,6 @@ impl Daemon<'_> {
         };
         let (saga_worker, relay_worker, placement_worker) = (workers()?, workers()?, workers()?);
         let saga = AttemptSaga::new(&self.store, sessions.clone(), SagaConfig::default());
-        let index = PlacementIndex::default();
         let placement_relay = PlacementRelay::new(
             &self.store,
             directives.clone(),

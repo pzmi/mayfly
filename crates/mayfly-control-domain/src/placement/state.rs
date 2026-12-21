@@ -83,8 +83,9 @@ pub enum PlacementPhase {
 pub enum PendingOutcome {
     /// Issued; an answer may still come.
     InFlight,
-    /// The deadline passed without an answer: whether the effect happened is not known. Leaves
-    /// only on an observation (I10, ADR 0025).
+    /// The deadline passed without an answer, or the run that sent it ended (DP-08's decision
+    /// B): whether the effect happened is not known. Leaves only on an observation (I10, ADR
+    /// 0025).
     Unknown {
         /// When the outcome became unknown.
         since: Millis,
@@ -107,8 +108,10 @@ pub struct Pending {
     pub sent: bool,
     /// The run epoch of the session that carried it, once sent (`PlacementDirectiveSent` v2);
     /// `None` before, or when a version-1 event did not record it. A listing of a later epoch
-    /// was taken after that session ended, so after every effect the directive could have had,
-    /// finished or lost, and after any removal resolved before the directive was issued (DP-08).
+    /// was taken after that session ended, so after every write the directive could have made to
+    /// the image store's registry (a Tart process the killed run started may still be running,
+    /// DP-08's residual, but cannot write the registry), and after any removal resolved before
+    /// the directive was issued (DP-08).
     pub sent_epoch: Option<Epoch>,
     /// In flight or unknown.
     pub outcome: PendingOutcome,
@@ -238,7 +241,8 @@ pub enum PlacementCommand {
         /// Why.
         reason: RefusalReason,
     },
-    /// The deadline passed without an answer.
+    /// The deadline passed without an answer, or (under a later run epoch than the send's) the
+    /// run that sent it ended.
     RecordOutcomeUnknown {
         /// The directive.
         directive_id: DirectiveId,
@@ -321,7 +325,8 @@ pub enum PlacementRejection {
     NoDrift,
     /// A timeout of a directive never sent: held unsent, nothing happened.
     NotSent,
-    /// The pending directive's deadline has not passed.
+    /// The pending directive's deadline has not passed, and it was sent in this run (or its send
+    /// recorded no epoch).
     DeadlineNotPassed,
     /// "Not applied" of a directive whose outcome is not unknown.
     OutcomeNotUnknown,

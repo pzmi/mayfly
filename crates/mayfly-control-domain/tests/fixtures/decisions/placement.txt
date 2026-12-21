@@ -24,12 +24,16 @@ case eviction_refused_keeps_base accepted
 case first_materialise_refused_fails accepted
   placement_directive_refused/v1 {"directive_id":"0000000000000000000000000000d002","reason":"insufficient_resources"}
   placement_failed/v1 {}
+case held_not_unknown_at_a_later_run refused not_sent
 case issue_evict accepted
   placement_directive_issued/v1 {"directive_id":"0000000000000000000000000000d004","directive":{"evict_image":{"runner_version":{"major":2,"minor":330,"patch":0}}},"deadline":60000}
 case issue_materialise accepted
   placement_directive_issued/v1 {"directive_id":"0000000000000000000000000000d002","directive":{"materialise_image":{"runner_version":{"major":2,"minor":330,"patch":0}}},"deadline":60000}
 case issue_pull accepted
   placement_directive_issued/v1 {"directive_id":"0000000000000000000000000000d001","directive":"pull_image","deadline":60000}
+case materialise_unknown_at_a_later_run accepted
+  placement_epoch_advanced/v1 {"epoch":2}
+  placement_outcome_unknown/v1 {"directive_id":"0000000000000000000000000000d002","since":1000}
 case newer_epoch_is_recorded accepted
   placement_epoch_advanced/v1 {"epoch":2}
   placement_directive_issued/v1 {"directive_id":"0000000000000000000000000000d001","directive":"pull_image","deadline":60000}
@@ -50,6 +54,9 @@ case pull_outcome_unknown accepted
 case pull_refused_fails accepted
   placement_directive_refused/v1 {"directive_id":"0000000000000000000000000000d001","reason":"safe_mode"}
   placement_failed/v1 {}
+case pull_unknown_at_a_later_run accepted
+  placement_epoch_advanced/v1 {"epoch":2}
+  placement_outcome_unknown/v1 {"directive_id":"0000000000000000000000000000d001","since":1000}
 case record_drift accepted
   image_drift_detected/v1 {"directive_id":"0000000000000000000000000000d001","expected":"sha256:0000000000000000000000000000000000000000000000000000000000000000","observed":"sha256:1111111111111111111111111111111111111111111111111111111111111111"}
   placement_failed/v1 {}

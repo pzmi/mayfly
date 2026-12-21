@@ -182,6 +182,10 @@ fn evicted() -> Vec<Step> {
     )
 }
 
+fn materialise_sent() -> Vec<Step> {
+    then(materialising(), [sent(2)])
+}
+
 fn at_epoch_two() -> Vec<Step> {
     let mut path = requested();
     path.push(at(2, EARLY, issue(1)));
@@ -244,6 +248,7 @@ fn paths() -> Vec<Vec<Step>> {
         pulling(),
         pull_sent(),
         pull_unknown(),
+        materialise_sent(),
         failed(),
         pulled(),
         materialising(),
@@ -314,6 +319,30 @@ fn pull_cases() -> Vec<DeterminismCase<ImagePlacement>> {
                 LATE,
                 PlacementCommand::RecordOutcomeUnknown {
                     directive_id: id(1),
+                },
+            ),
+            Expect::Accepted,
+        ),
+        case(
+            "pull_unknown_at_a_later_run",
+            pull_sent(),
+            at(
+                2,
+                EARLY,
+                PlacementCommand::RecordOutcomeUnknown {
+                    directive_id: id(1),
+                },
+            ),
+            Expect::Accepted,
+        ),
+        case(
+            "materialise_unknown_at_a_later_run",
+            materialise_sent(),
+            at(
+                2,
+                EARLY,
+                PlacementCommand::RecordOutcomeUnknown {
+                    directive_id: id(2),
                 },
             ),
             Expect::Accepted,
@@ -488,6 +517,18 @@ fn refused_cases() -> Vec<DeterminismCase<ImagePlacement>> {
             PlacementCommand::RecordOutcomeUnknown {
                 directive_id: id(1),
             },
+        ),
+        case(
+            "held_not_unknown_at_a_later_run",
+            pulling(),
+            at(
+                2,
+                EARLY,
+                PlacementCommand::RecordOutcomeUnknown {
+                    directive_id: id(1),
+                },
+            ),
+            Expect::Refused,
         ),
         refused(
             "outcome_not_unknown",

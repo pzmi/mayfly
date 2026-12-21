@@ -65,7 +65,7 @@ pub fn decide(state: &PlacementState, command: Command<PlacementCommand>) -> Dec
             reason,
         } => decide_refused(state, directive_id, reason)?,
         PlacementCommand::RecordOutcomeUnknown { directive_id } => {
-            decide_unknown(state, directive_id, issued_at)?
+            decide_unknown(state, directive_id, issued_at, run_epoch)?
         }
         PlacementCommand::RecordNotApplied { directive_id } => {
             decide_not_applied(state, directive_id)?
@@ -305,15 +305,35 @@ fn decide_refused(
     Ok(events)
 }
 
-/// I10: only a sent directive whose deadline passed has an unknown outcome (one held unsent did
-/// nothing, ADR 0025), and only an observation (an answer or a complete listing) makes it known
-/// again.
-fn decide_unknown(state: &PlacementState, directive_id: DirectiveId, now: Millis) -> Decision {
+/// I10: only a sent directive has an unknown outcome (one held unsent did nothing, ADR 0025),
+/// once its deadline passed or, before it, under a later run epoch than the one it was sent in
+/// (DP-08's decision B, owner 2026-12-21: the data plane answers only in the session it ran in,
+/// and a sent directive is not sent again in a later run (recovery makes it `Unknown` before the
+/// relay starts; within a run the relay re-sends on redelivery), so no answer can come). A send
+/// that recorded no epoch (`PlacementDirectiveSent` v1) waits for its deadline. Only an
+/// observation (an answer or a complete listing) makes the outcome known again. Pinned by
+/// `tests/placement/rules.rs::should_make_a_sent_directive_unknown_when_a_later_run_records_it`,
+/// `should_refuse_an_unknown_outcome_at_a_later_run_when_the_directive_was_held` and
+/// `should_wait_for_the_deadline_at_a_later_run_when_the_send_recorded_no_epoch`.
+///
+/// Residual (review, 2026-12-21; accepted as documented by the owner): the run that ended no longer
+/// writes the registry, but a `tart pull` or `tart clone` it started may still run, since SIGKILL
+/// of `mayflyd` does not reach its children and nothing reaps them. Being `Unknown` at once, a
+/// half-done pull, which the listing omits, is recorded not applied and a pull issued again can
+/// overlap the orphan; before decision B that window opened only at the deadline (`doc/tasks.md`,
+/// DP-08's restart note, names the worst case and the proposed follow-ups).
+fn decide_unknown(
+    state: &PlacementState,
+    directive_id: DirectiveId,
+    now: Millis,
+    run_epoch: Epoch,
+) -> Decision {
     let pending = pending_for(state, directive_id)?;
+    let run_ended = pending.sent_epoch.is_some_and(|sent| sent < run_epoch);
     match pending.outcome {
         PendingOutcome::Unknown { .. } => Ok(vec![]),
         PendingOutcome::InFlight if !pending.sent => Err(PlacementRejection::NotSent),
-        PendingOutcome::InFlight if !pending.deadline.is_expired(now) => {
+        PendingOutcome::InFlight if !pending.deadline.is_expired(now) && !run_ended => {
             Err(PlacementRejection::DeadlineNotPassed)
         }
         PendingOutcome::InFlight => Ok(vec![PlacementEvent::PlacementOutcomeUnknown(

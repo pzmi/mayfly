@@ -52,8 +52,9 @@
 //!     listing of the send's own session may predate the effect, even show what an earlier
 //!     directive made before it was removed. A listing of a later session comes after both the
 //!     effect and any such removal: the session that sent the directive ended, and with it
-//!     every effect it ran, finished or lost (a child that survives a killed data plane cannot
-//!     write the registry's Ready or a verified image), and an eviction that removed an earlier
+//!     every registry write it could make (a child that survives a killed data plane may still
+//!     run as a Tart process, DP-08's residual, but cannot write the registry's Ready or a
+//!     verified image), and an eviction that removed an earlier
 //!     base was resolved before this directive was issued (one directive per placement, none
 //!     while one is pending). A directive sent before DP-08 recorded no epoch and is never
 //!     resolved positively from a listing. A pull whose image a listing of any session omits
@@ -689,6 +690,9 @@ pub const fn refusal(reason: mayfly_protocol::RefusalReason) -> RefusalReason {
 /// Whether a pending placement directive's outcome may be resolved from a listing: only once it
 /// is `Unknown` (I10, ADR 0025). An answer still in flight may yet come and is waited for
 /// (`tests/store/placement.rs::should_resolve_nothing_from_a_listing_when_the_directive_is_in_flight`).
+/// A directive an older run sent is made `Unknown` by the new run's recovery before its inventory
+/// comes here (DP-08, the owner's decision B), so it is resolved from that run's first listing
+/// (`tests/store/placement/restart.rs::should_resolve_a_pull_sent_before_the_restart_from_the_recovery_listing_when_its_image_is_listed`).
 const fn resolvable(outcome: PendingOutcome) -> bool {
     matches!(outcome, PendingOutcome::Unknown { .. })
 }

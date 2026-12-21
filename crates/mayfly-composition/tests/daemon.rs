@@ -1761,7 +1761,9 @@ mod placement {
     };
     use mayfly_control_domain::demand::RefusalReason as TrustRefusal;
     use mayfly_control_domain::image::{RunnerVersion, base_name};
-    use mayfly_control_domain::placement::{ImagePlacement, PlacementEvent, placement_instance};
+    use mayfly_control_domain::placement::{
+        ImagePlacement, PlacementDirective, PlacementEvent, placement_instance,
+    };
     use mayfly_data::Shim;
     use mayfly_domain::{AttemptId, HostId};
     use mayfly_fake_registry::{FakeRegistry, Images, Served, TartImage, seed_tart_home};
@@ -2126,6 +2128,219 @@ mod placement {
                 "{command}: {commands:?}"
             );
         }
+    }
+
+    /// The fault file that holds the first `tart pull` once its effect is done (a fake-tart
+    /// `hang_after_effect`): the image is in Tart's store, and the pull never answers.
+    const PULL_HANGS_AFTER_EFFECT: &str = "[[rule]]\nid = \"pull-hangs\"\ncommand = \"pull\"\ntimes = 1\naction = \"hang_after_effect\"\n";
+
+    /// The pids of the fake's logged invocations whose command is `command`, in order.
+    fn invocations(world: &World, command: &str) -> Vec<u32> {
+        log_records(world)
+            .into_iter()
+            .filter(|entry| entry["event"] == "invoke" && entry["argv"][0] == command)
+            .filter_map(|entry| entry["pid"].as_u64().and_then(|p| u32::try_from(p).ok()))
+            .collect()
+    }
+
+    /// Every record of the fake's invocation log.
+    fn log_records(world: &World) -> Vec<Value> {
+        std::fs::read_to_string(world.tart_home().join("invocations.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect()
+    }
+
+    /// The pid of the invocation the `pull-hangs` fault holds: the `invoke` record of the
+    /// invocation (`inv`) whose `fault` record names that rule.
+    fn held_pull(world: &World) -> Option<u32> {
+        let records = log_records(world);
+        let inv = records
+            .iter()
+            .find(|e| e["event"] == "fault" && e["rule"] == "pull-hangs")
+            .map(|e| e["inv"].clone())?;
+        records
+            .iter()
+            .find(|e| e["event"] == "invoke" && e["inv"] == inv)
+            .and_then(|e| e["pid"].as_u64())
+            .and_then(|p| u32::try_from(p).ok())
+    }
+
+    /// Whether `pid` is still that held pull: a live, non-zombie `pull` of this world's
+    /// `TART_HOME` (read from `/proc`), never a process that reused its pid.
+    fn still_the_held_pull(world: &World, pid: u32) -> bool {
+        let proc = PathBuf::from(format!("/proc/{pid}"));
+        let live = std::fs::read_to_string(proc.join("stat"))
+            .ok()
+            .and_then(|stat| {
+                stat.rsplit_once(") ")
+                    .and_then(|(_, rest)| rest.chars().next())
+            })
+            .is_some_and(|state| state != 'Z' && state != 'X');
+        let pulls = std::fs::read(proc.join("cmdline"))
+            .is_ok_and(|cmdline| cmdline.split(|b| *b == 0).nth(1) == Some(b"pull".as_slice()));
+        let home = format!("TART_HOME={}", world.tart_home().display());
+        let ours = std::fs::read(proc.join("environ"))
+            .is_ok_and(|environ| environ.split(|b| *b == 0).any(|v| v == home.as_bytes()));
+        live && pulls && ours
+    }
+
+    /// Kills the `tart pull` the fault holds, once, when dropped (dropped by the test right after
+    /// it killed the first `mayflyd`, or on a panic before): SIGKILL of `mayflyd` does not reach
+    /// its children, which run in process groups of their own, so the test support that keeps
+    /// that child stops it. Only the pid of the fault's own invocation is killed, and only while
+    /// `/proc` shows it is still that pull ([`still_the_held_pull`]).
+    struct HeldPullKilled<'w>(&'w World);
+
+    impl Drop for HeldPullKilled<'_> {
+        fn drop(&mut self) {
+            let Some(pid) = held_pull(self.0) else {
+                return;
+            };
+            if !still_the_held_pull(self.0, pid) {
+                return;
+            }
+            if let Some(raw) = i32::try_from(pid)
+                .ok()
+                .and_then(rustix::process::Pid::from_raw)
+            {
+                let _killed = rustix::process::kill_process(raw, rustix::process::Signal::KILL);
+            }
+        }
+    }
+
+    /// Whether the journal records the pull directive of `digest`'s placement sent, read by a
+    /// reader of its own while the daemon runs (a busy store reads as not yet).
+    fn pull_sent(world: &World, host: &HostId, digest: &ImageDigest) -> bool {
+        let Ok(journal) = SqliteJournal::open(
+            &world.state().join("journal.db"),
+            SqliteOptions::new(Millis::new(1)),
+        ) else {
+            return false;
+        };
+        let stream = stream_of::<ImagePlacement>(&placement_instance(host, digest))
+            .expect("the placement's stream");
+        block_on(journal.read_stream(&stream, None, None))
+            .map(|events| {
+                events.iter().any(|e| {
+                    matches!(
+                        decode_event::<PlacementEvent>(e),
+                        Ok(PlacementEvent::PlacementDirectiveSent(_))
+                    )
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    /// DP-08, decision B (2026-12-21): a pull the killed run sent is Unknown at the restart and
+    /// settled from the restart's own listing at once, not at its deadline (an hour, far past
+    /// [`BOUND`]). The data plane lists an image only once its pull returned and was verified
+    /// into its registry (ADR 0087), so a pull killed mid-way is settled as not applied and
+    /// placed again; the listed path (settled as pulled, no directive again) is pinned in
+    /// `mayfly-control`'s `tests/store/placement/restart.rs`.
+    #[test]
+    fn should_settle_a_pull_sent_before_a_kill_at_the_restart_and_place_the_base_when_the_listing_omits_it()
+     {
+        // given: the registry serves the pool's pinned image (as above), and the first `tart
+        // pull` puts the image in Tart's store and then never answers (a fault)
+        let (image, registry) = registry();
+        let digest = ImageDigest::new(image.digest()).expect("a digest");
+        let world = serving(&registry, &image, true);
+        std::fs::write(
+            world.tart_home().join("faults.toml"),
+            PULL_HANGS_AFTER_EFFECT,
+        )
+        .expect("the fault file");
+        let _reaped = Reaped(&world);
+        let pull_killed = HeldPullKilled(&world);
+        let (first, host) = pinned_run(&world);
+        // The hold has landed (the fault's record in the fake's invocation log, its documented
+        // signal) and the journal records the pull sent: a bounded poll of each, because the
+        // ready line promises no placement.
+        mayfly_testkit_shared::poll::wait_until(BOUND, "the pull held by the fault", || {
+            std::fs::read_to_string(world.tart_home().join("invocations.jsonl"))
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .any(|entry| entry["event"] == "fault" && entry["rule"] == "pull-hangs")
+        });
+        mayfly_testkit_shared::poll::wait_until(BOUND, "the pull recorded sent", || {
+            pull_sent(&world, &host, &digest)
+        });
+
+        // when: mayflyd is killed mid-pull and started again; a bounded poll of `mayfly status
+        // --json` (RT-03) for the pool admitted on the host (its terms open, its base
+        // materialised: `pools[].hosts[]`)
+        first.kill();
+        drop(pull_killed);
+        let second = world.start();
+        let second_epoch = second.ready();
+        let mut last = Value::Null;
+        let waited = mayfly_testkit_shared::poll::try_wait_until(
+            BOUND,
+            "the pool admitted on the host after the restart, in mayfly status",
+            || {
+                last = world.pool_on(host.as_str());
+                last["terms_open"] == Value::Bool(true) && last["placement"] == "materialised"
+            },
+        );
+        if let Err(timed_out) = waited {
+            let journal = open_journal(&world);
+            panic!(
+                "{timed_out}; status: {last}; the placement: {:?}",
+                placement(&journal, &host, &digest)
+            );
+        }
+        assert_eq!(second.terminate(), Some(0));
+
+        // then: the new run made the sent pull Unknown, its listing settled it as not applied,
+        // and the pull placed again under the new run's epoch was pulled and materialised
+        let journal = open_journal(&world);
+        let events = placement(&journal, &host, &digest);
+        let pulls: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                PlacementEvent::PlacementDirectiveIssued(i)
+                    if i.directive == PlacementDirective::PullImage =>
+                {
+                    Some(i.directive_id)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pulls.len(), 2, "{events:?}");
+        let at = |found: &dyn Fn(&PlacementEvent) -> bool| {
+            events
+                .iter()
+                .position(found)
+                .unwrap_or_else(|| panic!("an event is missing: {events:?}"))
+        };
+        let advanced = at(
+            &|e| matches!(e, PlacementEvent::PlacementEpochAdvanced(a) if a.epoch == second_epoch),
+        );
+        let unknown = at(
+            &|e| matches!(e, PlacementEvent::PlacementOutcomeUnknown(u) if u.directive_id == pulls[0]),
+        );
+        let not_applied = at(
+            &|e| matches!(e, PlacementEvent::PlacementDirectiveNotApplied(n) if n.directive_id == pulls[0]),
+        );
+        let pulled =
+            at(&|e| matches!(e, PlacementEvent::ImagePulled(p) if p.directive_id == pulls[1]));
+        let materialised = at(&|e| matches!(e, PlacementEvent::ImageMaterialised(_)));
+        assert!(
+            advanced < unknown
+                && unknown < not_applied
+                && not_applied < pulled
+                && pulled < materialised,
+            "{events:?}"
+        );
+        assert_eq!(
+            invocations(&world, "pull").len(),
+            2,
+            "{:?}",
+            world.commands()
+        );
     }
 
     /// Waits for the data plane's refusal of the pull, stops the daemon and checks that the

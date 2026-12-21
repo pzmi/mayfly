@@ -45,9 +45,12 @@
 //! the image store's listing beside it from protocol 1.5 (DP-08), which shows a pulled image or
 //! a `Ready` base and so the directive completed, or shows the image or the base absent and so
 //! it did not apply; a VM under the base's name that is not a `Ready` base resolves nothing
-//! ([`crate::inbox`]). A pull or materialisation sent before a restart stays in flight until its
-//! deadline (the relay never sends a sent directive again, and an answer comes only in the
-//! session it ran in), and only then becomes `Unknown` and resolvable (DP-08's open question).
+//! ([`crate::inbox`]). A pull or materialisation an older run sent and left in flight becomes
+//! `Unknown` at the new run's recovery, before its deadline (DP-08's decision B, owner
+//! 2026-12-21: a sent directive is not sent again in a later run, since recovery makes it
+//! `Unknown` before the relay starts, and an answer comes only in the session it ran in), and the recovery inventory's listing, of the new run's epoch, resolves it
+//! (`crate::recovery`). A directive issued and held unsent stays in flight, and the relay sends
+//! it under the new run's epoch.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -168,9 +171,12 @@ pub struct PendingPlacement {
 
 /// The placement directives pending, by directive id: kept by the manager from the
 /// `placements` projection on every pass and on every issue, read by the observation inbox.
-/// Memory only: a restart's first pass fills it again before any answer to a directive of the
-/// previous run can be routed (an answer that finds no entry is not routed, and the directive's
-/// timeout makes its outcome `Unknown`, never a success).
+/// Memory only: start-up recovery fills it from the `placements` projection before the run's
+/// first inventory (`mayfly_control::recovery::Startup::with_placements`; pinned by
+/// `tests/store/placement/restart.rs::should_resolve_a_pull_sent_before_the_restart_from_the_recovery_listing_when_its_image_is_listed`,
+/// whose restart starts from an empty index), and every pass of the
+/// manager fills it again (an answer that finds no entry is not routed, and the directive's
+/// outcome becomes `Unknown`, never a success).
 #[derive(Debug, Clone, Default)]
 pub struct PlacementIndex(Arc<Mutex<BTreeMap<DirectiveId, PendingPlacement>>>);
 
@@ -203,6 +209,12 @@ impl PlacementIndex {
             .filter(|(_, p)| p.host_id == *host)
             .map(|(id, p)| (*id, p.clone()))
             .collect()
+    }
+
+    /// Replaces the entries with the directives `view` shows pending: what the manager does on
+    /// every pass, and start-up recovery before its first inventory (DP-08's decision B).
+    pub fn refill(&self, view: &FleetView) {
+        self.replace(pending_of(view));
     }
 
     fn replace(&self, entries: BTreeMap<DirectiveId, PendingPlacement>) {

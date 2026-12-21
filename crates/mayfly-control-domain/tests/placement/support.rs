@@ -242,6 +242,7 @@ pub fn stimuli() -> Vec<(&'static str, Step)> {
         ("record_refused", auto(refused())),
         ("unknown_before_deadline", auto(unknown())),
         ("unknown_after_deadline", at(1, LATE, unknown())),
+        ("unknown_at_later_run", at(2, EARLY, unknown())),
         ("record_not_applied", auto(not_applied())),
         ("refresh_new", auto(refresh(332))),
         ("refresh_current", auto(refresh(330))),

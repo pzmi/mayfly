@@ -44,6 +44,9 @@
 //!   consumer, woken by the events recovery recorded, issues the next directive, such as the
 //!   boot of a resolved clone or the retry of an absent one; a directive the older run issued
 //!   and never recorded sent is still the relay's to send, now under this run's epoch);
+//!   with [`Startup::with_placements`], before the inventory is recorded, each placement
+//!   directive of the host an older run sent and left in flight is recorded `Unknown` (DP-08's
+//!   decision B, owner 2026-12-21), and the inventory's image listing resolves it;
 //!   then, once every attempt was seen, `CompleteRecovery` and `OpenAdmission{recovering}` (the
 //!   model's `complete`). While a row waits (a listed VM whose instance id is unread),
 //!   recovery does not complete and admission stays closed ([`Recovery::Waiting`]; pinned by
@@ -90,6 +93,7 @@ use mayfly_control_domain::operations::recovery::{
     Adoption, AttemptRecord, Decision, GithubView, JournalView, NameClass, ObservedVm, Proposal,
     ProviderView, SafeModeCause, Subject, Trust, VmRun, classify,
 };
+use mayfly_control_domain::placement::{ImagePlacement, PendingOutcome, PlacementCommand};
 use mayfly_control_domain::{Actor, Aggregate, Command, ControlAggregates, Rejection as _};
 use mayfly_domain::{
     AttemptId, CommandId, Epoch, EventId, HostId, ObservationId, Resources, StateDigest,
@@ -103,9 +107,11 @@ use mayfly_protocol::{
 use crate::ids::derive;
 use crate::inbox::{Inbox, host_attempts};
 use crate::journal::{Journal, StorageError};
+use crate::placement::PlacementIndex;
 use crate::projection::{
     BuildId, ProjectionRebuild, ProjectionStore, Projections, RebuildError, prepare,
 };
+use crate::queries::{self, QueryError};
 use crate::saga::AttemptSaga;
 use crate::sessions::{HostSession, HostSessions};
 use crate::store::{
@@ -197,6 +203,8 @@ pub enum StartupError {
     Refused(&'static str),
     /// The observation passed to [`Startup::recover`] is not an inventory.
     NotAnInventory,
+    /// The prepared projections could not be read (the placements pending, DP-08).
+    Query(QueryError),
 }
 
 impl std::fmt::Display for StartupError {
@@ -210,6 +218,7 @@ impl std::fmt::Display for StartupError {
             Self::WrongHost(h) => write!(f, "the data plane said hello for host {h}"),
             Self::Refused(code) => write!(f, "the run refused a start-up command: {code}"),
             Self::NotAnInventory => f.write_str("the observation is not an inventory"),
+            Self::Query(e) => write!(f, "the projections could not be read: {e}"),
         }
     }
 }
@@ -302,6 +311,9 @@ pub struct Startup<'s, J, C, R, N> {
     /// `tests/store/recovery.rs::should_count_every_pass_when_recovery_completes_after_waiting`
     /// and `should_keep_the_counts_of_a_pass_when_it_fails_midway`).
     progress: Mutex<Recovered>,
+    /// The placement directives pending, shared with the run's placement manager, relay and
+    /// inbox ([`Startup::with_placements`]).
+    placements: PlacementIndex,
 }
 
 impl<J, C, R, N> std::fmt::Debug for Startup<'_, J, C, R, N> {
@@ -324,7 +336,37 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Startup<'s, J, C, R, N>
             sessions,
             config,
             progress: Mutex::new(Recovered::default()),
+            placements: PlacementIndex::default(),
         }
+    }
+
+    /// Recovery that also settles this host's placement directives (DP-08's decision B, owner
+    /// 2026-12-21): [`Startup::open`] fills `index` from the prepared `placements` projection,
+    /// and a trusted pass records each directive an older run sent and left in flight `Unknown`
+    /// under this run's epoch, before its deadline (no answer to it can come: the data plane
+    /// answers only in the session it ran in, and a sent directive is not sent again in a later
+    /// run, since this records it `Unknown` before the relay starts; within a run the relay
+    /// re-sends on redelivery), then records the inventory through the inbox with `index`, so
+    /// the image listing beside it, of this run's epoch and so later than the send's, resolves it
+    /// at once by observation (I10). A directive issued and never sent stays in flight: the relay
+    /// sends it under this run's epoch. Pass the index the run's placement manager, relay and
+    /// inbox share. Pinned by
+    /// `tests/store/placement/restart.rs::should_resolve_a_pull_sent_before_the_restart_from_the_recovery_listing_when_its_image_is_listed`
+    /// and the placement rows beside it, a repeated pass and restart by
+    /// `should_record_the_unknown_once_and_resolve_it_at_a_later_restart_when_the_first_restart_had_no_listing`.
+    ///
+    /// Two exceptions keep the deadline rule (the image store model scopes
+    /// `noSentDirectiveOutlivesItsRun` the same way): a run in safe mode records nothing, since
+    /// [`Startup::recover`] returns [`Recovery::SafeMode`] before its pass, and a send recorded
+    /// without its epoch (`PlacementDirectiveSent` v1) cannot be told older than this run
+    /// (`mayfly-control-domain`'s
+    /// `tests/placement/rules.rs::should_wait_for_the_deadline_at_a_later_run_when_the_send_recorded_no_epoch`).
+    /// The residual of a Tart process the killed run left running is on
+    /// `Startup::end_older_sends` (private).
+    #[must_use]
+    pub fn with_placements(mut self, index: PlacementIndex) -> Self {
+        self.placements = index;
+        self
     }
 
     /// Steps 1 to 6 of the module docs: verified, projections prepared, run started, epoch
@@ -353,6 +395,8 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Startup<'s, J, C, R, N>
             prepare(journal, rows, specs, build)
                 .await
                 .map_err(StartupError::Projections)?;
+            let view = queries::fleet(rows).await.map_err(StartupError::Query)?;
+            self.placements.refill(&view);
         }
         let run = self.hostrun().await?;
         let run_no = run.run_no.saturating_add(1);
@@ -647,7 +691,9 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Startup<'s, J, C, R, N>
                 }
             }
         }
+        self.end_older_sends(epoch).await?;
         Inbox::new(self.store, self.config.host.clone(), epoch)
+            .with_placements(self.placements.clone())
             .record(inventory)
             .await?;
         for (id, state, decision) in decisions {
@@ -655,6 +701,53 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Startup<'s, J, C, R, N>
         }
         for id in &adopted {
             saga.reconsider(&id.to_string()).await?;
+        }
+        Ok(())
+    }
+
+    /// DP-08's decision B: each placement directive of this host that an older run sent and
+    /// left in flight is recorded `Unknown` under `epoch` (see [`Startup::with_placements`]); one
+    /// held unsent, one already unknown or answered, and one whose send recorded no epoch
+    /// (`PlacementDirectiveSent` v1: it waits for its deadline) are left as they are.
+    ///
+    /// Residual (review, 2026-12-21; accepted as documented by the owner that day, behaviour
+    /// unchanged): the run that ended
+    /// writes the registry no more, but a `tart pull` or `tart clone` it started may still run,
+    /// since SIGKILL of `mayflyd` does not reach its children (process groups of their own) and
+    /// nothing reaps them. A half-done pull is not listed (only a verified image is, ADR 0087),
+    /// so it is recorded not applied at once and a pull issued again can overlap the orphan;
+    /// before decision B that window opened only at the deadline. Worst case: if Tart does not
+    /// serialise two pulls of one reference, both of the new pull's verifications (`PULL_TRIES`,
+    /// `mayfly-adapter-tart`'s `images.rs`) fail and it answers `Definite`, so the placement is
+    /// `Failed`, which P17 does not request again until a new pin or OPS-06's `image refresh`:
+    /// an availability risk, not a safety one (nothing unverified is listed; ownership is
+    /// untouched). A materialisation is mostly unchanged: an orphaned clone is quarantined as
+    /// `clone_unproven`, as before. The follow-ups (an HW-01 observation, a cross-run single
+    /// flight in the adapter) are proposed on DP-08's card in `doc/tasks.md`.
+    async fn end_older_sends(&self, epoch: Epoch) -> Result<(), StartupError> {
+        for (directive_id, pending) in self.placements.on_host(&self.config.host) {
+            let state = self.store.load::<ImagePlacement>(&pending.instance).await?;
+            let older_send = state.pending.is_some_and(|p| {
+                p.directive_id == directive_id
+                    && p.sent
+                    && p.outcome == PendingOutcome::InFlight
+                    && p.sent_epoch.is_some_and(|sent| sent < epoch)
+            });
+            if !older_send {
+                continue;
+            }
+            let command_id = self.id(&[
+                b"placement_unknown",
+                &directive_id.as_u128().to_be_bytes(),
+                &epoch.get().to_be_bytes(),
+            ]);
+            self.save::<ImagePlacement>(
+                &pending.instance,
+                command_id,
+                epoch,
+                PlacementCommand::RecordOutcomeUnknown { directive_id },
+            )
+            .await?;
         }
         Ok(())
     }

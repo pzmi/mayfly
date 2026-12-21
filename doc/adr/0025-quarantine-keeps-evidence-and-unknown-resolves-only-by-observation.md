@@ -5,7 +5,9 @@ Date: 2026-11-09
 ## Status
 
 Accepted (owner, 2026-11-09). Amended by ADR 0076 (owner, 2026-11-10): the stop of decision 1
-waits for the deregistration of a runner that may be registered in the VM.
+waits for the deregistration of a runner that may be registered in the VM. Amended
+2026-12-21, recording the owner's decision of that day (DP-08, decision B): when an outcome
+becomes `Unknown` for a placement directive sent in an earlier run (below).
 
 ## Context
 
@@ -50,6 +52,32 @@ always safe; only the answer can be missing.
   implements the policies; F46 and mutants 26, 27 (ver §9) pin them.
 - A host with a misbehaving provider can lose capacity until the operator repairs the provider
   or resolves cases; the operator sees exactly why.
+
+## Amendment (2026-12-21, the owner's decision B on DP-08)
+
+This records the owner's decision of 2026-12-21. A placement directive (a pull, a
+materialisation, an eviction) that an earlier run sent and that is still in flight becomes
+`Unknown` when a new run's trusted recovery starts, before its deadline: the data plane answers
+only in the session it ran in, and a sent directive is not sent again in a later run (recovery
+makes it `Unknown` before the relay starts), so no answer to it can come. Decision 5 is
+unchanged: the `Unknown` leaves only on an observation, the new run's image listing of a later
+epoch than the send. One issued and never sent stays in flight and is sent under the new run's
+epoch. Two exceptions keep the deadline rule: a run in safe mode records nothing, and a send
+recorded without its epoch (`PlacementDirectiveSent` v1) cannot be told to be older. This mirrors
+CP-04D's adoption, which makes an attempt's in-flight action `Unknown` at the new run.
+**Residual:** a `tart pull` or `tart clone` started by a killed `mayflyd` keeps running (SIGKILL
+does not reach its children, which run in process groups of their own, and nothing reaps them).
+A half-done pull is not listed, so the new run records it not applied, and a second directive can
+overlap the orphaned process; before this amendment that window opened only at the deadline. Worst
+case: if Tart does not serialise two pulls of one reference, both verifications of the new pull
+fail, it answers definitely, and the placement is `Failed`, which is not requested again until a
+new pin or an operator's `mayfly image refresh`: an availability risk, not a safety one (nothing
+unverified is listed; ownership is untouched). A materialisation is mostly unchanged: an orphaned
+clone is quarantined as `clone_unproven`, as before. The owner chose on 2026-12-21 to accept it as
+documented, with two follow-ups proposed: an HW-01 observation of two concurrent pulls on real
+Tart, and a cross-run single flight per digest and per base in the Tart adapter, through a lock
+handed to the Tart child as its stdin (adapter only, no reaping of orphaned processes). Pinned by `mayfly-control`'s `tests/store/placement/restart.rs` and
+`mayfly-control-domain`'s `tests/placement/rules.rs` (`doc/tasks.md`, DP-08).
 
 ## Alternatives considered
 
