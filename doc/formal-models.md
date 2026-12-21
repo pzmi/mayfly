@@ -12,7 +12,7 @@ never removed or weakened to get green.
 | Tool | Pin | Where | Checked by |
 |:--|:--|:--|:--|
 | Node | 22.x (the major) | the runner or the laptop | `doctor`, every formal stage |
-| Quint | 0.33.1 | `formal/package-lock.json`, installed by `npm ci --prefix formal` | `doctor`, every formal stage |
+| Quint | 0.34.0 | `formal/package-lock.json`, installed by `npm ci --prefix formal` | `doctor`, every formal stage |
 | Java | 21 or newer | a JDK on `PATH` (CI: Temurin 21) | `doctor --all`, `formal-verify` |
 | Apalache | 0.62.1, SHA-256 `38202a8c4ebeb3ab73e0fe5a7e4bb948442d46ad5de8a7fb45c9e5cac2beb2a6` | `~/.quint/apalache-dist-0.62.1` (or `$QUINT_HOME`), unpacked by `formal-verify` | `doctor --all`, `formal-verify` |
 

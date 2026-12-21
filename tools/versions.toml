@@ -79,7 +79,7 @@ contains = true
 # `--backend typescript`, so its evaluator is the locked package and nothing is downloaded at
 # run time (fnd section 8.4).
 [tools.quint]
-version = "0.33.1"
+version = "0.34.0"
 method = "lockfile"
 lockfile = "formal/package-lock.json"
 

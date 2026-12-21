@@ -716,7 +716,7 @@ mod tests {
         let by = |name: &str| tools.iter().find(|t| t.name == name).unwrap();
 
         // then
-        assert_eq!(by("quint").version, "0.33.1");
+        assert_eq!(by("quint").version, "0.34.0");
         assert!(matches!(by("quint").method, Method::Lockfile(_)));
         assert_eq!(by("apalache").version, "0.62.1");
         assert!(

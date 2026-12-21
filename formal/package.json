@@ -3,7 +3,7 @@
   "private": true,
   "description": "Quint models of mayfly (foundation.md section 6, verification.md section 6). Development only: the shipped binaries never need Node.",
   "devDependencies": {
-    "@informalsystems/quint": "0.33.1"
+    "@informalsystems/quint": "0.34.0"
   },
   "overrides": {
     "adm-zip": "0.6.1"
