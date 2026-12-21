@@ -1,17 +1,21 @@
 //! The lifecycle driver over the committed regression traces (conformance level, ver §2 and
 //! §6.2): every trace replays against the real `Attempt`, the four divergences VER-01 found
-//! and VER-01F resolved included; each known divergence still reproduces; a deliberately mutated transition is caught at the first divergent step, named
+//! and VER-01F resolved included, and CP-04C's held cleanups; each known divergence still
+//! reproduces; a deliberately mutated transition is caught at the first divergent step, named
 //! by step, action and field (ver §6.2 item 7); and every observed field is sensitive to the
 //! model (item 8).
 
 use std::path::PathBuf;
 
 use mayfly_conformance::itf::{self, Trace, Value};
-use mayfly_conformance::lifecycle::{self, KNOWN_DIVERGENCES, KnownDivergence, canonical_action};
+use mayfly_conformance::lifecycle::{
+    self, AttemptLike, KNOWN_DIVERGENCES, KnownDivergence, canonical_action,
+};
 use mayfly_conformance::manifest::{self, Entry, Manifest};
 use mayfly_conformance::replay::{Divergence, ReplayError};
 use mayfly_control_domain::attempt::{
     Attempt, AttemptCommand, AttemptEvent, AttemptRejection, AttemptState, Jit, Pending, Phase,
+    SagaStep, next_step,
 };
 use mayfly_control_domain::{Aggregate, Command};
 
@@ -124,6 +128,8 @@ fn should_reproduce_each_known_divergence_when_its_regression_trace_is_replayed(
 #[derive(Debug, Clone, Copy, Default)]
 struct RetiresAtOnce;
 
+impl AttemptLike for RetiresAtOnce {}
+
 impl Aggregate for RetiresAtOnce {
     const NAME: &'static str = Attempt::NAME;
     type State = AttemptState;
@@ -161,6 +167,8 @@ impl Aggregate for RetiresAtOnce {
 #[derive(Debug, Clone, Copy, Default)]
 struct StopLeavesRunning;
 
+impl AttemptLike for StopLeavesRunning {}
+
 impl Aggregate for StopLeavesRunning {
     const NAME: &'static str = Attempt::NAME;
     type State = AttemptState;
@@ -196,6 +204,8 @@ impl Aggregate for StopLeavesRunning {
 /// silent loss, the behaviour before DEC-07.
 #[derive(Debug, Clone, Copy, Default)]
 struct VanishForgotten;
+
+impl AttemptLike for VanishForgotten {}
 
 impl Aggregate for VanishForgotten {
     const NAME: &'static str = Attempt::NAME;
@@ -295,6 +305,8 @@ fn should_catch_a_mutated_evolve_at_the_first_divergent_step_when_a_stop_is_forg
 #[derive(Debug, Clone, Copy, Default)]
 struct QuarantineStopsAtOnce;
 
+impl AttemptLike for QuarantineStopsAtOnce {}
+
 impl Aggregate for QuarantineStopsAtOnce {
     const NAME: &'static str = Attempt::NAME;
     type State = AttemptState;
@@ -352,6 +364,8 @@ fn should_catch_a_quarantine_stop_that_skips_the_deregistration_when_its_trace_i
 #[derive(Debug, Clone, Copy, Default)]
 struct AdoptKeepsInFlight;
 
+impl AttemptLike for AdoptKeepsInFlight {}
+
 impl Aggregate for AdoptKeepsInFlight {
     const NAME: &'static str = Attempt::NAME;
     type State = AttemptState;
@@ -401,6 +415,116 @@ fn should_catch_an_adoption_that_keeps_a_sent_directive_in_flight_when_its_trace
     assert_eq!(mutant.fields, ["unknown"], "{mutant}");
     assert_eq!(mutant.expected.0["unknown"], "true");
     assert_eq!(mutant.actual.0["unknown"], "false");
+    assert_eq!(lifecycle::known(&mutant), None);
+}
+
+/// `Attempt` whose fold forgets a hold: `CleanupHeld` is recorded but changes nothing, so the
+/// relay's sink and the saga would treat the adopted delete as free to go.
+#[derive(Debug, Clone, Copy, Default)]
+struct HoldForgotten;
+
+impl AttemptLike for HoldForgotten {}
+
+impl Aggregate for HoldForgotten {
+    const NAME: &'static str = Attempt::NAME;
+    type State = AttemptState;
+    type Body = AttemptCommand;
+    type Event = AttemptEvent;
+    type Rejection = AttemptRejection;
+
+    fn initial() -> AttemptState {
+        Attempt::initial()
+    }
+
+    fn decide(
+        state: &AttemptState,
+        command: Command<AttemptCommand>,
+    ) -> Result<Vec<AttemptEvent>, AttemptRejection> {
+        Attempt::decide(state, command)
+    }
+
+    fn evolve(state: AttemptState, event: &AttemptEvent) -> AttemptState {
+        match event {
+            AttemptEvent::CleanupHeld(..) => state,
+            _ => Attempt::evolve(state, event),
+        }
+    }
+}
+
+#[test]
+fn should_catch_a_forgotten_hold_at_the_hold_when_a_held_cleanup_trace_is_replayed() {
+    // given: a delete issued and never sent, its cleanup held at step 13 before the adoption
+    let manifest = regression();
+    let (entry, trace) = load(&manifest, "heldCleanupUnsentDeleteWaitsForRelease");
+
+    // when
+    let real = lifecycle::replay::<Attempt>(&entry, &trace);
+    let mutant = divergence(lifecycle::replay::<HoldForgotten>(&entry, &trace));
+
+    // then
+    assert!(real.is_ok(), "{real:?}");
+    assert_eq!(mutant.step, 13, "{mutant}");
+    assert_eq!(mutant.action, "holdCleanup");
+    assert_eq!(mutant.fields, ["hold"], "{mutant}");
+    assert_eq!(mutant.expected.0["hold"], "true");
+    assert_eq!(mutant.actual.0["hold"], "false");
+    assert_eq!(lifecycle::known(&mutant), None);
+}
+
+/// `Attempt` with a saga that ignores the hold: its table answers as if no cleanup were held,
+/// so a delete read not applied would be issued again while held. The aggregate is the real one.
+#[derive(Debug, Clone, Copy, Default)]
+struct SagaIgnoresHold;
+
+impl AttemptLike for SagaIgnoresHold {
+    fn saga_step(state: &AttemptState) -> SagaStep {
+        next_step(&AttemptState {
+            cleanup_held: false,
+            ..state.clone()
+        })
+    }
+}
+
+impl Aggregate for SagaIgnoresHold {
+    const NAME: &'static str = Attempt::NAME;
+    type State = AttemptState;
+    type Body = AttemptCommand;
+    type Event = AttemptEvent;
+    type Rejection = AttemptRejection;
+
+    fn initial() -> AttemptState {
+        Attempt::initial()
+    }
+
+    fn decide(
+        state: &AttemptState,
+        command: Command<AttemptCommand>,
+    ) -> Result<Vec<AttemptEvent>, AttemptRejection> {
+        Attempt::decide(state, command)
+    }
+
+    fn evolve(state: AttemptState, event: &AttemptEvent) -> AttemptState {
+        Attempt::evolve(state, event)
+    }
+}
+
+#[test]
+fn should_catch_a_saga_that_ignores_the_hold_when_a_held_delete_is_read_not_applied() {
+    // given: a sent delete held, adopted (Unknown) and read not applied at step 16
+    let manifest = regression();
+    let (entry, trace) = load(&manifest, "heldCleanupSentDeleteNotIssuedAgain");
+
+    // when
+    let real = lifecycle::replay::<Attempt>(&entry, &trace);
+    let mutant = divergence(lifecycle::replay::<SagaIgnoresHold>(&entry, &trace));
+
+    // then: the saga would issue the delete again while held
+    assert!(real.is_ok(), "{real:?}");
+    assert_eq!(mutant.step, 16, "{mutant}");
+    assert_eq!(mutant.action, "inventoryPresent");
+    assert_eq!(mutant.fields, ["issues_while_held"], "{mutant}");
+    assert_eq!(mutant.expected.0["issues_while_held"], "false");
+    assert_eq!(mutant.actual.0["issues_while_held"], "true");
     assert_eq!(lifecycle::known(&mutant), None);
 }
 
@@ -474,6 +598,13 @@ fn should_diverge_exactly_there_when_one_model_variable_is_edited_for_each_obser
             "dereg",
             text("none"),
             "dereg",
+        ),
+        (
+            "heldCleanupSentDeleteNotIssuedAgain",
+            14,
+            "hold",
+            Value::Bool(false),
+            "hold",
         ),
     ];
     let manifest = regression();

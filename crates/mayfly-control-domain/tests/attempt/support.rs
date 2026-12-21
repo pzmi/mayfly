@@ -433,6 +433,59 @@ pub fn quarantined_busy() -> Vec<Step> {
     )
 }
 
+/// The delete the relay sent before a restart, its cleanup held by start-up under the new run's
+/// epoch, then adopted (CP-04C): the delete is `Unknown` and the cleanup held.
+pub fn held_delete_adopted() -> Vec<Step> {
+    let mut path = then(
+        deleting(),
+        [AttemptCommand::RecordDirectiveSent {
+            directive_id: directive(8),
+            deadline: Deadline::at(Millis::new(60_000)),
+        }],
+    );
+    path.push(at(2, Actor::Startup, AttemptCommand::HoldCleanup));
+    path.push(at(
+        2,
+        Actor::Startup,
+        AttemptCommand::Adopt {
+            inventory_ref: event(3),
+        },
+    ));
+    path
+}
+
+/// The delete issued and unsent at a restart, its cleanup held, then adopted (CP-04C): the
+/// delete stays in flight for the relay's sink, which holds it.
+pub fn held_unsent_delete_adopted() -> Vec<Step> {
+    let mut path = deleting();
+    path.push(at(2, Actor::Startup, AttemptCommand::HoldCleanup));
+    path.push(at(
+        2,
+        Actor::Startup,
+        AttemptCommand::Adopt {
+            inventory_ref: event(3),
+        },
+    ));
+    path
+}
+
+/// [`held_delete_adopted`], and the inventory listed the VM: the delete was not applied.
+pub fn held_delete_not_applied() -> Vec<Step> {
+    let mut path = held_delete_adopted();
+    path.push(at(
+        2,
+        SAGA,
+        observe_in(
+            2,
+            Fact::VmPresent {
+                instance_id: instance(),
+                running: false,
+            },
+        ),
+    ));
+    path
+}
+
 pub fn unknown(path: Vec<Step>, n: u128) -> Vec<Step> {
     then(
         path,
@@ -512,6 +565,9 @@ pub fn matrix_states() -> Vec<(&'static str, AttemptState)> {
         ),
         ("deleting/in_flight", deleting()),
         ("deleting/unknown", unknown(deleting(), 8)),
+        ("deleting/held", held_delete_not_applied()),
+        ("deleting/held_in_flight", held_unsent_delete_adopted()),
+        ("deleting/held_unknown", held_delete_adopted()),
         ("deleted", deleted()),
         ("lost", lost()),
         ("backoff", backoff()),
@@ -547,6 +603,7 @@ pub fn stimuli(state: &AttemptState) -> Vec<(&'static str, Step)> {
         .map_or(directive(99), |pending| pending.directive_id);
     let epoch = state.epoch.get().max(1);
     let cmd = |body| at(epoch, SAGA, body);
+    let startup = |body| at(epoch, Actor::Startup, body);
     let fact = |fact| {
         at(
             epoch,
@@ -742,6 +799,14 @@ pub fn stimuli(state: &AttemptState) -> Vec<(&'static str, Step)> {
                     directive_id: answered,
                 },
             ),
+        ),
+        ("hold_cleanup", startup(AttemptCommand::HoldCleanup)),
+        ("release_cleanup", startup(AttemptCommand::ReleaseCleanup)),
+        // the same two kinds by another actor: only start-up holds or releases (CP-04C)
+        ("hold_cleanup_by_saga", cmd(AttemptCommand::HoldCleanup)),
+        (
+            "release_cleanup_by_operator",
+            at(epoch, OPERATOR, AttemptCommand::ReleaseCleanup),
         ),
     ]
 }

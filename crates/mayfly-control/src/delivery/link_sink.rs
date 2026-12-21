@@ -15,6 +15,13 @@
 //! is in safe mode; the sink answers [`SinkError`] `held_in_safe_mode`, so the relay keeps its
 //! checkpoint and delivers it again after a backoff, and it is sent once the mode is normal
 //! (if it is still pending then).
+//!
+//! **A held cleanup holds its directive** (CP-04C, `formal/lifecycle.qnt`'s `canRelaySend`): while
+//! the attempt's cleanup is held (`CleanupHeld`, recorded by start-up recovery for a delete whose
+//! runner GitHub shows active), its pending directive is not sent; the sink answers
+//! [`SinkError`] `cleanup_held`, so the relay keeps its checkpoint, and the delete goes out on a
+//! redelivery after `CleanupReleased` (if it is still pending then). A delete the link already
+//! took before the hold is beyond it: the adoption records it `Unknown`.
 
 use mayfly_control_domain::attempt::{
     Attempt, AttemptCommand, DirectiveKind as Decided, Identity, Outcome,
@@ -82,6 +89,8 @@ pub struct SinkStats {
     pub superseded: u64,
     /// Not sent because the host's session is in safe mode.
     pub held: u64,
+    /// Not sent because the attempt's cleanup is held (CP-04C).
+    pub held_cleanup: u64,
 }
 
 /// The directive relay's sink over a link's sending half `L`, reading attempts and recording
@@ -247,15 +256,17 @@ where
     D: DirectiveDetails,
 {
     /// Sends `relayed` if it is still the attempt's pending, in-flight directive decided under
-    /// the host session's epoch, and drops it otherwise. Its first send fixes its deadline (now
+    /// the host session's epoch, holds it while the attempt's cleanup is held, and drops it
+    /// otherwise. Its first send fixes its deadline (now
     /// plus the kind's timeout) and, once the link took the frame, records `DirectiveSent` with
     /// it: only then does the saga's timer run, so a directive held unsent never times out. A
     /// resend carries the recorded deadline. The attempt is read through the store, so an event
     /// kind this build does not know raises safe mode as any load does. Pinned by
     /// `tests/store/link_sink.rs::should_drop_a_late_directive_when_a_later_one_is_pending`,
     /// `should_hold_create_and_destroy_kinds_when_the_session_is_in_safe_mode`,
-    /// `should_stamp_the_session_epoch_when_a_pending_directive_is_sent` and
-    /// `should_fix_the_deadline_at_the_first_send_when_a_directive_was_held`.
+    /// `should_stamp_the_session_epoch_when_a_pending_directive_is_sent`,
+    /// `should_fix_the_deadline_at_the_first_send_when_a_directive_was_held` and
+    /// `should_hold_the_pending_delete_when_the_attempt_s_cleanup_is_held`.
     async fn send(&self, relayed: RelayedDirective) -> Result<(), SinkError> {
         let directive = &relayed.directive;
         let instance = relayed
@@ -275,6 +286,10 @@ where
             self.count(|s| s.superseded += 1);
             return Ok(());
         };
+        if state.cleanup_held {
+            self.count(|s| s.held_cleanup += 1);
+            return Err(SinkError::new("cleanup_held"));
+        }
         let session = self
             .sessions
             .get(&identity.host_id)

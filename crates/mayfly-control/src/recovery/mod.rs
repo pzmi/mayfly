@@ -56,18 +56,22 @@
 //! Two rows have no command to issue yet and are reported for the operator instead:
 //! `DeleteLeaked` (a terminal attempt's VM is present; no attempt command deletes for a closed
 //! case) and `Report` (a name no attempt records). `SuspendCleanup` (a pending delete of a VM
-//! whose runner GitHub shows active) is held. The model adopts the attempt with its effect held
-//! (`apply`'s `hold`, `activeRunnerSuspendsCleanupTest`), but the `Attempt` aggregate cannot hold
-//! a directive in flight after an adoption (adopting lets the relay's sink send the pending
-//! delete again, and `Quarantine` is refused while a directive is in flight). Until CP-04C lands
-//! that hold model first, the attempt is left **unadopted**: the sink holds its pending delete
-//! (`attempt_not_adopted`), its lease keeps its slot, so nothing is admitted in its place,
-//! recovery completes and admission reopens with it listed in [`Recovered::held`], and
-//! [`Startup::resume_held`] classifies it again on every later inventory, adopting it and
-//! resuming its cleanup once GitHub reports the runner offline or gone (pinned by
-//! `tests/store/recovery.rs::should_suspend_the_cleanup_when_a_deleting_vm_runs_a_busy_runner` and
-//! `should_resume_a_held_cleanup_when_github_reports_the_runner_offline`; the divergence is
-//! recorded in `doc/formal-models.md`).
+//! whose runner GitHub shows active) is adopted with its cleanup held, as the model does
+//! (`formal/recovery.qnt`'s `apply` `hold`; `formal/lifecycle.qnt`'s `holdCleanup`, CP-04C):
+//! `HoldCleanup` is recorded **before** the adoption, so the relay's sink never sees the attempt
+//! adopted with its delete free to send. While held, the saga issues nothing (a sent delete the
+//! adoption made `Unknown` and the inventory read not applied is not issued again) and the sink
+//! holds a delete still unsent (`cleanup_held`); its lease keeps its slot, so nothing is admitted
+//! in its place; recovery completes and admission reopens with it listed in
+//! [`Recovered::held`] (read back from the journal, as `resume_held` reads it: a hold refused is
+//! not listed). A hold taken on a later pass of the run, after an earlier pass adopted the
+//! attempt, is best-effort: a delete the saga issued and the sink took before the hold commits
+//! can still go out. [`Startup::resume_held`] releases it (`ReleaseCleanup`) on a later
+//! inventory once GitHub reports the runner offline or gone, never on an unreadable GitHub
+//! (pinned by
+//! `tests/store/recovery.rs::should_suspend_the_cleanup_when_a_deleting_vm_runs_a_busy_runner`,
+//! `should_resume_a_held_cleanup_when_github_reports_the_runner_offline` and
+//! `tests/store/link_sink.rs::should_send_no_delete_until_the_hold_is_released_when_a_held_attempt_is_adopted`).
 //! Adoption references the inventory by [`inventory_ref`], shared with a plan's application:
 //! the inventory itself is not an event.
 //!
@@ -294,8 +298,9 @@ pub struct Recovered {
     /// Names reported for the operator: unrecorded `mf-*` names and leaked VMs of terminal
     /// attempts.
     pub reported: Vec<String>,
-    /// Attempts whose cleanup is held for inspection (`SuspendCleanup`), left unadopted (see
-    /// the module docs); [`Startup::resume_held`] resumes them.
+    /// Attempts whose cleanup is held and not ended, read back from the journal after the pass
+    /// as [`Startup::resume_held`] reads them (a refused hold is not listed; see the module
+    /// docs); [`Startup::resume_held`] releases them.
     pub held: Vec<AttemptId>,
     /// The counts recorded with `RecoveryCompleted`, over every pass of the run.
     pub counts: RecoveryCounts,
@@ -567,7 +572,12 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Startup<'s, J, C, R, N>
                 .collect()
         };
         let waiting = rows(|d| matches!(d, Decision::Wait));
-        recovered.held = rows(|d| matches!(d, Decision::SuspendCleanup));
+        // read back as `resume_held` reads them: a hold refused is not listed
+        recovered.held = held_attempts(self.store, &self.config.host)
+            .await?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
         recovered.counts.adopted = count(recovered.adopted.len());
         recovered.counts.reported = count(recovered.reported.len());
         recovered.decisions = decisions.into_iter().map(|(id, _, d)| (id, d)).collect();
@@ -595,15 +605,18 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Startup<'s, J, C, R, N>
         Ok(Recovery::Completed(recovered))
     }
 
-    /// A later inventory of the run, for the attempts recovery left held: each attempt of the
-    /// host not adopted under the run is classified again, and one that is no longer held
-    /// (GitHub reports its runner offline or gone) is adopted and its cleanup resumes, as
-    /// recovery would have done. A runner GitHub cannot be read for (`unreachable`, or no view
-    /// given) is read as busy: a failed read never releases a held delete. Returns the attempts
-    /// still held; nothing in safe mode or on an incomplete inventory. RT-02 calls it on every
-    /// inventory while any is held. Pinned by
-    /// `tests/store/recovery.rs::should_resume_a_held_cleanup_when_github_reports_the_runner_offline`
-    /// and `should_keep_the_cleanup_held_when_github_cannot_be_read`.
+    /// A later inventory of the run, for the attempts whose cleanup recovery held: each one
+    /// still held and not ended has its cleanup released (`ReleaseCleanup`) only once GitHub
+    /// reports its runner offline or gone, and the saga reconsiders it, so its delete is issued
+    /// again, or the relay sends the one it held unsent. A runner GitHub cannot be read for
+    /// (`unreachable`, or no view given) or shows active keeps the hold: a failed read never
+    /// releases a held delete. The inventory itself is the inbox's to record (the daemon records
+    /// it before this call); here it only says the session's listing is complete. Returns the
+    /// attempts still held; nothing in safe mode or on an incomplete inventory. RT-02 calls it on
+    /// every inventory while any is held. Pinned by
+    /// `tests/store/recovery.rs::should_resume_a_held_cleanup_when_github_reports_the_runner_offline`,
+    /// `should_keep_the_cleanup_held_when_github_cannot_be_read` and
+    /// `should_send_no_delete_until_the_hold_is_released_when_a_held_attempt_is_adopted`.
     ///
     /// # Errors
     /// [`StartupError`]: a store fault, or [`StartupError::NotAnInventory`].
@@ -614,47 +627,37 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Startup<'s, J, C, R, N>
         saga: &AttemptSaga<'_, J, C, R, N>,
     ) -> Result<Vec<AttemptId>, StartupError> {
         let run = self.hostrun().await?;
-        let unadopted: Vec<(AttemptId, AttemptState)> =
-            host_attempts(self.store, &self.config.host)
-                .await?
-                .into_iter()
-                .filter(|(_, state)| adoptable(state, run.epoch))
-                .collect();
-        let vms = match &inventory.kind {
-            ObservationKind::Inventory { vms, .. } => vms,
+        let held = held_attempts(self.store, &self.config.host).await?;
+        match &inventory.kind {
+            ObservationKind::Inventory { .. } => {}
             ObservationKind::InventoryIncomplete { .. } => {
-                return Ok(unadopted.into_iter().map(|(id, _)| id).collect());
+                return Ok(held.into_iter().map(|(id, _)| id).collect());
             }
             _ => return Err(StartupError::NotAnInventory),
-        };
+        }
         if run.safe_mode.is_some() {
             return Ok(Vec::new());
         }
-        let decisions: Vec<(AttemptId, AttemptState, Decision)> = unadopted
-            .into_iter()
-            .map(|(id, state)| {
-                let decision = classify(
-                    &JournalView {
-                        trust: Trust::Trusted,
-                        subject: Subject::Attempt(record_of(&state)),
-                    },
-                    &provider_view(&state, vms),
-                    match github.get(&id).copied() {
-                        None | Some(GithubView::Unreachable) => GithubView::Busy,
-                        Some(view) => view,
-                    },
-                );
-                (id, state, decision)
-            })
-            .collect();
-        let mut resumed = Recovered::default();
-        self.pass(inventory, &decisions, run.epoch, saga, &mut resumed)
-            .await?;
-        Ok(decisions
-            .into_iter()
-            .filter(|(_, _, d)| matches!(d, Decision::SuspendCleanup))
-            .map(|(id, _, _)| id)
-            .collect())
+        let mut still = Vec::new();
+        for (id, state) in held {
+            let gone = matches!(
+                github.get(&id),
+                Some(GithubView::Offline | GithubView::Absent)
+            );
+            if !gone || state.epoch != run.epoch {
+                still.push(id);
+                continue;
+            }
+            let released = self
+                .attempt(id, run.epoch, b"release", AttemptCommand::ReleaseCleanup)
+                .await?;
+            if matches!(released, Outcome::Accepted { .. }) {
+                saga.reconsider(&id.to_string()).await?;
+            } else {
+                still.push(id);
+            }
+        }
+        Ok(still)
     }
 
     /// One trusted pass over `decisions`: adopt, record the inventory, act, reconsider.
@@ -672,6 +675,21 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Startup<'s, J, C, R, N>
         );
         let mut adopted = Vec::new();
         for (id, state, decision) in decisions {
+            if matches!(decision, Decision::SuspendCleanup) && !state.cleanup_held {
+                // held before the adoption, so the relay never sees the attempt adopted with its
+                // delete free to send (CP-04C). Also on a later pass that finds the runner active
+                // after an earlier one adopted the attempt, but only best-effort: a delete the
+                // saga issued and the sink took before this hold commits can still go out
+                // (pinned by `tests/store/recovery.rs::
+                // should_hold_the_cleanup_best_effort_on_a_later_pass_when_the_runner_shows_active_after_an_adoption`)
+                let hold = self
+                    .attempt(*id, epoch, b"hold", AttemptCommand::HoldCleanup)
+                    .await?;
+                if !matches!(hold, Outcome::Accepted { .. }) {
+                    // never adopted without its hold: the sink holds its delete unadopted
+                    continue;
+                }
+            }
             if adoptable(state, epoch) && adopts(decision) {
                 let outcome = self
                     .attempt(
@@ -1072,17 +1090,15 @@ const fn proposal(decision: &Decision) -> Option<Proposal> {
     }
 }
 
-/// Whether the row adopts: not for a VM the listing says nothing of (`Wait`), nor for a cleanup
-/// held for inspection, whose pending directive the relay's sink holds while the attempt is not
-/// adopted (`attempt_not_adopted`), nor for a name reported or ignored.
+/// Whether the row adopts: not for a VM the listing says nothing of (`Wait`), nor for a name
+/// reported or ignored. A cleanup held for inspection (`SuspendCleanup`) is adopted with its
+/// cleanup held first (CP-04C; pinned by
+/// `tests/store/recovery.rs::should_suspend_the_cleanup_when_a_deleting_vm_runs_a_busy_runner`).
 const fn adopts(decision: &Decision) -> bool {
     match decision {
-        Decision::Wait
-        | Decision::SuspendCleanup
-        | Decision::Report
-        | Decision::Ignore
-        | Decision::SafeMode { .. } => false,
+        Decision::Wait | Decision::Report | Decision::Ignore | Decision::SafeMode { .. } => false,
         Decision::Adopt(_)
+        | Decision::SuspendCleanup
         | Decision::RetryClone
         | Decision::Retire(_)
         | Decision::PresumeLeaked
@@ -1092,6 +1108,27 @@ const fn adopts(decision: &Decision) -> bool {
         | Decision::Quarantine(_)
         | Decision::Keep => true,
     }
+}
+
+/// The host's attempts whose cleanup is held and not ended: what [`Recovered::held`] lists and
+/// [`Startup::resume_held`] reconsiders.
+async fn held_attempts<J: Journal, C: Clock, R: Rng, N: StoreNotifier>(
+    store: &AggregateStore<J, C, R, N>,
+    host: &HostId,
+) -> Result<Vec<(AttemptId, AttemptState)>, StartupError> {
+    Ok(host_attempts(store, host)
+        .await?
+        .into_iter()
+        .filter(|(_, state)| state.cleanup_held && !outside_cleanup(state.phase))
+        .collect())
+}
+
+/// Whether an attempt in `phase` has no cleanup to hold: not started, or ended.
+const fn outside_cleanup(phase: Phase) -> bool {
+    matches!(
+        phase,
+        Phase::NotStarted | Phase::Deleted | Phase::Lost | Phase::Closed
+    )
 }
 
 /// Whether `state` takes an adoption under `epoch`: started, not terminal, not yet adopted.

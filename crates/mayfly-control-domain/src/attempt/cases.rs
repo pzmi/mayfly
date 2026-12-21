@@ -40,6 +40,18 @@ fn saga(body: AttemptCommand) -> Step {
     at(1, SAGA, body)
 }
 
+/// Start-up recovery's command under run epoch 1 (`HoldCleanup`, `ReleaseCleanup`: startup only).
+fn startup(body: AttemptCommand) -> Step {
+    at(1, Actor::Startup, body)
+}
+
+/// A deleting attempt whose unsent delete start-up held in its own run.
+fn held_unsent_delete() -> Vec<Step> {
+    let mut path = then(stopped(), [issue(8)]);
+    path.push(startup(AttemptCommand::HoldCleanup));
+    path
+}
+
 /// The relay's record that directive `n` went out, with the deadline [`issue`] gives.
 fn sent(n: u128) -> AttemptCommand {
     AttemptCommand::RecordDirectiveSent {
@@ -403,6 +415,26 @@ fn clone_in_flight_adopted() -> Vec<Step> {
     path
 }
 
+/// A deleting attempt whose delete the relay sent before the restart, its cleanup held by
+/// start-up under the new run's epoch and then adopted: the delete is `Unknown` (CP-04C).
+fn held_delete_adopted() -> Vec<Step> {
+    let mut path = then(stopped(), [issue(8), sent(8)]);
+    path.push(at(2, Actor::Startup, AttemptCommand::HoldCleanup));
+    path.push(adopt_at(2));
+    path
+}
+
+/// ...and the inventory listed the VM: the delete was not applied, nothing is pending, and the
+/// held cleanup issues nothing.
+fn held_delete_not_applied() -> Vec<Step> {
+    let mut path = held_delete_adopted();
+    path.push(observe_after_restart(Fact::VmPresent {
+        instance_id: ProviderInstanceId::sample(),
+        running: false,
+    }));
+    path
+}
+
 fn adopted() -> Vec<Step> {
     let mut path = prepared();
     path.push(at(
@@ -496,6 +528,9 @@ pub(super) fn paths() -> Vec<Vec<Step>> {
         launched_after_restart(),
         backoff_holding_registration(),
         retirement_waiting_in_backoff(),
+        held_delete_adopted(),
+        held_delete_not_applied(),
+        held_unsent_delete(),
     ]
 }
 
@@ -692,6 +727,43 @@ pub(super) fn cases() -> Vec<DeterminismCase<Attempt>> {
             "adopt_makes_sent_launch_unknown_and_orphans_handle",
             then(jit_issued(), [issue(5), sent(5)]),
             adopt_at(2),
+            Expect::Accepted,
+        ),
+        case(
+            "hold_unsent_delete_before_adoption",
+            then(stopped(), [issue(8)]),
+            at(2, Actor::Startup, AttemptCommand::HoldCleanup),
+            Expect::Accepted,
+        ),
+        case(
+            "hold_sent_delete_before_adoption",
+            then(stopped(), [issue(8), sent(8)]),
+            at(2, Actor::Startup, AttemptCommand::HoldCleanup),
+            Expect::Accepted,
+        ),
+        case(
+            "adopt_held_cleanup_makes_sent_delete_unknown",
+            {
+                let mut path = then(stopped(), [issue(8), sent(8)]);
+                path.push(at(2, Actor::Startup, AttemptCommand::HoldCleanup));
+                path
+            },
+            adopt_at(2),
+            Expect::Accepted,
+        ),
+        case(
+            "inventory_reads_held_delete_not_applied",
+            held_delete_adopted(),
+            observe_after_restart(Fact::VmPresent {
+                instance_id: ProviderInstanceId::sample(),
+                running: false,
+            }),
+            Expect::Accepted,
+        ),
+        case(
+            "release_held_cleanup",
+            held_delete_not_applied(),
+            at(2, Actor::Startup, AttemptCommand::ReleaseCleanup),
             Expect::Accepted,
         ),
         case(
@@ -950,6 +1022,47 @@ pub(super) fn cases() -> Vec<DeterminismCase<Attempt>> {
             Expect::Refused,
         ),
         refused("not_terminal", prepared(), AttemptCommand::Close),
+        case(
+            "cleanup_held",
+            held_delete_not_applied(),
+            at(2, SAGA, issue(9)),
+            Expect::Refused,
+        ),
+        case(
+            "no_cleanup_to_hold",
+            prepared(),
+            startup(AttemptCommand::HoldCleanup),
+            Expect::Refused,
+        ),
+        case(
+            "hold_cleanup_already_held",
+            held_unsent_delete(),
+            startup(AttemptCommand::HoldCleanup),
+            Expect::Refused,
+        ),
+        case(
+            "cleanup_not_held",
+            then(stopped(), [issue(8)]),
+            startup(AttemptCommand::ReleaseCleanup),
+            Expect::Refused,
+        ),
+        case(
+            "release_cleanup_not_adopted",
+            held_unsent_delete(),
+            at(2, Actor::Startup, AttemptCommand::ReleaseCleanup),
+            Expect::Refused,
+        ),
+        refused(
+            "startup_only",
+            then(stopped(), [issue(8)]),
+            AttemptCommand::HoldCleanup,
+        ),
+        case(
+            "release_cleanup_startup_only",
+            held_unsent_delete(),
+            at(1, OPERATOR, AttemptCommand::ReleaseCleanup),
+            Expect::Refused,
+        ),
     ]
 }
 

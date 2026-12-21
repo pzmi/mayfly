@@ -76,6 +76,12 @@ pub enum AttemptCommand {
         /// The complete inventory the adoption was decided on.
         inventory_ref: EventId,
     },
+    /// Hold a deleting attempt's cleanup for inspection (CP-04C): start-up read its pending
+    /// delete of a VM whose runner GitHub shows active (plan §10). Accepted whatever is
+    /// pending, and under a newer run epoch, so start-up holds it before the adoption.
+    HoldCleanup,
+    /// Release the held cleanup: GitHub reported the runner offline or gone.
+    ReleaseCleanup,
     /// An operator resolved the quarantine case with a delete with proof.
     ResolveQuarantine,
     /// Close the stream once the VM is deleted or lost.
@@ -99,6 +105,8 @@ impl CommandBody for AttemptCommand {
         "close",
         "record_directive_timeout",
         "record_directive_sent",
+        "hold_cleanup",
+        "release_cleanup",
     ];
 
     fn command_type(&self) -> &'static str {
@@ -118,6 +126,8 @@ impl CommandBody for AttemptCommand {
             Self::Close => "close",
             Self::RecordDirectiveTimeout { .. } => "record_directive_timeout",
             Self::RecordDirectiveSent { .. } => "record_directive_sent",
+            Self::HoldCleanup => "hold_cleanup",
+            Self::ReleaseCleanup => "release_cleanup",
         }
     }
 }

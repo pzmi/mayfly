@@ -10,7 +10,7 @@
  * stimulus: `saga` (IssueNext), `relay` (the directive sent, `DirectiveSent`), `timeout` (the
  * saga's RecordDirectiveTimeout), `command` (BeginActivation,
  * RecordJitHandle, BindJob, RequestRetirement, ConfirmRetirement, WithdrawRetirement,
- * Quarantine, Adopt, ResolveQuarantine, Close), `observation` (RecordObservation) or `world` (the provider changes
+ * Quarantine, Adopt, HoldCleanup, ReleaseCleanup, ResolveQuarantine, Close), `observation` (RecordObservation) or `world` (the provider changes
  * on its own; the journal does not move). A data-plane reply is merged with the execution of
  * its effect, so a lost reply is two actions: the effect happened or not, and the outcome is
  * Unknown either way.
@@ -104,6 +104,15 @@ module lifecycle {
     // P11 deregisters it before the stop), "confirmed" (P11 had the answer: removed or not
     // found) or "busy" (GitHub answered busy: a job runs there, and the VM is not stopped)
     dereg: str,
+    // the cleanup is held for inspection (`CleanupHeld`, CP-04C): recovery read a pending
+    // delete of a VM whose runner GitHub shows active (plan §10, "Deleting | present | active";
+    // `recovery.qnt`'s `hold`); the saga issues nothing and the relay sends nothing while it
+    // holds, until `ReleaseCleanup` once GitHub reports the runner offline or gone
+    hold: bool,
+    // the hold was taken by start-up under the next run's epoch and the attempt is not adopted
+    // under that run yet: `ReleaseCleanup`, decided under that run, is refused `not_adopted`
+    // until the adoption (the Rust envelope's `run_epoch > epoch`), so it is not enabled
+    heldBeforeAdoption: bool,
   }
 
   /// The provider's truth, and whether the pending directive has taken effect yet.
@@ -157,6 +166,8 @@ module lifecycle {
     // an incomplete listing changed the phase or recorded a vanish: an absence concluded from
     // it (I25)
     concludedFromIncomplete: bool,
+    // the saga issued, or the relay sent, a directive while the cleanup was held (CP-04C)
+    actedWhileHeld: bool,
   }
 
   var a: Attempt
@@ -207,9 +218,12 @@ module lifecycle {
   pure def stopCleared(x: Attempt): bool =
     Set("none", "confirmed").contains(x.dereg) or x.runnerExited
 
-  /// The directive IssueNext issues in this state, or NO_DIRECTIVE.
+  /// The directive IssueNext issues in this state, or NO_DIRECTIVE. A held cleanup issues
+  /// nothing, whatever the phase (CP-04C): not the delete again after the inventory read the
+  /// one sent before a restart not applied, nor the quarantine stop a spent budget would lead to.
   pure def nextDirective(x: Attempt): str =
-    if (x.phase == RESERVED or x.phase == CLONING) CLONE_VM
+    if (x.hold) NO_DIRECTIVE
+    else if (x.phase == RESERVED or x.phase == CLONING) CLONE_VM
     else if (x.phase == BOOTING) START_VM
     else if (x.phase == VERIFYING) VERIFY_GUEST
     // a retirement waiting for its deregistration does not retry the stage (KER-04G)
@@ -294,7 +308,7 @@ module lifecycle {
   pure def adopted(x: Attempt): Attempt =
     { ...x, epoch: x.epoch + 1, jit: if (x.jit == "issued") "orphaned" else x.jit,
       jitLeaked: x.jitLeaked or x.jit == "issued",
-      unknown: x.unknown or (not(idle(x)) and x.sent) }
+      unknown: x.unknown or (not(idle(x)) and x.sent), heldBeforeAdoption: false }
 
   pure def servedPhase(phase: str): bool = Set(LISTENING, BUSY, FINISHED).contains(phase)
 
@@ -316,6 +330,7 @@ module lifecycle {
       after.phase != before.phase,
       after.vanished != before.vanished,
     }),
+    actedWhileHeld: g0.actedWhileHeld or (before.hold and Set("saga", "relay").contains(kind)),
     // retiring a running VM commits to its stop (diagnostics, then StopVm): that decision is
     // where deregister-before-stop is kept or lost, so it is checked there, at the bounded
     // depth Apalache reaches (KER-04G)
@@ -389,6 +404,14 @@ module lifecycle {
 
   pure def canQuarantine(x: Attempt): bool = idle(x) and not(terminal(x)) and x.phase != QUARANTINED
 
+  /// `HoldCleanup`: only a delete's cleanup is held, once; whatever is pending (CP-04C).
+  pure def canHoldCleanup(x: Attempt): bool = x.phase == DELETING and not(x.hold)
+
+  /// `ReleaseCleanup`: a held cleanup, of a stream not closed, adopted under the run that
+  /// releases it (the hold is start-up's, before the adoption).
+  pure def canReleaseCleanup(x: Attempt): bool =
+    x.hold and not(x.heldBeforeAdoption) and x.phase != CLOSED
+
   // ---- init ---------------------------------------------------------------------------------
 
   /// `StartAttempt` from `SlotReserved`: the name and generation are fixed here, for good.
@@ -400,7 +423,8 @@ module lifecycle {
         name: name, generation: generation, instance: NONE, vmRunning: false, epoch: 1,
         granted: false, freshEpoch: NONE, jit: "none", jitLeaked: false, job: NONE,
         retireRequested: false,
-        diagnostics: "none", runnerExited: false, vanished: false, dereg: "none",
+        diagnostics: "none", runnerExited: false, vanished: false, dereg: "none", hold: false,
+        heldBeforeAdoption: false,
       },
       w' = { exists: false, instance: NONE, running: false, applied: false },
       g' = {
@@ -410,6 +434,7 @@ module lifecycle {
         operatorResolved: false, autoDelete: false, providerInstances: Set(),
         runnerMayLive: false, deregistered: false, stopBeforeDeregister: false,
         vanishedEver: false, actedAfterVanish: false, concludedFromIncomplete: false,
+        actedWhileHeld: false,
       },
     }
   }
@@ -622,13 +647,21 @@ module lifecycle {
     lateCloneLandsWith(fresh)
   }
 
+  /// Whether the relay's sink sends the pending directive: issued, not sent yet, its outcome
+  /// known, and the cleanup not held (CP-04C: a delete issued before a restart and still unsent
+  /// waits for the release).
+  pure def canRelaySend(x: Attempt): bool = and {
+    not(idle(x)),
+    not(x.sent),
+    not(x.unknown),
+    not(x.hold),
+  }
+
   /// `DirectiveSent`: the relay put the pending directive on the link and recorded it (CP-02);
-  /// from now on its deadline runs. A held directive (safe mode, no session, not adopted) is
-  /// not sent, so it never reaches its timeout.
+  /// from now on its deadline runs. A held directive (safe mode, no session, not adopted, a
+  /// held cleanup) is not sent, so it never reaches its timeout.
   action relaySend = all {
-    not(idle(a)),
-    not(a.sent),
-    not(a.unknown),
+    canRelaySend(a),
     commit("relay", { ...a, sent: true }, g),
   }
 
@@ -884,6 +917,25 @@ module lifecycle {
     commit("command", adopted(a), { ...g, leaked: g.leaked or a.jit == "issued" }),
   }
 
+  /// `HoldCleanup` (CP-04C): start-up read a pending delete of a VM whose runner GitHub shows
+  /// active (plan §10, "Deleting | present | active"; `recovery.qnt`'s SUSPEND sets `hold`) and
+  /// holds the cleanup before it adopts the attempt, so the relay never sends an unsent delete in
+  /// between. It moves nothing else: a directive pending stays as it is (a delete the older run
+  /// sent is made `Unknown` by the adoption and read by the inventory; one issued and unsent is
+  /// the relay's, which holds it), so I10 is kept. A directive already sent is out of its reach.
+  action holdCleanup = all {
+    canHoldCleanup(a),
+    commit("command", { ...a, hold: true, heldBeforeAdoption: true }, g),
+  }
+
+  /// `ReleaseCleanup` (CP-04C): GitHub reports the runner offline or gone; the cleanup resumes
+  /// where the journal stands (an unsent delete is sent, a delete read not applied is issued
+  /// again). An unreadable GitHub never releases it (`recovery.qnt`, CP-04H).
+  action releaseCleanup = all {
+    canReleaseCleanup(a),
+    commit("command", { ...a, hold: false }, g),
+  }
+
   /// `ResolveQuarantine` by an operator: delete with proof (the data plane re-checks it).
   action resolveQuarantine = all {
     a.phase == QUARANTINED,
@@ -927,6 +979,8 @@ module lifecycle {
     withdrawRetirement,
     quarantineCommand,
     adopt,
+    holdCleanup,
+    releaseCleanup,
     resolveQuarantine,
     close,
   }
@@ -1117,6 +1171,11 @@ module lifecycle {
   /// word (ADR 0025).
   val i21DeregisterBeforeStop = not(g.stopBeforeDeregister)
 
+  /// heldCleanupIssuesAndSendsNothing (CP-04C; plan §10, "Deleting | present | active"): while
+  /// the cleanup is held, the saga issues no directive and the relay sends none, so no delete
+  /// (and no stop) reaches a VM whose runner GitHub shows active until the release.
+  val heldCleanupIssuesAndSendsNothing = not(g.actedWhileHeld)
+
   // Every invariant of the model, so a new one cannot be left out of a stage.
   val allInvariants = and {
     i06CompletedNeverServesAgain,
@@ -1127,6 +1186,7 @@ module lifecycle {
     i13NoDuplicateClones,
     i14OneJob,
     i21DeregisterBeforeStop,
+    heldCleanupIssuesAndSendsNothing,
     i22JitMintedOnceAfterGrantAndVerification,
     i30GuestNeverDecidesOwnership,
     quarantineTerminal,
@@ -1709,6 +1769,77 @@ module lifecycle {
 
   /// The VM replaced behind our back, then the pending stop refused for its proof.
   action replyProofRefusedAfterReplace = vmReplacedOrRemovedWith(2, false).then(replyProofRefused)
+
+  /// Retired from Prepared, its diagnostics exported and its VM stopped: the delete is issued,
+  /// and not sent yet.
+  action toDeleteIssued = toPrepared.then(requestRetirement)
+    .then(issueNext).then(ok).then(issueNext).then(ok).then(issueNext)
+
+  // CP-04C ("Deleting | present | active"): the run died with the delete issued and not sent.
+  // Start-up holds the cleanup, then adopts: the delete stays in flight and unsent, and the
+  // relay holds it; the inventory lists the VM and changes nothing. Released once GitHub
+  // reports the runner offline or gone, the relay sends it and its answer deletes the VM.
+  run heldCleanupUnsentDeleteWaitsForReleaseTest = {
+    initWith(1, 1).then(toDeleteIssued)
+      .expect(a.phase == DELETING and a.pending == DELETE_VM and not(a.sent))
+      .then(holdCleanup).then(adopt)
+      .expect(a.hold and a.epoch == 2 and a.pending == DELETE_VM and not(a.sent)
+        and not(a.unknown))
+      .expect(not(canRelaySend(a)) and not(canIssueNext(a)))
+      .then(inventoryPresent)
+      .expect(a.pending == DELETE_VM and not(a.sent) and w.exists and not(canRelaySend(a)))
+      .then(releaseCleanup).expect(not(a.hold) and canRelaySend(a))
+      .then(relaySend).then(ok)
+      .expect(a.phase == DELETED and not(w.exists) and allInvariants)
+  }
+
+  // CP-04C: the run died with the delete sent. The adoption makes it Unknown, and the inventory,
+  // which lists the VM, reads it not applied; the held cleanup issues it again only once
+  // released, with the same proof and within the budget.
+  run heldCleanupSentDeleteNotIssuedAgainTest = {
+    initWith(1, 1).then(toDeleteIssued).then(relaySend)
+      .then(holdCleanup).then(adopt)
+      .expect(a.hold and a.unknown and a.pending == DELETE_VM)
+      .then(inventoryPresent)
+      .expect(a.phase == DELETING and a.pending == NO_DIRECTIVE and a.tries == 1 and a.hold
+        and w.exists)
+      .expect(not(canIssueNext(a)))
+      .then(releaseCleanup)
+      .then(issueNext).expect(a.pending == DELETE_VM and a.tries == 2)
+      .then(relaySend).then(ok)
+      .expect(a.phase == DELETED and not(w.exists) and allInvariants)
+  }
+
+  // CP-04C: a hold is taken only on a delete's cleanup, and once; it is released only once the
+  // attempt is adopted under the run that took it.
+  run holdOnlyOnADeleteTest = {
+    initWith(1, 1).then(toPrepared)
+      .expect(not(canHoldCleanup(a)) and not(canReleaseCleanup(a)))
+      .then(requestRetirement).then(issueNext).then(ok).then(issueNext).then(ok).then(issueNext)
+      .then(holdCleanup).expect(a.hold and not(canHoldCleanup(a)) and not(canReleaseCleanup(a)))
+      .then(adopt).expect(a.hold and canReleaseCleanup(a))
+  }
+
+  // CP-04C, negative control: a sink that ignores the hold (forced here: `relaySend` checks
+  // it) sends the held delete, which then takes effect under a runner GitHub shows active.
+  run holdIgnoredBySinkSendsTheDeleteTest = {
+    initWith(1, 1).then(toDeleteIssued).then(holdCleanup).then(adopt)
+      .then(commit("relay", { ...a, sent: true }, g))
+      .expect(a.hold and a.sent and not(heldCleanupIssuesAndSendsNothing))
+      .then(effectAppliedWith(1))
+      .expect(not(w.exists) and a.hold)
+  }
+
+  // CP-04C, negative control: a saga that ignores the hold (forced here: `nextDirective`
+  // checks it) issues the delete again once the inventory read the sent one not applied.
+  run holdIgnoredBySagaIssuesTheDeleteAgainTest = {
+    initWith(1, 1).then(toDeleteIssued).then(relaySend).then(holdCleanup).then(adopt)
+      .then(inventoryPresent)
+      .then(commitWorld("saga",
+        { ...a, pending: DELETE_VM, unknown: false, sent: false, tries: a.tries + 1 },
+        { ...w, applied: false }, g))
+      .expect(a.hold and a.pending == DELETE_VM and not(heldCleanupIssuesAndSendsNothing))
+  }
 }
 
 /**
@@ -1901,6 +2032,19 @@ module lifecycle_traces {
   pure val QUARANTINE_STOP_BUSY_KEEPS_RUNNING = TO_PREPARED.concat(TO_LISTENING)
     .concat([s("quarantineCommand"), s("withdrawRetirement"), s("runnerExited"), ISSUE])
 
+  // CP-04C: a held cleanup, see `heldCleanupIssuesAndSendsNothing`.
+  /// Retired from Prepared: diagnostics exported, the VM stopped, the delete issued unsent.
+  pure val TO_DELETE_ISSUED = TO_PREPARED.concat([s("requestRetirement"), ISSUE, OK, ISSUE, OK, ISSUE])
+  /// An unsent delete held at the restart waits for the release, then is sent and answered.
+  pure val HELD_CLEANUP_UNSENT_DELETE_WAITS_FOR_RELEASE = TO_DELETE_ISSUED.concat([
+    s("holdCleanup"), s("adopt"), s("inventoryPresent"), s("releaseCleanup"), SENT, OK,
+  ])
+  /// A sent delete held at the restart, read not applied, is issued again only once released.
+  pure val HELD_CLEANUP_SENT_DELETE_NOT_ISSUED_AGAIN = TO_DELETE_ISSUED.concat([
+    SENT, s("holdCleanup"), s("adopt"), s("inventoryPresent"), s("releaseCleanup"), ISSUE, SENT,
+    OK,
+  ])
+
   action tinit = {
     nondet name = Set(1).oneOf()
     nondet generation = Set(1).oneOf()
@@ -1944,6 +2088,8 @@ module lifecycle_traces {
       all { x.kind == "withdrawRetirement", L::withdrawRetirement },
       all { x.kind == "quarantineCommand", L::quarantineCommand },
       all { x.kind == "adopt", L::adopt },
+      all { x.kind == "holdCleanup", L::holdCleanup },
+      all { x.kind == "releaseCleanup", L::releaseCleanup },
       all { x.kind == "resolveQuarantine", L::resolveQuarantine },
       all { x.kind == "close", L::close },
       all { x.kind == "prepareAtOnce", L::prepareAtOnceWith(instance, activated) },
@@ -1986,5 +2132,8 @@ module lifecycle_traces {
     script(STAGE_FAILURE_HOLDING_REGISTRATION_WAITS_FOR_DEREGISTRATION)
   action quarantineStopWaitsForDeregistration = script(QUARANTINE_STOP_WAITS_FOR_DEREGISTRATION)
   action quarantineStopBusyKeepsRunning = script(QUARANTINE_STOP_BUSY_KEEPS_RUNNING)
+  action heldCleanupUnsentDeleteWaitsForRelease =
+    script(HELD_CLEANUP_UNSENT_DELETE_WAITS_FOR_RELEASE)
+  action heldCleanupSentDeleteNotIssuedAgain = script(HELD_CLEANUP_SENT_DELETE_NOT_ISSUED_AGAIN)
 
 }

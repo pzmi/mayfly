@@ -225,6 +225,8 @@ pub fn evolve(state: AttemptState, event: &AttemptEvent) -> AttemptState {
         AttemptEvent::StopDeregistrationRefusedBusy(..) => {
             s.stop_deregistration = StopDeregistration::RefusedBusy;
         }
+        AttemptEvent::CleanupHeld(..) => s.cleanup_held = true,
+        AttemptEvent::CleanupReleased(..) => s.cleanup_held = false,
         AttemptEvent::AttemptClosed(..) => s.phase = Phase::Closed,
     }
     s

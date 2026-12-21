@@ -576,6 +576,30 @@ impl DomainEvent for AttemptClosed {
     const SCHEMA_VERSION: u32 = 1;
 }
 
+/// The attempt's cleanup is held for inspection (CP-04C): start-up read its pending delete of
+/// a VM whose runner GitHub shows active (plan §10, "Deleting | present | active"). The saga
+/// issues nothing and the relay sends nothing until [`CleanupReleased`]. A new type, not a
+/// field: an older build must not ignore it, and one that meets it enters safe mode
+/// (`doc/event-store.md` §6.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct CleanupHeld {}
+
+impl DomainEvent for CleanupHeld {
+    const EVENT_TYPE: &'static str = "cleanup_held";
+    const SCHEMA_VERSION: u32 = 1;
+}
+
+/// The held cleanup resumes (CP-04C): GitHub reported the attempt's runner offline or gone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct CleanupReleased {}
+
+impl DomainEvent for CleanupReleased {
+    const EVENT_TYPE: &'static str = "cleanup_released";
+    const SCHEMA_VERSION: u32 = 1;
+}
+
 event_set! {
     /// Everything that happens to an attempt.
     pub enum AttemptEvent {
@@ -649,6 +673,10 @@ event_set! {
         StopDeregistrationConfirmed(StopDeregistrationConfirmed),
         /// See [`StopDeregistrationRefusedBusy`].
         StopDeregistrationRefusedBusy(StopDeregistrationRefusedBusy),
+        /// See [`CleanupHeld`].
+        CleanupHeld(CleanupHeld),
+        /// See [`CleanupReleased`].
+        CleanupReleased(CleanupReleased),
         /// See [`StaleObservationIgnored`].
         StaleObservationIgnored(StaleObservationIgnored),
         /// See [`AttemptClosed`].

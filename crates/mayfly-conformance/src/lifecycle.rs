@@ -30,6 +30,8 @@
 //! | `runner_exited` | `runnerExited` | `runner_exited` |
 //! | `vanished` | `vanished` | `vanished` is set (`VmVanished` recorded) |
 //! | `dereg` | `dereg` | `stop_deregistration` (`none`, `requested`, `confirmed`, `busy`) |
+//! | `hold` | `hold` | `cleanup_held` (`CleanupHeld` recorded, `CleanupReleased` not after it) |
+//! | `issues_while_held` | `false`: `nextDirective` answers none while `hold` | `cleanup_held` and the saga's table (`next_step`, or a control's) answers `Issue` |
 //! | `refused` | `-`: every model step is an accepted transition | the last command's refusal code, else `-` |
 //!
 //! # What is abstracted
@@ -42,6 +44,11 @@
 //!   an orphaned handle `jit = orphaned`, and the consequence (no job is ever bound) shows as a
 //!   refusal only if the model offers `bindJob`, which it never does then.
 //! - `freshEpoch` is compared as "fresh in the current epoch"; the aggregate keeps no number.
+//! - `heldBeforeAdoption` is not compared: it stands for start-up's hold decided under the next
+//!   run's epoch (the driver sends `HoldCleanup` under it) before the adoption reaches that run,
+//!   which the aggregate shows only as a `ReleaseCleanup` refused `not_adopted`, a step the model
+//!   never takes. `issues_while_held` is the saga half of the hold; the sink half (the relay's
+//!   `LinkSink`) is not driven, and is pinned by the Rust tests only.
 //! - `vanished` is the model's flag, set with `Lost` and never cleared (its
 //!   `vanishedClosedForGood`, DEC-07), and the aggregate's recorded `VmVanished`; how the
 //!   absence was found (`VanishDiscovery`) is the driver's, not the model's.
@@ -79,10 +86,10 @@ use mayfly_control::store::{
     AggregateStore, NoNotifier, Outcome, SaveError, SaveRequest, decode_event, stream_of,
 };
 use mayfly_control_domain::attempt::{
-    AttemptCommand, AttemptEvent, AttemptState, Diagnostics, DirectiveTag, Fact, GuestFacts,
-    GuestOs, GuestRejection, Jit, Observation as Seen, Outcome as PendingOutcome, Phase,
-    QuarantineReason, RefusalReason, RetireReason, RunnerRequestId, SagaStep, Stage, StartAttempt,
-    StopDeregistration, next_step,
+    Attempt, AttemptCommand, AttemptEvent, AttemptState, Diagnostics, DirectiveTag, Fact,
+    GuestFacts, GuestOs, GuestRejection, Jit, Observation as Seen, Outcome as PendingOutcome,
+    Phase, QuarantineReason, RefusalReason, RetireReason, RunnerRequestId, SagaStep, Stage,
+    StartAttempt, StopDeregistration, next_step,
 };
 use mayfly_control_domain::{Actor, Aggregate, Command, ControlAggregates, Rejection};
 use mayfly_domain::{
@@ -117,16 +124,20 @@ fn instance_number(id: &ProviderInstanceId) -> String {
         .map_or_else(|| format!("?{id}"), |n| n.to_string())
 }
 
-/// The aggregates a lifecycle driver can run: `Attempt`, or a wrapper with its types.
+/// The aggregates a lifecycle driver can run: `Attempt`, or a wrapper with its types. A wrapper
+/// may also answer the saga's table differently ([`AttemptLike::saga_step`]), so a negative
+/// control can mutate the saga as well as the aggregate.
 pub trait AttemptLike:
     Aggregate<State = AttemptState, Body = AttemptCommand, Event = AttemptEvent>
 {
+    /// The saga's next step for `state`: `attempt::next_step`, unless a control mutates it.
+    #[must_use]
+    fn saga_step(state: &AttemptState) -> SagaStep {
+        next_step(state)
+    }
 }
 
-impl<A> AttemptLike for A where
-    A: Aggregate<State = AttemptState, Body = AttemptCommand, Event = AttemptEvent>
-{
-}
+impl AttemptLike for Attempt {}
 
 /// The canonical observation of a model state (the table in the module docs).
 ///
@@ -193,13 +204,27 @@ pub fn expected(state: &State) -> Result<Observation, DriverError> {
     o.set("diagnostics", text("diagnostics")?);
     o.set("runner_exited", flag("runnerExited")?);
     o.set("dereg", text("dereg")?);
+    o.set("hold", flag("hold")?);
+    // the model's saga issues nothing while held (`nextDirective`'s first guard)
+    o.set("issues_while_held", false);
     o.set("refused", "-");
     Ok(o)
 }
 
-/// The canonical observation of a folded attempt (the table in the module docs).
+/// The canonical observation of a folded attempt (the table in the module docs), with the
+/// saga's real table.
 #[must_use]
 pub fn observe_state(state: &AttemptState, refused: Option<&str>) -> Observation {
+    observe_with(state, refused, next_step)
+}
+
+/// [`observe_state`] with the saga's table `saga` (a control's, or the real one).
+#[must_use]
+pub fn observe_with(
+    state: &AttemptState,
+    refused: Option<&str>,
+    saga: fn(&AttemptState) -> SagaStep,
+) -> Observation {
     let mut o = Observation::default();
     let (phase, stage) = match state.phase {
         Phase::NotStarted => ("NotStarted", "-"),
@@ -302,6 +327,11 @@ pub fn observe_state(state: &AttemptState, refused: Option<&str>) -> Observation
         },
     );
     o.set("vanished", state.vanished.is_some());
+    o.set("hold", state.cleanup_held);
+    o.set(
+        "issues_while_held",
+        state.cleanup_held && matches!(saga(state), SagaStep::Issue(..)),
+    );
     o.set("refused", refused.unwrap_or("-"));
     o
 }
@@ -422,11 +452,22 @@ impl<A: AttemptLike> LifecycleDriver<A> {
         body: AttemptCommand,
         at: Millis,
     ) -> Result<bool, DriverError> {
+        self.send_in(self.run_epoch, actor, body, at)
+    }
+
+    /// A command decided under run epoch `run_epoch` (start-up's hold takes the next run's).
+    fn send_in(
+        &mut self,
+        run_epoch: u64,
+        actor: Actor,
+        body: AttemptCommand,
+        at: Millis,
+    ) -> Result<bool, DriverError> {
         let id = self.mint();
         let command = Command::new(
             CommandId::from_u128(0xC000_0000 + id),
             at,
-            Epoch::new(self.run_epoch),
+            Epoch::new(run_epoch),
             actor,
             body,
         );
@@ -446,7 +487,7 @@ impl<A: AttemptLike> LifecycleDriver<A> {
 
     /// The saga's `IssueNext`, issued only when its table says so (`next_step` is `Issue`).
     fn issue_next(&mut self) -> Result<bool, DriverError> {
-        match next_step(&self.state()?) {
+        match A::saga_step(&self.state()?) {
             SagaStep::Issue(..) => {}
             SagaStep::AwaitAnswer { .. } | SagaStep::Close | SagaStep::Idle => {
                 self.refused = Some("saga_idle");
@@ -833,6 +874,21 @@ impl<A: AttemptLike> crate::replay::Driver for LifecycleDriver<A> {
                     },
                 )?;
             }
+            // start-up recovery's hold of a delete whose runner GitHub shows active, and its
+            // release once GitHub reports the runner offline or gone (CP-04C)
+            // start-up holds under the next run's epoch, before it adopts (`adopt` moves the
+            // driver's run epoch there)
+            "holdCleanup" => {
+                self.send_in(
+                    self.run_epoch + 1,
+                    Actor::Startup,
+                    AttemptCommand::HoldCleanup,
+                    Millis::new(1_700_000_000_000),
+                )?;
+            }
+            "releaseCleanup" => {
+                self.send(Actor::Startup, AttemptCommand::ReleaseCleanup)?;
+            }
             "resolveQuarantine" => {
                 self.send(OPERATOR, AttemptCommand::ResolveQuarantine)?;
             }
@@ -846,7 +902,7 @@ impl<A: AttemptLike> crate::replay::Driver for LifecycleDriver<A> {
     }
 
     fn observe(&self) -> Result<Observation, DriverError> {
-        Ok(observe_state(&self.state()?, self.refused))
+        Ok(observe_with(&self.state()?, self.refused, A::saga_step))
     }
 }
 

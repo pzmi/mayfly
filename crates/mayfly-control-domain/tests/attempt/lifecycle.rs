@@ -11,7 +11,8 @@ use mayfly_control_domain::{Actor, Rejection};
 use super::support::Step;
 use super::support::{
     OPERATOR, SAGA, activating, apply, at, backoff_holding_registration, booting, busy, cloning,
-    directive, doubted, event, facts, finished, handle, instance, issue, jit_issued, listening,
+    deleting, directive, doubted, event, facts, finished, handle, held_delete_adopted,
+    held_delete_not_applied, held_unsent_delete_adopted, instance, issue, jit_issued, listening,
     observe, observe_in, other_instance, prepared, quarantined, quarantined_busy,
     quarantined_registered, reach, retiring, saga, stimuli, stopped, then, unknown, unknown_clone,
     verified_activation, verifying,
@@ -54,6 +55,8 @@ fn issued_kind(events: &[AttemptEvent]) -> Option<DirectiveKind> {
         | AttemptEvent::StopDeregistrationRequested(..)
         | AttemptEvent::StopDeregistrationConfirmed(..)
         | AttemptEvent::StopDeregistrationRefusedBusy(..)
+        | AttemptEvent::CleanupHeld(..)
+        | AttemptEvent::CleanupReleased(..)
         | AttemptEvent::StaleObservationIgnored(..)
         | AttemptEvent::AttemptClosed(..) => None,
     })
@@ -160,7 +163,7 @@ fn should_leave_unknown_only_on_an_observation_when_every_command_is_tried() {
         })),
     );
     // then
-    assert_eq!(after_commands.len(), 14);
+    assert_eq!(after_commands.len(), 18);
     assert!(
         after_commands.iter().all(|(_, unknown)| *unknown),
         "{after_commands:?}"
@@ -1819,4 +1822,234 @@ fn should_request_the_deregistration_once_when_a_quarantined_attempt_is_quaranti
         [AttemptEvent::AttemptQuarantined(..)]
     ));
     assert_eq!(state.stop_deregistration, StopDeregistration::Requested);
+}
+
+#[test]
+fn should_hold_an_unsent_delete_across_the_adoption_when_the_cleanup_is_held_first() {
+    // given: the delete issued and never recorded sent when the run died
+    let (unsent, _) = reach(&deleting());
+
+    // when: start-up holds the cleanup under the new run's epoch, then adopts
+    let (held, hold_events) = apply(&unsent, at(2, Actor::Startup, AttemptCommand::HoldCleanup))
+        .unwrap_or_else(|r| panic!("{r:?}"));
+    let (adopted, adopt_events) = apply(
+        &held,
+        at(
+            2,
+            Actor::Startup,
+            AttemptCommand::Adopt {
+                inventory_ref: event(3),
+            },
+        ),
+    )
+    .unwrap_or_else(|r| panic!("{r:?}"));
+    let issued = apply(&adopted, at(2, SAGA, issue(9)));
+    let (released, _) = apply(
+        &adopted,
+        at(2, Actor::Startup, AttemptCommand::ReleaseCleanup),
+    )
+    .unwrap_or_else(|r| panic!("{r:?}"));
+
+    // then: held before the adoption, which keeps the unsent delete in flight; nothing issued
+    // while held; released, the same delete is still the one pending, for the relay to send
+    assert!(matches!(
+        hold_events.as_slice(),
+        [AttemptEvent::CleanupHeld(..)]
+    ));
+    assert!(held.cleanup_held);
+    assert_eq!(held.epoch, unsent.epoch, "the hold adopts nothing");
+    assert!(matches!(
+        adopt_events.as_slice(),
+        [AttemptEvent::AttemptAdopted(..)]
+    ));
+    assert!(adopted.cleanup_held);
+    assert!(
+        adopted
+            .pending
+            .is_some_and(|p| p.directive_id == directive(8)
+                && p.outcome == Outcome::InFlight
+                && !p.sent)
+    );
+    assert_eq!(next_step(&adopted), SagaStep::Idle);
+    assert_eq!(code(issued), Some("directive_pending"));
+    assert!(!released.cleanup_held);
+    assert_eq!(released.pending, adopted.pending);
+    assert_eq!(reach(&held_unsent_delete_adopted()).0, adopted);
+}
+
+#[test]
+fn should_issue_no_delete_while_the_cleanup_is_held_when_an_adopted_delete_was_read_not_applied() {
+    // given: the delete sent before the restart, held, adopted (Unknown), and the inventory
+    // listing the VM (not applied)
+    let (unknown, _) = reach(&held_delete_adopted());
+    let (not_applied, _) = reach(&held_delete_not_applied());
+
+    // when
+    let issued = apply(&not_applied, at(2, SAGA, issue(9)));
+    let (released_unknown, _) = apply(
+        &unknown,
+        at(2, Actor::Startup, AttemptCommand::ReleaseCleanup),
+    )
+    .unwrap_or_else(|r| panic!("{r:?}"));
+    let (released, events) = apply(
+        &not_applied,
+        at(2, Actor::Startup, AttemptCommand::ReleaseCleanup),
+    )
+    .unwrap_or_else(|r| panic!("{r:?}"));
+
+    // then: neither the hold nor the release moves an Unknown delete (I10); while held,
+    // nothing is issued; once released, the delete is issued again with the recorded proof
+    assert!(matches!(
+        unknown.pending.map(|p| p.outcome),
+        Some(Outcome::Unknown { .. })
+    ));
+    assert!(matches!(
+        released_unknown.pending.map(|p| p.outcome),
+        Some(Outcome::Unknown { .. })
+    ));
+    assert_eq!(not_applied.phase, Phase::Deleting);
+    assert_eq!(not_applied.pending, None);
+    assert_eq!(next_step(&not_applied), SagaStep::Idle);
+    assert_eq!(code(issued), Some("cleanup_held"));
+    assert!(matches!(
+        events.as_slice(),
+        [AttemptEvent::CleanupReleased(..)]
+    ));
+    match next_step(&released) {
+        SagaStep::Issue(DirectiveKind::DeleteVm { proof }) => {
+            assert_eq!(proof.instance_id, instance());
+        }
+        other => panic!("not a delete: {other:?}"),
+    }
+}
+
+#[test]
+fn should_hold_only_a_deleting_cleanup_when_a_hold_is_asked_elsewhere() {
+    // given
+    let (prepared, _) = reach(&prepared());
+    let (retiring, _) = reach(&retiring());
+    let (deleting, _) = reach(&deleting());
+    let (held, _) = apply(
+        &deleting,
+        at(1, Actor::Startup, AttemptCommand::HoldCleanup),
+    )
+    .unwrap_or_else(|r| panic!("{r:?}"));
+    let (adopted, _) = reach(&held_delete_adopted());
+
+    // when
+    let outcomes = [
+        code(apply(
+            &prepared,
+            at(1, Actor::Startup, AttemptCommand::HoldCleanup),
+        )),
+        code(apply(
+            &retiring,
+            at(1, Actor::Startup, AttemptCommand::HoldCleanup),
+        )),
+        code(apply(
+            &held,
+            at(1, Actor::Startup, AttemptCommand::HoldCleanup),
+        )),
+        code(apply(
+            &deleting,
+            at(1, Actor::Startup, AttemptCommand::ReleaseCleanup),
+        )),
+        code(apply(
+            &held,
+            at(2, Actor::Startup, AttemptCommand::ReleaseCleanup),
+        )),
+        code(apply(
+            &adopted,
+            at(1, Actor::Startup, AttemptCommand::HoldCleanup),
+        )),
+    ];
+
+    // then: only a deleting cleanup, once; a release needs a hold and the attempt adopted
+    // under the release's run; an older run is refused (I18)
+    assert_eq!(
+        outcomes,
+        [
+            Some("no_cleanup_to_hold"),
+            Some("no_cleanup_to_hold"),
+            Some("no_cleanup_to_hold"),
+            Some("cleanup_not_held"),
+            Some("not_adopted"),
+            Some("stale_run"),
+        ]
+    );
+}
+
+#[test]
+fn should_refuse_a_hold_or_release_when_the_actor_is_not_startup() {
+    // given: a deleting attempt, and the same attempt with its cleanup held by start-up
+    let (deleting, _) = reach(&deleting());
+    let (held, _) = apply(
+        &deleting,
+        at(1, Actor::Startup, AttemptCommand::HoldCleanup),
+    )
+    .unwrap_or_else(|r| panic!("{r:?}"));
+
+    // when: the saga, a policy or an operator asks for a hold or a release
+    let outcomes = [
+        code(apply(&deleting, saga(AttemptCommand::HoldCleanup))),
+        code(apply(
+            &deleting,
+            at(1, OPERATOR, AttemptCommand::HoldCleanup),
+        )),
+        code(apply(&held, saga(AttemptCommand::ReleaseCleanup))),
+        code(apply(
+            &held,
+            at(1, OPERATOR, AttemptCommand::ReleaseCleanup),
+        )),
+    ];
+
+    // then: only start-up holds or releases a cleanup; there is no operator release
+    assert_eq!(outcomes, [Some("startup_only"); 4]);
+    assert!(held.cleanup_held);
+}
+
+#[test]
+fn should_keep_the_cleanup_held_when_a_held_attempt_is_quarantined_and_resolved() {
+    // given: a held cleanup whose sent delete the inventory read not applied
+    let (held, _) = reach(&held_delete_not_applied());
+
+    // when: it is quarantined, and an operator resolves the case
+    let (quarantined, _) = apply(
+        &held,
+        at(
+            2,
+            OPERATOR,
+            AttemptCommand::Quarantine {
+                reason: QuarantineReason::ForensicRetention,
+            },
+        ),
+    )
+    .unwrap_or_else(|r| panic!("{r:?}"));
+    let (resolved, _) = apply(
+        &quarantined,
+        at(2, OPERATOR, AttemptCommand::ResolveQuarantine),
+    )
+    .unwrap_or_else(|r| panic!("{r:?}"));
+
+    // then: the hold survives both, so nothing is issued until start-up releases it; there is no
+    // operator release
+    assert!(quarantined.cleanup_held && resolved.cleanup_held);
+    assert_eq!(next_step(&quarantined), SagaStep::Idle);
+    assert_eq!(next_step(&resolved), SagaStep::Idle);
+    assert_eq!(
+        code(apply(
+            &resolved,
+            at(2, OPERATOR, AttemptCommand::ReleaseCleanup)
+        )),
+        Some("startup_only")
+    );
+    let (released, _) = apply(
+        &resolved,
+        at(2, Actor::Startup, AttemptCommand::ReleaseCleanup),
+    )
+    .unwrap_or_else(|r| panic!("{r:?}"));
+    assert!(matches!(
+        next_step(&released),
+        SagaStep::Issue(DirectiveKind::DeleteVm { .. })
+    ));
 }

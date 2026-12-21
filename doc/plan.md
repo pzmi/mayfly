@@ -683,7 +683,7 @@ table** (pure, `mayfly-control-domain::operations::recovery`, model `formal/reco
 | Deleted | owned clone present | any | leaked VM: delete with proof |
 | Deleting | absent | — | confirm deletion, release slot |
 | Booting … Retiring (a VM recorded, no delete of ours) | absent (complete inventory) | — | mark lost: the attempt records `VmVanished`, a desync, and closes; slot released (DEC-07) |
-| Deleting | present | active | suspend cleanup, inspect |
+| Deleting | present | active | suspend cleanup, inspect: adopt with the cleanup held (`CleanupHeld`, CP-04C); released only by start-up once GitHub reports the runner offline or gone, never on `unreachable`; the hold survives quarantine and its resolution; no operator release; terminal mode's graceful stop does not settle while it holds (limitation: its lease is not quarantined, so the stop ends at `busy_wait`, then P24) |
 | Quarantined | any | any | keep; the case continues (its VM's absence on a complete inventory is read by the attempt: `VmVanished` for a recorded VM, DEC-07) |
 | no record | `mf-*` name | any | report for operator review; never delete |
 | journal epoch < floor, unknown event kind, failed verification | — | — | safe mode |

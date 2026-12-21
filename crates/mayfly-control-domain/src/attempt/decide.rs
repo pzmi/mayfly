@@ -12,14 +12,14 @@ use super::command::{
 };
 use super::events::{
     ActivationStarted, AttemptAdopted, AttemptBackedOff, AttemptClosed, AttemptEvent, AttemptLost,
-    AttemptPrepared, AttemptQuarantined, AttemptRetired, AttemptStarted, DiagnosticsExported,
-    DiagnosticsLost, DirectiveIssued, DirectiveObservedNotApplied, DirectiveOutcomeUnknown,
-    DirectiveRefused, DirectiveSent, GuestRejected, GuestVerified, JitHandleIssued,
-    JitHandleOrphaned, JitHandleTaken, JobBound, LostEvidence, RetirementRequested,
-    RetirementWithdrawn, RunnerExited, RunnerLaunchUnknown, RunnerLaunched,
-    StaleObservationIgnored, Staleness, StopDeregistrationConfirmed, StopDeregistrationRefusedBusy,
-    StopDeregistrationRequested, VmBooted, VmCloned, VmDeleted, VmObservedStopped, VmStopped,
-    VmVanished,
+    AttemptPrepared, AttemptQuarantined, AttemptRetired, AttemptStarted, CleanupHeld,
+    CleanupReleased, DiagnosticsExported, DiagnosticsLost, DirectiveIssued,
+    DirectiveObservedNotApplied, DirectiveOutcomeUnknown, DirectiveRefused, DirectiveSent,
+    GuestRejected, GuestVerified, JitHandleIssued, JitHandleOrphaned, JitHandleTaken, JobBound,
+    LostEvidence, RetirementRequested, RetirementWithdrawn, RunnerExited, RunnerLaunchUnknown,
+    RunnerLaunched, StaleObservationIgnored, Staleness, StopDeregistrationConfirmed,
+    StopDeregistrationRefusedBusy, StopDeregistrationRequested, VmBooted, VmCloned, VmDeleted,
+    VmObservedStopped, VmStopped, VmVanished,
 };
 use super::rejection::AttemptRejection;
 use super::state::{
@@ -80,6 +80,8 @@ fn decide_not_started(run_epoch: Epoch, body: AttemptCommand) -> Decision {
         | AttemptCommand::WithdrawRetirement
         | AttemptCommand::Quarantine { .. }
         | AttemptCommand::Adopt { .. }
+        | AttemptCommand::HoldCleanup
+        | AttemptCommand::ReleaseCleanup
         | AttemptCommand::ResolveQuarantine
         | AttemptCommand::Close => Err(AttemptRejection::NotStarted),
     }
@@ -108,9 +110,10 @@ fn started(start: StartAttempt, epoch: Epoch) -> AttemptEvent {
 }
 
 /// The envelope rules, in order: a started stream refuses `StartAttempt`; an older run epoch
-/// is refused (I18); `Adopt` and observations may carry a newer epoch, any other command must
-/// wait for the adoption; with an outcome `Unknown`, nothing but an observation or an adoption
-/// is decided (I10); with a directive in flight, no command is.
+/// is refused (I18); `Adopt`, `HoldCleanup` and observations may carry a newer epoch, any other
+/// command must wait for the adoption; with an outcome `Unknown`, nothing but an observation,
+/// an adoption or the hold and release of a cleanup is decided (I10: neither touches the
+/// pending outcome); with a directive in flight, no other command is.
 fn decide_started(
     state: &AttemptState,
     issued_at: Millis,
@@ -133,6 +136,8 @@ fn decide_started(
             | AttemptCommand::WithdrawRetirement
             | AttemptCommand::Quarantine { .. }
             | AttemptCommand::Adopt { .. }
+            | AttemptCommand::HoldCleanup
+            | AttemptCommand::ReleaseCleanup
             | AttemptCommand::ResolveQuarantine
             | AttemptCommand::Close => Err(AttemptRejection::StaleRun),
         };
@@ -144,6 +149,17 @@ fn decide_started(
         }
         AttemptCommand::RecordObservation(observation) => {
             decide_observation(state, issued_at, &observation)
+        }
+        AttemptCommand::HoldCleanup => {
+            startup_only(actor)?;
+            decide_hold_cleanup(state)
+        }
+        AttemptCommand::ReleaseCleanup => {
+            startup_only(actor)?;
+            if run_epoch > state.epoch {
+                return Err(AttemptRejection::NotAdopted);
+            }
+            decide_release_cleanup(state)
         }
         AttemptCommand::RecordDirectiveTimeout { directive_id } => {
             if run_epoch > state.epoch {
@@ -210,7 +226,9 @@ fn decide_command(state: &AttemptState, actor: Actor, body: AttemptCommand) -> D
         AttemptCommand::Adopt { .. }
         | AttemptCommand::RecordObservation(..)
         | AttemptCommand::RecordDirectiveTimeout { .. }
-        | AttemptCommand::RecordDirectiveSent { .. } => Err(AttemptRejection::ObservationMismatch),
+        | AttemptCommand::RecordDirectiveSent { .. }
+        | AttemptCommand::HoldCleanup
+        | AttemptCommand::ReleaseCleanup => Err(AttemptRejection::ObservationMismatch),
     }
 }
 
@@ -240,9 +258,32 @@ fn decide_issue_next(
 /// `tests/attempt/saga.rs::should_issue_exactly_when_issue_next_would_be_accepted`).
 ///
 /// # Errors
-/// [`AttemptRejection::NotStarted`], [`AttemptRejection::Closed`], or
-/// [`AttemptRejection::NoProof`] for a stop or delete without a recorded instance id.
+/// [`AttemptRejection::NotStarted`], [`AttemptRejection::Closed`],
+/// [`AttemptRejection::CleanupHeld`] while the cleanup is held (CP-04C: nothing is issued,
+/// whatever the phase, until the release), or [`AttemptRejection::NoProof`] for a stop or
+/// delete without a recorded instance id.
 pub fn issuable(state: &AttemptState) -> Result<Option<DirectiveKind>, AttemptRejection> {
+    if state.cleanup_held {
+        return match state.phase {
+            Phase::NotStarted => Err(AttemptRejection::NotStarted),
+            Phase::Closed => Err(AttemptRejection::Closed),
+            Phase::Reserved
+            | Phase::Cloning
+            | Phase::Booting
+            | Phase::Verifying
+            | Phase::Prepared
+            | Phase::Activating
+            | Phase::Listening
+            | Phase::Busy
+            | Phase::Finished
+            | Phase::Retiring
+            | Phase::Deleting
+            | Phase::Deleted
+            | Phase::Lost
+            | Phase::Backoff { .. }
+            | Phase::Quarantined { .. } => Err(AttemptRejection::CleanupHeld),
+        };
+    }
     Ok(match state.phase {
         Phase::Reserved | Phase::Cloning => Some(DirectiveKind::CloneVm),
         Phase::Booting => Some(DirectiveKind::StartVm),
@@ -844,6 +885,88 @@ fn decide_adopt(
         Phase::Deleted | Phase::Lost => Err(AttemptRejection::Terminal),
         Phase::NotStarted => Err(AttemptRejection::NotStarted),
         Phase::Closed => Err(AttemptRejection::Closed),
+    }
+}
+
+/// `HoldCleanup` (CP-04C; plan §10, "Deleting | present | active"): a deleting attempt's
+/// cleanup is held for inspection, whatever is pending, so start-up can hold it before the
+/// adoption (the envelope accepts it under a newer run epoch) and the relay never sends an
+/// unsent delete in between. It moves nothing else: a delete the older run sent is made
+/// `Unknown` by the adoption and resolved by the inventory (I10), one issued and unsent stays in
+/// flight for the relay's sink, which holds it. A directive already sent is out of its reach, so
+/// a hold taken after the adoption (a later recovery pass) is best-effort: a delete issued and
+/// taken by the sink before the hold commits still goes out. Start-up only (`startup_only`).
+/// Outside `Deleting`, or held already: `no_cleanup_to_hold`. Pinned by
+/// `tests/attempt/lifecycle.rs::should_hold_an_unsent_delete_across_the_adoption_when_the_cleanup_is_held_first`
+/// and `should_hold_only_a_deleting_cleanup_when_a_hold_is_asked_elsewhere`.
+fn decide_hold_cleanup(state: &AttemptState) -> Decision {
+    match state.phase {
+        Phase::Deleting => {
+            if state.cleanup_held {
+                Err(AttemptRejection::NoCleanupToHold)
+            } else {
+                Ok(vec![AttemptEvent::CleanupHeld(CleanupHeld {})])
+            }
+        }
+        Phase::Reserved
+        | Phase::Cloning
+        | Phase::Booting
+        | Phase::Verifying
+        | Phase::Prepared
+        | Phase::Activating
+        | Phase::Listening
+        | Phase::Busy
+        | Phase::Finished
+        | Phase::Retiring
+        | Phase::Deleted
+        | Phase::Lost
+        | Phase::Backoff { .. }
+        | Phase::Quarantined { .. } => Err(AttemptRejection::NoCleanupToHold),
+        Phase::NotStarted => Err(AttemptRejection::NotStarted),
+        Phase::Closed => Err(AttemptRejection::Closed),
+    }
+}
+
+/// Only start-up recovery holds or releases a cleanup (CP-04C): the hold rests on GitHub's view
+/// of the runner that start-up reads, and no operator or automation command releases it.
+/// Pinned by
+/// `tests/attempt/lifecycle.rs::should_refuse_a_hold_or_release_when_the_actor_is_not_startup`.
+fn startup_only(actor: Actor) -> Result<(), AttemptRejection> {
+    match actor {
+        Actor::Startup => Ok(()),
+        Actor::Automation { .. } | Actor::Operator { .. } => Err(AttemptRejection::StartupOnly),
+    }
+}
+
+/// `ReleaseCleanup` (CP-04C): the held cleanup resumes where the journal stands, whatever is
+/// pending (an unsent delete is the relay's to send, one read not applied is issued again);
+/// refused `cleanup_not_held` when nothing is held. Pinned by
+/// `tests/attempt/lifecycle.rs::should_issue_no_delete_while_the_cleanup_is_held_when_an_adopted_delete_was_read_not_applied`.
+fn decide_release_cleanup(state: &AttemptState) -> Decision {
+    match state.phase {
+        Phase::NotStarted => Err(AttemptRejection::NotStarted),
+        Phase::Closed => Err(AttemptRejection::Closed),
+        Phase::Reserved
+        | Phase::Cloning
+        | Phase::Booting
+        | Phase::Verifying
+        | Phase::Prepared
+        | Phase::Activating
+        | Phase::Listening
+        | Phase::Busy
+        | Phase::Finished
+        | Phase::Retiring
+        | Phase::Deleting
+        | Phase::Deleted
+        | Phase::Lost
+        | Phase::Backoff { .. }
+        | Phase::Quarantined { .. } => {
+            if state.cleanup_held {
+                Ok(vec![AttemptEvent::CleanupReleased(CleanupReleased {})])
+            } else {
+                Err(AttemptRejection::CleanupNotHeld)
+            }
+        }
     }
 }
 

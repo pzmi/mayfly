@@ -371,6 +371,11 @@ pub struct AttemptState {
     /// The VM this attempt recorded vanished (`VmVanished`): a desync, and how it was found.
     /// Set once, with the phase `Lost`; never cleared (the model's `vanishedClosedForGood`).
     pub vanished: Option<VanishDiscovery>,
+    /// The cleanup is held for inspection (`CleanupHeld`, CP-04C): start-up read a pending
+    /// delete of a VM whose runner GitHub shows active (plan §10, "Deleting | present |
+    /// active"). While it holds, `IssueNext` issues nothing and the relay's sink sends nothing;
+    /// `CleanupReleased` ends it. The model is `formal/lifecycle.qnt`'s `hold`.
+    pub cleanup_held: bool,
 }
 
 impl AttemptState {
@@ -395,6 +400,7 @@ impl AttemptState {
             diagnostics: Diagnostics::NotTaken,
             stop_deregistration: StopDeregistration::NotNeeded,
             vanished: None,
+            cleanup_held: false,
         }
     }
 }

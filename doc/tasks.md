@@ -1122,8 +1122,8 @@ directive is in flight), so the attempt is left unadopted: the sink holds its de
 keeps its slot, recovery completes and reopens admission with it in `Recovered::held`, and
 `Startup::resume_held` classifies it again on every later inventory (RT-02 calls it) until GitHub
 reports the runner offline or gone (an unreadable GitHub keeps it held, CP-04H). The divergence
-is recorded in `doc/formal-models.md`;
-CP-04C closes it model first. A pass that waits keeps its counts for the one that completes. A
+was recorded in `doc/formal-models.md`;
+CP-04C closed it model first (the attempt is now adopted with its cleanup held; see its card). A pass that waits keeps its counts for the one that completes. A
 plan's quarantine adopts first, after checking purely that the quarantine would be accepted on
 the adopted state. A shared
 `inventory_ref` derives an adoption's reference from the inventory observation or the plan's
@@ -1169,6 +1169,58 @@ epoch. Build the hold on it: a held cleanup's sent delete is `Unknown` from the 
 inventory then reads it not applied while the VM is listed, so the hold must keep the saga from
 issuing the delete again, not only the relay's sink from sending it (an unsent delete stays in
 flight and is the sink's to hold).
+As built (CP-04C): `formal/lifecycle.qnt` gains the attempt's `hold`, the commands `holdCleanup`
+(a `Deleting` attempt not held; start-up's, under the next run before the adoption) and
+`releaseCleanup` (held, and adopted under that run: `heldBeforeAdoption`), `nextDirective`
+answering none while held, `canRelaySend` refusing while held, and the invariant
+`heldCleanupIssuesAndSendsNothing` (a ghost `actedWhileHeld`); scenarios
+`heldCleanupUnsentDeleteWaitsForReleaseTest`, `heldCleanupSentDeleteNotIssuedAgainTest` (both
+regression traces), `holdOnlyOnADeleteTest`, and the controls `holdIgnoredBySinkSendsTheDeleteTest`
+and `holdIgnoredBySagaIssuesTheDeleteAgainTest`. Bounded verification at depth 8 barely reaches
+the hold; the invariant is checked mainly by the scenarios and by simulation.
+The `Attempt` gains the commands `HoldCleanup` and `ReleaseCleanup`, the events `CleanupHeld` and
+`CleanupReleased` (new types, v1, empty), `AttemptState::cleanup_held`, and the refusals
+`cleanup_held` (an `IssueNext` while held), `no_cleanup_to_hold`, `cleanup_not_held` and
+`startup_only` (both commands are start-up's alone, as `ResolveQuarantine` is an operator's);
+`HoldCleanup` is taken under a newer run epoch (it is recorded before the adoption) and with a
+directive pending; a `RecordDirectiveSent` is still accepted while held (the frame did go out).
+Start-up recovery records `HoldCleanup`, then `Adopt`, for a `SuspendCleanup` row; a hold taken
+on a later pass of the run, after an earlier pass adopted the attempt, is best-effort: a delete
+the saga issued and the sink took before the hold commits can still go out.
+`Recovered::held` is read back from the journal as `resume_held` reads it (held, not ended), so a
+refused hold is not listed. `Startup::resume_held` records `ReleaseCleanup` and has the saga
+reconsider only when GitHub's view is `offline` or `absent` (unreachable, missing or active keeps
+it). The relay's `LinkSink` answers `cleanup_held` (counted in `SinkStats::held_cleanup`) while
+held. The hold survives a quarantine and its resolution (nothing is issued until start-up releases
+it); there is no operator release. Limitation: terminal mode's graceful stop does not settle while
+a cleanup is held (its lease is not quarantined, `stop_settled`), so it ends at `busy_wait`, then
+P24. The conformance driver maps both commands (the hold under the next run's epoch) and observes
+`hold` and `issues_while_held`; the sink half of the hold is not driven and is pinned by the Rust
+tests only.
+Compatibility: an older build that meets `CleanupHeld` or `CleanupReleased` meets an unknown kind
+and enters safe mode (event-store §6.3), which admits and deletes nothing; a build that skipped
+them would send a held delete, which is why they are new types. One commit is acceptable only
+because no release has shipped yet (no tags): `doc/event-store.md` §6.1 and §6.1a require prepare
+then activate for a change release N must not ignore, and safe mode is the backstop, not the
+licence. After the first release the same change needs a prepare release first (N+1 decodes and
+honours the hold, N+2 records it).
+Pinned by
+`tests/attempt/lifecycle.rs::should_hold_an_unsent_delete_across_the_adoption_when_the_cleanup_is_held_first`,
+`should_issue_no_delete_while_the_cleanup_is_held_when_an_adopted_delete_was_read_not_applied`,
+`should_hold_only_a_deleting_cleanup_when_a_hold_is_asked_elsewhere`,
+`should_refuse_a_hold_or_release_when_the_actor_is_not_startup`,
+`should_keep_the_cleanup_held_when_a_held_attempt_is_quarantined_and_resolved`;
+`crates/mayfly-control/tests/store/recovery.rs::should_suspend_the_cleanup_when_a_deleting_vm_runs_a_busy_runner`,
+`should_resume_a_held_cleanup_when_github_reports_the_runner_offline`,
+`should_keep_the_cleanup_held_when_github_cannot_be_read`,
+`should_hold_the_cleanup_best_effort_on_a_later_pass_when_the_runner_shows_active_after_an_adoption`;
+`tests/store/link_sink.rs::should_hold_the_pending_delete_when_the_attempt_s_cleanup_is_held`,
+`should_send_no_delete_until_the_hold_is_released_when_a_held_attempt_is_adopted`; conformance
+`should_catch_a_forgotten_hold_at_the_hold_when_a_held_cleanup_trace_is_replayed`,
+`should_catch_a_saga_that_ignores_the_hold_when_a_held_delete_is_read_not_applied`. Limitation:
+the daemon passes recovery no GitHub view yet (GH-04, CP-05), and `unreachable` at recovery reads
+a deleting attempt `Adopt(Continue)` (plan §10's table), so the hold is reached in the daemon only
+once a view is passed; no daemon-level test is possible before then.
 
 #### CP-05 Registration manager and reaper
 Cites: dm §6.5, P9–P14; ADRs 0029, 0038. Mint JIT through the scale-set client once per

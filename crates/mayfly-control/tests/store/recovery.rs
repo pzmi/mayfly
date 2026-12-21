@@ -544,16 +544,27 @@ fn should_suspend_the_cleanup_when_a_deleting_vm_runs_a_busy_runner() {
         Some(GithubView::Busy),
     );
 
-    // then the attempt is held, left unadopted with its pending delete held by the relay's
-    // sink, and recovery completes with admission open
+    // then the attempt is adopted with its cleanup held first (CP-04C): the saga issues no
+    // delete, the relay's sink holds the pending one, and recovery completes with admission open
     assert_eq!(decision(&recovered), Decision::SuspendCleanup);
     assert_eq!(recovered.held, vec![attempt(1)]);
+    assert_eq!(recovered.adopted, vec![attempt(1)]);
     let state = kit.state(1);
     assert_eq!(state.phase, Phase::Deleting);
-    assert_eq!(
-        state.epoch, BEFORE,
-        "not adopted (attempt_not_adopted holds the delete)"
+    assert_eq!(state.epoch, RUN, "adopted under the run");
+    assert!(state.cleanup_held);
+    let events = kit.events(1);
+    let held_at = events
+        .iter()
+        .position(|e| matches!(e, AttemptEvent::CleanupHeld(..)));
+    let adopted_at = events
+        .iter()
+        .position(|e| matches!(e, AttemptEvent::AttemptAdopted(..)));
+    assert!(
+        held_at.is_some() && held_at < adopted_at,
+        "held before the adoption: {events:?}"
     );
+    assert_eq!(next_step(&state), SagaStep::Idle);
     assert!(!deletes_again(&kit));
     assert_eq!(kit.hostrun().phase, RunPhase::Operating);
     assert!(
@@ -593,18 +604,32 @@ fn should_resume_a_held_cleanup_when_github_reports_the_runner_offline() {
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(still, vec![attempt(1)], "held while the runner is busy");
     assert_eq!(saga.next_due(), None, "no deadline runs for a held delete");
+    let held = kit.state(1);
+    assert!(held.cleanup_held && held.epoch == RUN);
+    assert_eq!(
+        next_step(&held),
+        SagaStep::Idle,
+        "the saga issues no delete"
+    );
+    assert!(!deletes_again(&kit));
 
     // when GitHub reports the runner offline
     let offline = BTreeMap::from([(attempt(1), GithubView::Offline)]);
     let still = block_on(startup.resume_held(&listing(0x4), &offline, &saga))
         .unwrap_or_else(|e| panic!("{e}"));
 
-    // then it is adopted and its cleanup resumes: the delete sent before the restart is
-    // Unknown from the adoption, the listing that shows the VM reads it not applied,
-    // and the delete is due again with its proof (the data plane re-checks it)
+    // then its cleanup is released and resumes: the delete sent before the restart was
+    // Unknown from the adoption, the listing that showed the VM read it not applied, and the
+    // delete is due again with its proof (the data plane re-checks it)
     assert!(still.is_empty());
     let state = kit.state(1);
     assert_eq!(state.epoch, RUN);
+    assert!(!state.cleanup_held);
+    assert!(
+        kit.events(1)
+            .iter()
+            .any(|e| matches!(e, AttemptEvent::CleanupReleased(..)))
+    );
     assert_eq!(state.phase, Phase::Deleting);
     assert_eq!(state.pending, None);
     assert!(matches!(
@@ -615,6 +640,56 @@ fn should_resume_a_held_cleanup_when_github_reports_the_runner_offline() {
         e,
         AttemptEvent::DirectiveObservedNotApplied(d) if d.directive_id == path::directive(1, 8)
     )));
+}
+
+#[test]
+fn should_hold_the_cleanup_best_effort_on_a_later_pass_when_the_runner_shows_active_after_an_adoption()
+ {
+    // given a deleting attempt adopted on a pass that could not read GitHub, while another
+    // attempt's listing said nothing yet, so recovery waits
+    let kit = kit();
+    kit.previous_run();
+    kit.drive(1, path::deleting(1));
+    kit.drive(2, path::prepared(2));
+    let _ = kit.open(1);
+    let startup = kit.startup(false);
+    let saga = AttemptSaga::new(&kit.store, kit.sessions.clone(), SagaConfig::default());
+    let unread = named(&crate::recovery_kit::vm_name(2).to_string(), None, true);
+    let first = block_on(startup.recover(
+        &inventory(0x2, RUN, vec![listed(1, instance(), true), unread]),
+        &BTreeMap::from([(attempt(2), GithubView::NotRegistered)]),
+        &saga,
+    ))
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert!(matches!(first, Recovery::Waiting { .. }), "{first:?}");
+    assert_eq!(kit.state(1).epoch, RUN);
+    assert!(!kit.state(1).cleanup_held);
+
+    // when the next pass reads the runner busy
+    let second = block_on(startup.recover(
+        &inventory(
+            0x3,
+            RUN,
+            vec![listed(1, instance(), true), listed(2, instance(), true)],
+        ),
+        &BTreeMap::from([
+            (attempt(1), GithubView::Busy),
+            (attempt(2), GithubView::NotRegistered),
+        ]),
+        &saga,
+    ))
+    .unwrap_or_else(|e| panic!("{e}"));
+
+    // then its cleanup is held from then on, and reported held: best-effort, since a delete
+    // the saga issued and the relay's sink took between the passes would already be out (here
+    // none was sent: the relay is not running)
+    let Recovery::Completed(recovered) = second else {
+        panic!("not completed: {second:?}");
+    };
+    assert_eq!(recovered.held, vec![attempt(1)]);
+    let state = kit.state(1);
+    assert!(state.cleanup_held);
+    assert_eq!(next_step(&state), SagaStep::Idle);
 }
 
 #[test]
@@ -1441,7 +1516,14 @@ fn should_keep_the_cleanup_held_when_github_cannot_be_read() {
     // then a failed read never releases the held delete
     assert_eq!(unread, vec![attempt(1)]);
     assert_eq!(missing, vec![attempt(1)]);
-    assert_eq!(kit.state(1).epoch, BEFORE, "still unadopted");
+    let state = kit.state(1);
+    assert!(state.cleanup_held, "still held");
+    assert_eq!(next_step(&state), SagaStep::Idle);
+    assert!(
+        !kit.events(1)
+            .iter()
+            .any(|e| matches!(e, AttemptEvent::CleanupReleased(..)))
+    );
     assert!(!deletes_again(&kit));
 }
 

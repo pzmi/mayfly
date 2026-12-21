@@ -39,6 +39,13 @@
 //!   (`tests/attempt/lifecycle.rs::should_close_as_vanished_when_a_stop_or_start_finds_its_vm_absent`,
 //!   `should_close_as_vanished_when_the_inventory_shows_a_recorded_vm_absent`,
 //!   `should_keep_a_mismatched_vm_quarantined_when_it_is_listed_until_it_is_absent`).
+//! - **A held cleanup issues and sends nothing (CP-04C; the model's
+//!   `heldCleanupIssuesAndSendsNothing`)**: `HoldCleanup` holds a deleting attempt's cleanup,
+//!   whatever is pending, and is accepted under a newer run epoch so start-up holds it before
+//!   it adopts; while it holds, `IssueNext` is refused `cleanup_held` and the relay's sink sends
+//!   nothing; only `ReleaseCleanup` ends it
+//!   (`tests/attempt/lifecycle.rs::should_issue_no_delete_while_the_cleanup_is_held_when_an_adopted_delete_was_read_not_applied`,
+//!   `should_hold_an_unsent_delete_across_the_adoption_when_the_cleanup_is_held_first`).
 //! - **Bounded cleanup**: stops and deletes count against the retry budget; refused again and
 //!   again, cleanup ends in quarantine
 //!   (`tests/attempt/lifecycle.rs::should_quarantine_when_a_delete_is_refused_again_and_again`).
@@ -64,14 +71,14 @@ pub use command::{
 pub use decide::{Decision, decide, issuable};
 pub use events::{
     ActivationStarted, AttemptAdopted, AttemptBackedOff, AttemptClosed, AttemptEvent, AttemptLost,
-    AttemptPrepared, AttemptQuarantined, AttemptRetired, AttemptStarted, DiagnosticsExported,
-    DiagnosticsLost, DirectiveIssued, DirectiveObservedNotApplied, DirectiveOutcomeUnknown,
-    DirectiveRefused, DirectiveSent, GuestRejected, GuestVerified, JitHandleIssued,
-    JitHandleOrphaned, JitHandleTaken, JobBound, LostEvidence, RetirementRequested,
-    RetirementWithdrawn, RunnerExited, RunnerLaunchUnknown, RunnerLaunched,
-    StaleObservationIgnored, Staleness, StopDeregistrationConfirmed, StopDeregistrationRefusedBusy,
-    StopDeregistrationRequested, VmBooted, VmCloned, VmDeleted, VmObservedStopped, VmStopped,
-    VmVanished,
+    AttemptPrepared, AttemptQuarantined, AttemptRetired, AttemptStarted, CleanupHeld,
+    CleanupReleased, DiagnosticsExported, DiagnosticsLost, DirectiveIssued,
+    DirectiveObservedNotApplied, DirectiveOutcomeUnknown, DirectiveRefused, DirectiveSent,
+    GuestRejected, GuestVerified, JitHandleIssued, JitHandleOrphaned, JitHandleTaken, JobBound,
+    LostEvidence, RetirementRequested, RetirementWithdrawn, RunnerExited, RunnerLaunchUnknown,
+    RunnerLaunched, StaleObservationIgnored, Staleness, StopDeregistrationConfirmed,
+    StopDeregistrationRefusedBusy, StopDeregistrationRequested, VmBooted, VmCloned, VmDeleted,
+    VmObservedStopped, VmStopped, VmVanished,
 };
 pub use evolve::evolve;
 pub use rejection::AttemptRejection;

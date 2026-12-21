@@ -4,6 +4,8 @@ code already_quarantined
 code already_retiring
 code already_started
 code busy
+code cleanup_held
+code cleanup_not_held
 code closed
 code deadline_not_reached
 code directive_not_pending
@@ -12,6 +14,7 @@ code directive_pending
 code jit_already_issued
 code jit_presumed_leaked
 code job_already_bound
+code no_cleanup_to_hold
 code no_fresh_verification
 code no_grant
 code no_proof
@@ -29,7 +32,11 @@ code operator_only
 code outcome_unknown
 code quarantined
 code stale_run
+code startup_only
 code terminal
+case adopt_held_cleanup_makes_sent_delete_unknown accepted
+  attempt_adopted/v1 {"epoch":2,"inventory_ref":"0000000000000000000000000000e003"}
+  directive_outcome_unknown/v1 {"directive_id":"0000000000000000000000000000d008","since":1000}
 case adopt_keeps_held_clone_in_flight accepted
   attempt_adopted/v1 {"epoch":2,"inventory_ref":"0000000000000000000000000000e003"}
 case adopt_makes_sent_clone_unknown accepted
@@ -55,6 +62,8 @@ case begin_activation accepted
 case bind_job accepted
   job_bound/v1 {"request_id":1}
 case busy refused busy
+case cleanup_held refused cleanup_held
+case cleanup_not_held refused cleanup_not_held
 case close_deleted accepted
   attempt_closed/v1 {}
 case closed refused closed
@@ -67,9 +76,16 @@ case directive_pending refused directive_pending
 case guest_rejected_quarantines accepted
   guest_rejected/v1 {"directive_id":"0000000000000000000000000000d003","reason":"challenge_failed"}
   attempt_quarantined/v1 {"reason":"guest_identity_refused","vm":"running"}
+case hold_cleanup_already_held refused no_cleanup_to_hold
+case hold_sent_delete_before_adoption accepted
+  cleanup_held/v1 {}
+case hold_unsent_delete_before_adoption accepted
+  cleanup_held/v1 {}
 case inventory_absence_backs_off_adopted_clone accepted
   directive_observed_not_applied/v1 {"directive_id":"0000000000000000000000000000d001"}
   attempt_backed_off/v1 {"stage":"clone","n":1}
+case inventory_reads_held_delete_not_applied accepted
+  directive_observed_not_applied/v1 {"directive_id":"0000000000000000000000000000d008"}
 case inventory_resolves_adopted_clone accepted
   vm_cloned/v1 {"directive_id":"0000000000000000000000000000d001","instance_id":"0a:00:00:00:00:01"}
 case inventory_vanished_vm_closes accepted
@@ -81,6 +97,7 @@ case jit_presumed_leaked refused jit_presumed_leaked
 case job_already_bound refused job_already_bound
 case launch_runner accepted
   directive_issued/v1 {"directive_id":"0000000000000000000000000000d005","kind":{"launch_runner":{"handle_id":"000000000000000000000000000005ec"}},"deadline":60000}
+case no_cleanup_to_hold refused no_cleanup_to_hold
 case no_fresh_verification refused no_fresh_verification
 case no_grant refused no_grant
 case no_proof refused no_proof
@@ -115,6 +132,10 @@ case record_jit_handle accepted
   jit_handle_issued/v1 {"handle_id":"000000000000000000000000000005ec","registration_ref":"0000000000000000000000000000e002"}
 case record_sent accepted
   directive_sent/v1 {"directive_id":"0000000000000000000000000000d001","deadline":60000}
+case release_cleanup_not_adopted refused not_adopted
+case release_cleanup_startup_only refused startup_only
+case release_held_cleanup accepted
+  cleanup_released/v1 {}
 case retire_finished accepted
   attempt_retired/v1 {"reason":"job_done"}
 case retirement_in_backoff_waits_for_deregistration accepted
@@ -134,6 +155,7 @@ case stale_generation_ignored accepted
 case stale_run refused stale_run
 case start_attempt accepted
   attempt_started/v1 {"attempt_id":"0000000000000000000000000000a77e","host_id":"host0","slot":0,"generation":1,"vm_name":"mf-pool0-host0-s0-g1-0000a77e","pool":"pool0","image_digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","retry_budget":2,"epoch":1}
+case startup_only refused startup_only
 case terminal refused terminal
 case timeout_makes_unknown accepted
   directive_outcome_unknown/v1 {"directive_id":"0000000000000000000000000000d001","since":60000}

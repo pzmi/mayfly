@@ -32,6 +32,10 @@ not_started x vm_present_replaced -> refused not_started
 not_started x vm_absent -> refused not_started
 not_started x directive_sent -> refused not_started
 not_started x directive_timeout -> refused not_started
+not_started x hold_cleanup -> refused not_started
+not_started x release_cleanup -> refused not_started
+not_started x hold_cleanup_by_saga -> refused not_started
+not_started x release_cleanup_by_operator -> refused not_started
 reserved x start_attempt -> refused already_started
 reserved x issue_next -> accepted directive_issued/v1
 reserved x begin_activation -> refused not_prepared
@@ -65,6 +69,10 @@ reserved x vm_present_replaced -> accepted attempt_quarantined/v1
 reserved x vm_absent -> accepted, no event
 reserved x directive_sent -> refused directive_not_pending
 reserved x directive_timeout -> refused directive_not_pending
+reserved x hold_cleanup -> refused no_cleanup_to_hold
+reserved x release_cleanup -> refused cleanup_not_held
+reserved x hold_cleanup_by_saga -> refused startup_only
+reserved x release_cleanup_by_operator -> refused startup_only
 cloning/in_flight x start_attempt -> refused already_started
 cloning/in_flight x issue_next -> refused directive_pending
 cloning/in_flight x begin_activation -> refused directive_pending
@@ -98,6 +106,10 @@ cloning/in_flight x vm_present_replaced -> accepted, no event
 cloning/in_flight x vm_absent -> accepted, no event
 cloning/in_flight x directive_sent -> accepted directive_sent/v1
 cloning/in_flight x directive_timeout -> refused directive_not_sent
+cloning/in_flight x hold_cleanup -> refused no_cleanup_to_hold
+cloning/in_flight x release_cleanup -> refused cleanup_not_held
+cloning/in_flight x hold_cleanup_by_saga -> refused startup_only
+cloning/in_flight x release_cleanup_by_operator -> refused startup_only
 cloning/unknown x start_attempt -> refused already_started
 cloning/unknown x issue_next -> refused outcome_unknown
 cloning/unknown x begin_activation -> refused outcome_unknown
@@ -131,6 +143,10 @@ cloning/unknown x vm_present_replaced -> accepted vm_cloned/v1
 cloning/unknown x vm_absent -> accepted directive_observed_not_applied/v1 attempt_backed_off/v1
 cloning/unknown x directive_sent -> accepted, no event
 cloning/unknown x directive_timeout -> accepted, no event
+cloning/unknown x hold_cleanup -> refused no_cleanup_to_hold
+cloning/unknown x release_cleanup -> refused cleanup_not_held
+cloning/unknown x hold_cleanup_by_saga -> refused startup_only
+cloning/unknown x release_cleanup_by_operator -> refused startup_only
 cloning/sent x start_attempt -> refused already_started
 cloning/sent x issue_next -> refused directive_pending
 cloning/sent x begin_activation -> refused directive_pending
@@ -164,6 +180,10 @@ cloning/sent x vm_present_replaced -> accepted, no event
 cloning/sent x vm_absent -> accepted, no event
 cloning/sent x directive_sent -> accepted, no event
 cloning/sent x directive_timeout -> accepted directive_outcome_unknown/v1
+cloning/sent x hold_cleanup -> refused no_cleanup_to_hold
+cloning/sent x release_cleanup -> refused cleanup_not_held
+cloning/sent x hold_cleanup_by_saga -> refused startup_only
+cloning/sent x release_cleanup_by_operator -> refused startup_only
 booting x start_attempt -> refused already_started
 booting x issue_next -> accepted directive_issued/v1
 booting x begin_activation -> refused not_prepared
@@ -197,6 +217,10 @@ booting x vm_present_replaced -> accepted attempt_quarantined/v1
 booting x vm_absent -> accepted vm_vanished/v1
 booting x directive_sent -> refused directive_not_pending
 booting x directive_timeout -> refused directive_not_pending
+booting x hold_cleanup -> refused no_cleanup_to_hold
+booting x release_cleanup -> refused cleanup_not_held
+booting x hold_cleanup_by_saga -> refused startup_only
+booting x release_cleanup_by_operator -> refused startup_only
 booting/in_flight x start_attempt -> refused already_started
 booting/in_flight x issue_next -> refused directive_pending
 booting/in_flight x begin_activation -> refused directive_pending
@@ -230,6 +254,10 @@ booting/in_flight x vm_present_replaced -> accepted attempt_quarantined/v1
 booting/in_flight x vm_absent -> accepted vm_vanished/v1
 booting/in_flight x directive_sent -> accepted directive_sent/v1
 booting/in_flight x directive_timeout -> refused directive_not_sent
+booting/in_flight x hold_cleanup -> refused no_cleanup_to_hold
+booting/in_flight x release_cleanup -> refused cleanup_not_held
+booting/in_flight x hold_cleanup_by_saga -> refused startup_only
+booting/in_flight x release_cleanup_by_operator -> refused startup_only
 booting/unknown x start_attempt -> refused already_started
 booting/unknown x issue_next -> refused outcome_unknown
 booting/unknown x begin_activation -> refused outcome_unknown
@@ -263,6 +291,10 @@ booting/unknown x vm_present_replaced -> accepted attempt_quarantined/v1
 booting/unknown x vm_absent -> accepted vm_vanished/v1
 booting/unknown x directive_sent -> accepted, no event
 booting/unknown x directive_timeout -> accepted, no event
+booting/unknown x hold_cleanup -> refused no_cleanup_to_hold
+booting/unknown x release_cleanup -> refused cleanup_not_held
+booting/unknown x hold_cleanup_by_saga -> refused startup_only
+booting/unknown x release_cleanup_by_operator -> refused startup_only
 verifying x start_attempt -> refused already_started
 verifying x issue_next -> accepted directive_issued/v1
 verifying x begin_activation -> refused not_prepared
@@ -296,6 +328,10 @@ verifying x vm_present_replaced -> accepted attempt_quarantined/v1
 verifying x vm_absent -> accepted vm_vanished/v1
 verifying x directive_sent -> refused directive_not_pending
 verifying x directive_timeout -> refused directive_not_pending
+verifying x hold_cleanup -> refused no_cleanup_to_hold
+verifying x release_cleanup -> refused cleanup_not_held
+verifying x hold_cleanup_by_saga -> refused startup_only
+verifying x release_cleanup_by_operator -> refused startup_only
 verifying/in_flight x start_attempt -> refused already_started
 verifying/in_flight x issue_next -> refused directive_pending
 verifying/in_flight x begin_activation -> refused directive_pending
@@ -329,6 +365,10 @@ verifying/in_flight x vm_present_replaced -> accepted attempt_quarantined/v1
 verifying/in_flight x vm_absent -> accepted vm_vanished/v1
 verifying/in_flight x directive_sent -> accepted directive_sent/v1
 verifying/in_flight x directive_timeout -> refused directive_not_sent
+verifying/in_flight x hold_cleanup -> refused no_cleanup_to_hold
+verifying/in_flight x release_cleanup -> refused cleanup_not_held
+verifying/in_flight x hold_cleanup_by_saga -> refused startup_only
+verifying/in_flight x release_cleanup_by_operator -> refused startup_only
 verifying/unknown x start_attempt -> refused already_started
 verifying/unknown x issue_next -> refused outcome_unknown
 verifying/unknown x begin_activation -> refused outcome_unknown
@@ -362,6 +402,10 @@ verifying/unknown x vm_present_replaced -> accepted attempt_quarantined/v1
 verifying/unknown x vm_absent -> accepted vm_vanished/v1
 verifying/unknown x directive_sent -> accepted, no event
 verifying/unknown x directive_timeout -> accepted, no event
+verifying/unknown x hold_cleanup -> refused no_cleanup_to_hold
+verifying/unknown x release_cleanup -> refused cleanup_not_held
+verifying/unknown x hold_cleanup_by_saga -> refused startup_only
+verifying/unknown x release_cleanup_by_operator -> refused startup_only
 prepared x start_attempt -> refused already_started
 prepared x issue_next -> refused nothing_to_issue
 prepared x begin_activation -> accepted activation_started/v1
@@ -395,6 +439,10 @@ prepared x vm_present_replaced -> accepted attempt_quarantined/v1
 prepared x vm_absent -> accepted vm_vanished/v1
 prepared x directive_sent -> refused directive_not_pending
 prepared x directive_timeout -> refused directive_not_pending
+prepared x hold_cleanup -> refused no_cleanup_to_hold
+prepared x release_cleanup -> refused cleanup_not_held
+prepared x hold_cleanup_by_saga -> refused startup_only
+prepared x release_cleanup_by_operator -> refused startup_only
 activating x start_attempt -> refused already_started
 activating x issue_next -> accepted directive_issued/v1
 activating x begin_activation -> refused not_prepared
@@ -428,6 +476,10 @@ activating x vm_present_replaced -> accepted attempt_quarantined/v1
 activating x vm_absent -> accepted vm_vanished/v1
 activating x directive_sent -> refused directive_not_pending
 activating x directive_timeout -> refused directive_not_pending
+activating x hold_cleanup -> refused no_cleanup_to_hold
+activating x release_cleanup -> refused cleanup_not_held
+activating x hold_cleanup_by_saga -> refused startup_only
+activating x release_cleanup_by_operator -> refused startup_only
 activating/in_flight x start_attempt -> refused already_started
 activating/in_flight x issue_next -> refused directive_pending
 activating/in_flight x begin_activation -> refused directive_pending
@@ -461,6 +513,10 @@ activating/in_flight x vm_present_replaced -> accepted attempt_quarantined/v1
 activating/in_flight x vm_absent -> accepted vm_vanished/v1
 activating/in_flight x directive_sent -> accepted directive_sent/v1
 activating/in_flight x directive_timeout -> refused directive_not_sent
+activating/in_flight x hold_cleanup -> refused no_cleanup_to_hold
+activating/in_flight x release_cleanup -> refused cleanup_not_held
+activating/in_flight x hold_cleanup_by_saga -> refused startup_only
+activating/in_flight x release_cleanup_by_operator -> refused startup_only
 activating/unknown x start_attempt -> refused already_started
 activating/unknown x issue_next -> refused outcome_unknown
 activating/unknown x begin_activation -> refused outcome_unknown
@@ -494,6 +550,10 @@ activating/unknown x vm_present_replaced -> accepted attempt_quarantined/v1
 activating/unknown x vm_absent -> accepted vm_vanished/v1
 activating/unknown x directive_sent -> accepted, no event
 activating/unknown x directive_timeout -> accepted, no event
+activating/unknown x hold_cleanup -> refused no_cleanup_to_hold
+activating/unknown x release_cleanup -> refused cleanup_not_held
+activating/unknown x hold_cleanup_by_saga -> refused startup_only
+activating/unknown x release_cleanup_by_operator -> refused startup_only
 activating/launching x start_attempt -> refused already_started
 activating/launching x issue_next -> refused directive_pending
 activating/launching x begin_activation -> refused directive_pending
@@ -527,6 +587,10 @@ activating/launching x vm_present_replaced -> accepted attempt_quarantined/v1 st
 activating/launching x vm_absent -> accepted vm_vanished/v1
 activating/launching x directive_sent -> accepted directive_sent/v1
 activating/launching x directive_timeout -> refused directive_not_sent
+activating/launching x hold_cleanup -> refused no_cleanup_to_hold
+activating/launching x release_cleanup -> refused cleanup_not_held
+activating/launching x hold_cleanup_by_saga -> refused startup_only
+activating/launching x release_cleanup_by_operator -> refused startup_only
 listening x start_attempt -> refused already_started
 listening x issue_next -> refused nothing_to_issue
 listening x begin_activation -> refused not_prepared
@@ -560,6 +624,10 @@ listening x vm_present_replaced -> accepted attempt_quarantined/v1 stop_deregist
 listening x vm_absent -> accepted vm_vanished/v1
 listening x directive_sent -> refused directive_not_pending
 listening x directive_timeout -> refused directive_not_pending
+listening x hold_cleanup -> refused no_cleanup_to_hold
+listening x release_cleanup -> refused cleanup_not_held
+listening x hold_cleanup_by_saga -> refused startup_only
+listening x release_cleanup_by_operator -> refused startup_only
 listening/leaked x start_attempt -> refused already_started
 listening/leaked x issue_next -> refused nothing_to_issue
 listening/leaked x begin_activation -> refused not_prepared
@@ -593,6 +661,10 @@ listening/leaked x vm_present_replaced -> accepted attempt_quarantined/v1 stop_d
 listening/leaked x vm_absent -> accepted vm_vanished/v1
 listening/leaked x directive_sent -> refused directive_not_pending
 listening/leaked x directive_timeout -> refused directive_not_pending
+listening/leaked x hold_cleanup -> refused no_cleanup_to_hold
+listening/leaked x release_cleanup -> refused cleanup_not_held
+listening/leaked x hold_cleanup_by_saga -> refused startup_only
+listening/leaked x release_cleanup_by_operator -> refused startup_only
 busy x start_attempt -> refused already_started
 busy x issue_next -> refused nothing_to_issue
 busy x begin_activation -> refused not_prepared
@@ -626,6 +698,10 @@ busy x vm_present_replaced -> accepted attempt_quarantined/v1
 busy x vm_absent -> accepted vm_vanished/v1
 busy x directive_sent -> refused directive_not_pending
 busy x directive_timeout -> refused directive_not_pending
+busy x hold_cleanup -> refused no_cleanup_to_hold
+busy x release_cleanup -> refused cleanup_not_held
+busy x hold_cleanup_by_saga -> refused startup_only
+busy x release_cleanup_by_operator -> refused startup_only
 finished x start_attempt -> refused already_started
 finished x issue_next -> refused nothing_to_issue
 finished x begin_activation -> refused not_prepared
@@ -659,6 +735,10 @@ finished x vm_present_replaced -> accepted attempt_quarantined/v1
 finished x vm_absent -> accepted vm_vanished/v1
 finished x directive_sent -> refused directive_not_pending
 finished x directive_timeout -> refused directive_not_pending
+finished x hold_cleanup -> refused no_cleanup_to_hold
+finished x release_cleanup -> refused cleanup_not_held
+finished x hold_cleanup_by_saga -> refused startup_only
+finished x release_cleanup_by_operator -> refused startup_only
 retiring x start_attempt -> refused already_started
 retiring x issue_next -> accepted directive_issued/v1
 retiring x begin_activation -> refused not_prepared
@@ -692,6 +772,10 @@ retiring x vm_present_replaced -> accepted attempt_quarantined/v1
 retiring x vm_absent -> accepted vm_vanished/v1
 retiring x directive_sent -> refused directive_not_pending
 retiring x directive_timeout -> refused directive_not_pending
+retiring x hold_cleanup -> refused no_cleanup_to_hold
+retiring x release_cleanup -> refused cleanup_not_held
+retiring x hold_cleanup_by_saga -> refused startup_only
+retiring x release_cleanup_by_operator -> refused startup_only
 retiring/in_flight x start_attempt -> refused already_started
 retiring/in_flight x issue_next -> refused directive_pending
 retiring/in_flight x begin_activation -> refused directive_pending
@@ -725,6 +809,10 @@ retiring/in_flight x vm_present_replaced -> accepted attempt_quarantined/v1
 retiring/in_flight x vm_absent -> accepted vm_vanished/v1
 retiring/in_flight x directive_sent -> accepted directive_sent/v1
 retiring/in_flight x directive_timeout -> refused directive_not_sent
+retiring/in_flight x hold_cleanup -> refused no_cleanup_to_hold
+retiring/in_flight x release_cleanup -> refused cleanup_not_held
+retiring/in_flight x hold_cleanup_by_saga -> refused startup_only
+retiring/in_flight x release_cleanup_by_operator -> refused startup_only
 retiring/unknown x start_attempt -> refused already_started
 retiring/unknown x issue_next -> refused outcome_unknown
 retiring/unknown x begin_activation -> refused outcome_unknown
@@ -758,6 +846,10 @@ retiring/unknown x vm_present_replaced -> accepted attempt_quarantined/v1
 retiring/unknown x vm_absent -> accepted vm_vanished/v1
 retiring/unknown x directive_sent -> accepted, no event
 retiring/unknown x directive_timeout -> accepted, no event
+retiring/unknown x hold_cleanup -> refused no_cleanup_to_hold
+retiring/unknown x release_cleanup -> refused cleanup_not_held
+retiring/unknown x hold_cleanup_by_saga -> refused startup_only
+retiring/unknown x release_cleanup_by_operator -> refused startup_only
 deleting x start_attempt -> refused already_started
 deleting x issue_next -> accepted directive_issued/v1
 deleting x begin_activation -> refused not_prepared
@@ -791,6 +883,10 @@ deleting x vm_present_replaced -> accepted attempt_quarantined/v1
 deleting x vm_absent -> accepted vm_vanished/v1
 deleting x directive_sent -> refused directive_not_pending
 deleting x directive_timeout -> refused directive_not_pending
+deleting x hold_cleanup -> accepted cleanup_held/v1
+deleting x release_cleanup -> refused cleanup_not_held
+deleting x hold_cleanup_by_saga -> refused startup_only
+deleting x release_cleanup_by_operator -> refused startup_only
 deleting/in_flight x start_attempt -> refused already_started
 deleting/in_flight x issue_next -> refused directive_pending
 deleting/in_flight x begin_activation -> refused directive_pending
@@ -824,6 +920,10 @@ deleting/in_flight x vm_present_replaced -> accepted attempt_quarantined/v1
 deleting/in_flight x vm_absent -> accepted vm_deleted/v1
 deleting/in_flight x directive_sent -> accepted directive_sent/v1
 deleting/in_flight x directive_timeout -> refused directive_not_sent
+deleting/in_flight x hold_cleanup -> accepted cleanup_held/v1
+deleting/in_flight x release_cleanup -> refused cleanup_not_held
+deleting/in_flight x hold_cleanup_by_saga -> refused startup_only
+deleting/in_flight x release_cleanup_by_operator -> refused startup_only
 deleting/unknown x start_attempt -> refused already_started
 deleting/unknown x issue_next -> refused outcome_unknown
 deleting/unknown x begin_activation -> refused outcome_unknown
@@ -857,6 +957,121 @@ deleting/unknown x vm_present_replaced -> accepted attempt_quarantined/v1
 deleting/unknown x vm_absent -> accepted vm_deleted/v1
 deleting/unknown x directive_sent -> accepted, no event
 deleting/unknown x directive_timeout -> accepted, no event
+deleting/unknown x hold_cleanup -> accepted cleanup_held/v1
+deleting/unknown x release_cleanup -> refused cleanup_not_held
+deleting/unknown x hold_cleanup_by_saga -> refused startup_only
+deleting/unknown x release_cleanup_by_operator -> refused startup_only
+deleting/held x start_attempt -> refused already_started
+deleting/held x issue_next -> refused cleanup_held
+deleting/held x begin_activation -> refused not_prepared
+deleting/held x record_jit_handle -> refused not_activating
+deleting/held x bind_job -> refused not_listening
+deleting/held x request_retirement -> refused already_retiring
+deleting/held x confirm_retirement -> refused no_retirement_requested
+deleting/held x withdraw_retirement -> refused no_retirement_requested
+deleting/held x quarantine -> accepted attempt_quarantined/v1
+deleting/held x adopt -> accepted attempt_adopted/v1
+deleting/held x resolve_quarantine -> refused not_quarantined
+deleting/held x close -> refused not_terminal
+deleting/held x vm_cloned -> accepted stale_observation_ignored/v1
+deleting/held x vm_booted -> accepted stale_observation_ignored/v1
+deleting/held x guest_verified -> accepted stale_observation_ignored/v1
+deleting/held x guest_rejected -> accepted stale_observation_ignored/v1
+deleting/held x directive_refused -> accepted stale_observation_ignored/v1
+deleting/held x directive_refused_proof -> accepted stale_observation_ignored/v1
+deleting/held x directive_refused_absent -> accepted stale_observation_ignored/v1
+deleting/held x outcome_unknown -> accepted stale_observation_ignored/v1
+deleting/held x runner_launched -> accepted stale_observation_ignored/v1
+deleting/held x runner_launch_unknown -> accepted stale_observation_ignored/v1
+deleting/held x diagnostics_exported -> accepted stale_observation_ignored/v1
+deleting/held x diagnostics_lost -> accepted stale_observation_ignored/v1
+deleting/held x vm_stopped -> accepted stale_observation_ignored/v1
+deleting/held x vm_deleted -> accepted stale_observation_ignored/v1
+deleting/held x runner_exited -> accepted, no event
+deleting/held x vm_observed_stopped -> accepted vm_observed_stopped/v1
+deleting/held x vm_present -> accepted, no event
+deleting/held x vm_present_replaced -> accepted attempt_quarantined/v1
+deleting/held x vm_absent -> accepted vm_vanished/v1
+deleting/held x directive_sent -> refused directive_not_pending
+deleting/held x directive_timeout -> refused directive_not_pending
+deleting/held x hold_cleanup -> refused no_cleanup_to_hold
+deleting/held x release_cleanup -> accepted cleanup_released/v1
+deleting/held x hold_cleanup_by_saga -> refused startup_only
+deleting/held x release_cleanup_by_operator -> refused startup_only
+deleting/held_in_flight x start_attempt -> refused already_started
+deleting/held_in_flight x issue_next -> refused directive_pending
+deleting/held_in_flight x begin_activation -> refused directive_pending
+deleting/held_in_flight x record_jit_handle -> refused directive_pending
+deleting/held_in_flight x bind_job -> refused directive_pending
+deleting/held_in_flight x request_retirement -> refused directive_pending
+deleting/held_in_flight x confirm_retirement -> refused directive_pending
+deleting/held_in_flight x withdraw_retirement -> refused directive_pending
+deleting/held_in_flight x quarantine -> refused directive_pending
+deleting/held_in_flight x adopt -> accepted attempt_adopted/v1
+deleting/held_in_flight x resolve_quarantine -> refused directive_pending
+deleting/held_in_flight x close -> refused directive_pending
+deleting/held_in_flight x vm_cloned -> refused observation_mismatch
+deleting/held_in_flight x vm_booted -> refused observation_mismatch
+deleting/held_in_flight x guest_verified -> refused observation_mismatch
+deleting/held_in_flight x guest_rejected -> refused observation_mismatch
+deleting/held_in_flight x directive_refused -> accepted directive_refused/v1
+deleting/held_in_flight x directive_refused_proof -> accepted directive_refused/v1 attempt_quarantined/v1
+deleting/held_in_flight x directive_refused_absent -> accepted directive_refused/v1
+deleting/held_in_flight x outcome_unknown -> accepted directive_outcome_unknown/v1
+deleting/held_in_flight x runner_launched -> refused observation_mismatch
+deleting/held_in_flight x runner_launch_unknown -> refused observation_mismatch
+deleting/held_in_flight x diagnostics_exported -> refused observation_mismatch
+deleting/held_in_flight x diagnostics_lost -> refused observation_mismatch
+deleting/held_in_flight x vm_stopped -> refused observation_mismatch
+deleting/held_in_flight x vm_deleted -> accepted vm_deleted/v1
+deleting/held_in_flight x runner_exited -> accepted, no event
+deleting/held_in_flight x vm_observed_stopped -> accepted vm_observed_stopped/v1
+deleting/held_in_flight x vm_present -> accepted, no event
+deleting/held_in_flight x vm_present_replaced -> accepted attempt_quarantined/v1
+deleting/held_in_flight x vm_absent -> accepted vm_deleted/v1
+deleting/held_in_flight x directive_sent -> accepted directive_sent/v1
+deleting/held_in_flight x directive_timeout -> refused directive_not_sent
+deleting/held_in_flight x hold_cleanup -> refused no_cleanup_to_hold
+deleting/held_in_flight x release_cleanup -> accepted cleanup_released/v1
+deleting/held_in_flight x hold_cleanup_by_saga -> refused startup_only
+deleting/held_in_flight x release_cleanup_by_operator -> refused startup_only
+deleting/held_unknown x start_attempt -> refused already_started
+deleting/held_unknown x issue_next -> refused outcome_unknown
+deleting/held_unknown x begin_activation -> refused outcome_unknown
+deleting/held_unknown x record_jit_handle -> refused outcome_unknown
+deleting/held_unknown x bind_job -> refused outcome_unknown
+deleting/held_unknown x request_retirement -> refused outcome_unknown
+deleting/held_unknown x confirm_retirement -> refused outcome_unknown
+deleting/held_unknown x withdraw_retirement -> refused outcome_unknown
+deleting/held_unknown x quarantine -> refused outcome_unknown
+deleting/held_unknown x adopt -> accepted attempt_adopted/v1
+deleting/held_unknown x resolve_quarantine -> refused outcome_unknown
+deleting/held_unknown x close -> refused outcome_unknown
+deleting/held_unknown x vm_cloned -> refused observation_mismatch
+deleting/held_unknown x vm_booted -> refused observation_mismatch
+deleting/held_unknown x guest_verified -> refused observation_mismatch
+deleting/held_unknown x guest_rejected -> refused observation_mismatch
+deleting/held_unknown x directive_refused -> accepted directive_refused/v1
+deleting/held_unknown x directive_refused_proof -> accepted directive_refused/v1 attempt_quarantined/v1
+deleting/held_unknown x directive_refused_absent -> accepted directive_refused/v1
+deleting/held_unknown x outcome_unknown -> accepted, no event
+deleting/held_unknown x runner_launched -> refused observation_mismatch
+deleting/held_unknown x runner_launch_unknown -> refused observation_mismatch
+deleting/held_unknown x diagnostics_exported -> refused observation_mismatch
+deleting/held_unknown x diagnostics_lost -> refused observation_mismatch
+deleting/held_unknown x vm_stopped -> refused observation_mismatch
+deleting/held_unknown x vm_deleted -> accepted vm_deleted/v1
+deleting/held_unknown x runner_exited -> accepted, no event
+deleting/held_unknown x vm_observed_stopped -> accepted vm_observed_stopped/v1
+deleting/held_unknown x vm_present -> accepted directive_observed_not_applied/v1
+deleting/held_unknown x vm_present_replaced -> accepted attempt_quarantined/v1
+deleting/held_unknown x vm_absent -> accepted vm_deleted/v1
+deleting/held_unknown x directive_sent -> accepted, no event
+deleting/held_unknown x directive_timeout -> accepted, no event
+deleting/held_unknown x hold_cleanup -> refused no_cleanup_to_hold
+deleting/held_unknown x release_cleanup -> accepted cleanup_released/v1
+deleting/held_unknown x hold_cleanup_by_saga -> refused startup_only
+deleting/held_unknown x release_cleanup_by_operator -> refused startup_only
 deleted x start_attempt -> refused already_started
 deleted x issue_next -> refused nothing_to_issue
 deleted x begin_activation -> refused not_prepared
@@ -890,6 +1105,10 @@ deleted x vm_present_replaced -> accepted, no event
 deleted x vm_absent -> accepted, no event
 deleted x directive_sent -> refused directive_not_pending
 deleted x directive_timeout -> refused directive_not_pending
+deleted x hold_cleanup -> refused no_cleanup_to_hold
+deleted x release_cleanup -> refused cleanup_not_held
+deleted x hold_cleanup_by_saga -> refused startup_only
+deleted x release_cleanup_by_operator -> refused startup_only
 lost x start_attempt -> refused already_started
 lost x issue_next -> refused nothing_to_issue
 lost x begin_activation -> refused not_prepared
@@ -923,6 +1142,10 @@ lost x vm_present_replaced -> accepted, no event
 lost x vm_absent -> accepted, no event
 lost x directive_sent -> refused directive_not_pending
 lost x directive_timeout -> refused directive_not_pending
+lost x hold_cleanup -> refused no_cleanup_to_hold
+lost x release_cleanup -> refused cleanup_not_held
+lost x hold_cleanup_by_saga -> refused startup_only
+lost x release_cleanup_by_operator -> refused startup_only
 backoff x start_attempt -> refused already_started
 backoff x issue_next -> accepted directive_issued/v1
 backoff x begin_activation -> refused not_prepared
@@ -956,6 +1179,10 @@ backoff x vm_present_replaced -> accepted attempt_quarantined/v1
 backoff x vm_absent -> accepted, no event
 backoff x directive_sent -> refused directive_not_pending
 backoff x directive_timeout -> refused directive_not_pending
+backoff x hold_cleanup -> refused no_cleanup_to_hold
+backoff x release_cleanup -> refused cleanup_not_held
+backoff x hold_cleanup_by_saga -> refused startup_only
+backoff x release_cleanup_by_operator -> refused startup_only
 backoff/registered x start_attempt -> refused already_started
 backoff/registered x issue_next -> accepted directive_issued/v1
 backoff/registered x begin_activation -> refused not_prepared
@@ -989,6 +1216,10 @@ backoff/registered x vm_present_replaced -> accepted attempt_quarantined/v1 stop
 backoff/registered x vm_absent -> accepted vm_vanished/v1
 backoff/registered x directive_sent -> refused directive_not_pending
 backoff/registered x directive_timeout -> refused directive_not_pending
+backoff/registered x hold_cleanup -> refused no_cleanup_to_hold
+backoff/registered x release_cleanup -> refused cleanup_not_held
+backoff/registered x hold_cleanup_by_saga -> refused startup_only
+backoff/registered x release_cleanup_by_operator -> refused startup_only
 backoff/retirement_waiting x start_attempt -> refused already_started
 backoff/retirement_waiting x issue_next -> refused nothing_to_issue
 backoff/retirement_waiting x begin_activation -> refused not_prepared
@@ -1022,6 +1253,10 @@ backoff/retirement_waiting x vm_present_replaced -> accepted attempt_quarantined
 backoff/retirement_waiting x vm_absent -> accepted vm_vanished/v1
 backoff/retirement_waiting x directive_sent -> refused directive_not_pending
 backoff/retirement_waiting x directive_timeout -> refused directive_not_pending
+backoff/retirement_waiting x hold_cleanup -> refused no_cleanup_to_hold
+backoff/retirement_waiting x release_cleanup -> refused cleanup_not_held
+backoff/retirement_waiting x hold_cleanup_by_saga -> refused startup_only
+backoff/retirement_waiting x release_cleanup_by_operator -> refused startup_only
 quarantined x start_attempt -> refused already_started
 quarantined x issue_next -> accepted directive_issued/v1
 quarantined x begin_activation -> refused not_prepared
@@ -1055,6 +1290,10 @@ quarantined x vm_present_replaced -> accepted attempt_quarantined/v1
 quarantined x vm_absent -> accepted vm_vanished/v1
 quarantined x directive_sent -> refused directive_not_pending
 quarantined x directive_timeout -> refused directive_not_pending
+quarantined x hold_cleanup -> refused no_cleanup_to_hold
+quarantined x release_cleanup -> refused cleanup_not_held
+quarantined x hold_cleanup_by_saga -> refused startup_only
+quarantined x release_cleanup_by_operator -> refused startup_only
 quarantined/in_flight x start_attempt -> refused already_started
 quarantined/in_flight x issue_next -> refused directive_pending
 quarantined/in_flight x begin_activation -> refused directive_pending
@@ -1088,6 +1327,10 @@ quarantined/in_flight x vm_present_replaced -> accepted attempt_quarantined/v1
 quarantined/in_flight x vm_absent -> accepted vm_vanished/v1
 quarantined/in_flight x directive_sent -> accepted directive_sent/v1
 quarantined/in_flight x directive_timeout -> refused directive_not_sent
+quarantined/in_flight x hold_cleanup -> refused no_cleanup_to_hold
+quarantined/in_flight x release_cleanup -> refused cleanup_not_held
+quarantined/in_flight x hold_cleanup_by_saga -> refused startup_only
+quarantined/in_flight x release_cleanup_by_operator -> refused startup_only
 quarantined/unknown x start_attempt -> refused already_started
 quarantined/unknown x issue_next -> refused outcome_unknown
 quarantined/unknown x begin_activation -> refused outcome_unknown
@@ -1121,6 +1364,10 @@ quarantined/unknown x vm_present_replaced -> accepted attempt_quarantined/v1
 quarantined/unknown x vm_absent -> accepted vm_vanished/v1
 quarantined/unknown x directive_sent -> accepted, no event
 quarantined/unknown x directive_timeout -> accepted, no event
+quarantined/unknown x hold_cleanup -> refused no_cleanup_to_hold
+quarantined/unknown x release_cleanup -> refused cleanup_not_held
+quarantined/unknown x hold_cleanup_by_saga -> refused startup_only
+quarantined/unknown x release_cleanup_by_operator -> refused startup_only
 quarantined/doubted x start_attempt -> refused already_started
 quarantined/doubted x issue_next -> refused nothing_to_issue
 quarantined/doubted x begin_activation -> refused not_prepared
@@ -1154,6 +1401,10 @@ quarantined/doubted x vm_present_replaced -> accepted, no event
 quarantined/doubted x vm_absent -> accepted attempt_lost/v1
 quarantined/doubted x directive_sent -> refused directive_not_pending
 quarantined/doubted x directive_timeout -> refused directive_not_pending
+quarantined/doubted x hold_cleanup -> refused no_cleanup_to_hold
+quarantined/doubted x release_cleanup -> refused cleanup_not_held
+quarantined/doubted x hold_cleanup_by_saga -> refused startup_only
+quarantined/doubted x release_cleanup_by_operator -> refused startup_only
 quarantined/deregistering x start_attempt -> refused already_started
 quarantined/deregistering x issue_next -> refused nothing_to_issue
 quarantined/deregistering x begin_activation -> refused not_prepared
@@ -1187,6 +1438,10 @@ quarantined/deregistering x vm_present_replaced -> accepted attempt_quarantined/
 quarantined/deregistering x vm_absent -> accepted vm_vanished/v1
 quarantined/deregistering x directive_sent -> refused directive_not_pending
 quarantined/deregistering x directive_timeout -> refused directive_not_pending
+quarantined/deregistering x hold_cleanup -> refused no_cleanup_to_hold
+quarantined/deregistering x release_cleanup -> refused cleanup_not_held
+quarantined/deregistering x hold_cleanup_by_saga -> refused startup_only
+quarantined/deregistering x release_cleanup_by_operator -> refused startup_only
 quarantined/busy x start_attempt -> refused already_started
 quarantined/busy x issue_next -> refused nothing_to_issue
 quarantined/busy x begin_activation -> refused not_prepared
@@ -1220,6 +1475,10 @@ quarantined/busy x vm_present_replaced -> accepted attempt_quarantined/v1
 quarantined/busy x vm_absent -> accepted vm_vanished/v1
 quarantined/busy x directive_sent -> refused directive_not_pending
 quarantined/busy x directive_timeout -> refused directive_not_pending
+quarantined/busy x hold_cleanup -> refused no_cleanup_to_hold
+quarantined/busy x release_cleanup -> refused cleanup_not_held
+quarantined/busy x hold_cleanup_by_saga -> refused startup_only
+quarantined/busy x release_cleanup_by_operator -> refused startup_only
 lost/vanished_on_start x start_attempt -> refused already_started
 lost/vanished_on_start x issue_next -> refused nothing_to_issue
 lost/vanished_on_start x begin_activation -> refused not_prepared
@@ -1253,6 +1512,10 @@ lost/vanished_on_start x vm_present_replaced -> accepted, no event
 lost/vanished_on_start x vm_absent -> accepted, no event
 lost/vanished_on_start x directive_sent -> refused directive_not_pending
 lost/vanished_on_start x directive_timeout -> refused directive_not_pending
+lost/vanished_on_start x hold_cleanup -> refused no_cleanup_to_hold
+lost/vanished_on_start x release_cleanup -> refused cleanup_not_held
+lost/vanished_on_start x hold_cleanup_by_saga -> refused startup_only
+lost/vanished_on_start x release_cleanup_by_operator -> refused startup_only
 lost/doubt_released x start_attempt -> refused already_started
 lost/doubt_released x issue_next -> refused nothing_to_issue
 lost/doubt_released x begin_activation -> refused not_prepared
@@ -1286,6 +1549,10 @@ lost/doubt_released x vm_present_replaced -> accepted, no event
 lost/doubt_released x vm_absent -> accepted, no event
 lost/doubt_released x directive_sent -> refused directive_not_pending
 lost/doubt_released x directive_timeout -> refused directive_not_pending
+lost/doubt_released x hold_cleanup -> refused no_cleanup_to_hold
+lost/doubt_released x release_cleanup -> refused cleanup_not_held
+lost/doubt_released x hold_cleanup_by_saga -> refused startup_only
+lost/doubt_released x release_cleanup_by_operator -> refused startup_only
 closed x start_attempt -> refused closed
 closed x issue_next -> refused closed
 closed x begin_activation -> refused closed
@@ -1319,3 +1586,7 @@ closed x vm_present_replaced -> refused closed
 closed x vm_absent -> refused closed
 closed x directive_sent -> refused closed
 closed x directive_timeout -> refused closed
+closed x hold_cleanup -> refused closed
+closed x release_cleanup -> refused closed
+closed x hold_cleanup_by_saga -> refused closed
+closed x release_cleanup_by_operator -> refused closed

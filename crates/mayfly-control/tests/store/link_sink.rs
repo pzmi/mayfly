@@ -1,8 +1,10 @@
 //! `LinkSink`, the directive relay's sink over the link (component level, P7, I29): it sends a
 //! directive only while it is the attempt's pending one, stamped with the host session's
 //! epoch, holds create and destroy kinds in safe mode, and bounds each send below the relay's
-//! handle budget (DC-26).
+//! handle budget (DC-26), and holds the pending directive of an attempt whose cleanup is held
+//! until it is released (CP-04C).
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -11,6 +13,7 @@ use mayfly_control::delivery::{
     RelayedDirective, SinkConfig, SinkError, compose, send_deadline,
 };
 use mayfly_control::journal::Journal;
+use mayfly_control::recovery::Recovery;
 use mayfly_control::saga::{AttemptSaga, DirectiveTimeouts, SagaConfig};
 use mayfly_control::sessions::{HostSession, HostSessions};
 use mayfly_control::store::Clock as _;
@@ -18,6 +21,7 @@ use mayfly_control::store::decode_event;
 use mayfly_control_domain::attempt::{
     AttemptEvent, DirectiveKind as Decided, Fact, OwnershipProof,
 };
+use mayfly_control_domain::operations::recovery::GithubView;
 use mayfly_domain::{
     AttemptId, Deadline, DirectiveId, Epoch, Generation, HostId, Millis, ProviderInstanceId,
     Sample, SecretHandleId,
@@ -479,4 +483,158 @@ fn should_fix_the_deadline_at_the_first_send_when_a_directive_was_held() {
         block_on(saga.expire_due()).unknown,
         vec![DirectiveId::from_u128(0xd1)]
     );
+}
+
+/// Every `DirectiveIssued` of the recovery kit's attempt `n`, as the relay hands them over.
+fn relayed_in(kit: &crate::recovery_kit::Kit, n: u128) -> Vec<RelayedDirective> {
+    let attempt = crate::recovery_kit::attempt(n);
+    block_on(kit.memory.read_stream(
+        &crate::recovery_kit::stream(&format!("attempt-{attempt}")),
+        None,
+        None,
+    ))
+    .unwrap_or_else(|e| panic!("{e}"))
+    .into_iter()
+    .filter_map(|event| match decode_event::<AttemptEvent>(&event) {
+        Ok(AttemptEvent::DirectiveIssued(directive)) => Some(RelayedDirective {
+            stream: event.stream,
+            revision: event.revision,
+            event_id: event.event_id,
+            fence: LeaseFence::new(1),
+            directive,
+        }),
+        _ => None,
+    })
+    .collect()
+}
+
+#[test]
+fn should_hold_the_pending_delete_when_the_attempt_s_cleanup_is_held() {
+    // given: a restart found the deleting VM's runner busy, so recovery adopted the attempt
+    // with its cleanup held; its delete was issued before the restart and never sent
+    let (kit, _) = held_at_recovery();
+    let link = Link::default();
+    let sink = LinkSink::new(
+        &kit.store,
+        link.clone(),
+        FakeClock::at(Millis::new(0)),
+        FixedDetails::default(),
+        kit.sessions.clone(),
+        SinkConfig::default(),
+        &DeliveryConfig::default(),
+    );
+    let delete = relayed_in(&kit, 1)
+        .pop()
+        .unwrap_or_else(|| panic!("a delete"));
+
+    // when: the relay delivers it, twice
+    let first = block_on(sink.send(delete.clone()));
+    let again = block_on(sink.send(delete));
+
+    // then: held, not dropped, so the relay keeps its checkpoint; nothing reached the link
+    assert_eq!(first, Err(SinkError::new("cleanup_held")));
+    assert_eq!(again, Err(SinkError::new("cleanup_held")));
+    assert!(link.sent().is_empty());
+    assert_eq!(sink.stats().held_cleanup, 2);
+    assert!(kit.state(1).pending.is_some_and(|p| !p.sent));
+}
+
+#[test]
+fn should_send_no_delete_until_the_hold_is_released_when_a_held_attempt_is_adopted() {
+    // given: the held attempt of a restart, its delete issued and never sent
+    let (kit, run) = held_at_recovery();
+    let link = Link::default();
+    let sink = LinkSink::new(
+        &kit.store,
+        link.clone(),
+        FakeClock::at(Millis::new(0)),
+        FixedDetails::default(),
+        kit.sessions.clone(),
+        SinkConfig::default(),
+        &DeliveryConfig::default(),
+    );
+    let delete = relayed_in(&kit, 1)
+        .pop()
+        .unwrap_or_else(|| panic!("a delete"));
+    let startup = kit.startup(false);
+    let saga = AttemptSaga::new(&kit.store, kit.sessions.clone(), SagaConfig::default());
+    let listing = |id| {
+        crate::recovery_kit::inventory(
+            id,
+            run,
+            vec![crate::recovery_kit::listed(
+                1,
+                crate::recovery_kit::instance(),
+                true,
+            )],
+        )
+    };
+    let attempt = crate::recovery_kit::attempt(1);
+    let busy = BTreeMap::from([(attempt, GithubView::Busy)]);
+
+    // when: GitHub shows the runner busy, then cannot be read, and the relay delivers the
+    // delete each time
+    let still_busy = block_on(startup.resume_held(&listing(0x3), &busy, &saga))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let while_busy = block_on(sink.send(delete.clone()));
+    let unread = block_on(startup.resume_held(&listing(0x4), &BTreeMap::new(), &saga))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let while_unread = block_on(sink.send(delete.clone()));
+
+    // then: the hold stays, and the sink holds the delete
+    assert_eq!((still_busy, unread), (vec![attempt], vec![attempt]));
+    assert_eq!(while_busy, Err(SinkError::new("cleanup_held")));
+    assert_eq!(while_unread, Err(SinkError::new("cleanup_held")));
+    assert!(link.sent().is_empty(), "no delete while held");
+
+    // and when: GitHub reports the runner gone, and the relay delivers the delete again
+    let gone = BTreeMap::from([(attempt, GithubView::Absent)]);
+    let released = block_on(startup.resume_held(&listing(0x5), &gone, &saga))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let sent = block_on(sink.send(delete));
+
+    // then: the one delete goes out, under the run's epoch, with its ownership proof
+    assert!(released.is_empty());
+    assert_eq!(sent, Ok(()));
+    let frames = link.sent();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(
+        frames[0].directive_id,
+        crate::recovery_kit::path::directive(1, 8)
+    );
+    assert_eq!(frames[0].epoch, run);
+    assert!(matches!(frames[0].kind, DirectiveKind::DeleteVm { .. }));
+    let state = kit.state(1);
+    assert!(!state.cleanup_held);
+    assert!(state.pending.is_some_and(|p| p.sent));
+}
+
+/// Attempt 1 issued its delete (unsent) before a restart whose recovery found its runner busy:
+/// adopted with its cleanup held. Returns the kit and the run's epoch.
+fn held_at_recovery() -> (crate::recovery_kit::Kit, Epoch) {
+    let kit = crate::recovery_kit::kit();
+    kit.previous_run();
+    kit.drive(1, crate::recovery_kit::path::deleting(1));
+    let (opened, _) = kit.open(1);
+    let saga = AttemptSaga::new(&kit.store, kit.sessions.clone(), SagaConfig::default());
+    let attempt = crate::recovery_kit::attempt(1);
+    let busy = BTreeMap::from([(attempt, GithubView::Busy)]);
+    let listing = crate::recovery_kit::inventory(
+        0x2,
+        opened.epoch,
+        vec![crate::recovery_kit::listed(
+            1,
+            crate::recovery_kit::instance(),
+            true,
+        )],
+    );
+    let recovery = block_on(kit.startup(false).recover(&listing, &busy, &saga))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        matches!(&recovery, Recovery::Completed(r) if r.held == vec![attempt]),
+        "{recovery:?}"
+    );
+    let state = kit.state(1);
+    assert!(state.cleanup_held && state.epoch == opened.epoch);
+    (kit, opened.epoch)
 }

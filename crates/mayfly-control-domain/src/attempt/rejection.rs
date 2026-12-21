@@ -79,6 +79,15 @@ pub enum AttemptRejection {
     /// A timeout for a directive the relay has not sent: held unsent, nothing happened, and
     /// its deadline does not run (ADR 0025).
     DirectiveNotSent,
+    /// The cleanup is held for inspection (CP-04C): nothing is issued until it is released.
+    CleanupHeld,
+    /// `HoldCleanup` outside `Deleting`, or on a cleanup already held: only a pending delete's
+    /// cleanup is held, once.
+    NoCleanupToHold,
+    /// `ReleaseCleanup` with no cleanup held.
+    CleanupNotHeld,
+    /// Only start-up recovery holds or releases a cleanup (CP-04C).
+    StartupOnly,
 }
 
 impl Rejection for AttemptRejection {
@@ -114,6 +123,10 @@ impl Rejection for AttemptRejection {
         "deadline_not_reached",
         "directive_not_pending",
         "directive_not_sent",
+        "cleanup_held",
+        "no_cleanup_to_hold",
+        "cleanup_not_held",
+        "startup_only",
     ];
 
     fn code(&self) -> &'static str {
@@ -149,6 +162,10 @@ impl Rejection for AttemptRejection {
             Self::DeadlineNotReached => "deadline_not_reached",
             Self::DirectiveNotPending => "directive_not_pending",
             Self::DirectiveNotSent => "directive_not_sent",
+            Self::CleanupHeld => "cleanup_held",
+            Self::NoCleanupToHold => "no_cleanup_to_hold",
+            Self::CleanupNotHeld => "cleanup_not_held",
+            Self::StartupOnly => "startup_only",
         }
     }
 }
