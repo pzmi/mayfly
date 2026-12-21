@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use mayfly_composition::config::{
-    CapacityPolicy, Config, ConfigErrorKind, GithubScope, GuestOs, HostConfig, LoadError,
-    ProviderKind, Tier, TimeOfDay, plan_policy,
+    CapacityPolicy, Config, ConfigErrorKind, GithubScope, GuestOs, HostConfig, JOB_END_GRACE_FLOOR,
+    LoadError, ProviderKind, Tier, TimeOfDay, plan_policy,
 };
 use mayfly_control_domain::capacity;
 use mayfly_control_domain::demand::{EventName, RepositoryName, TrustPolicy};
@@ -223,6 +223,7 @@ fn should_accept_every_key_when_the_full_fixture_is_parsed() {
     );
     assert_eq!(mac.capacity_policy, CapacityPolicy::Demand);
     assert!(config.github.check_fork_pr_setting);
+    assert_eq!(config.github.job_end_grace, Duration::from_secs(600));
     let policy = mac.trust_policy();
     assert_eq!(policy.scale_set_name, "mac");
     assert_eq!(
@@ -678,6 +679,51 @@ fn should_read_the_busy_wait_when_shutdown_names_one_within_its_bounds() {
         unknown,
         [("shutdown.grace".to_owned(), ConfigErrorKind::Unknown)]
     );
+}
+
+#[test]
+fn should_refuse_the_job_end_grace_when_it_is_below_the_poll_hold_and_the_exit() {
+    // given: P12's grace (GH-12) on each side of its floor, at its top and past it, malformed,
+    // and absent
+    let with = |line: &str| {
+        minimal().replacen(
+            "installation_id = 12345678",
+            &format!("installation_id = 12345678\n{line}"),
+            1,
+        )
+    };
+    let floor = JOB_END_GRACE_FLOOR.as_secs();
+    let accepted = [
+        with(&format!("job_end_grace = \"{floor}s\"")),
+        with("job_end_grace = \"1d\""),
+        with(""),
+    ];
+    let refused = [
+        with(&format!("job_end_grace = \"{}s\"", floor - 1)),
+        with("job_end_grace = \"0s\""),
+        with("job_end_grace = \"2d\""),
+        with("job_end_grace = \"soon\""),
+        with("job_end_grace = 300"),
+    ];
+
+    // when
+    let read = accepted.map(|text| Config::parse(&text).unwrap().github.job_end_grace);
+    let refusals = refused.map(|text| errors_of(&text));
+
+    // then: the floor is the hold of about 50 s and the 10 s status interval
+    assert_eq!(JOB_END_GRACE_FLOOR, Duration::from_secs(60));
+    assert_eq!(
+        read,
+        [
+            JOB_END_GRACE_FLOOR,
+            Duration::from_secs(86_400),
+            Duration::from_secs(5 * 60)
+        ]
+    );
+    for errors in refusals {
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].0, "github.job_end_grace", "{errors:?}");
+    }
 }
 
 #[test]

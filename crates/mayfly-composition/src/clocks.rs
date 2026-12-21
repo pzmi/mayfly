@@ -74,6 +74,15 @@ impl AnchoredStoreClock {
             origin: Instant::now(),
         }
     }
+
+    /// Anchored at `wall`, for a test that tells it from the wall clock.
+    #[cfg(test)]
+    pub(crate) fn anchored_at(wall: Millis) -> Self {
+        Self {
+            wall,
+            origin: Instant::now(),
+        }
+    }
 }
 
 impl StoreClock for AnchoredStoreClock {

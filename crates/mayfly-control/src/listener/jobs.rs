@@ -20,9 +20,16 @@
 //!   whose listening attempt is unbound), so no other runner's facts wait on that attempt.
 //!   Pinned by
 //!   `tests/store/registration.rs::should_apply_a_second_runners_fact_and_bind_the_first_once_it_listens_when_its_launch_lags`.
+//! - A short job's `JobStarted` may be read only after its runner's exit was recorded (a held poll
+//!   delivers it up to a hold late): the finished attempt refuses `BindJob` (`job_already_bound`),
+//!   and the registration is the record of the job and its result; within P12's grace the attempt
+//!   then retires `job_done` as any other (GH-12). Pinned by
+//!   `tests/store/registration/job_end.rs::should_finish_a_short_job_as_done_when_its_start_and_end_are_read_after_the_exit`.
 //!
 //! Limitations: a `JobCompleted` without a `runnerId` cannot be matched and is reported as
-//! unrecognised, so its registration completes only through GH-12's probe; and the scale set is
+//! unrecognised, so its registration never completes: once the runner's exit is seen, P12's
+//! grace retires the attempt (GH-12, the registration manager's), but if the runner lingers too,
+//! neither end is known and the attempt is held (GH-12's open follow-up); and the scale set is
 //! read as it is when the event is handled, so an event recorded before the set was re-created
 //! matches no registration of the new set (those runners went with the old set).
 //!

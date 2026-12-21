@@ -65,8 +65,15 @@
 //!   the inventory's absence, `VmAbsent`, exactly as `inventoryAbsent` does, and `getFailed`
 //!   (any other failure of the get) as `listingIncomplete` does; the world's removal in the same
 //!   step is environment.
-//! - Ids, deadlines, refusal and quarantine reasons, the retirement reason, guest facts and
-//!   diagnostics digests are minted by the driver; the model has none of them.
+//! - `jobCompletes` and `runnerDeregistered` (GH-12) change only `w`: GitHub's `JobCompleted` and
+//!   the runner's removal are recorded on the registration, never on the attempt, so they drive
+//!   nothing. What the policy read there
+//!   reaches the attempt as the retirement's reason: `retireJobDone` is
+//!   `RequestRetirement{job_done}` and `retireExitedMidJob` `RequestRetirement{guest_died}`,
+//!   which the aggregate decides by. The grace and the probe are the registration manager's
+//!   and are not driven (`mayfly-control`'s `tests/store/registration/job_end.rs` pins them).
+//! - Ids, deadlines, refusal and quarantine reasons, any other retirement's reason, guest facts
+//!   and diagnostics digests are minted by the driver; the model has none of them.
 //! - Rust-only rows (`NotStarted`, stale observations, the run-epoch fence of I18, actor
 //!   checks other than `ResolveQuarantine`) are never driven: the model starts at `Reserved` and
 //!   every command is issued in the driver's current run epoch.
@@ -571,6 +578,11 @@ impl<A: AttemptLike> LifecycleDriver<A> {
         Ok(())
     }
 
+    fn retire(&mut self, reason: RetireReason) -> Result<(), DriverError> {
+        self.send(POLICY, AttemptCommand::RequestRetirement { reason })?;
+        Ok(())
+    }
+
     fn refusal(&mut self, reason: RefusalReason) -> Result<(), DriverError> {
         let (directive_id, _) = self.pending()?;
         self.observation(Fact::DirectiveRefused {
@@ -828,9 +840,14 @@ impl<A: AttemptLike> crate::replay::Driver for LifecycleDriver<A> {
             "runnerExited" => {
                 self.observation(Fact::RunnerExited { code: 0 })?;
             }
-            // the provider changes behind the journal's back, or the data plane executed the
-            // pending directive and its reply has not come: no stimulus
-            "vmReplacedOrRemoved" | "effectApplied" | "lateCloneLands" => {}
+            // the provider changes behind the journal's back, the data plane executed the pending
+            // directive and its reply has not come, or the job's completion or the runner's removal
+            // is recorded on the registration: no stimulus
+            "vmReplacedOrRemoved"
+            | "effectApplied"
+            | "lateCloneLands"
+            | "jobCompletes"
+            | "runnerDeregistered" => {}
             "beginActivation" => {
                 let grant = self.mint();
                 self.send(
@@ -854,14 +871,10 @@ impl<A: AttemptLike> crate::replay::Driver for LifecycleDriver<A> {
                 let request_id = RunnerRequestId(job(step)?);
                 self.send(POLICY, AttemptCommand::BindJob { request_id })?;
             }
-            "requestRetirement" => {
-                self.send(
-                    POLICY,
-                    AttemptCommand::RequestRetirement {
-                        reason: RetireReason::Surplus,
-                    },
-                )?;
-            }
+            "requestRetirement" => self.retire(RetireReason::Surplus)?,
+            // P12's grace (GH-12): what the policy read of the job is the reason
+            "retireJobDone" => self.retire(RetireReason::JobDone)?,
+            "retireExitedMidJob" => self.retire(RetireReason::GuestDied)?,
             "confirmRetirement" => {
                 self.send(POLICY, AttemptCommand::ConfirmRetirement)?;
             }

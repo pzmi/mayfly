@@ -32,7 +32,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::future::Future;
 
-use mayfly_domain::Secret;
+use mayfly_domain::{Millis, Secret};
 
 pub use mayfly_control_domain::attempt::RunnerRequestId;
 pub use mayfly_control_domain::demand::{
@@ -392,6 +392,11 @@ pub trait ScaleSetApi: Send + Sync {
         work_folder: &str,
     ) -> impl Future<Output = Result<JitConfig, GitHubCallError>> + Send;
 }
+
+/// How long GitHub holds a poll that has nothing to deliver (spec §4.1: about 50 s measured), so
+/// how late a job message may reach the listener after the fact it reports. A property of
+/// GitHub, not a setting; each poll attempt is bounded well above it by the adapter.
+pub const LONG_POLL_HOLD: Millis = Millis::new(50_000);
 
 /// The runner endpoints (spec §2, §7): get and remove by id, list by name or all. Nothing here
 /// registers a runner with a registration token (ADR 0028).

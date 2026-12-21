@@ -11,6 +11,7 @@ private_key = "keychain:mayfly/app-key"
 api_url = "https://ghes.example/api/v3"
 web_url = "https://ghes.example"
 check_fork_pr_setting = true
+job_end_grace = "10m"
 
 [host]
 reserve_memory_mib = 8192

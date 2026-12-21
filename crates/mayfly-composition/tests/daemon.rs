@@ -48,7 +48,7 @@ use mayfly_adapter_sqlite::{SqliteJournal, SqliteOptions};
 use mayfly_adapter_tart::FloorFile;
 use mayfly_composition::daemon::{DaemonError, Options, Ready, child_environment, run_with};
 use mayfly_composition::paths::{self, Places, PlatformEnv};
-use mayfly_composition::supervise::{SessionCut, Shutdown, Stops};
+use mayfly_composition::supervise::{Seams, SessionCut, Shutdown, Stops};
 use mayfly_control::journal::Journal as _;
 use mayfly_control::placement::image_instance;
 use mayfly_control::store::{AggregateStore, NoNotifier, decode_event, stream_of};
@@ -997,6 +997,21 @@ fn in_process(
     script: impl std::future::Future<Output = ()>,
     ready: tokio::sync::mpsc::UnboundedSender<Ready>,
 ) -> Result<(), DaemonError> {
+    let seams = Seams {
+        cut: cut.clone(),
+        ..Seams::default()
+    };
+    in_process_with(world, &seams, shutdown, script, ready)
+}
+
+/// [`in_process`] with any of the run's test seams.
+fn in_process_with(
+    world: &World,
+    seams: &Seams,
+    shutdown: &Shutdown,
+    script: impl std::future::Future<Output = ()>,
+    ready: tokio::sync::mpsc::UnboundedSender<Ready>,
+) -> Result<(), DaemonError> {
     let options = Options {
         config: world.config(),
         tart: world.path("bin").join("tart"),
@@ -1015,7 +1030,7 @@ fn in_process(
         force: shutdown.clone(),
         graceful: Shutdown::new(),
     };
-    let run = async move { run_with(options, stops, &report, cut).await };
+    let run = async move { run_with(options, stops, &report, seams).await };
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -3542,6 +3557,143 @@ mod placement {
             "{:?}",
             github.fake.world().runners
         );
+    }
+
+    /// Stops an in-process daemon when dropped, so a failed wait never leaves its thread running.
+    struct CancelOnDrop<'s>(&'s Shutdown);
+
+    impl Drop for CancelOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.cancel();
+        }
+    }
+
+    #[test]
+    fn should_deregister_delete_and_release_when_a_launched_runner_exits_without_a_job() {
+        // given: GH-12, a granted attempt whose runner is launched, takes no job (none is started
+        // at the fake) and exits after a second, all under `mayflyd` with the configured grace of
+        // five minutes, stopped once the exit is recorded (P24: the VM left as it was). The next
+        // run is in this process, its grace of two seconds and its pass of one given through the
+        // test seam: the configuration refuses less than a minute, and that rule stays. (Two runs,
+        // because only a child process can be given the registry's CA.)
+        use mayfly_composition::github::JobEndPace;
+        use mayfly_control_domain::registration::RegistrationEvent;
+        let started = std::time::Instant::now();
+        let (image, registry) = registry();
+        let github = ServedGithub::start(daemon_knobs());
+        let mut world = serving(&registry, &image, true);
+        world.serve_github(&github);
+        world.key_in_file();
+        let _reaped = Reaped(&world);
+        std::fs::write(world.tart_home().join("faults.toml"), runner_rule(1_000))
+            .expect("the rule");
+        github.fake.queue_job(pool_job(9));
+        let (first, host) = pinned_run(&world);
+        let launched = await_attempt(&world, &host, left(started), "a runner's exit", |e| {
+            matches!(e, AttemptEvent::RunnerExited(_))
+        });
+        assert_eq!(first.terminate(), Some(0));
+        let before = attempt_events(&open_journal(&world), launched.attempt);
+        let seams = Seams {
+            job_end: Some(JobEndPace {
+                grace: Duration::from_secs(2),
+                pass_every: Duration::from_secs(1),
+            }),
+            ..Seams::default()
+        };
+        let shutdown = Shutdown::new();
+
+        // when: the daemon runs on its own thread, stopped before the scope waits for it, also
+        // when the wait below fails
+        let ran = std::thread::scope(|scope| {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let (readied, ready) = mpsc::channel();
+            let (world, seams, stop) = (&world, &seams, &shutdown);
+            let daemon = scope.spawn(move || {
+                let script = async {
+                    if next_ready(&mut rx).await.is_some() {
+                        let _ = readied.send(());
+                    }
+                };
+                in_process_with(world, seams, stop, script, tx)
+            });
+            let stopped = CancelOnDrop(&shutdown);
+            ready.recv_timeout(BOUND).expect("the daemon ready");
+            let waited = mayfly_testkit_shared::poll::try_wait_until(
+                left(started),
+                "the exited runner's VM deleted and its slot released",
+                || released(&open_journal(world), &host, launched.attempt),
+            );
+            if let Err(timed_out) = waited {
+                let journal = open_journal(world);
+                panic!(
+                    "{timed_out}; status: {}; the attempt: {:?}; its registration: {:?}",
+                    world.try_status(),
+                    attempt_events(&journal, launched.attempt),
+                    registration_events(&journal, launched.attempt)
+                );
+            }
+            drop(stopped);
+            daemon.join().expect("the daemon's thread")
+        });
+
+        // then: nothing asked for under the configured grace; after the next run's, retired only
+        // once the runner's removal by its journaled id was answered (P11), no job ever bound;
+        // the VM deleted and gone; GitHub lists no runner of that id
+        assert!(ran.is_ok(), "{ran:?}");
+        assert!(
+            !before.iter().any(|e| matches!(
+                e,
+                AttemptEvent::RetirementRequested(_) | AttemptEvent::AttemptRetired(_)
+            )),
+            "{before:?}"
+        );
+        let journal = open_journal(&world);
+        let events = attempt_events(&journal, launched.attempt);
+        let at = |wanted: &dyn Fn(&AttemptEvent) -> bool| events.iter().position(wanted);
+        let exited = at(&|e| matches!(e, AttemptEvent::RunnerExited(_)));
+        let requested = at(
+            &|e| matches!(e, AttemptEvent::RetirementRequested(r) if r.reason == RetireReason::VmStopped),
+        );
+        let retired = at(
+            &|e| matches!(e, AttemptEvent::AttemptRetired(r) if r.reason == RetireReason::VmStopped),
+        );
+        let removed = at(&|e| matches!(e, AttemptEvent::VmDeleted(_)));
+        assert!(
+            exited.is_some() && exited < requested && requested < retired && retired < removed,
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AttemptEvent::JobBound(_))),
+            "{events:?}"
+        );
+        let registration = registration_events(&journal, launched.attempt);
+        let runner = registration
+            .iter()
+            .find_map(|e| match e {
+                RegistrationEvent::RegistrationIssued(issued) => Some(issued.runner_id.0),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{registration:?}"));
+        assert!(
+            registration
+                .iter()
+                .any(|e| matches!(e, RegistrationEvent::RegistrationDeregistered(_))),
+            "{registration:?}"
+        );
+        assert!(
+            !github.fake.world().runners.contains_key(&runner),
+            "{:?}",
+            github.fake.world().runners
+        );
+        assert!(
+            deleted(&world).contains(&launched.vm),
+            "{:?}",
+            deleted(&world)
+        );
+        assert!(!world.names().contains(&launched.vm), "{:?}", world.names());
     }
 
     #[test]

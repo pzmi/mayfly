@@ -49,7 +49,8 @@ pub enum AttemptRejection {
     /// The runner's JIT config is presumed leaked (its handle was orphaned by a restart while
     /// the launch was in flight): it never gets a job (I22).
     JitPresumedLeaked,
-    /// A busy attempt is never retired, only finished or forced.
+    /// A busy attempt is never retired, only finished, forced, or retired `job_done` once its
+    /// job is known over (GH-12).
     Busy,
     /// Retirement is already requested or decided.
     AlreadyRetiring,

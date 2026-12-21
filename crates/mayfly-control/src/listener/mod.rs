@@ -125,8 +125,9 @@
 //!   `CancelAnswered{refused}`; the journal cannot tell them apart. An optional field on the
 //!   event can add it if an operator ever needs to.
 //!
-//! Left to other cards: the listing of `acquirablejobs` when a GHES session opens (GH-11, spec §6.1), P12's grace for a
-//! job that ended while its runner never reports its exit (GH-12), and the gap's metric (RT-04).
+//! Left to other cards: the listing of `acquirablejobs` when a GHES session opens (GH-11, spec
+//! §6.1) and the gap's metric (RT-04). P12's grace for a job that half ended is the registration
+//! manager's (GH-12).
 //! The daemon's driver and its local lease are `mayfly_composition::github` (RT-07).
 
 mod jobs;

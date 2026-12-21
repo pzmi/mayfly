@@ -31,7 +31,12 @@
 # (`vmVanishedBeforeGetIsObservedAbsent`, `deleteBetweenListAndGetIsDeleted`,
 # `getFailureConcludesNothing`, and with CP-04C's hold `heldCleanupVanishedBeforeGetIsDeleted`)
 # pin a VM gone between `tart list` and its `tart get` as observed absent, and every other get
-# failure as incomplete. The image store's scripts are `image_store_traces` in
+# failure as incomplete; GH-12's (`lingeringRunnerRetiredAfterItsJob`,
+# `lingeringRunnerBusyWithdrawsOnlyTheRetirement`, `exitWithoutJobWaitsForDeregistration`,
+# `exitMidJobWaitsForDeregistration`, `removedRunnerRetiresABusyAttempt`,
+# `lateJobRetiredDoneAfterDeregistration`, `orphanedRunnerRetiredAfterItsBusyAnswer`) pin P12's
+# grace: a job over whose runner's exit is never reported, an exit without a completed job, a job
+# read only after the exit, and one taken by the runner of an orphaned handle. The image store's scripts are `image_store_traces` in
 # `formal/image_store.qnt` (`main = "image_store_traces"`, `init = "tinit"`), one model action per
 # step: DP-08's decision B (`sentAtRestartListedResolves`, `sentAtRestartAbsentNotApplied`,
 # `heldAtRestartSentUnderNewRun`); the image store has no driver yet, so they are decoded and
@@ -757,6 +762,76 @@ main = "lifecycle_traces"
 init = "tinit"
 step = "heldCleanupVanishedBeforeGetIsDeleted"
 max_steps = 17
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "lifecycle-lingeringRunnerRetiredAfterItsJob.itf.json"
+model = "lifecycle.qnt"
+main = "lifecycle_traces"
+init = "tinit"
+step = "lingeringRunnerRetiredAfterItsJob"
+max_steps = 20
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "lifecycle-lingeringRunnerBusyWithdrawsOnlyTheRetirement.itf.json"
+model = "lifecycle.qnt"
+main = "lifecycle_traces"
+init = "tinit"
+step = "lingeringRunnerBusyWithdrawsOnlyTheRetirement"
+max_steps = 19
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "lifecycle-exitWithoutJobWaitsForDeregistration.itf.json"
+model = "lifecycle.qnt"
+main = "lifecycle_traces"
+init = "tinit"
+step = "exitWithoutJobWaitsForDeregistration"
+max_steps = 18
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "lifecycle-exitMidJobWaitsForDeregistration.itf.json"
+model = "lifecycle.qnt"
+main = "lifecycle_traces"
+init = "tinit"
+step = "exitMidJobWaitsForDeregistration"
+max_steps = 19
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "lifecycle-lateJobRetiredDoneAfterDeregistration.itf.json"
+model = "lifecycle.qnt"
+main = "lifecycle_traces"
+init = "tinit"
+step = "lateJobRetiredDoneAfterDeregistration"
+max_steps = 19
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "lifecycle-removedRunnerRetiresABusyAttempt.itf.json"
+model = "lifecycle.qnt"
+main = "lifecycle_traces"
+init = "tinit"
+step = "removedRunnerRetiresABusyAttempt"
+max_steps = 19
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "lifecycle-orphanedRunnerRetiredAfterItsBusyAnswer.itf.json"
+model = "lifecycle.qnt"
+main = "lifecycle_traces"
+init = "tinit"
+step = "orphanedRunnerRetiredAfterItsBusyAnswer"
+max_steps = 20
 seed = "0x5ce1"
 invariant = "allInvariants"
 

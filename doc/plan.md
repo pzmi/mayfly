@@ -388,6 +388,7 @@ one GitHub job. The authoritative definition is dm §6.4.
 Reserved → Cloning → Booting → Verifying → Prepared
 Prepared → Activating → Listening → Busy → Finished
 Prepared|Listening --RetirementRequested--> (Listening: deregister first) → Retiring
+Busy (job known over, exit never seen)|Finished (no completed job) → (deregistration) → Retiring
 Finished|stage failure (budget spent)|Retiring → (diagnostics) → Deleting → Deleted
 Cloning|Booting|Verifying|Activating → Backoff{n} → same stage (same name, generation)
 any state ↔ pending.Unknown overlay (no transition until observed)
@@ -789,6 +790,16 @@ As built (RT-07, ADR 0091 decisions 11 and 12; owner, 2026-11-13): `[github]` ta
 `https://<host>`) or to a fake's loopback base in tests; only `https`, or plain `http` to a
 loopback host, is accepted. A pool's scale set is named after the pool, in the runner group
 `Default`, with its name as its one label.
+As built (GH-12): `[github]` takes the optional `job_end_grace`, P12's grace: how long a job of which
+only one end is known (its completion, or its runner's exit) waits for the other before the runner
+is probed and its attempt retired. A runner that exits with no job seen waits it too (owner,
+2026-12-22): a short job's start may be read after the exit. Decided by the owner (2026-12-21): 5 minutes when absent,
+configurable, and refused below the long-poll hold plus the runner's exit time. The implementation's
+reading of that rule is `60s` (`JOB_END_GRACE_FLOOR`): the hold, about 50 s
+(`doc/github-scaleset.md` §4.1), plus the 10 s interval of the runner-status reads, which stands for
+the exit time and is not a measure of the runner's shutdown. The upper bound, a day, is the
+implementation's too. While the grace runs the attempt keeps its slot, so a newly
+assigned job may wait that long plus the pass interval (a minute). An older build refuses the key (unknown keys are refused).
 As built (RT-03): `mayfly` reaches `mayflyd` over its socket: `<state_dir>/mayfly.sock` when
 `state_dir` is configured, else ADR 0091 decision 5's place (`<state>/mayfly.sock` on Linux
 without an absolute `$XDG_RUNTIME_DIR`; on macOS, a default too long for a socket address falls

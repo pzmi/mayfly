@@ -632,29 +632,49 @@ fn decide_bind_job(state: &AttemptState, request_id: RunnerRequestId) -> Decisio
 /// verification; anything else retires at once. A request while one waits is refused wherever
 /// it waits: retiring at once there would skip that deregistration (KER-04G; pinned by
 /// `tests/attempt/lifecycle.rs::should_wait_for_the_deregistration_when_a_retirement_is_requested_in_backoff_holding_a_registration`
-/// and `should_refuse_a_second_request_when_a_retirement_waits_in_backoff`). A busy attempt is
-/// never retired.
+/// and `should_refuse_a_second_request_when_a_retirement_waits_in_backoff`).
+///
+/// A busy attempt is never retired, but for `job_done` (GH-12): P12's policy gives that reason
+/// only once the registration, which this stream does not hold, shows the job over, so the
+/// reason carries the evidence. That is its recorded completion or, with none recorded, the
+/// runner deregistered: GitHub refuses the removal of a runner that runs a job
+/// (`formal/registration.qnt`'s `deregisteredRunsNoJob`). Its runner's exit was not seen and it may linger in the VM,
+/// so its deregistration comes first (pinned by
+/// `tests/attempt/lifecycle.rs::should_wait_for_the_deregistration_when_a_busy_attempts_job_is_known_over`
+/// and `should_refuse_every_other_retirement_when_the_attempt_is_busy`). A finished attempt waits
+/// for it too when it bound no job or its job's completion never came ([`finished_waits`]).
 fn decide_request_retirement(state: &AttemptState, reason: RetireReason) -> Decision {
     let retired = AttemptEvent::AttemptRetired(AttemptRetired { reason });
+    let requested = AttemptEvent::RetirementRequested(RetirementRequested { reason });
     if state.retirement_requested.is_some() {
         return Err(AttemptRejection::AlreadyRetiring);
     }
     match state.phase {
-        Phase::Reserved
-        | Phase::Cloning
-        | Phase::Booting
-        | Phase::Verifying
-        | Phase::Prepared
-        | Phase::Finished => Ok(vec![retired]),
+        Phase::Reserved | Phase::Cloning | Phase::Booting | Phase::Verifying | Phase::Prepared => {
+            Ok(vec![retired])
+        }
+        Phase::Finished => Ok(vec![if finished_waits(state, reason) {
+            requested
+        } else {
+            retired
+        }]),
         Phase::Activating | Phase::Listening | Phase::Backoff { .. } => match state.jit {
             Jit::None => Ok(vec![retired]),
-            Jit::Issued(..) | Jit::Taken(..) | Jit::Orphaned(..) => {
-                Ok(vec![AttemptEvent::RetirementRequested(
-                    RetirementRequested { reason },
-                )])
-            }
+            Jit::Issued(..) | Jit::Taken(..) | Jit::Orphaned(..) => Ok(vec![requested]),
         },
-        Phase::Busy => Err(AttemptRejection::Busy),
+        Phase::Busy => match reason {
+            RetireReason::JobDone => Ok(vec![requested]),
+            RetireReason::Surplus
+            | RetireReason::Drain
+            | RetireReason::ImageReplaced
+            | RetireReason::StageFailed
+            | RetireReason::GuestDied
+            | RetireReason::VmStopped
+            | RetireReason::JitLost
+            | RetireReason::JitPresumedLeaked
+            | RetireReason::LaunchRefused
+            | RetireReason::QuarantineResolved => Err(AttemptRejection::Busy),
+        },
         Phase::Retiring | Phase::Deleting => Err(AttemptRejection::AlreadyRetiring),
         Phase::Deleted | Phase::Lost => Err(AttemptRejection::Terminal),
         Phase::Quarantined { .. } => Err(AttemptRejection::Quarantined),
@@ -663,32 +683,63 @@ fn decide_request_retirement(state: &AttemptState, reason: RetireReason) -> Deci
     }
 }
 
+/// Whether a finished attempt's retirement waits for the deregistration of its runner (I20, I21,
+/// GH-12). With a job bound, only a completion that never came (`guest_died`) waits: GitHub
+/// removes an ephemeral runner with its completed job. With none bound every reason waits, since
+/// GitHub may still list the runner, registered and offline. `job_done` too: a job read only
+/// after the exit is never bound here ([`decide_bind_job`]), the registration alone knows it, and
+/// the removal's answer (normally "gone") is what this stream accepts instead. Pinned by
+/// `tests/attempt/lifecycle.rs::should_wait_for_the_deregistration_when_the_runner_exited_without_a_completed_job`
+/// and `should_finish_and_reclaim_when_the_job_ends`.
+const fn finished_waits(state: &AttemptState, reason: RetireReason) -> bool {
+    let registered = match state.jit {
+        Jit::None => false,
+        Jit::Issued(..) | Jit::Taken(..) | Jit::Orphaned(..) => true,
+    };
+    registered
+        && match reason {
+            RetireReason::GuestDied => true,
+            RetireReason::JobDone
+            | RetireReason::Surplus
+            | RetireReason::Drain
+            | RetireReason::ImageReplaced
+            | RetireReason::StageFailed
+            | RetireReason::VmStopped
+            | RetireReason::JitLost
+            | RetireReason::JitPresumedLeaked
+            | RetireReason::LaunchRefused
+            | RetireReason::QuarantineResolved => state.job_binding.is_none(),
+        }
+}
+
 /// `ConfirmRetirement` after the deregistration (I21, P11). A request made while activating or
 /// listening outlives the phase: a failed fresh verification backs off and a runner that exits
 /// finishes with it still set, and the deregistration's confirmation retires the attempt there
 /// too (VER-01F; pinned by
 /// `tests/attempt/lifecycle.rs::should_retire_when_a_retirement_is_confirmed_after_the_attempt_backed_off`
 /// and `should_retire_when_a_retirement_is_confirmed_after_the_runner_exited`). A lost VM ends
-/// the attempt: nothing is confirmed after it. Inside quarantine it answers the quarantine
+/// the attempt: nothing is confirmed after it. A busy attempt's `job_done` request is confirmed
+/// where it stands (GH-12). Inside quarantine it answers the quarantine
 /// stop's deregistration instead (ADR 0076): `StopDeregistrationConfirmed`, and the attempt
 /// stays quarantined (pinned by
 /// `should_stop_a_quarantined_vm_only_after_the_deregistration_when_a_runner_may_be_registered`).
 fn decide_confirm_retirement(state: &AttemptState) -> Decision {
     match state.phase {
-        Phase::Activating | Phase::Listening | Phase::Backoff { .. } | Phase::Finished => {
-            match state.retirement_requested {
-                Some(reason) => Ok(vec![AttemptEvent::AttemptRetired(AttemptRetired {
-                    reason,
-                })]),
-                None => Err(AttemptRejection::NoRetirementRequested),
-            }
-        }
+        Phase::Activating
+        | Phase::Listening
+        | Phase::Busy
+        | Phase::Finished
+        | Phase::Backoff { .. } => match state.retirement_requested {
+            Some(reason) => Ok(vec![AttemptEvent::AttemptRetired(AttemptRetired {
+                reason,
+            })]),
+            None => Err(AttemptRejection::NoRetirementRequested),
+        },
         Phase::Reserved
         | Phase::Cloning
         | Phase::Booting
         | Phase::Verifying
         | Phase::Prepared
-        | Phase::Busy
         | Phase::Retiring
         | Phase::Deleting
         | Phase::Deleted
@@ -715,20 +766,21 @@ fn decide_confirm_retirement(state: &AttemptState) -> Decision {
 /// `should_keep_a_quarantined_vm_running_when_github_answers_busy_for_its_deregistration`).
 fn decide_withdraw_retirement(state: &AttemptState) -> Decision {
     match state.phase {
-        Phase::Activating | Phase::Listening | Phase::Backoff { .. } | Phase::Finished => {
-            match state.retirement_requested {
-                Some(..) => Ok(vec![AttemptEvent::RetirementWithdrawn(
-                    RetirementWithdrawn {},
-                )]),
-                None => Err(AttemptRejection::NoRetirementRequested),
-            }
-        }
+        Phase::Activating
+        | Phase::Listening
+        | Phase::Busy
+        | Phase::Finished
+        | Phase::Backoff { .. } => match state.retirement_requested {
+            Some(..) => Ok(vec![AttemptEvent::RetirementWithdrawn(
+                RetirementWithdrawn {},
+            )]),
+            None => Err(AttemptRejection::NoRetirementRequested),
+        },
         Phase::Reserved
         | Phase::Cloning
         | Phase::Booting
         | Phase::Verifying
         | Phase::Prepared
-        | Phase::Busy
         | Phase::Retiring
         | Phase::Deleting
         | Phase::Deleted

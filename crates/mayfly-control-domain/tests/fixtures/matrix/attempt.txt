@@ -5,6 +5,8 @@ not_started x begin_activation -> refused not_started
 not_started x record_jit_handle -> refused not_started
 not_started x bind_job -> refused not_started
 not_started x request_retirement -> refused not_started
+not_started x request_retirement_job_done -> refused not_started
+not_started x request_retirement_guest_died -> refused not_started
 not_started x confirm_retirement -> refused not_started
 not_started x withdraw_retirement -> refused not_started
 not_started x quarantine -> refused not_started
@@ -42,6 +44,8 @@ reserved x begin_activation -> refused not_prepared
 reserved x record_jit_handle -> refused not_activating
 reserved x bind_job -> refused not_listening
 reserved x request_retirement -> accepted attempt_retired/v1
+reserved x request_retirement_job_done -> accepted attempt_retired/v1
+reserved x request_retirement_guest_died -> accepted attempt_retired/v1
 reserved x confirm_retirement -> refused no_retirement_requested
 reserved x withdraw_retirement -> refused no_retirement_requested
 reserved x quarantine -> accepted attempt_quarantined/v1
@@ -79,6 +83,8 @@ cloning/in_flight x begin_activation -> refused directive_pending
 cloning/in_flight x record_jit_handle -> refused directive_pending
 cloning/in_flight x bind_job -> refused directive_pending
 cloning/in_flight x request_retirement -> refused directive_pending
+cloning/in_flight x request_retirement_job_done -> refused directive_pending
+cloning/in_flight x request_retirement_guest_died -> refused directive_pending
 cloning/in_flight x confirm_retirement -> refused directive_pending
 cloning/in_flight x withdraw_retirement -> refused directive_pending
 cloning/in_flight x quarantine -> refused directive_pending
@@ -116,6 +122,8 @@ cloning/unknown x begin_activation -> refused outcome_unknown
 cloning/unknown x record_jit_handle -> refused outcome_unknown
 cloning/unknown x bind_job -> refused outcome_unknown
 cloning/unknown x request_retirement -> refused outcome_unknown
+cloning/unknown x request_retirement_job_done -> refused outcome_unknown
+cloning/unknown x request_retirement_guest_died -> refused outcome_unknown
 cloning/unknown x confirm_retirement -> refused outcome_unknown
 cloning/unknown x withdraw_retirement -> refused outcome_unknown
 cloning/unknown x quarantine -> refused outcome_unknown
@@ -153,6 +161,8 @@ cloning/sent x begin_activation -> refused directive_pending
 cloning/sent x record_jit_handle -> refused directive_pending
 cloning/sent x bind_job -> refused directive_pending
 cloning/sent x request_retirement -> refused directive_pending
+cloning/sent x request_retirement_job_done -> refused directive_pending
+cloning/sent x request_retirement_guest_died -> refused directive_pending
 cloning/sent x confirm_retirement -> refused directive_pending
 cloning/sent x withdraw_retirement -> refused directive_pending
 cloning/sent x quarantine -> refused directive_pending
@@ -190,6 +200,8 @@ booting x begin_activation -> refused not_prepared
 booting x record_jit_handle -> refused not_activating
 booting x bind_job -> refused not_listening
 booting x request_retirement -> accepted attempt_retired/v1
+booting x request_retirement_job_done -> accepted attempt_retired/v1
+booting x request_retirement_guest_died -> accepted attempt_retired/v1
 booting x confirm_retirement -> refused no_retirement_requested
 booting x withdraw_retirement -> refused no_retirement_requested
 booting x quarantine -> accepted attempt_quarantined/v1
@@ -227,6 +239,8 @@ booting/in_flight x begin_activation -> refused directive_pending
 booting/in_flight x record_jit_handle -> refused directive_pending
 booting/in_flight x bind_job -> refused directive_pending
 booting/in_flight x request_retirement -> refused directive_pending
+booting/in_flight x request_retirement_job_done -> refused directive_pending
+booting/in_flight x request_retirement_guest_died -> refused directive_pending
 booting/in_flight x confirm_retirement -> refused directive_pending
 booting/in_flight x withdraw_retirement -> refused directive_pending
 booting/in_flight x quarantine -> refused directive_pending
@@ -264,6 +278,8 @@ booting/unknown x begin_activation -> refused outcome_unknown
 booting/unknown x record_jit_handle -> refused outcome_unknown
 booting/unknown x bind_job -> refused outcome_unknown
 booting/unknown x request_retirement -> refused outcome_unknown
+booting/unknown x request_retirement_job_done -> refused outcome_unknown
+booting/unknown x request_retirement_guest_died -> refused outcome_unknown
 booting/unknown x confirm_retirement -> refused outcome_unknown
 booting/unknown x withdraw_retirement -> refused outcome_unknown
 booting/unknown x quarantine -> refused outcome_unknown
@@ -301,6 +317,8 @@ verifying x begin_activation -> refused not_prepared
 verifying x record_jit_handle -> refused not_activating
 verifying x bind_job -> refused not_listening
 verifying x request_retirement -> accepted attempt_retired/v1
+verifying x request_retirement_job_done -> accepted attempt_retired/v1
+verifying x request_retirement_guest_died -> accepted attempt_retired/v1
 verifying x confirm_retirement -> refused no_retirement_requested
 verifying x withdraw_retirement -> refused no_retirement_requested
 verifying x quarantine -> accepted attempt_quarantined/v1
@@ -338,6 +356,8 @@ verifying/in_flight x begin_activation -> refused directive_pending
 verifying/in_flight x record_jit_handle -> refused directive_pending
 verifying/in_flight x bind_job -> refused directive_pending
 verifying/in_flight x request_retirement -> refused directive_pending
+verifying/in_flight x request_retirement_job_done -> refused directive_pending
+verifying/in_flight x request_retirement_guest_died -> refused directive_pending
 verifying/in_flight x confirm_retirement -> refused directive_pending
 verifying/in_flight x withdraw_retirement -> refused directive_pending
 verifying/in_flight x quarantine -> refused directive_pending
@@ -375,6 +395,8 @@ verifying/unknown x begin_activation -> refused outcome_unknown
 verifying/unknown x record_jit_handle -> refused outcome_unknown
 verifying/unknown x bind_job -> refused outcome_unknown
 verifying/unknown x request_retirement -> refused outcome_unknown
+verifying/unknown x request_retirement_job_done -> refused outcome_unknown
+verifying/unknown x request_retirement_guest_died -> refused outcome_unknown
 verifying/unknown x confirm_retirement -> refused outcome_unknown
 verifying/unknown x withdraw_retirement -> refused outcome_unknown
 verifying/unknown x quarantine -> refused outcome_unknown
@@ -412,6 +434,8 @@ prepared x begin_activation -> accepted activation_started/v1
 prepared x record_jit_handle -> refused no_grant
 prepared x bind_job -> refused not_listening
 prepared x request_retirement -> accepted attempt_retired/v1
+prepared x request_retirement_job_done -> accepted attempt_retired/v1
+prepared x request_retirement_guest_died -> accepted attempt_retired/v1
 prepared x confirm_retirement -> refused no_retirement_requested
 prepared x withdraw_retirement -> refused no_retirement_requested
 prepared x quarantine -> accepted attempt_quarantined/v1
@@ -449,6 +473,8 @@ activating x begin_activation -> refused not_prepared
 activating x record_jit_handle -> refused no_fresh_verification
 activating x bind_job -> refused not_listening
 activating x request_retirement -> accepted attempt_retired/v1
+activating x request_retirement_job_done -> accepted attempt_retired/v1
+activating x request_retirement_guest_died -> accepted attempt_retired/v1
 activating x confirm_retirement -> refused no_retirement_requested
 activating x withdraw_retirement -> refused no_retirement_requested
 activating x quarantine -> accepted attempt_quarantined/v1
@@ -486,6 +512,8 @@ activating/in_flight x begin_activation -> refused directive_pending
 activating/in_flight x record_jit_handle -> refused directive_pending
 activating/in_flight x bind_job -> refused directive_pending
 activating/in_flight x request_retirement -> refused directive_pending
+activating/in_flight x request_retirement_job_done -> refused directive_pending
+activating/in_flight x request_retirement_guest_died -> refused directive_pending
 activating/in_flight x confirm_retirement -> refused directive_pending
 activating/in_flight x withdraw_retirement -> refused directive_pending
 activating/in_flight x quarantine -> refused directive_pending
@@ -523,6 +551,8 @@ activating/unknown x begin_activation -> refused outcome_unknown
 activating/unknown x record_jit_handle -> refused outcome_unknown
 activating/unknown x bind_job -> refused outcome_unknown
 activating/unknown x request_retirement -> refused outcome_unknown
+activating/unknown x request_retirement_job_done -> refused outcome_unknown
+activating/unknown x request_retirement_guest_died -> refused outcome_unknown
 activating/unknown x confirm_retirement -> refused outcome_unknown
 activating/unknown x withdraw_retirement -> refused outcome_unknown
 activating/unknown x quarantine -> refused outcome_unknown
@@ -560,6 +590,8 @@ activating/launching x begin_activation -> refused directive_pending
 activating/launching x record_jit_handle -> refused directive_pending
 activating/launching x bind_job -> refused directive_pending
 activating/launching x request_retirement -> refused directive_pending
+activating/launching x request_retirement_job_done -> refused directive_pending
+activating/launching x request_retirement_guest_died -> refused directive_pending
 activating/launching x confirm_retirement -> refused directive_pending
 activating/launching x withdraw_retirement -> refused directive_pending
 activating/launching x quarantine -> refused directive_pending
@@ -597,6 +629,8 @@ listening x begin_activation -> refused not_prepared
 listening x record_jit_handle -> refused not_activating
 listening x bind_job -> accepted job_bound/v1
 listening x request_retirement -> accepted retirement_requested/v1
+listening x request_retirement_job_done -> accepted retirement_requested/v1
+listening x request_retirement_guest_died -> accepted retirement_requested/v1
 listening x confirm_retirement -> refused no_retirement_requested
 listening x withdraw_retirement -> refused no_retirement_requested
 listening x quarantine -> accepted attempt_quarantined/v1 stop_deregistration_requested/v1
@@ -634,6 +668,8 @@ listening/leaked x begin_activation -> refused not_prepared
 listening/leaked x record_jit_handle -> refused not_activating
 listening/leaked x bind_job -> refused jit_presumed_leaked
 listening/leaked x request_retirement -> accepted retirement_requested/v1
+listening/leaked x request_retirement_job_done -> accepted retirement_requested/v1
+listening/leaked x request_retirement_guest_died -> accepted retirement_requested/v1
 listening/leaked x confirm_retirement -> refused no_retirement_requested
 listening/leaked x withdraw_retirement -> refused no_retirement_requested
 listening/leaked x quarantine -> accepted attempt_quarantined/v1 stop_deregistration_requested/v1
@@ -671,6 +707,8 @@ busy x begin_activation -> refused not_prepared
 busy x record_jit_handle -> refused not_activating
 busy x bind_job -> accepted, no event
 busy x request_retirement -> refused busy
+busy x request_retirement_job_done -> accepted retirement_requested/v1
+busy x request_retirement_guest_died -> refused busy
 busy x confirm_retirement -> refused no_retirement_requested
 busy x withdraw_retirement -> refused no_retirement_requested
 busy x quarantine -> accepted attempt_quarantined/v1
@@ -702,12 +740,53 @@ busy x hold_cleanup -> refused no_cleanup_to_hold
 busy x release_cleanup -> refused cleanup_not_held
 busy x hold_cleanup_by_saga -> refused startup_only
 busy x release_cleanup_by_operator -> refused startup_only
+busy/retirement_waiting x start_attempt -> refused already_started
+busy/retirement_waiting x issue_next -> refused nothing_to_issue
+busy/retirement_waiting x begin_activation -> refused not_prepared
+busy/retirement_waiting x record_jit_handle -> refused not_activating
+busy/retirement_waiting x bind_job -> accepted, no event
+busy/retirement_waiting x request_retirement -> refused already_retiring
+busy/retirement_waiting x request_retirement_job_done -> refused already_retiring
+busy/retirement_waiting x request_retirement_guest_died -> refused already_retiring
+busy/retirement_waiting x confirm_retirement -> accepted attempt_retired/v1
+busy/retirement_waiting x withdraw_retirement -> accepted retirement_withdrawn/v1
+busy/retirement_waiting x quarantine -> accepted attempt_quarantined/v1
+busy/retirement_waiting x adopt -> accepted attempt_adopted/v1
+busy/retirement_waiting x resolve_quarantine -> refused not_quarantined
+busy/retirement_waiting x close -> refused not_terminal
+busy/retirement_waiting x vm_cloned -> accepted stale_observation_ignored/v1
+busy/retirement_waiting x vm_booted -> accepted stale_observation_ignored/v1
+busy/retirement_waiting x guest_verified -> accepted stale_observation_ignored/v1
+busy/retirement_waiting x guest_rejected -> accepted stale_observation_ignored/v1
+busy/retirement_waiting x directive_refused -> accepted stale_observation_ignored/v1
+busy/retirement_waiting x directive_refused_proof -> accepted stale_observation_ignored/v1
+busy/retirement_waiting x directive_refused_absent -> accepted stale_observation_ignored/v1
+busy/retirement_waiting x outcome_unknown -> accepted stale_observation_ignored/v1
+busy/retirement_waiting x runner_launched -> accepted stale_observation_ignored/v1
+busy/retirement_waiting x runner_launch_unknown -> accepted stale_observation_ignored/v1
+busy/retirement_waiting x diagnostics_exported -> accepted stale_observation_ignored/v1
+busy/retirement_waiting x diagnostics_lost -> accepted stale_observation_ignored/v1
+busy/retirement_waiting x vm_stopped -> accepted stale_observation_ignored/v1
+busy/retirement_waiting x vm_deleted -> accepted stale_observation_ignored/v1
+busy/retirement_waiting x runner_exited -> accepted runner_exited/v1
+busy/retirement_waiting x vm_observed_stopped -> accepted vm_observed_stopped/v1 attempt_retired/v1
+busy/retirement_waiting x vm_present -> accepted, no event
+busy/retirement_waiting x vm_present_replaced -> accepted attempt_quarantined/v1
+busy/retirement_waiting x vm_absent -> accepted vm_vanished/v1
+busy/retirement_waiting x directive_sent -> refused directive_not_pending
+busy/retirement_waiting x directive_timeout -> refused directive_not_pending
+busy/retirement_waiting x hold_cleanup -> refused no_cleanup_to_hold
+busy/retirement_waiting x release_cleanup -> refused cleanup_not_held
+busy/retirement_waiting x hold_cleanup_by_saga -> refused startup_only
+busy/retirement_waiting x release_cleanup_by_operator -> refused startup_only
 finished x start_attempt -> refused already_started
 finished x issue_next -> refused nothing_to_issue
 finished x begin_activation -> refused not_prepared
 finished x record_jit_handle -> refused not_activating
 finished x bind_job -> accepted, no event
 finished x request_retirement -> accepted attempt_retired/v1
+finished x request_retirement_job_done -> accepted attempt_retired/v1
+finished x request_retirement_guest_died -> accepted retirement_requested/v1
 finished x confirm_retirement -> refused no_retirement_requested
 finished x withdraw_retirement -> refused no_retirement_requested
 finished x quarantine -> accepted attempt_quarantined/v1
@@ -739,12 +818,53 @@ finished x hold_cleanup -> refused no_cleanup_to_hold
 finished x release_cleanup -> refused cleanup_not_held
 finished x hold_cleanup_by_saga -> refused startup_only
 finished x release_cleanup_by_operator -> refused startup_only
+finished/without_a_job x start_attempt -> refused already_started
+finished/without_a_job x issue_next -> refused nothing_to_issue
+finished/without_a_job x begin_activation -> refused not_prepared
+finished/without_a_job x record_jit_handle -> refused not_activating
+finished/without_a_job x bind_job -> refused job_already_bound
+finished/without_a_job x request_retirement -> accepted retirement_requested/v1
+finished/without_a_job x request_retirement_job_done -> accepted retirement_requested/v1
+finished/without_a_job x request_retirement_guest_died -> accepted retirement_requested/v1
+finished/without_a_job x confirm_retirement -> refused no_retirement_requested
+finished/without_a_job x withdraw_retirement -> refused no_retirement_requested
+finished/without_a_job x quarantine -> accepted attempt_quarantined/v1
+finished/without_a_job x adopt -> accepted attempt_adopted/v1
+finished/without_a_job x resolve_quarantine -> refused not_quarantined
+finished/without_a_job x close -> refused not_terminal
+finished/without_a_job x vm_cloned -> accepted stale_observation_ignored/v1
+finished/without_a_job x vm_booted -> accepted stale_observation_ignored/v1
+finished/without_a_job x guest_verified -> accepted stale_observation_ignored/v1
+finished/without_a_job x guest_rejected -> accepted stale_observation_ignored/v1
+finished/without_a_job x directive_refused -> accepted stale_observation_ignored/v1
+finished/without_a_job x directive_refused_proof -> accepted stale_observation_ignored/v1
+finished/without_a_job x directive_refused_absent -> accepted stale_observation_ignored/v1
+finished/without_a_job x outcome_unknown -> accepted stale_observation_ignored/v1
+finished/without_a_job x runner_launched -> accepted stale_observation_ignored/v1
+finished/without_a_job x runner_launch_unknown -> accepted stale_observation_ignored/v1
+finished/without_a_job x diagnostics_exported -> accepted stale_observation_ignored/v1
+finished/without_a_job x diagnostics_lost -> accepted stale_observation_ignored/v1
+finished/without_a_job x vm_stopped -> accepted stale_observation_ignored/v1
+finished/without_a_job x vm_deleted -> accepted stale_observation_ignored/v1
+finished/without_a_job x runner_exited -> accepted, no event
+finished/without_a_job x vm_observed_stopped -> accepted vm_observed_stopped/v1
+finished/without_a_job x vm_present -> accepted, no event
+finished/without_a_job x vm_present_replaced -> accepted attempt_quarantined/v1
+finished/without_a_job x vm_absent -> accepted vm_vanished/v1
+finished/without_a_job x directive_sent -> refused directive_not_pending
+finished/without_a_job x directive_timeout -> refused directive_not_pending
+finished/without_a_job x hold_cleanup -> refused no_cleanup_to_hold
+finished/without_a_job x release_cleanup -> refused cleanup_not_held
+finished/without_a_job x hold_cleanup_by_saga -> refused startup_only
+finished/without_a_job x release_cleanup_by_operator -> refused startup_only
 retiring x start_attempt -> refused already_started
 retiring x issue_next -> accepted directive_issued/v1
 retiring x begin_activation -> refused not_prepared
 retiring x record_jit_handle -> refused not_activating
 retiring x bind_job -> refused not_listening
 retiring x request_retirement -> refused already_retiring
+retiring x request_retirement_job_done -> refused already_retiring
+retiring x request_retirement_guest_died -> refused already_retiring
 retiring x confirm_retirement -> refused no_retirement_requested
 retiring x withdraw_retirement -> refused no_retirement_requested
 retiring x quarantine -> accepted attempt_quarantined/v1
@@ -782,6 +902,8 @@ retiring/in_flight x begin_activation -> refused directive_pending
 retiring/in_flight x record_jit_handle -> refused directive_pending
 retiring/in_flight x bind_job -> refused directive_pending
 retiring/in_flight x request_retirement -> refused directive_pending
+retiring/in_flight x request_retirement_job_done -> refused directive_pending
+retiring/in_flight x request_retirement_guest_died -> refused directive_pending
 retiring/in_flight x confirm_retirement -> refused directive_pending
 retiring/in_flight x withdraw_retirement -> refused directive_pending
 retiring/in_flight x quarantine -> refused directive_pending
@@ -819,6 +941,8 @@ retiring/unknown x begin_activation -> refused outcome_unknown
 retiring/unknown x record_jit_handle -> refused outcome_unknown
 retiring/unknown x bind_job -> refused outcome_unknown
 retiring/unknown x request_retirement -> refused outcome_unknown
+retiring/unknown x request_retirement_job_done -> refused outcome_unknown
+retiring/unknown x request_retirement_guest_died -> refused outcome_unknown
 retiring/unknown x confirm_retirement -> refused outcome_unknown
 retiring/unknown x withdraw_retirement -> refused outcome_unknown
 retiring/unknown x quarantine -> refused outcome_unknown
@@ -856,6 +980,8 @@ deleting x begin_activation -> refused not_prepared
 deleting x record_jit_handle -> refused not_activating
 deleting x bind_job -> refused not_listening
 deleting x request_retirement -> refused already_retiring
+deleting x request_retirement_job_done -> refused already_retiring
+deleting x request_retirement_guest_died -> refused already_retiring
 deleting x confirm_retirement -> refused no_retirement_requested
 deleting x withdraw_retirement -> refused no_retirement_requested
 deleting x quarantine -> accepted attempt_quarantined/v1
@@ -893,6 +1019,8 @@ deleting/in_flight x begin_activation -> refused directive_pending
 deleting/in_flight x record_jit_handle -> refused directive_pending
 deleting/in_flight x bind_job -> refused directive_pending
 deleting/in_flight x request_retirement -> refused directive_pending
+deleting/in_flight x request_retirement_job_done -> refused directive_pending
+deleting/in_flight x request_retirement_guest_died -> refused directive_pending
 deleting/in_flight x confirm_retirement -> refused directive_pending
 deleting/in_flight x withdraw_retirement -> refused directive_pending
 deleting/in_flight x quarantine -> refused directive_pending
@@ -930,6 +1058,8 @@ deleting/unknown x begin_activation -> refused outcome_unknown
 deleting/unknown x record_jit_handle -> refused outcome_unknown
 deleting/unknown x bind_job -> refused outcome_unknown
 deleting/unknown x request_retirement -> refused outcome_unknown
+deleting/unknown x request_retirement_job_done -> refused outcome_unknown
+deleting/unknown x request_retirement_guest_died -> refused outcome_unknown
 deleting/unknown x confirm_retirement -> refused outcome_unknown
 deleting/unknown x withdraw_retirement -> refused outcome_unknown
 deleting/unknown x quarantine -> refused outcome_unknown
@@ -967,6 +1097,8 @@ deleting/held x begin_activation -> refused not_prepared
 deleting/held x record_jit_handle -> refused not_activating
 deleting/held x bind_job -> refused not_listening
 deleting/held x request_retirement -> refused already_retiring
+deleting/held x request_retirement_job_done -> refused already_retiring
+deleting/held x request_retirement_guest_died -> refused already_retiring
 deleting/held x confirm_retirement -> refused no_retirement_requested
 deleting/held x withdraw_retirement -> refused no_retirement_requested
 deleting/held x quarantine -> accepted attempt_quarantined/v1
@@ -1004,6 +1136,8 @@ deleting/held_in_flight x begin_activation -> refused directive_pending
 deleting/held_in_flight x record_jit_handle -> refused directive_pending
 deleting/held_in_flight x bind_job -> refused directive_pending
 deleting/held_in_flight x request_retirement -> refused directive_pending
+deleting/held_in_flight x request_retirement_job_done -> refused directive_pending
+deleting/held_in_flight x request_retirement_guest_died -> refused directive_pending
 deleting/held_in_flight x confirm_retirement -> refused directive_pending
 deleting/held_in_flight x withdraw_retirement -> refused directive_pending
 deleting/held_in_flight x quarantine -> refused directive_pending
@@ -1041,6 +1175,8 @@ deleting/held_unknown x begin_activation -> refused outcome_unknown
 deleting/held_unknown x record_jit_handle -> refused outcome_unknown
 deleting/held_unknown x bind_job -> refused outcome_unknown
 deleting/held_unknown x request_retirement -> refused outcome_unknown
+deleting/held_unknown x request_retirement_job_done -> refused outcome_unknown
+deleting/held_unknown x request_retirement_guest_died -> refused outcome_unknown
 deleting/held_unknown x confirm_retirement -> refused outcome_unknown
 deleting/held_unknown x withdraw_retirement -> refused outcome_unknown
 deleting/held_unknown x quarantine -> refused outcome_unknown
@@ -1078,6 +1214,8 @@ deleted x begin_activation -> refused not_prepared
 deleted x record_jit_handle -> refused not_activating
 deleted x bind_job -> refused not_listening
 deleted x request_retirement -> refused terminal
+deleted x request_retirement_job_done -> refused terminal
+deleted x request_retirement_guest_died -> refused terminal
 deleted x confirm_retirement -> refused no_retirement_requested
 deleted x withdraw_retirement -> refused no_retirement_requested
 deleted x quarantine -> refused terminal
@@ -1115,6 +1253,8 @@ lost x begin_activation -> refused not_prepared
 lost x record_jit_handle -> refused not_activating
 lost x bind_job -> refused not_listening
 lost x request_retirement -> refused terminal
+lost x request_retirement_job_done -> refused terminal
+lost x request_retirement_guest_died -> refused terminal
 lost x confirm_retirement -> refused no_retirement_requested
 lost x withdraw_retirement -> refused no_retirement_requested
 lost x quarantine -> refused terminal
@@ -1152,6 +1292,8 @@ backoff x begin_activation -> refused not_prepared
 backoff x record_jit_handle -> refused not_activating
 backoff x bind_job -> refused not_listening
 backoff x request_retirement -> accepted attempt_retired/v1
+backoff x request_retirement_job_done -> accepted attempt_retired/v1
+backoff x request_retirement_guest_died -> accepted attempt_retired/v1
 backoff x confirm_retirement -> refused no_retirement_requested
 backoff x withdraw_retirement -> refused no_retirement_requested
 backoff x quarantine -> accepted attempt_quarantined/v1
@@ -1189,6 +1331,8 @@ backoff/registered x begin_activation -> refused not_prepared
 backoff/registered x record_jit_handle -> refused not_activating
 backoff/registered x bind_job -> refused not_listening
 backoff/registered x request_retirement -> accepted retirement_requested/v1
+backoff/registered x request_retirement_job_done -> accepted retirement_requested/v1
+backoff/registered x request_retirement_guest_died -> accepted retirement_requested/v1
 backoff/registered x confirm_retirement -> refused no_retirement_requested
 backoff/registered x withdraw_retirement -> refused no_retirement_requested
 backoff/registered x quarantine -> accepted attempt_quarantined/v1 stop_deregistration_requested/v1
@@ -1226,6 +1370,8 @@ backoff/retirement_waiting x begin_activation -> refused not_prepared
 backoff/retirement_waiting x record_jit_handle -> refused not_activating
 backoff/retirement_waiting x bind_job -> refused not_listening
 backoff/retirement_waiting x request_retirement -> refused already_retiring
+backoff/retirement_waiting x request_retirement_job_done -> refused already_retiring
+backoff/retirement_waiting x request_retirement_guest_died -> refused already_retiring
 backoff/retirement_waiting x confirm_retirement -> accepted attempt_retired/v1
 backoff/retirement_waiting x withdraw_retirement -> accepted retirement_withdrawn/v1
 backoff/retirement_waiting x quarantine -> accepted attempt_quarantined/v1 stop_deregistration_requested/v1
@@ -1263,6 +1409,8 @@ quarantined x begin_activation -> refused not_prepared
 quarantined x record_jit_handle -> refused not_activating
 quarantined x bind_job -> refused not_listening
 quarantined x request_retirement -> refused quarantined
+quarantined x request_retirement_job_done -> refused quarantined
+quarantined x request_retirement_guest_died -> refused quarantined
 quarantined x confirm_retirement -> refused no_retirement_requested
 quarantined x withdraw_retirement -> refused no_retirement_requested
 quarantined x quarantine -> refused already_quarantined
@@ -1300,6 +1448,8 @@ quarantined/in_flight x begin_activation -> refused directive_pending
 quarantined/in_flight x record_jit_handle -> refused directive_pending
 quarantined/in_flight x bind_job -> refused directive_pending
 quarantined/in_flight x request_retirement -> refused directive_pending
+quarantined/in_flight x request_retirement_job_done -> refused directive_pending
+quarantined/in_flight x request_retirement_guest_died -> refused directive_pending
 quarantined/in_flight x confirm_retirement -> refused directive_pending
 quarantined/in_flight x withdraw_retirement -> refused directive_pending
 quarantined/in_flight x quarantine -> refused directive_pending
@@ -1337,6 +1487,8 @@ quarantined/unknown x begin_activation -> refused outcome_unknown
 quarantined/unknown x record_jit_handle -> refused outcome_unknown
 quarantined/unknown x bind_job -> refused outcome_unknown
 quarantined/unknown x request_retirement -> refused outcome_unknown
+quarantined/unknown x request_retirement_job_done -> refused outcome_unknown
+quarantined/unknown x request_retirement_guest_died -> refused outcome_unknown
 quarantined/unknown x confirm_retirement -> refused outcome_unknown
 quarantined/unknown x withdraw_retirement -> refused outcome_unknown
 quarantined/unknown x quarantine -> refused outcome_unknown
@@ -1374,6 +1526,8 @@ quarantined/doubted x begin_activation -> refused not_prepared
 quarantined/doubted x record_jit_handle -> refused not_activating
 quarantined/doubted x bind_job -> refused not_listening
 quarantined/doubted x request_retirement -> refused quarantined
+quarantined/doubted x request_retirement_job_done -> refused quarantined
+quarantined/doubted x request_retirement_guest_died -> refused quarantined
 quarantined/doubted x confirm_retirement -> refused no_retirement_requested
 quarantined/doubted x withdraw_retirement -> refused no_retirement_requested
 quarantined/doubted x quarantine -> refused already_quarantined
@@ -1411,6 +1565,8 @@ quarantined/deregistering x begin_activation -> refused not_prepared
 quarantined/deregistering x record_jit_handle -> refused not_activating
 quarantined/deregistering x bind_job -> refused not_listening
 quarantined/deregistering x request_retirement -> refused quarantined
+quarantined/deregistering x request_retirement_job_done -> refused quarantined
+quarantined/deregistering x request_retirement_guest_died -> refused quarantined
 quarantined/deregistering x confirm_retirement -> accepted stop_deregistration_confirmed/v1
 quarantined/deregistering x withdraw_retirement -> accepted stop_deregistration_refused_busy/v1
 quarantined/deregistering x quarantine -> refused already_quarantined
@@ -1448,6 +1604,8 @@ quarantined/busy x begin_activation -> refused not_prepared
 quarantined/busy x record_jit_handle -> refused not_activating
 quarantined/busy x bind_job -> refused not_listening
 quarantined/busy x request_retirement -> refused quarantined
+quarantined/busy x request_retirement_job_done -> refused quarantined
+quarantined/busy x request_retirement_guest_died -> refused quarantined
 quarantined/busy x confirm_retirement -> refused no_retirement_requested
 quarantined/busy x withdraw_retirement -> refused no_retirement_requested
 quarantined/busy x quarantine -> refused already_quarantined
@@ -1485,6 +1643,8 @@ lost/vanished_on_start x begin_activation -> refused not_prepared
 lost/vanished_on_start x record_jit_handle -> refused not_activating
 lost/vanished_on_start x bind_job -> refused not_listening
 lost/vanished_on_start x request_retirement -> refused terminal
+lost/vanished_on_start x request_retirement_job_done -> refused terminal
+lost/vanished_on_start x request_retirement_guest_died -> refused terminal
 lost/vanished_on_start x confirm_retirement -> refused no_retirement_requested
 lost/vanished_on_start x withdraw_retirement -> refused no_retirement_requested
 lost/vanished_on_start x quarantine -> refused terminal
@@ -1522,6 +1682,8 @@ lost/doubt_released x begin_activation -> refused not_prepared
 lost/doubt_released x record_jit_handle -> refused not_activating
 lost/doubt_released x bind_job -> refused not_listening
 lost/doubt_released x request_retirement -> refused terminal
+lost/doubt_released x request_retirement_job_done -> refused terminal
+lost/doubt_released x request_retirement_guest_died -> refused terminal
 lost/doubt_released x confirm_retirement -> refused no_retirement_requested
 lost/doubt_released x withdraw_retirement -> refused no_retirement_requested
 lost/doubt_released x quarantine -> refused terminal
@@ -1559,6 +1721,8 @@ closed x begin_activation -> refused closed
 closed x record_jit_handle -> refused closed
 closed x bind_job -> refused closed
 closed x request_retirement -> refused closed
+closed x request_retirement_job_done -> refused closed
+closed x request_retirement_guest_died -> refused closed
 closed x confirm_retirement -> refused closed
 closed x withdraw_retirement -> refused closed
 closed x quarantine -> refused closed

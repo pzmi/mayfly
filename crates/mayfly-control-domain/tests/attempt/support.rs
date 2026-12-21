@@ -224,6 +224,22 @@ pub fn finished() -> Vec<Step> {
     then(busy(), [observe(Fact::RunnerExited { code: 0 })])
 }
 
+/// A busy attempt whose job is known over, its retirement waiting for the deregistration of
+/// the runner whose exit was never seen (GH-12).
+pub fn busy_retirement_waiting() -> Vec<Step> {
+    then(
+        busy(),
+        [AttemptCommand::RequestRetirement {
+            reason: RetireReason::JobDone,
+        }],
+    )
+}
+
+/// A listening runner that exited before any job was bound (GH-12).
+pub fn finished_without_a_job() -> Vec<Step> {
+    then(listening(), [observe(Fact::RunnerExited { code: 1 })])
+}
+
 pub fn retiring() -> Vec<Step> {
     then(
         finished(),
@@ -533,7 +549,9 @@ pub fn matrix_states() -> Vec<(&'static str, AttemptState)> {
         ("listening", listening()),
         ("listening/leaked", launched_after_restart()),
         ("busy", busy()),
+        ("busy/retirement_waiting", busy_retirement_waiting()),
         ("finished", finished()),
+        ("finished/without_a_job", finished_without_a_job()),
         ("retiring", retiring()),
         ("retiring/in_flight", then(retiring(), [issue(6)])),
         (
@@ -642,6 +660,18 @@ pub fn stimuli(state: &AttemptState) -> Vec<(&'static str, Step)> {
             "request_retirement",
             cmd(AttemptCommand::RequestRetirement {
                 reason: RetireReason::Surplus,
+            }),
+        ),
+        (
+            "request_retirement_job_done",
+            cmd(AttemptCommand::RequestRetirement {
+                reason: RetireReason::JobDone,
+            }),
+        ),
+        (
+            "request_retirement_guest_died",
+            cmd(AttemptCommand::RequestRetirement {
+                reason: RetireReason::GuestDied,
             }),
         ),
         ("confirm_retirement", cmd(AttemptCommand::ConfirmRetirement)),

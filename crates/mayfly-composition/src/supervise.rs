@@ -326,6 +326,18 @@ impl SessionCut {
     }
 }
 
+/// What a test may change of a run beside its configuration ([`crate::daemon::run_with`]); the
+/// default, which production always runs with ([`crate::daemon::run`]), changes nothing. No
+/// configuration key, flag or variable reaches it, so the configuration's bounds hold for every
+/// operator.
+#[derive(Debug, Clone, Default)]
+pub struct Seams {
+    /// Ends data-plane sessions on request.
+    pub cut: SessionCut,
+    /// The pace of P12's grace, instead of the configured one and the minute's pass.
+    pub job_end: Option<crate::github::JobEndPace>,
+}
+
 /// A session's directive source that a [`SessionCut`] can end.
 #[derive(Debug)]
 pub struct Cuttable<S> {

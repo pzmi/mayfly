@@ -304,7 +304,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | HW-01 | (owner) Run `cargo xtask hw01` on the owner's Mac and send the report | HW-01X | sonnet | |
 | GH-00 | (owner) Live remainder of the scale-set spec, folded into HW-02 | GH-00R, GH-03 | sonnet | |
 | HW-02 | (owner) Live GitHub scale set on a disposable organisation | GH-04, HW-01, GH-00 | sonnet | |
-| HW-03 | (owner) Canary next to Tartelet, then cutover | E2E-02, HW-02, OPS-03, CP-11 | sonnet | |
+| HW-03 | (owner) Canary next to Tartelet, then cutover | E2E-02, HW-02, OPS-03, CP-11; CP-06 before the cutover | sonnet | |
 
 ## Tasks
 
@@ -1329,6 +1329,25 @@ and the desync logs at ERROR (a defect to report). Accept adds: a component test
 the breaker.
 Accept: F36, F46, F47 component tests on the fake clock; mutant 26 (delete on a timer) and 27
 (resolve without observation) caught.
+Note (GH-12; owner, 2026-12-22): **P15 also counts a runner that exited unbound**, once P12's grace
+is over and its probe did not say busy, and this card is done before HW-03's cutover. No new event
+or reason is needed; the journal tells it apart from the other `vm_stopped` ends. On
+`AttemptRetired{vm_stopped}`, count it when both hold:
+(a) in the attempt's stream a `RunnerExited` comes before its last `RetirementRequested`. A VM seen stopped retires with no exit recorded, and
+recovery requests its `vm_stopped` before any exit (it never retires a finished attempt). The folded
+state is not enough: `runner_exited` is also set by an exit read while recovery's request waits
+(pinned by `mayfly-control-domain`'s
+`tests/attempt/lifecycle.rs::should_record_the_exit_before_the_retirement_only_when_an_unbound_exit_retires_as_vm_stopped`);
+(b) the registration's stream has no `RegistrationConsumed` (`request_id` is none): it is settled by then, so
+no later fact changes the answer.
+G and the probe need no check: a busy probe requests nothing and a busy removal withdraws the
+request, so the event itself says that both passed (the one retirement before G is of an exited
+runner whose registration was settled already, where no later fact could be accepted). `RunnerExited` gives the exit code for the
+report. `CountAttemptFailure` needs a stage and `Stage` has none for a runner: use `activate`, whose
+directive launches it, or decide otherwise here. A job whose `JobStarted` and `JobCompleted` were
+both lost looks the same and is counted.
+Accept adds: component tests where N unbound exits in the window trip the breaker, and where a short
+job read within G, a drain's retirement of an exited runner and a VM seen stopped do not count.
 Note (KER-10F): `QuarantineCase` trusts its inputs at three points the policies must check. (1) A
 case is addressed as `quarantine-<attempt_id>` from the command's own `attempt_id` (the aggregate
 refuses another attempt once a case exists, not a wrong stream). (2) `released_observed_absent`
@@ -2595,6 +2614,10 @@ rows the journal holds where a projection holds them (a new or versioned spec if
 otherwise bumped by a telemetry port after `AggregateStore::save` commits; never in `evolve` or
 a projection. Labels from closed sets in code or a pool (fnd §5.4); a histogram's buckets fixed
 in code.
+Note (GH-12, 2026-12-22): count `mayfly_job_result_total` from the registration's
+`RegistrationCompleted{result}`, never from the attempt: a short job read after its runner's exit
+has no `JobBound` there, and no attempt event holds a result at all (`job_done` may even be a job
+with no completion recorded). The pool is the attempt's (`AttemptStarted`, by the same attempt id).
 Accept: each family's golden lines in `crates/mayfly-composition/tests/fixtures/metrics/`
 (catalogue and exposition); a projection rebuild and a restart neither re-count nor lose a
 counter (component test); no id-valued label
@@ -3070,16 +3093,119 @@ runner is listed), then the rule: retire it with an existing reason (no new `Ret
 variant, so no event schema change; `GuestDied` or `VmStopped`, chosen when the card is picked
 up), after a deregistration by id when the registration holds a runner id and no job completed
 (P11's `retirement_step`; a busy answer is impossible for an exited runner and is reported as
-drift), at once when no job was bound, and after G when one was bound and its `JobCompleted` is
-missing (then the probe, as above). Also record and settle the domain model's mismatch: U7 says
+drift), after G and the probe, as above, whether a job was bound and its `JobCompleted` is missing
+or none was (owner, 2026-12-22; first written "at once when no job was bound"). Also record and
+settle the domain model's mismatch: U7 says
 `RunnerExited` while `Busy` becomes `AttemptRetired{guest_died}`, while the code (and
 `lifecycle.qnt`) goes `Busy` to `Finished` and waits for the job's completion; the doc or the
 rule changes, on the record.
 Accept (second part): model scenarios and the negative control; the attempt's or the manager's
 rules with `DETERMINISM_CASES` where the attempt changes; component tests: a runner that exits
-listening is retired, its runner removed by id first; one whose job's completion never comes is
+listening is probed after G and retired, its runner removed by id first; a short job whose start
+and end are read after its runner's exit ends `job_done`, its result recorded; one whose job's
+completion never comes is
 probed after G and retired; under `mayflyd` over fake-tart, a launch whose `job_ms` ends with no
 job started is retired, its VM deleted and its slot released.
+Decided (owner, 2026-12-21): **G is 5 minutes by default and configurable**, and the configuration
+refuses a value below the long-poll hold plus the runner's exit time.
+Decided (owner, 2026-12-22): **a runner that exits with no job bound waits the same G**, then is
+probed by its journaled id and retired, removed from GitHub first where it may still be listed.
+`JobStarted` can arrive about 48 s late (p90), so a short job often looks unbound at its runner's
+exit. This replaces this card's "at once".
+Decided (owner, 2026-12-22): **the breaker counts such an exit** (P15) when G is over and the probe
+did not say busy, and CP-06 is done before HW-03's cutover; the watched canary may run first.
+Decided (orchestrator, an implementation choice, 2026-12-22): a finished attempt with no job bound
+goes on refusing a late `BindJob` (`job_already_bound`). The registration is the record of such a
+job and its result, and the attempt's `job_done` then waits for P11's removal by id. *Considered
+and not taken:* recording the late job on the finished attempt. It changes what `JobBound` means to
+`evolve`, which makes the attempt `Busy`: an older build would read a finished attempt as busy; and
+it reads `i06CompletedNeverServesAgain` anew, since the binding would come after the attempt was
+done.
+Note (GH-12, as built).
+*The floor* is `mayfly_composition::config::JOB_END_GRACE_FLOOR`, 60 s: the hold, 50 s
+(`mayfly_control::github::LONG_POLL_HOLD`, spec §4.1), plus the runner's exit time as mayfly sees
+it, 10 s (`RUNNER_STATUS_EVERY`, the longest an exit waits for the data plane's next read). The key is
+`[github] job_end_grace`; the 10 s stands for the exit time and does not measure the runner's
+shutdown, and the 50 s is GitHub's "about 50 s". The number 60 s, and the cap of a day, are this
+task's, not the owner's. Both sides of the boundary are pinned by
+`tests/config.rs::should_refuse_the_job_end_grace_when_it_is_below_the_poll_hold_and_the_exit`.
+Not the adapter's two-minute bound of a poll attempt: that bounds a stalled call, not the hold.
+*The reason* (left to pick-up): both existing ones, by what the runner exited from, as the attempt
+already names a VM that stops: `guest_died` when a job is known, `vm_stopped` when none is (kept on
+2026-12-22: the breaker can tell it from the other `vm_stopped` ends, CP-06's note). One
+reason for both would call a runner that never served a death under a job, or the reverse.
+*U7* (left to pick-up): the domain model is corrected to the code and the model (`Busy` to
+`Finished`, then the completion or G), with a dated note there. The documented rule was not the
+safer one: every healthy job's runner exits, normally before its `JobCompleted` is read, so it
+would have retired every finished job as `guest_died`.
+*The late job (2026-12-22):* within G its `JobStarted` and `JobCompleted` are accepted by the
+registration, and the next step retires the attempt `job_done`, with no probe, once the removal by
+id is answered: one removal call per short job, normally "gone" at once; unanswered, it holds the
+VM rather than stopping it
+(`job_end.rs::should_finish_a_short_job_as_done_when_its_start_and_end_are_read_after_the_exit`).
+With the start alone, G still runs from the exit and the attempt ends `guest_died` after the probe
+(`should_retire_as_a_dead_guest_after_the_probe_when_only_the_start_of_a_late_job_arrives`). A
+retirement requested meanwhile waits for no G
+(`should_not_wait_out_the_grace_when_a_drain_or_an_operator_retires_an_exited_runner`).
+*The attempt:* no new command or event. `RequestRetirement{job_done}` is accepted while `Busy` (the
+reason carries the policy's evidence that the job is over) and waits for P11; every other reason is
+still refused `busy`. From `Finished`, a retirement waits for P11 when no job was bound, whatever its
+reason, or for `guest_died`.
+*The manager:* `half_ended` and the grace in `registration/manager.rs`. G runs from when the manager
+first sees one end without the other, in memory: a restart, and each new run of one process
+(`GithubRun::new`), begins it again (a reading of the journal's time would expire it over an outage,
+before the late exits and completions are read); a requested retirement is journaled and goes on. It
+is timed by the delivery ledger's store clock, anchored to the monotonic clock, so a host's sleep
+does not count. Nothing bounds a daemon whose runs all end sooner than G: an attempt has no
+deadline of its own. While G runs the attempt holds its slot, so a newly assigned job may wait up to
+G plus the pass interval. An answer without `busy`
+(its shape is client-assumed) is left to the removal by id, which GitHub refuses while a job runs.
+A `Busy` attempt whose registration is already deregistered (a leaked runner removed) is covered
+too, as `job_done` with no completion recorded: GitHub refuses the removal of a runner that runs a
+job (`deregisteredRunsNoJob`). So is a finished one, which before was held for good.
+*Models:* `lifecycle.qnt` (`jobCompletes`, `retireJobDone`, `retireExitedMidJob`, three invariants,
+seven regression traces) and `registration.qnt` (`runnerExits`, `jobCompletionLost`, the late
+messages, `retireOnProbe`, `noStopUnderAJob`, `deregisteredRunsNoJob`, `graceLosesNoJob`);
+`doc/formal-models.md`, which also says why their scenarios and the bounded verification, not simulation, are the evidence. Both
+models passed `cargo xtask formal-verify` (Apalache 0.62.1, 2026-12-22).
+*Pinned by* `mayfly-control`'s `tests/store/registration/job_end.rs`, `mayfly-control-domain`'s
+`tests/attempt/lifecycle.rs`, `mayfly-conformance`'s `tests/lifecycle.rs`, and under `mayflyd`
+`tests/daemon.rs::placement::should_deregister_delete_and_release_when_a_launched_runner_exits_without_a_job`.
+The daemon test runs `mayflyd` until the exit is recorded, then a second run in the test's process
+with a grace of two seconds through a test
+seam (`mayfly_composition::supervise::Seams`), which no configuration, flag or variable reaches; the
+floor is unchanged.
+*Limitations.* (1) An image whose runner crashes at launch still loops, more slowly: about one start
+per G and slot, which it holds meanwhile, until CP-06's breaker. (2) A job's facts read later than G
+are refused `terminal` and its result is not recorded; so are those of an exited runner that was
+presumed leaked, or that something else retired, within G. (3) The attempt's own stream has no
+`JobBound` for a job read after its runner's exit: `mayfly status` shows no job for it, and a
+result must be read from the registration. Nothing reads one from the attempt's stream today
+(checked 2026-12-22: `status`, the metrics); RT-04B's counter is told so on its card. (4) The
+reconciler requests no retirement for a finished attempt, so the drain of a pool or a host completes
+only once G is over for one that exited unbound, as it does for a missing completion. Terminal mode's
+graceful stop waits on the same lease, so a G longer than what is left of `[shutdown] busy_wait` (30
+min by default) ends it in P24. The wait is G plus up to one pass (a minute), longer while GitHub
+answers busy or does not answer, and it begins again with each run.
+*An orphaned handle (the review, 2026-12-22).* A restart during a launch orphans the JIT handle; the
+runner may start and take a job all the same. Its attempt listens and refuses the job for good
+(`jit_presumed_leaked`), but the manager asked it to bind on every step and reached none of its later
+rules, a drain's retirement included, so with the runner's exit lost the VM and slot were held for
+good (before this task too). Such a job is no longer offered: the registration is presumed leaked, the
+runner removed by its id once GitHub stops answering busy, and the attempt retired
+(`job_end.rs::should_remove_and_retire_an_orphaned_handles_runner_when_its_job_completed_and_its_exit_is_lost`,
+`should_serve_a_drain_only_after_the_job_when_an_orphaned_handles_runner_runs_one`). No other choice of
+the manager is one its stream refuses
+(`manager.rs::tests::should_choose_no_command_its_stream_refuses_when_every_state_is_tried`).
+**Open follow-up:** a drain, or a graceful stop, retiring a finished attempt with no job bound at once.
+The attempt accepts it; the reconciler would have to request it, model first, and a short job whose
+messages are still unread would lose its result.
+**Open follow-up:** neither end known. A `JobCompleted` that is lost or carries no `runnerId`,
+together with a runner that lingers, leaves the attempt `Busy` with its registration `Consumed`:
+no G runs, and the VM and slot are held for good (before this task too). A probe of a long-`Busy`
+runner GitHub shows idle or gone would close it; how long is long, for jobs that may run for
+hours, is to be decided.
+
 #### GH-02H GitHub transport hardening
 Cites: `doc/github-scaleset.md` §1, §4.1, §6.3, §8, ADRs 0045, 0048. Code on GH-02's client:
 (1) when the API base is `https://api.github.com`, the Actions service URL and every queue URL
@@ -3972,3 +4098,5 @@ New scale set and `runs-on` label beside Tartelet; compare queue time, failures,
 (owner) moves workflows and retires Tartelet.
 Depends on CP-11: this is the first host with real workflows, where a pool may allow a public
 repository and several pools may share the host.
+Order (owner, 2026-12-22): the watched canary may start before CP-06; the cutover may not. Until
+its breaker exists, an image whose runner crashes at launch is started again without limit (GH-12).

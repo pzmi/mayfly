@@ -24,11 +24,11 @@ use super::{
     MIN_LISTING_GRACE, REGISTRATION_MANAGER, RegistrationConfig, ScaleSetDirectory, command_of,
     handle_of,
 };
-use crate::delivery::{Consumer, ConsumerError, Delivery};
+use crate::delivery::{Consumer, ConsumerError, Delivery, StoreClock};
 use crate::github::{Failure, RemovalOutcome, RunnerRegistry, ScaleSetApi};
 use crate::journal::{Journal, MAX_PAGE, StreamId, StreamRevision};
 use crate::projection::ProjectionStore;
-use crate::projection::views::{Attempts, OpenRegistrations};
+use crate::projection::views::{Attempts, OpenRegistrations, settled};
 use crate::queries::all_rows;
 use crate::sessions::HostSessions;
 use crate::store::{
@@ -50,7 +50,8 @@ pub enum Step {
     /// rounds).
     Moved,
     /// It waits for time to pass or for another call in flight (the online deadline, the
-    /// listing grace, a mint another delivery is making, a busy runner): the pass comes back.
+    /// listing grace, P12's grace, a mint another delivery is making, a busy runner): the pass
+    /// comes back.
     Waiting(&'static str),
     /// It cannot go on now for a fault (GitHub unreachable, no data-plane session, safe mode):
     /// the consumer answers an error, so the event is delivered again after a backoff.
@@ -71,22 +72,33 @@ pub struct PassReport {
 }
 
 /// Memory that does not survive a restart, on purpose: a restart only waits longer (a new
-/// online deadline, a new first listing) or presumes a minted config leaked, never the
-/// reverse.
+/// online deadline, a new first listing, a new grace) or presumes a minted config leaked, never
+/// the reverse.
 #[derive(Debug, Default)]
 pub(super) struct Local {
     /// Attempts a step is being taken for: steps of one attempt never overlap, so no step
     /// decides on a state another step is changing (a stale `Requested` would otherwise drop a
     /// freshly minted config).
     stepping: BTreeSet<AttemptId>,
-    /// After GitHub answered busy to the removal of a leaked runner: not asked again before
-    /// `until`, unless the job's end shows up in the journal meanwhile.
+    /// After GitHub answered busy to the removal of a leaked runner, or of one whose job
+    /// completed and which exited: not asked again before `until`, unless the job's end shows up
+    /// in the journal meanwhile.
     busy: BTreeMap<AttemptId, BusyBackoff>,
     /// When the manager first saw each registration delivered (the online deadline runs from
     /// there).
     delivered_seen: BTreeMap<AttemptId, Millis>,
     /// When the reaper's first empty listing by name of each unknown issue was taken.
     empty_listing: BTreeMap<AttemptId, Millis>,
+    /// P12's grace (GH-12): since when each attempt has had one end of its job missing (or no
+    /// job known at all, its runner having exited), or since
+    /// GitHub last answered busy for a runner whose job is over, on the grace's clock
+    /// ([`RegistrationManager::with_grace_clock`]). Kept in memory on purpose: every new manager,
+    /// after a restart and in each new run of one process alike, begins the grace again, so the
+    /// exits and completions of the outage have a whole grace to arrive. A retirement already
+    /// requested is journaled and goes on. **Limitation:** nothing else bounds the wait (an
+    /// attempt has no deadline of its own), so a daemon whose runs all end sooner than the grace
+    /// never retires the attempt.
+    job_end: BTreeMap<AttemptId, Millis>,
     /// When the last listing of every runner was taken (P14's budget).
     pub(super) last_listing: Option<Millis>,
     /// The last sweep's report, for `doctor` and status.
@@ -105,6 +117,99 @@ struct BusyBackoff {
 /// Whether the journal shows the runner's job over: the runner exited, or its job completed.
 const fn job_ended(a: &AttemptState, r: &RegistrationState) -> bool {
     a.runner_exited || matches!(r.phase, Phase::Completed)
+}
+
+/// Which end of the attempt's one job is missing (P12, GH-12): the runner's exit and the job's
+/// completion are two observations, and either may never come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HalfEnded {
+    /// The runner exited and no job of it is known. It may have crashed, or run a job so short
+    /// that its `JobStarted`, up to a long poll late (spec §4.1), is not read yet: the same grace
+    /// waits for the late facts (owner, 2026-12-22).
+    Unbound,
+    /// The runner exited under its job, and the job's completion is not recorded.
+    CompletionMissing,
+    /// The job is over and the runner's exit was not seen: a lost observation, or a runner that
+    /// lingers (spec §6.3). Over by its recorded completion, or, with none recorded, because
+    /// the registration is deregistered: a leaked runner is removed only once GitHub shows no
+    /// job on it (`formal/registration.qnt`'s `deregisteredRunsNoJob`), and the settled
+    /// registration then refuses the completion.
+    ExitMissing,
+}
+
+impl HalfEnded {
+    const fn missing(self) -> &'static str {
+        match self {
+            Self::Unbound => "job",
+            Self::CompletionMissing => "completion",
+            Self::ExitMissing => "exit",
+        }
+    }
+}
+
+/// Whether, and how, the attempt's job half ended, with nothing asked yet. Only a busy or a
+/// finished attempt: one quarantined, or already retiring (its cleanup held or not), is never
+/// touched by the grace.
+fn half_ended(a: &AttemptState, r: &RegistrationState) -> Option<HalfEnded> {
+    if a.retirement_requested.is_some() {
+        return None;
+    }
+    match a.phase {
+        AttemptPhase::Busy if r.phase == Phase::Completed || r.phase == Phase::Deregistered => {
+            Some(HalfEnded::ExitMissing)
+        }
+        AttemptPhase::Finished if r.phase == Phase::Completed => None,
+        AttemptPhase::Finished if a.job_binding.is_some() || r.request_id.is_some() => {
+            Some(HalfEnded::CompletionMissing)
+        }
+        AttemptPhase::Finished => Some(HalfEnded::Unbound),
+        AttemptPhase::Busy
+        | AttemptPhase::NotStarted
+        | AttemptPhase::Reserved
+        | AttemptPhase::Cloning
+        | AttemptPhase::Booting
+        | AttemptPhase::Verifying
+        | AttemptPhase::Prepared
+        | AttemptPhase::Activating
+        | AttemptPhase::Listening
+        | AttemptPhase::Backoff { .. }
+        | AttemptPhase::Quarantined { .. }
+        | AttemptPhase::Retiring
+        | AttemptPhase::Deleting
+        | AttemptPhase::Deleted
+        | AttemptPhase::Lost
+        | AttemptPhase::Closed => None,
+    }
+}
+
+/// Why an attempt whose job half ended is retired. The existing reasons keep the meaning the
+/// attempt gives them when its VM stops: `guest_died` under a job, `vm_stopped` before one. A
+/// missing exit is `job_done` with or without a recorded completion: the job is over either way
+/// ([`HalfEnded::ExitMissing`]), and it is the one reason a busy attempt takes.
+fn end_reason(half: HalfEnded, r: &RegistrationState) -> RetireReason {
+    match half {
+        HalfEnded::ExitMissing => RetireReason::JobDone,
+        HalfEnded::CompletionMissing | HalfEnded::Unbound if r.result.is_some() => {
+            RetireReason::JobDone
+        }
+        HalfEnded::CompletionMissing | HalfEnded::Unbound if r.leaked.is_some() => {
+            RetireReason::JitPresumedLeaked
+        }
+        HalfEnded::CompletionMissing => RetireReason::GuestDied,
+        HalfEnded::Unbound => RetireReason::VmStopped,
+    }
+}
+
+/// Where P12's grace stands for the attempt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Grace {
+    /// Not running: nothing is missing, or nothing waits.
+    #[default]
+    Off,
+    /// Running.
+    Running,
+    /// Expired: the runner is probed.
+    Over,
 }
 
 /// The attempt's history the decision needs beyond its folded state.
@@ -135,8 +240,14 @@ enum Next {
     RecordDelivered,
     ConfirmOnline(RunnerId),
     Mint,
-    /// A leaked runner GitHub answered busy for waits out its backoff.
+    /// A leaked runner, or one whose job is over, that GitHub answered busy for waits out its
+    /// backoff.
     WaitBusy,
+    /// P12's grace runs.
+    WaitGrace,
+    /// P12's grace is over: ask GitHub for the runner, and retire for this reason unless it is
+    /// busy.
+    Probe(RunnerId, HalfEnded, RetireReason),
 }
 
 /// Whether the registration holds a runner id GitHub may still list.
@@ -157,6 +268,7 @@ fn retirement_pending(a: &AttemptState) -> bool {
     match a.phase {
         AttemptPhase::Activating
         | AttemptPhase::Listening
+        | AttemptPhase::Busy
         | AttemptPhase::Backoff { .. }
         | AttemptPhase::Finished => a.retirement_requested.is_some(),
         AttemptPhase::Quarantined { .. } => a.stop_deregistration == StopDeregistration::Requested,
@@ -166,7 +278,6 @@ fn retirement_pending(a: &AttemptState) -> bool {
         | AttemptPhase::Booting
         | AttemptPhase::Verifying
         | AttemptPhase::Prepared
-        | AttemptPhase::Busy
         | AttemptPhase::Retiring
         | AttemptPhase::Deleting
         | AttemptPhase::Deleted
@@ -185,9 +296,10 @@ const fn retirable(a: &AttemptState) -> bool {
 }
 
 /// The decision, pure: what the attempt `a` and its registration `r` need next, given the
-/// attempt's history, whether the broker holds its config and whether a busy answer's backoff
-/// holds back the removal of its leaked runner. Steps of one attempt never overlap, so a
-/// registration a step finds `Requested` has no mint in flight. In order:
+/// attempt's history, whether the broker holds its config, whether a busy answer's backoff
+/// holds back the removal of its leaked runner, and where P12's grace stands. Steps of one
+/// attempt never overlap, so a registration a step finds `Requested` has no mint in flight. In
+/// order:
 ///
 /// 1. a `Requested` is an unknown issue (a crash or a dropped call between the request and the
 ///    record): never minted again (I19);
@@ -195,7 +307,12 @@ const fn retirable(a: &AttemptState) -> bool {
 /// 3. P12 (GH-04): a registration that consumed a job its attempt has not bound (the runner took
 ///    it before the launch was journaled) binds it once the attempt listens (pinned by
 ///    `should_bind_only_a_consumed_job_when_its_attempt_listens_unbound` and
-///    `tests/store/registration.rs::should_apply_a_second_runners_fact_and_bind_the_first_once_it_listens_when_its_launch_lags`);
+///    `tests/store/registration.rs::should_apply_a_second_runners_fact_and_bind_the_first_once_it_listens_when_its_launch_lags`).
+///    Never one whose handle a restart orphaned: it refuses every job for good, and asking on
+///    each step would keep it from the rules below, a drain's retirement included (pinned by
+///    `tests/store/registration/job_end.rs::should_remove_and_retire_an_orphaned_handles_runner_when_its_job_completed_and_its_exit_is_lost`,
+///    `should_serve_a_drain_only_after_the_job_when_an_orphaned_handles_runner_runs_one` and, for
+///    every command a step may choose, `tests::should_choose_no_command_its_stream_refuses_when_every_state_is_tried`);
 /// 4. P13: an orphaned handle, a launch of unknown outcome, or an issued config that reached no
 ///    handle and is held nowhere is presumed leaked;
 /// 5. P11: a pending retirement or quarantine stop follows `retirement_step` (I21);
@@ -204,11 +321,27 @@ const fn retirable(a: &AttemptState) -> bool {
 /// 7. the attempt of a deregistered leaked, a lost or an absent registration is retired, never
 ///    launched again; and a finished attempt (its runner exited) whose registration completed
 ///    its job is retired `job_done` (P12's second half, GH-04; pinned by
-///    `should_retire_a_finished_attempt_only_when_its_job_completed`);
-/// 8. a config issued and held but whose handle is not recorded yet gets it recorded;
-/// 9. a launched runner is recorded delivered, then confirmed online (ADR 0038);
-/// 10. an activating attempt with its grant and a fresh verification is minted for, once.
-fn next(a: &AttemptState, r: &RegistrationState, h: History, held: bool, backed_off: bool) -> Next {
+///    `should_retire_a_finished_attempt_at_once_only_when_its_job_completed`), unless GitHub
+///    answered busy for that very removal and the backoff holds (only an attempt that bound no
+///    job asks for one; pinned by
+///    `tests/store/registration/job_end.rs::should_ask_once_a_backoff_when_github_answers_busy_for_a_late_jobs_runner`);
+/// 8. P12's grace (GH-12): a job of which one end is missing, or a runner that exited with no
+///    job known ([`HalfEnded`]), waits out the grace and is then probed. An exited runner whose
+///    registration is settled is retired at once: the registration refuses any late fact, so
+///    there is nothing to wait for (pinned by
+///    `should_wait_out_the_grace_and_probe_when_one_end_of_a_job_is_missing` and
+///    `should_leave_the_attempt_alone_when_it_is_quarantined_or_already_retiring`);
+/// 9. a config issued and held but whose handle is not recorded yet gets it recorded;
+/// 10. a launched runner is recorded delivered, then confirmed online (ADR 0038);
+/// 11. an activating attempt with its grant and a fresh verification is minted for, once.
+fn next(
+    a: &AttemptState,
+    r: &RegistrationState,
+    h: History,
+    held: bool,
+    backed_off: bool,
+    grace: Grace,
+) -> Next {
     if r.phase == Phase::Requested {
         return Next::RecordIssueUnknown;
     }
@@ -219,6 +352,7 @@ fn next(a: &AttemptState, r: &RegistrationState, h: History, held: bool, backed_
         && matches!(r.phase, Phase::Consumed | Phase::Completed)
         && a.phase == AttemptPhase::Listening
         && a.job_binding.is_none()
+        && !matches!(a.jit, Jit::Orphaned(..))
     {
         return Next::Bind(request_id);
     }
@@ -263,7 +397,22 @@ fn next(a: &AttemptState, r: &RegistrationState, h: History, held: bool, backed_
         && a.retirement_requested.is_none()
         && r.phase == Phase::Completed
     {
+        if backed_off {
+            return Next::WaitBusy;
+        }
         return Next::Retire(RetireReason::JobDone);
+    }
+    if let Some(half) = half_ended(a, r) {
+        let reason = end_reason(half, r);
+        let at_once = match half {
+            HalfEnded::Unbound | HalfEnded::CompletionMissing => settled(r.phase),
+            HalfEnded::ExitMissing => false,
+        };
+        return match (at_once, grace, r.runner_id) {
+            (true, _, _) | (false, Grace::Over, None) => Next::Retire(reason),
+            (false, Grace::Over, Some(id)) => Next::Probe(id, half, reason),
+            (false, Grace::Off | Grace::Running, _) => Next::WaitGrace,
+        };
     }
     if r.phase == Phase::Issued && r.leaked.is_none() && a.jit == Jit::None && held {
         return Next::RecordHandle;
@@ -354,6 +503,7 @@ pub struct RegistrationManager<'s, J, C, R, N, A, G, D> {
     pub(super) directory: &'s D,
     broker: &'s JitBroker,
     pub(super) config: RegistrationConfig,
+    grace_clock: Option<Box<dyn StoreClock>>,
     local: Mutex<Local>,
 }
 
@@ -395,8 +545,35 @@ where
             directory,
             broker,
             config,
+            grace_clock: None,
             local: Mutex::new(Local::default()),
         }
+    }
+
+    /// Times P12's grace on `clock` instead of the store's wall clock: one that never steps and,
+    /// in production, stands still while the host sleeps (the delivery ledger's, anchored to the
+    /// monotonic clock), so neither a clock step nor a sleep longer than the grace expires it.
+    /// Only a sleep's length is left out: what was left of the grace runs on after the wake.
+    /// Pinned by
+    /// `tests/store/registration/job_end.rs::should_not_expire_the_grace_when_only_the_wall_clock_jumps`.
+    #[must_use]
+    pub fn with_grace_clock(mut self, clock: impl StoreClock + 'static) -> Self {
+        self.grace_clock = Some(Box::new(clock));
+        self
+    }
+
+    /// The manager's timing.
+    #[must_use]
+    pub const fn config(&self) -> &RegistrationConfig {
+        &self.config
+    }
+
+    /// The instant P12's grace is timed by: [`Self::with_grace_clock`]'s, else the store's.
+    #[must_use]
+    pub fn grace_now(&self) -> Millis {
+        self.grace_clock
+            .as_ref()
+            .map_or_else(|| self.store.clock().now(), |clock| clock.now())
     }
 
     pub(super) fn local(&self) -> MutexGuard<'_, Local> {
@@ -438,14 +615,15 @@ where
 
     /// Visits every registration that is not settled, or whose attempt still waits on it (a
     /// deregistered or absent registration is skipped only when its attempt has no retirement
-    /// to confirm and nothing to retire, so the pass stays the safety net of a consumer that
-    /// failed): P10's listing by name for an unknown issue, then its
+    /// to confirm, nothing to retire and no end of its job missing, so the pass stays the safety
+    /// net of a consumer that failed): P10's listing by name for an unknown issue, then its
     /// steps (a removal GitHub did not answer, a busy runner's backoff, the online deadline, a
-    /// pending retirement). The supervision tree runs it at most once a minute (RT-07).
+    /// pending retirement, P12's grace). The supervision tree runs it at most once a minute
+    /// (RT-07).
     ///
     /// It reads only the registrations not settled (the `open_registrations` projection) and
     /// the attempts in a phase whose retirement may still wait on a settled registration
-    /// (`attempts` rows activating, listening, backing off, finished or quarantined), never
+    /// (`attempts` rows activating, listening, busy, backing off, finished or quarantined), never
     /// every registration stream ever written (RT-07, CP-05's note); an attempt with no
     /// registration stream is left to the consumer, as before. The store must keep the control
     /// projections (`crate::projection::control`). Pinned by
@@ -470,9 +648,15 @@ where
             {
                 // no registration stream: the consumer's, as before the projection
                 Ok((_, None)) => continue,
-                Ok((r, _)) if matches!(r.phase, Phase::Deregistered | Phase::Absent) => {
+                Ok((r, _)) if settled(r.phase) => {
                     match self.store.load::<Attempt>(&attempt.to_string()).await {
-                        Ok(a) if !retirement_pending(&a) && !retirable(&a) => continue,
+                        Ok(a)
+                            if !retirement_pending(&a)
+                                && !retirable(&a)
+                                && half_ended(&a, &r).is_none() =>
+                        {
+                            continue;
+                        }
                         Ok(_) => {}
                         Err(_) => {
                             report.failed.push((attempt, "attempt_unreadable"));
@@ -529,7 +713,12 @@ where
                 .filter(|(_, row)| {
                     matches!(
                         row.phase.as_str(),
-                        "activating" | "listening" | "backoff" | "finished" | "quarantined"
+                        "activating"
+                            | "listening"
+                            | "busy"
+                            | "backoff"
+                            | "finished"
+                            | "quarantined"
                     )
                 })
                 .map(|(_, row)| row.attempt_id),
@@ -584,9 +773,12 @@ where
             self.local().busy.get(&attempt).is_some_and(|b| {
                 !Deadline::at(b.until).is_expired(now) && !(ended && !b.job_ended)
             });
-        let decided = next(&a, &r, history, held, backed_off);
-        if decided == Next::Idle {
-            return Ok(Step::Idle);
+        let grace = self.grace(attempt, half_ended(&a, &r));
+        let decided = next(&a, &r, history, held, backed_off, grace);
+        match decided {
+            Next::Idle => return Ok(Step::Idle),
+            Next::WaitGrace => return Ok(Step::Waiting("job_end_grace")),
+            _ => {}
         }
         let Some(epoch) = self.epoch(&a) else {
             return Ok(Step::Blocked("no_session"));
@@ -594,7 +786,7 @@ where
         let a_rev = a_head.map(StreamRevision::get);
         let r_rev = r_head.map(StreamRevision::get);
         let (tag, body) = match decided {
-            Next::Idle => return Ok(Step::Idle),
+            Next::Idle | Next::WaitGrace => return Ok(Step::Idle),
             Next::WaitBusy => return Ok(Step::Waiting("runner_busy")),
             Next::Remove(id) => {
                 // a busy answer to a retirement's request is final for it (I21); any other is
@@ -608,6 +800,9 @@ where
             Next::RecordHandle => return self.record_handle(attempt, epoch).await,
             Next::ConfirmOnline(id) => {
                 return self.confirm_online(attempt, epoch, r_rev, id).await;
+            }
+            Next::Probe(id, half, reason) => {
+                return self.probe(attempt, epoch, a_rev, id, half, reason).await;
             }
             Next::Mint => return self.mint(attempt, &a, epoch).await,
             Next::Confirm => {
@@ -632,6 +827,10 @@ where
                         AttemptCommand::WithdrawRetirement,
                     )
                     .await;
+                if matches!(a.phase, AttemptPhase::Busy | AttemptPhase::Finished) {
+                    let complete = a.phase == AttemptPhase::Finished && r.phase == Phase::Completed;
+                    self.busy_after_the_end(attempt, complete);
+                }
                 return progress(saved).map(moved);
             }
             Next::Bind(request_id) => {
@@ -696,6 +895,77 @@ where
         if r.phase != Phase::IssueUnknown {
             local.empty_listing.remove(&attempt);
         }
+        if !matches!(a.phase, AttemptPhase::Busy | AttemptPhase::Finished) {
+            local.job_end.remove(&attempt);
+        }
+    }
+
+    /// Where P12's grace stands now. It starts when the manager first sees one end of a job
+    /// without the other, or a runner's exit with no job known; a `JobStarted` read meanwhile
+    /// does not begin it again (pinned by
+    /// `tests/store/registration/job_end.rs::should_retire_as_a_dead_guest_after_the_probe_when_only_the_start_of_a_late_job_arrives`).
+    fn grace(&self, attempt: AttemptId, half: Option<HalfEnded>) -> Grace {
+        let now = self.grace_now();
+        let mut local = self.local();
+        let since = half.map(|_| *local.job_end.entry(attempt).or_insert(now));
+        match since {
+            None => Grace::Off,
+            Some(since) if Deadline::after(since, self.config.job_end_grace).is_expired(now) => {
+                Grace::Over
+            }
+            Some(_) => Grace::Running,
+        }
+    }
+
+    /// GitHub shows, or answered, busy for a runner that exited or whose job is over: drift (a
+    /// JIT runner takes one job), reported, and nothing is concluded; the grace begins again. With
+    /// both ends known (`complete`) no grace runs, so the next request waits out
+    /// [`RegistrationConfig::busy_retry`] as a leaked runner's does.
+    fn busy_after_the_end(&self, attempt: AttemptId, complete: bool) {
+        tracing::warn!(attempt = %attempt, "runner_busy_after_its_end");
+        let since = self.grace_now();
+        let until = Deadline::after(self.store.clock().now(), self.config.busy_retry).instant();
+        let mut local = self.local();
+        local.job_end.insert(attempt, since);
+        if complete {
+            let backoff = BusyBackoff {
+                until,
+                job_ended: true,
+            };
+            local.busy.insert(attempt, backoff);
+        }
+    }
+
+    /// P12's probe (GH-12), once the grace is over: the runner read by its journaled id. Gone,
+    /// offline or idle, no job runs on it, and the attempt's retirement is requested; P11 then
+    /// removes the runner by its id before the VM stops, and GitHub still refuses that removal
+    /// should a job run after all (I21), as when its answer carries no `busy`. Busy concludes
+    /// nothing, and the grace begins again. An error concludes nothing either: the grace stays
+    /// over and the next step asks again. Pinned by
+    /// `tests/store/registration/job_end.rs::should_probe_and_retire_after_the_grace_when_a_completed_jobs_runner_never_exits`,
+    /// `should_probe_again_after_the_grace_when_the_runner_is_busy` and
+    /// `should_conclude_nothing_when_github_cannot_answer_the_probe`.
+    async fn probe(
+        &self,
+        attempt: AttemptId,
+        epoch: Epoch,
+        revision: Option<u64>,
+        id: RunnerId,
+        half: HalfEnded,
+        reason: RetireReason,
+    ) -> Result<Step, &'static str> {
+        let busy = match self.registry.get_runner(id).await {
+            Ok(runner) => runner.is_some_and(|r| r.id == id && r.busy == Some(true)),
+            Err(error) => return Ok(Step::Blocked(error.failure.as_str())),
+        };
+        if busy {
+            self.busy_after_the_end(attempt, false);
+            return Ok(Step::Waiting("runner_busy"));
+        }
+        tracing::warn!(attempt = %attempt, missing = half.missing(), "job_end_grace_expired");
+        let body = AttemptCommand::RequestRetirement { reason };
+        let saved = self.attempt(attempt, epoch, "retire", revision, body).await;
+        progress(saved).map(moved)
     }
 
     /// The attempt's history: P11's key and the launch's outcome.
@@ -1127,8 +1397,8 @@ where
 
 #[cfg(test)]
 mod tests {
-    use mayfly_control_domain::attempt::Phase as P;
-    use mayfly_domain::SecretHandleId;
+    use mayfly_control_domain::attempt::{Phase as P, QuarantineReason, VmCondition};
+    use mayfly_domain::{CommandId, SecretHandleId};
 
     use super::*;
 
@@ -1147,6 +1417,115 @@ mod tests {
         r
     }
 
+    /// [`next`] with no grace running.
+    fn decide(
+        a: &AttemptState,
+        r: &RegistrationState,
+        h: History,
+        held: bool,
+        backed_off: bool,
+    ) -> Next {
+        next(a, r, h, held, backed_off, Grace::Off)
+    }
+
+    fn in_phase(phase: P, exited: bool) -> AttemptState {
+        let mut a = AttemptState::initial();
+        a.phase = phase;
+        a.jit = Jit::Taken(SecretHandleId::from_u128(1));
+        a.runner_exited = exited;
+        a
+    }
+
+    #[test]
+    fn should_wait_out_the_grace_and_probe_when_one_end_of_a_job_is_missing() {
+        // given: a job over with no exit seen, an exit with no completion, an exit with no job,
+        // and each once GitHub holds no runner any more
+        let id = RunnerId(7);
+        let busy = in_phase(P::Busy, false);
+        let unbound = in_phase(P::Finished, true);
+        let mut bound = unbound.clone();
+        bound.job_binding = Some(RunnerRequestId(0));
+        let completed = registration(Phase::Completed, Some(7));
+        let consumed = registration(Phase::Consumed, Some(7));
+        let connected = registration(Phase::Connected, Some(7));
+        let gone = registration(Phase::Deregistered, Some(7));
+        let decided = |a: &AttemptState, r: &RegistrationState| {
+            [Grace::Off, Grace::Running, Grace::Over]
+                .map(|grace| next(a, r, History::default(), false, false, grace))
+        };
+
+        // when
+        let no_exit = [decided(&busy, &completed), decided(&busy, &gone)];
+        let no_completion = decided(&bound, &consumed);
+        let no_job = decided(&unbound, &connected);
+        let settled = [decided(&bound, &gone), decided(&unbound, &gone)];
+
+        // then
+        let probed = |half, reason| {
+            [
+                Next::WaitGrace,
+                Next::WaitGrace,
+                Next::Probe(id, half, reason),
+            ]
+        };
+        assert_eq!(
+            no_exit,
+            [probed(HalfEnded::ExitMissing, RetireReason::JobDone); 2]
+        );
+        assert_eq!(
+            no_completion,
+            probed(HalfEnded::CompletionMissing, RetireReason::GuestDied)
+        );
+        assert_eq!(no_job, probed(HalfEnded::Unbound, RetireReason::VmStopped));
+        assert_eq!(
+            settled,
+            [
+                [Next::Retire(RetireReason::GuestDied); 3],
+                [Next::Retire(RetireReason::VmStopped); 3]
+            ]
+        );
+    }
+
+    #[test]
+    fn should_leave_the_attempt_alone_when_it_is_quarantined_or_already_retiring() {
+        // given: the grace over, the job half ended, and an attempt P12 has no say over
+        let mut held = in_phase(P::Deleting, false);
+        held.cleanup_held = true;
+        let attempts = [
+            in_phase(
+                P::Quarantined {
+                    reason: QuarantineReason::ForensicRetention,
+                    vm: VmCondition::Running,
+                },
+                false,
+            ),
+            in_phase(P::Retiring, false),
+            in_phase(P::Deleting, true),
+            held,
+            in_phase(P::Lost, false),
+            in_phase(P::Closed, true),
+        ];
+        let registrations = [
+            registration(Phase::Completed, Some(7)),
+            registration(Phase::Consumed, Some(7)),
+            registration(Phase::Connected, Some(7)),
+            registration(Phase::Deregistered, Some(7)),
+        ];
+
+        // when
+        let decided: Vec<Next> = attempts
+            .iter()
+            .flat_map(|a| {
+                registrations
+                    .iter()
+                    .map(|r| next(a, r, History::default(), false, false, Grace::Over))
+            })
+            .collect();
+
+        // then
+        assert_eq!(decided, vec![Next::Idle; 24]);
+    }
+
     #[test]
     fn should_mint_only_when_activating_with_a_grant_and_a_fresh_verification() {
         // given
@@ -1158,8 +1537,8 @@ mod tests {
         let none = registration(Phase::Unrequested, None);
 
         // when
-        let decided =
-            [&ready, &stale, &ungranted].map(|a| next(a, &none, History::default(), false, false));
+        let decided = [&ready, &stale, &ungranted]
+            .map(|a| decide(a, &none, History::default(), false, false));
 
         // then
         assert_eq!(decided, [Next::Mint, Next::Idle, Next::Idle]);
@@ -1195,7 +1574,7 @@ mod tests {
         let binds: Vec<bool> = cases
             .iter()
             .map(|(a, r)| {
-                next(a, r, History::default(), false, false) == Next::Bind(RunnerRequestId(0))
+                decide(a, r, History::default(), false, false) == Next::Bind(RunnerRequestId(0))
             })
             .collect();
 
@@ -1203,8 +1582,170 @@ mod tests {
         assert_eq!(binds, [true, true, false, false, false, false]);
     }
 
+    /// Every attempt a step may meet: each phase the manager acts in, with each handle, a job
+    /// bound where one can be, the exit where it was seen, a retirement waiting or not.
+    fn attempts() -> Vec<AttemptState> {
+        let handle = SecretHandleId::from_u128(1);
+        let quarantined = P::Quarantined {
+            reason: QuarantineReason::ForensicRetention,
+            vm: VmCondition::Running,
+        };
+        let phases = [
+            P::Activating,
+            P::Listening,
+            P::Busy,
+            P::Finished,
+            quarantined,
+            P::Retiring,
+            P::Deleting,
+            P::Lost,
+            P::Closed,
+        ];
+        let handles = [
+            Jit::None,
+            Jit::Issued(handle),
+            Jit::Taken(handle),
+            Jit::Orphaned(handle),
+        ];
+        let mut all = Vec::new();
+        for (phase, jit) in phases
+            .iter()
+            .flat_map(|p| handles.iter().map(move |j| (*p, *j)))
+        {
+            for retirement in [None, Some(RetireReason::JobDone)] {
+                for bound in [false, true] {
+                    // a job is bound exactly while busy; a finished attempt may have had one
+                    if (phase == P::Busy && !bound)
+                        || (bound && !matches!(phase, P::Busy | P::Finished))
+                    {
+                        continue;
+                    }
+                    let mut a = activating();
+                    a.phase = phase;
+                    a.jit = jit;
+                    a.runner_exited = phase == P::Finished;
+                    a.job_binding = bound.then_some(RunnerRequestId(0));
+                    a.retirement_requested = retirement;
+                    if phase == quarantined && retirement.is_some() {
+                        a.stop_deregistration = StopDeregistration::Requested;
+                    }
+                    all.push(a);
+                }
+            }
+        }
+        all
+    }
+
+    /// Every registration a step may meet, for [`attempts`].
+    fn registrations(key: EventId) -> Vec<RegistrationState> {
+        let mut all = Vec::new();
+        for phase in [
+            Phase::Unrequested,
+            Phase::Requested,
+            Phase::IssueUnknown,
+            Phase::Issued,
+            Phase::Delivered,
+            Phase::Connected,
+            Phase::Consumed,
+            Phase::Completed,
+            Phase::Deregistered,
+            Phase::Absent,
+        ] {
+            let runner = !matches!(
+                phase,
+                Phase::Unrequested | Phase::Requested | Phase::IssueUnknown | Phase::Absent
+            );
+            for leaked in [None, Some(LeakReason::HandleOrphaned)] {
+                for refused in [false, true] {
+                    let mut r = registration(phase, runner.then_some(7));
+                    r.leaked = leaked.filter(|_| runner);
+                    if matches!(phase, Phase::Consumed | Phase::Completed) {
+                        r.request_id = Some(RunnerRequestId(0));
+                    }
+                    if refused {
+                        r.busy_refused.insert(key);
+                    }
+                    all.push(r);
+                }
+            }
+        }
+        all
+    }
+
     #[test]
-    fn should_retire_a_finished_attempt_only_when_its_job_completed() {
+    fn should_choose_no_command_its_stream_refuses_when_every_state_is_tried() {
+        // given: a refused command changes nothing, so the step would choose it again for ever
+        // and never reach the rules after it
+        let key = EventId::from_u128(9);
+        let mut chosen = 0;
+        let mut refused = Vec::new();
+
+        // when
+        for a in &attempts() {
+            for r in &registrations(key) {
+                for (launched, launch_unknown, held, backed_off, over) in
+                    (0..32_u8).map(|n| (n & 1 > 0, n & 2 > 0, n & 4 > 0, n & 8 > 0, n & 16 > 0))
+                {
+                    let history = History {
+                        key: Some(key),
+                        launched,
+                        launch_unknown,
+                    };
+                    let grace = if over { Grace::Over } else { Grace::Running };
+                    let step = next(a, r, history, held, backed_off, grace);
+                    let for_attempt = match step {
+                        Next::Bind(request_id) => Some(AttemptCommand::BindJob { request_id }),
+                        Next::Retire(reason) | Next::Probe(_, _, reason) => {
+                            Some(AttemptCommand::RequestRetirement { reason })
+                        }
+                        Next::Confirm => Some(AttemptCommand::ConfirmRetirement),
+                        Next::Withdraw => Some(AttemptCommand::WithdrawRetirement),
+                        _ => None,
+                    };
+                    let for_registration = match step {
+                        Next::RecordIssueUnknown => Some(RegistrationCommand::RecordIssueUnknown),
+                        Next::PresumeLeaked(reason) => {
+                            Some(RegistrationCommand::PresumeLeaked { reason })
+                        }
+                        Next::RequestDeregistration(reason) => {
+                            Some(RegistrationCommand::RequestDeregistration { reason })
+                        }
+                        Next::RecordDelivered => Some(RegistrationCommand::RecordDelivered),
+                        Next::ConfirmOnline(runner_id) => {
+                            Some(RegistrationCommand::RecordConnected { runner_id })
+                        }
+                        _ => None,
+                    };
+                    let actor = Actor::Automation {
+                        policy: REGISTRATION_MANAGER,
+                    };
+                    let now = Millis::new(0);
+                    let changed = if let Some(body) = for_attempt {
+                        let (id, epoch) = (CommandId::from_u128(1), a.epoch);
+                        let c = Command::new(id, now, epoch, actor, body);
+                        Attempt::decide(a, c).is_ok_and(|events| !events.is_empty())
+                    } else if let Some(body) = for_registration {
+                        let (id, epoch) = (CommandId::from_u128(2), r.epoch);
+                        let c = Command::new(id, now, epoch, actor, body);
+                        RunnerRegistration::decide(r, c).is_ok_and(|events| !events.is_empty())
+                    } else {
+                        continue;
+                    };
+                    chosen += 1;
+                    if !changed {
+                        refused.push((a.phase, a.jit, r.phase, step));
+                    }
+                }
+            }
+        }
+
+        // then
+        assert!(chosen > 1_000, "{chosen}");
+        assert_eq!(refused, Vec::new());
+    }
+
+    #[test]
+    fn should_retire_a_finished_attempt_at_once_only_when_its_job_completed() {
         // given
         let mut finished = AttemptState::initial();
         finished.phase = P::Finished;
@@ -1214,20 +1755,21 @@ mod tests {
         let mut busy = finished.clone();
         busy.phase = P::Busy;
         let completed = registration(Phase::Completed, Some(7));
-        let consumed = registration(Phase::Consumed, Some(7));
+        let mut consumed = registration(Phase::Consumed, Some(7));
+        consumed.request_id = Some(RunnerRequestId(0));
 
         // when
         let decided = [
-            next(&finished, &completed, History::default(), false, false),
-            next(&finished, &consumed, History::default(), false, false),
-            next(&busy, &completed, History::default(), false, false),
-            next(&retiring, &completed, History::default(), false, false),
+            decide(&finished, &completed, History::default(), false, false),
+            decide(&finished, &consumed, History::default(), false, false),
+            decide(&busy, &completed, History::default(), false, false),
+            decide(&retiring, &completed, History::default(), false, false),
         ];
 
         // then
         assert_eq!(decided[0], Next::Retire(RetireReason::JobDone));
-        assert_eq!(decided[1], Next::Idle);
-        assert_eq!(decided[2], Next::Idle);
+        assert_eq!(decided[1], Next::WaitGrace);
+        assert_eq!(decided[2], Next::WaitGrace);
         assert_ne!(decided[3], Next::Retire(RetireReason::JobDone));
     }
 
@@ -1238,7 +1780,7 @@ mod tests {
         let requested = registration(Phase::Requested, None);
 
         // when
-        let decided = next(&a, &requested, History::default(), false, false);
+        let decided = decide(&a, &requested, History::default(), false, false);
 
         // then
         assert_eq!(decided, Next::RecordIssueUnknown);
@@ -1252,8 +1794,8 @@ mod tests {
         leaked.leaked = Some(LeakReason::NotSeenOnline);
 
         // when
-        let backed_off = next(&a, &leaked, History::default(), false, true);
-        let after = next(&a, &leaked, History::default(), false, false);
+        let backed_off = decide(&a, &leaked, History::default(), false, true);
+        let after = decide(&a, &leaked, History::default(), false, false);
 
         // then
         assert_eq!(backed_off, Next::WaitBusy);
@@ -1270,8 +1812,8 @@ mod tests {
         let issued = registration(Phase::Issued, Some(7));
 
         // when
-        let held = next(&a, &issued, History::default(), true, false);
-        let lost = next(&a, &issued, History::default(), false, false);
+        let held = decide(&a, &issued, History::default(), true, false);
+        let lost = decide(&a, &issued, History::default(), false, false);
 
         // then
         assert_eq!(held, Next::RecordHandle);
@@ -1285,7 +1827,7 @@ mod tests {
 
         // when
         let decided = [Phase::IssueUnknown, Phase::Absent].map(|phase| {
-            next(
+            decide(
                 &a,
                 &registration(phase, None),
                 History::default(),
@@ -1313,8 +1855,8 @@ mod tests {
         let gone = registration(Phase::Deregistered, Some(7));
 
         // when
-        let first = next(&a, &issued, history, true, false);
-        let after = next(&a, &gone, history, false, false);
+        let first = decide(&a, &issued, history, true, false);
+        let after = decide(&a, &gone, history, false, false);
 
         // then
         assert_eq!(

@@ -24,6 +24,19 @@
  * empty listing by name and a second one past a grace period at least as long as that lag
  * (`emptyListings`, the reaper's memory, which a restart loses: it then lists again).
  *
+ * P12's grace (GH-12): a runner's exit may never be reported (`runnerExits` with `seen` false,
+ * or a runner that lingers), and a job's completion may never arrive (`jobCompletionLost`). Once
+ * one half has been missing for the grace G, the manager probes the runner by its journaled id
+ * and `retireOnProbe` asks for the retirement, which P11 then serves as any other. A runner that
+ * exited with no job seen on it waits the same G (owner, 2026-12-22): the service holds a job's
+ * messages for up to a long poll, so a short job's start and end may be read only after its
+ * runner's exit (`jobStartsUnread`, `jobStartRead`, `jobCompletesUnread`, `jobEndRead`).
+ * G is time and is not modelled, but for the one thing it promises: by its end, a message GitHub
+ * had to deliver has been read (`factsRead`; the configuration's floor is the hold plus the
+ * exit's own delay). A message later than G, in an outage the manager does not restart in, is
+ * outside this model. Beyond that the probe is allowed at once, so every longer G, and one a
+ * restart began again, is covered.
+ *
  * Ghost state (`g`) records history for the invariants and never feeds a guard.
  */
 module registration {
@@ -93,11 +106,20 @@ module registration {
     retirements: int,
     // the attempt recorded RunnerLaunchUnknown
     launchUnknown: bool,
+    // the attempt recorded RunnerExited (GH-12)
+    exited: bool,
+    // the attempt recorded JobBound (GH-12)
+    bound: bool,
+    // a restart orphaned the JIT handle while its launch was in flight (`JitHandleOrphaned`): the
+    // attempt listens once the launch is answered, and refuses every `BindJob` (GH-12)
+    orphaned: bool,
   }
 
   /// One runner on GitHub's list; `listed` once GitHub's listings show it (they lag behind a mint
-  /// whose reply was lost).
-  type Runner = { present: bool, listed: bool, name: int, online: bool, busy: bool, jobDone: bool }
+  /// whose reply was lost). `startUnread` and `endUnread` (GH-12): its job's `JobStarted` or
+  /// `JobCompleted` is waiting to be read.
+  type Runner = { present: bool, listed: bool, name: int, online: bool, busy: bool, jobDone: bool,
+    startUnread: bool, endUnread: bool }
 
   type Ghost = {
     // what the last action was: "init" | "command" | "observation" | "world"
@@ -111,8 +133,11 @@ module registration {
     remintAfterUnknown: bool,
     // a runner removed by an id no registration journaled
     deletedUnjournaled: bool,
-    // a VM stopped while its runner was still on GitHub's list
+    // a VM stopped while its runner was still on GitHub's list, whether the runner lived in it
+    // or was seen exiting (GH-12)
     stoppedWhileRegistered: bool,
+    // a VM stopped while GitHub had a job running on its runner, which lived in it (GH-12)
+    stoppedUnderJob: bool,
     // (attempt, retirement) answered busy, and confirmed
     busyRetirements: Set[(int, int)],
     confirmedRetirements: Set[(int, int)],
@@ -121,6 +146,11 @@ module registration {
     deliveredWhileLeaked: bool,
     // runner ids seen online by the confirmation
     seenOnline: Set[int],
+    // attempts whose retirement P12's grace asked for (GH-12)
+    graceRetired: Set[int],
+    // a job's message read after such a retirement had settled the registration, which refuses
+    // it: the job's result is lost (GH-12)
+    lostToGrace: bool,
   }
 
   var regs: int -> Reg
@@ -194,18 +224,22 @@ module registration {
   action init = all {
     regs' = ATTEMPTS.mapBy(_ => { phase: UNREQUESTED, runnerId: NONE, leaked: false, dereg: NO_DEREG, deregFor: NONE,
       busyFor: NONE }),
-    atts' = ATTEMPTS.mapBy(_ => { retire: NOT_RETIRING, vm: true, retirements: 0, launchUnknown: false }),
+    atts' = ATTEMPTS.mapBy(_ => { retire: NOT_RETIRING, vm: true, retirements: 0, launchUnknown: false,
+      exited: false, bound: false, orphaned: false }),
     gh' = RUNNER_IDS.mapBy(id =>
-      if (id == FOREIGN) { present: true, listed: true, name: FOREIGN, online: true, busy: false, jobDone: false }
-      else { present: false, listed: false, name: id, online: false, busy: false, jobDone: false }),
+      if (id == FOREIGN) { present: true, listed: true, name: FOREIGN, online: true, busy: false, jobDone: false,
+        startUnread: false, endUnread: false }
+      else { present: false, listed: false, name: id, online: false, busy: false, jobDone: false,
+        startUnread: false, endUnread: false }),
     vmRunner' = ATTEMPTS.mapBy(_ => false),
     ghUp' = true,
     emptyListings' = ATTEMPTS.mapBy(_ => NO_LISTING),
     g' = {
       lastKind: "init", unknownLeftBy: "", mints: ATTEMPTS.mapBy(_ => 0), unknownNames: Set(),
       remintAfterUnknown: false, deletedUnjournaled: false, stoppedWhileRegistered: false,
+      stoppedUnderJob: false,
       busyRetirements: Set(), confirmedRetirements: Set(), deliveries: ATTEMPTS.mapBy(_ => 0),
-      deliveredWhileLeaked: false, seenOnline: Set(),
+      deliveredWhileLeaked: false, seenOnline: Set(), graceRetired: Set(), lostToGrace: false,
     },
   }
 
@@ -227,7 +261,8 @@ module registration {
   }
 
   pure def registered(runners: int -> Runner, i: int, listed: bool): int -> Runner =
-    runners.set(i, { present: true, listed: listed, name: i, online: false, busy: false, jobDone: false })
+    runners.set(i, { present: true, listed: listed, name: i, online: false, busy: false, jobDone: false,
+      startUnread: false, endUnread: false })
 
   /// `generatejitconfig` answered: `RecordIssued{runner_id}`.
   action mintAnswered(i: int): bool = all {
@@ -354,6 +389,18 @@ module registration {
         deliveredWhileLeaked: g.deliveredWhileLeaked or regs.get(i).leaked }),
   }
 
+  /// The launch took effect, but a restart orphaned its handle before the answer was recorded
+  /// (`JitHandleOrphaned`, then `RunnerLaunched`): the runner lives in the VM, the attempt listens
+  /// and never binds a job, and the registration stays Issued, since only a taken handle records a
+  /// delivery. P13 presumes it leaked.
+  action deliverOrphaned(i: int): bool = all {
+    canDeliver(regs.get(i), atts.get(i), g.deliveries.get(i)),
+    commit("command", regs,
+      atts.set(i, { ...atts.get(i), orphaned: true }), gh, vmRunner.set(i, true),
+      { ...g, deliveries: g.deliveries.set(i, g.deliveries.get(i) + 1),
+        deliveredWhileLeaked: g.deliveredWhileLeaked or regs.get(i).leaked }),
+  }
+
   /// The world: a runner in a running VM connects to GitHub.
   action runnerConnects(i: int): bool = all {
     vmRunner.get(i),
@@ -376,21 +423,23 @@ module registration {
     }
   }
 
-  /// P13: `PresumeLeaked{reason}` after a launch of unknown outcome, or when a delivered runner
-  /// is not seen online by the deadline (taken at any time: the deadline is not modelled).
+  /// P13: `PresumeLeaked{reason}` after a launch of unknown outcome or an orphaned handle, or when
+  /// a delivered runner is not seen online by the deadline (taken at any time: the deadline is not
+  /// modelled). A job already consumed or completed does not disable it (GH-12's review).
   action presumeLeaked(i: int): bool = {
     val r = regs.get(i)
     all {
       Set(ISSUED, DELIVERED, CONNECTED, CONSUMED, COMPLETED).contains(r.phase),
       not(r.leaked),
-      atts.get(i).launchUnknown or r.phase == DELIVERED,
+      atts.get(i).launchUnknown or atts.get(i).orphaned or r.phase == DELIVERED,
       commit("command", regs.set(i, { ...r, leaked: true }), atts, gh, vmRunner, g),
     }
   }
 
   // ---- jobs (P12) ---------------------------------------------------------------------------
 
-  /// GitHub gives an online idle runner its one job; `JobStarted` is recorded (`RecordConsumed`).
+  /// GitHub gives an online idle runner its one job; `JobStarted` is recorded (`RecordConsumed`),
+  /// and bound unless the attempt's handle is orphaned.
   action jobStarts(i: int): bool = {
     val r = regs.get(i)
     all {
@@ -402,7 +451,9 @@ module registration {
         regs.set(i,
           if (Set(ISSUED, DELIVERED, CONNECTED).contains(r.phase)) { ...r, phase: CONSUMED }
           else r),
-        atts, gh.set(i, { ...gh.get(i), busy: true }), vmRunner, g),
+        atts.set(i, { ...atts.get(i), bound: not(atts.get(i).orphaned) }),
+        gh.set(i, { ...gh.get(i), busy: true }),
+        vmRunner, g),
     }
   }
 
@@ -411,6 +462,7 @@ module registration {
     val r = regs.get(i)
     all {
       gh.get(i).busy,
+      not(gh.get(i).startUnread),
       commit("observation",
         regs.set(i, { ...r, phase: if (r.phase == CONSUMED) COMPLETED else r.phase }),
         atts,
@@ -419,15 +471,136 @@ module registration {
     }
   }
 
+  /// The job completes, the service removes the ephemeral runner, and `JobCompleted` never
+  /// reaches the registration (lost, or without a `runnerId`: GH-04's limitation).
+  action jobCompletionLost(i: int): bool = all {
+    gh.get(i).busy,
+    commit("world", regs, atts,
+      gh.set(i, { ...gh.get(i), present: false, online: false, busy: false, jobDone: true }),
+      vmRunner, g),
+  }
+
+  /// A job starts on the runner and its `JobStarted` waits at GitHub (GH-12): up to a long poll,
+  /// p90 48 s (doc/github-scaleset.md §4.1).
+  action jobStartsUnread(i: int): bool = all {
+    gh.get(i).present,
+    gh.get(i).online,
+    not(gh.get(i).busy),
+    not(gh.get(i).jobDone),
+    commit("world", regs, atts, gh.set(i, { ...gh.get(i), busy: true, startUnread: true }),
+      vmRunner, g),
+  }
+
+  /// The job completes and its `JobCompleted` waits too, behind the start's if that is unread.
+  action jobCompletesUnread(i: int): bool = all {
+    gh.get(i).busy,
+    commit("world", regs, atts,
+      gh.set(i, { ...gh.get(i), present: false, online: false, busy: false, jobDone: true,
+        endUnread: true }),
+      vmRunner, g),
+  }
+
+  /// The ghost of a job's message read: lost when P12's grace settled the registration before.
+  pure def factRead(g0: Ghost, r: Reg, i: int): Ghost =
+    { ...g0, lostToGrace: g0.lostToGrace or (settled(r) and g0.graceRetired.contains(i)) }
+
+  /// The late `JobStarted` is read: `RecordConsumed` on the registration, refused once settled,
+  /// and `BindJob` on the attempt, refused once its runner exited or its handle was orphaned (the
+  /// registration alone knows the job then).
+  action jobStartRead(i: int): bool = {
+    val r = regs.get(i)
+    val at = atts.get(i)
+    all {
+      gh.get(i).startUnread,
+      commit("observation",
+        regs.set(i,
+          if (Set(ISSUED, DELIVERED, CONNECTED).contains(r.phase)) { ...r, phase: CONSUMED }
+          else r),
+        atts.set(i, { ...at, bound: at.bound or (at.vm and not(at.exited) and not(at.orphaned)) }),
+        gh.set(i, { ...gh.get(i), startUnread: false }), vmRunner, factRead(g, r, i)),
+    }
+  }
+
+  /// The late `JobCompleted` is read, after the start: `RecordCompleted` on the registration.
+  action jobEndRead(i: int): bool = {
+    val r = regs.get(i)
+    all {
+      gh.get(i).endUnread,
+      not(gh.get(i).startUnread),
+      commit("observation",
+        regs.set(i, { ...r, phase: if (r.phase == CONSUMED) COMPLETED else r.phase }), atts,
+        gh.set(i, { ...gh.get(i), endUnread: false }), vmRunner, factRead(g, r, i)),
+    }
+  }
+
+  /// The runner process ends, with or without a job done, and GitHub shows it offline; the
+  /// attempt records `RunnerExited` when the observation is `seen` (DP-09), and nothing when it
+  /// is lost. One that took no job stays on GitHub's list; one that dies under its job stays
+  /// busy there until the service gives the job up (`jobCompletes`, `jobCompletionLost`).
+  action runnerExits(i: int, seen: bool): bool = all {
+    vmRunner.get(i),
+    atts.get(i).vm,
+    commit(if (seen) "observation" else "world", regs,
+      atts.set(i, { ...atts.get(i), exited: seen }),
+      if (gh.get(i).present) gh.set(i, { ...gh.get(i), online: false }) else gh,
+      vmRunner.set(i, false), g),
+  }
+
+  // ---- P12's grace (GH-12) ------------------------------------------------------------------
+
+  /// One of the two ends of a taken job is known: its completion with no exit seen, or the exit
+  /// with no completion; or the runner exited with no job seen on it, whose messages may be on
+  /// their way. A deregistered runner is a job's end too (`deregisteredRunsNoJob`): a
+  /// leaked one is removed by its id once its job is over, and its completion is then refused.
+  pure def halfEnded(r: Reg, at: Att): bool = and {
+    at.retire == NOT_RETIRING,
+    at.vm,
+    or {
+      r.phase == COMPLETED and not(at.exited),
+      r.phase == DEREGISTERED and at.bound and not(at.exited),
+      r.phase == CONSUMED and at.exited,
+      unboundExit(r, at),
+    },
+  }
+
+  /// The runner exited and no job of it is known.
+  pure def unboundExit(r: Reg, at: Att): bool =
+    at.exited and Set(ISSUED, DELIVERED, CONNECTED).contains(r.phase)
+
+  /// What the end of G promises: no message about the runner's job is still to be read.
+  pure def factsRead(runner: Runner): bool = not(runner.startUnread) and not(runner.endUnread)
+
+  /// What the probe of the runner by its journaled id reads. Absent, offline or idle, no job can
+  /// run on it (a JIT runner takes one); busy is drift and concludes nothing.
+  pure def probedBusy(runner: Runner): bool = runner.present and runner.busy
+
+  /// The grace expired and the probe answered: the retirement is requested, and P11 deregisters
+  /// before any stop. While GitHub does not answer (`ghUp`), or answers busy, nothing is
+  /// concluded and the grace begins again.
+  action retireOnProbe(i: int): bool = {
+    val at = atts.get(i)
+    all {
+      ghUp,
+      halfEnded(regs.get(i), at),
+      factsRead(gh.get(i)),
+      not(probedBusy(gh.get(regs.get(i).runnerId))),
+      commit("command", regs,
+        atts.set(i, { ...at, retire: RETIRE_REQUESTED, retirements: at.retirements + 1 }),
+        gh, vmRunner, { ...g, graceRetired: g.graceRetired.union(Set(i)) }),
+    }
+  }
+
   // ---- retirement and deregistration (P11, P13, P14) ----------------------------------------
 
-  /// `RequestRetirement` on the attempt (never while its runner is busy).
+  /// `RequestRetirement` on the attempt (never while it is busy: one with an orphaned handle
+  /// never is, whatever its registration consumed): a drain's, an operator's or a completed job's. It waits for no grace, a runner that exited with its job's
+  /// messages unread included: whoever asked accepts that such a job's result is not recorded.
   action requestRetirement(i: int): bool = {
     val at = atts.get(i)
     all {
       at.retire == NOT_RETIRING,
       at.vm,
-      regs.get(i).phase != CONSUMED,
+      regs.get(i).phase != CONSUMED or at.orphaned,
       commit("command", regs,
         atts.set(i, { ...at, retire: RETIRE_REQUESTED, retirements: at.retirements + 1 }),
         gh, vmRunner, g),
@@ -535,7 +708,10 @@ module registration {
       commit("observation", regs, atts.set(i, { ...at, vm: false }),
         if (gh.get(i).present) gh.set(i, { ...gh.get(i), online: false }) else gh,
         vmRunner.set(i, false),
-        { ...g, stoppedWhileRegistered: g.stoppedWhileRegistered or (vmRunner.get(i) and stillListed) }),
+        { ...g,
+          stoppedWhileRegistered:
+            g.stoppedWhileRegistered or ((vmRunner.get(i) or at.exited) and stillListed),
+          stoppedUnderJob: g.stoppedUnderJob or (vmRunner.get(i) and gh.get(i).busy) }),
     }
   }
 
@@ -567,11 +743,19 @@ module registration {
       reaperRestarts,
       deliver(i),
       deliverUnknown(i, flag),
+      deliverOrphaned(i),
       runnerConnects(i),
       confirmOnline(i),
       presumeLeaked(i),
       jobStarts(i),
       jobCompletes(i),
+      jobCompletionLost(i),
+      jobStartsUnread(i),
+      jobCompletesUnread(i),
+      jobStartRead(i),
+      jobEndRead(i),
+      runnerExits(i, flag),
+      retireOnProbe(i),
       requestRetirement(i),
       requestQuarantineStop(i),
       requestDeregistration(i),
@@ -595,11 +779,19 @@ module registration {
       mintAnswered(1),
       deliver(1),
       deliverUnknown(1, flag),
+      deliverOrphaned(1),
       runnerConnects(1),
       confirmOnline(1),
       presumeLeaked(1),
       jobStarts(1),
       jobCompletes(1),
+      jobCompletionLost(1),
+      jobStartsUnread(1),
+      jobCompletesUnread(1),
+      jobStartRead(1),
+      jobEndRead(1),
+      runnerExits(1, flag),
+      retireOnProbe(1),
       requestRetirement(1),
       requestQuarantineStop(1),
       requestDeregistration(1),
@@ -629,8 +821,24 @@ module registration {
   val i20SettledOrOnReaperList =
     ATTEMPTS.forall(i => not(atts.get(i).vm) implies (settled(regs.get(i)) or onReaperList(regs.get(i))))
 
-  /// I21, deregisterBeforeStop: no VM is stopped while its runner is still on GitHub's list.
+  /// I21, deregisterBeforeStop: no VM is stopped while its runner is still on GitHub's list,
+  /// a runner seen exiting included (GH-12).
   val deregisterBeforeStop = not(g.stoppedWhileRegistered)
+
+  /// GH-12: a registration recorded deregistered has no job running on its runner: GitHub refuses
+  /// the removal of a busy one, and a runner it removed takes no job. So the removal is evidence
+  /// that a busy attempt's job is over, with no completion recorded.
+  val deregisteredRunsNoJob = ATTEMPTS.forall(i =>
+    regs.get(i).phase == DEREGISTERED implies not(gh.get(i).present and gh.get(i).busy))
+
+  /// I14, I21 (GH-12): no VM is stopped under a job its runner runs.
+  val noStopUnderAJob = not(g.stoppedUnderJob)
+
+  /// graceLosesNoJob (GH-12; owner, 2026-12-22): assuming G outlasts GitHub's delay
+  /// (`factsRead`, a guard and not a result), P12's grace never retires an attempt whose runner's
+  /// job has a message still to be read, so no short job's result is refused by the registration
+  /// that retirement settled.
+  val graceLosesNoJob = not(g.lostToGrace)
 
   /// I21: a busy answer cancels that retirement: it is never confirmed.
   val i21BusyCancelsRetirement = g.busyRetirements.intersect(g.confirmedRetirements) == Set()
@@ -660,6 +868,9 @@ module registration {
     noRemintAfterUnknown,
     i20SettledOrOnReaperList,
     deregisterBeforeStop,
+    noStopUnderAJob,
+    deregisteredRunsNoJob,
+    graceLosesNoJob,
     i21BusyCancelsRetirement,
     i22IssuedAndDeliveredOnce,
     issueUnknownLeavesOnlyOnObservation,
@@ -909,6 +1120,225 @@ module registration {
       .expect(stepOf(regs.get(1), atts.get(1)) == WITHDRAW)
       .then(withdrawRetirement(1))
       .expect(atts.get(1).vm and atts.get(1).retire == NOT_RETIRING and allInvariants)
+  }
+
+  // GH-12, the first part: the job completed and the runner's exit was never seen (it lingers):
+  // the probe finds the runner gone, and the retirement deregisters it by id before the stop.
+  run lingeringRunnerProbedAndRetiredTest = {
+    init.then(toConnected(1)).then(jobStarts(1))
+      .expect(not(halfEnded(regs.get(1), atts.get(1))))
+      .then(jobCompletes(1))
+      .expect(halfEnded(regs.get(1), atts.get(1)) and vmRunner.get(1))
+      .then(retireOnProbe(1)).expect(stepOf(regs.get(1), atts.get(1)) == DEREGISTER)
+      .then(requestDeregistration(1)).then(deregisterCall(1, false))
+      .then(confirmRetirement(1)).then(stopVm(1))
+      .expect(not(atts.get(1).vm) and regs.get(1).phase == DEREGISTERED and allInvariants)
+  }
+
+  // GH-12: a delivered runner presumed leaked (not seen online in time) takes a job after all.
+  // Its removal is refused busy while the job runs, then answered; the completion never came,
+  // nor the exit. The deregistered registration ends the job: the probe finds no runner, and the
+  // retirement is confirmed with nothing left to deregister.
+  run removedRunnerProbedAndRetiredTest = {
+    init.then(requestRegistration(1)).then(mintAnswered(1)).then(deliver(1)).then(presumeLeaked(1))
+      .then(runnerConnects(1)).then(jobStarts(1))
+      .then(requestDeregistration(1)).then(deregisterCall(1, false))
+      .expect(regs.get(1).phase == CONSUMED and not(halfEnded(regs.get(1), atts.get(1))))
+      .then(jobCompletionLost(1))
+      .then(requestDeregistration(1)).then(deregisterCall(1, false))
+      .expect(regs.get(1).phase == DEREGISTERED and halfEnded(regs.get(1), atts.get(1)))
+      .then(retireOnProbe(1)).expect(stepOf(regs.get(1), atts.get(1)) == CONFIRM)
+      .then(confirmRetirement(1)).then(stopVm(1))
+      .expect(not(atts.get(1).vm) and allInvariants)
+  }
+
+  /// A runner whose handle a restart orphaned, online and running a job it was given.
+  action orphanedRunnerTakesAJob(i: int): bool =
+    requestRegistration(i).then(mintAnswered(i)).then(deliverOrphaned(i)).then(runnerConnects(i))
+      .then(jobStarts(i))
+
+  // GH-12's review: the runner of an orphaned handle takes a job, which the attempt never binds,
+  // and completes it, and its exit is lost. The consumed registration is presumed leaked all the
+  // same; the removal is refused while the job runs, then answered, and the attempt retired.
+  run orphanedRunnersJobEndsAndIsRetiredTest = {
+    init.then(orphanedRunnerTakesAJob(1))
+      .expect(regs.get(1).phase == CONSUMED and not(atts.get(1).bound))
+      .then(presumeLeaked(1)).then(requestDeregistration(1)).then(deregisterCall(1, false))
+      .expect(regs.get(1).dereg == NO_DEREG and gh.get(1).busy and atts.get(1).vm)
+      .then(jobCompletes(1)).expect(regs.get(1).phase == COMPLETED and vmRunner.get(1))
+      .then(requestDeregistration(1)).then(deregisterCall(1, false))
+      .expect(regs.get(1).phase == DEREGISTERED)
+      .then(requestRetirement(1)).expect(stepOf(regs.get(1), atts.get(1)) == CONFIRM)
+      .then(confirmRetirement(1)).then(stopVm(1))
+      .expect(not(atts.get(1).vm) and allInvariants)
+  }
+
+  // ...and a drain meanwhile is served, not held back: busy withdraws it while the job runs, and
+  // the next one removes the runner before the stop.
+  run drainOfAnOrphanedRunnerWaitsForItsJobTest = {
+    init.then(orphanedRunnerTakesAJob(1)).then(presumeLeaked(1)).then(requestRetirement(1))
+      .then(confirmRetirement(1).fail())
+  }
+
+  run drainOfAnOrphanedRunnerFollowsItsJobTest = {
+    init.then(orphanedRunnerTakesAJob(1)).then(presumeLeaked(1)).then(requestRetirement(1))
+      .then(requestDeregistration(1)).then(deregisterCall(1, false))
+      .expect(stepOf(regs.get(1), atts.get(1)) == WITHDRAW)
+      .then(withdrawRetirement(1)).expect(atts.get(1).vm and vmRunner.get(1))
+      .then(jobCompletes(1)).then(requestRetirement(1))
+      .then(requestDeregistration(1)).then(deregisterCall(1, false))
+      .then(confirmRetirement(1)).then(stopVm(1))
+      .expect(not(atts.get(1).vm) and allInvariants)
+  }
+
+  /// GH-12's negative control, kept out of every step relation: a removal recorded although
+  /// GitHub answered busy.
+  action deregisteredDespiteBusy(i: int): bool = all {
+    gh.get(i).busy,
+    commit("observation", regs.set(i, { ...regs.get(i), phase: DEREGISTERED }), atts, gh,
+      vmRunner, g),
+  }
+
+  // ...which is no evidence of a job's end.
+  run deregisteredDespiteBusyViolatesTest = {
+    init.then(toConnected(1)).then(jobStarts(1)).then(deregisteredDespiteBusy(1))
+      .expect(halfEnded(regs.get(1), atts.get(1)) and not(deregisteredRunsNoJob))
+  }
+
+  // GH-12: a completed job whose runner exits is never probed.
+  run exitedAndCompletedIsNotProbedTest = {
+    init.then(toConnected(1)).then(jobStarts(1)).then(jobCompletes(1)).then(runnerExits(1, true))
+      .expect(not(halfEnded(regs.get(1), atts.get(1))))
+      .then(retireOnProbe(1).fail())
+  }
+
+  // GH-12: the runner exited under its job and the completion never came. While GitHub shows
+  // the runner busy the probe concludes nothing; once it is gone the attempt is retired.
+  run exitWithoutCompletionProbedAndRetiredTest = {
+    init.then(toConnected(1)).then(jobStarts(1)).then(runnerExits(1, true))
+      .expect(halfEnded(regs.get(1), atts.get(1)) and probedBusy(gh.get(1)))
+      .then(jobCompletionLost(1))
+      .expect(regs.get(1).phase == CONSUMED and not(probedBusy(gh.get(1))))
+      .then(retireOnProbe(1)).then(requestDeregistration(1)).then(deregisterCall(1, false))
+      .then(confirmRetirement(1)).then(stopVm(1))
+      .expect(regs.get(1).phase == DEREGISTERED and allInvariants)
+  }
+
+  run probedBusyConcludesNothingTest = {
+    init.then(toConnected(1)).then(jobStarts(1)).then(runnerExits(1, true))
+      .then(retireOnProbe(1).fail())
+  }
+
+  // GH-12: a probe GitHub cannot answer concludes nothing.
+  run unansweredProbeConcludesNothingTest = {
+    init.then(toConnected(1)).then(jobStarts(1)).then(jobCompletes(1)).then(ghToggles)
+      .expect(halfEnded(regs.get(1), atts.get(1)) and not(ghUp))
+      .then(retireOnProbe(1).fail())
+  }
+
+  // GH-12, the second part: the runner exited and took no job (it crashed). It waits G as any
+  // half-ended job; GitHub still lists it, offline; it is removed by its journaled id before the
+  // stop.
+  run exitWithoutJobDeregisteredFirstTest = {
+    init.then(toConnected(1)).then(runnerExits(1, true))
+      .expect(gh.get(1).present and not(gh.get(1).online))
+      .expect(unboundExit(regs.get(1), atts.get(1)) and halfEnded(regs.get(1), atts.get(1)))
+      .then(retireOnProbe(1)).expect(stepOf(regs.get(1), atts.get(1)) == DEREGISTER)
+      .then(requestDeregistration(1)).then(deregisterCall(1, false))
+      .expect(regs.get(1).phase == DEREGISTERED and not(gh.get(1).present))
+      .then(confirmRetirement(1)).then(stopVm(1))
+      .expect(not(atts.get(1).vm) and allInvariants)
+  }
+
+  /// A job shorter than the long poll: started and completed on the runner, which exits, before
+  /// either message is read.
+  action shortJobEndsUnread(i: int): bool =
+    toConnected(i).then(jobStartsUnread(i)).then(jobCompletesUnread(i)).then(runnerExits(i, true))
+
+  // GH-12: both messages arrive within G: nothing is retired before them, and the result is
+  // recorded; the attempt then retires as any completed job's, its removal answered "gone".
+  run lateFactsWithinTheGraceCompleteTest = {
+    init.then(shortJobEndsUnread(1))
+      .expect(unboundExit(regs.get(1), atts.get(1)) and not(factsRead(gh.get(1))))
+      .then(jobStartRead(1)).expect(regs.get(1).phase == CONSUMED and not(atts.get(1).bound))
+      .then(jobEndRead(1))
+      .expect(regs.get(1).phase == COMPLETED and not(halfEnded(regs.get(1), atts.get(1))))
+      .then(requestRetirement(1)).expect(stepOf(regs.get(1), atts.get(1)) == DEREGISTER)
+      .then(requestDeregistration(1)).then(deregisterCall(1, false))
+      .then(confirmRetirement(1)).then(stopVm(1))
+      .expect(not(atts.get(1).vm) and allInvariants)
+  }
+
+  run graceWaitsForEachLateFactTest = {
+    init.then(shortJobEndsUnread(1)).then(retireOnProbe(1).fail())
+  }
+
+  // GH-12: the start alone arrives, the completion being lost: probed after G and retired.
+  run lateStartAloneProbedAndRetiredTest = {
+    init.then(toConnected(1)).then(jobStartsUnread(1)).then(jobCompletionLost(1))
+      .then(runnerExits(1, true)).then(jobStartRead(1))
+      .expect(regs.get(1).phase == CONSUMED and halfEnded(regs.get(1), atts.get(1)))
+      .then(retireOnProbe(1)).then(requestDeregistration(1)).then(deregisterCall(1, false))
+      .then(confirmRetirement(1)).then(stopVm(1))
+      .expect(not(atts.get(1).vm) and allInvariants)
+  }
+
+  // GH-12: a drain's retirement of an exited runner does not wait for G. The unread messages of
+  // its job, if it had one, are then refused: the drain's cost, not the grace's.
+  run drainOfAnExitedRunnerWaitsForNoGraceTest = {
+    init.then(shortJobEndsUnread(1)).then(requestRetirement(1))
+      .then(requestDeregistration(1)).then(deregisterCall(1, false))
+      .then(confirmRetirement(1)).then(stopVm(1)).then(jobStartRead(1)).then(jobEndRead(1))
+      .expect(regs.get(1).phase == DEREGISTERED and not(atts.get(1).vm) and allInvariants)
+  }
+
+  /// GH-12's negative control, kept out of every step relation: the rule before 2026-12-22, an
+  /// exit with no job seen retired at once, before G.
+  action retireUnboundBeforeGrace(i: int): bool = {
+    val at = atts.get(i)
+    all {
+      halfEnded(regs.get(i), at),
+      unboundExit(regs.get(i), at),
+      commit("command", regs,
+        atts.set(i, { ...at, retire: RETIRE_REQUESTED, retirements: at.retirements + 1 }),
+        gh, vmRunner, { ...g, graceRetired: g.graceRetired.union(Set(i)) }),
+    }
+  }
+
+  // ...which loses the short job's result, though P11 was asked and nothing else is violated.
+  run retireUnboundBeforeGraceViolatesTest = {
+    init.then(shortJobEndsUnread(1)).then(retireUnboundBeforeGrace(1))
+      .then(requestDeregistration(1)).then(deregisterCall(1, false))
+      .then(jobStartRead(1)).then(jobEndRead(1))
+      .expect(regs.get(1).phase == DEREGISTERED and not(graceLosesNoJob))
+      .expect(deregisterBeforeStop and noStopUnderAJob and deregisteredRunsNoJob)
+  }
+
+  // GH-12, negative control: the VM of a runner that exited without a job stopped before its
+  // removal (mutant 21's action, which skips P11): the runner stays listed.
+  run exitWithoutJobStopFirstViolatesTest = {
+    init.then(toConnected(1)).then(runnerExits(1, true)).then(requestRetirement(1))
+      .then(confirmRetirementStopFirst(1)).then(stopVm(1))
+      .expect(gh.get(1).present and not(deregisterBeforeStop) and not(i20SettledOrOnReaperList))
+  }
+
+  /// GH-12's negative control, kept out of every step relation: a busy attempt retired with no
+  /// evidence that its job is over, and P11 not asked.
+  action retireBusyBeforeJobOver(i: int): bool = {
+    val at = atts.get(i)
+    all {
+      at.retire == NOT_RETIRING,
+      regs.get(i).phase == CONSUMED,
+      commit("command", regs,
+        atts.set(i, { ...at, retire: RETIRE_CONFIRMED, retirements: at.retirements + 1 }),
+        gh, vmRunner, g),
+    }
+  }
+
+  // ...which kills the job.
+  run retireBusyBeforeJobOverViolatesTest = {
+    init.then(toConnected(1)).then(jobStarts(1)).then(retireBusyBeforeJobOver(1)).then(stopVm(1))
+      .expect(not(noStopUnderAJob) and not(deregisterBeforeStop))
   }
 
   /// KER-04F's quarantine stop before ADR 0076, a negative control kept out of every step

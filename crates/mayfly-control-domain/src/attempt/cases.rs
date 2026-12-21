@@ -230,6 +230,17 @@ fn finished() -> Vec<Step> {
     then(busy(), [observe(Fact::RunnerExited { code: 0 })])
 }
 
+/// A busy attempt whose job is known over and whose runner's exit was never seen, its
+/// retirement waiting for the deregistration (GH-12).
+fn busy_retirement_waiting() -> Vec<Step> {
+    then(
+        busy(),
+        [AttemptCommand::RequestRetirement {
+            reason: RetireReason::JobDone,
+        }],
+    )
+}
+
 fn retiring() -> Vec<Step> {
     then(
         finished(),
@@ -528,6 +539,7 @@ pub(super) fn paths() -> Vec<Vec<Step>> {
         launched_after_restart(),
         backoff_holding_registration(),
         retirement_waiting_in_backoff(),
+        busy_retirement_waiting(),
         held_delete_adopted(),
         held_delete_not_applied(),
         held_unsent_delete(),
@@ -659,6 +671,58 @@ pub(super) fn cases() -> Vec<DeterminismCase<Attempt>> {
             finished(),
             AttemptCommand::RequestRetirement {
                 reason: RetireReason::JobDone,
+            },
+        ),
+        accepted(
+            "retire_busy_once_its_job_is_over_waits_for_deregistration",
+            busy(),
+            AttemptCommand::RequestRetirement {
+                reason: RetireReason::JobDone,
+            },
+        ),
+        refused(
+            "retire_busy_before_its_job_is_over_refused",
+            busy(),
+            AttemptCommand::RequestRetirement {
+                reason: RetireReason::GuestDied,
+            },
+        ),
+        refused(
+            "second_retirement_refused_while_one_waits_in_busy",
+            busy_retirement_waiting(),
+            AttemptCommand::RequestRetirement {
+                reason: RetireReason::JobDone,
+            },
+        ),
+        accepted(
+            "confirm_retirement_of_a_busy_attempt",
+            busy_retirement_waiting(),
+            AttemptCommand::ConfirmRetirement,
+        ),
+        accepted(
+            "withdraw_retirement_of_a_busy_attempt",
+            busy_retirement_waiting(),
+            AttemptCommand::WithdrawRetirement,
+        ),
+        accepted(
+            "retire_exited_without_a_job_waits_for_deregistration",
+            then(listening(), [observe(Fact::RunnerExited { code: 1 })]),
+            AttemptCommand::RequestRetirement {
+                reason: RetireReason::VmStopped,
+            },
+        ),
+        accepted(
+            "retire_done_unbound_waits_for_deregistration",
+            then(listening(), [observe(Fact::RunnerExited { code: 0 })]),
+            AttemptCommand::RequestRetirement {
+                reason: RetireReason::JobDone,
+            },
+        ),
+        accepted(
+            "retire_exited_without_its_completion_waits_for_deregistration",
+            finished(),
+            AttemptCommand::RequestRetirement {
+                reason: RetireReason::GuestDied,
             },
         ),
         accepted("delete_with_proof", stopped(), issue(8)),

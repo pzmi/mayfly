@@ -48,6 +48,8 @@ use mayfly_testkit::journal::MemoryJournal;
 
 use crate::attempts::{EPOCH, Harness, NOW, harness};
 
+mod job_end;
+
 const LABEL: &str = "mayfly";
 
 type Manager<'s> = RegistrationManager<
@@ -1310,8 +1312,8 @@ fn should_retire_the_attempt_when_its_job_completes_after_the_runner_exited() {
     assert!(apply_facts(&w).iter().all(Result::is_ok));
     let after = block_on(m.step(attempt(1)));
 
-    // then: nothing until the completion is recorded, then retired as done
-    assert_eq!(before, Ok(Step::Idle));
+    // then: nothing but P12's grace until the completion is recorded, then retired as done
+    assert_eq!(before, Ok(Step::Waiting("job_end_grace")));
     assert_eq!(held, None);
     assert_eq!(after, Ok(Step::Moved));
     assert_eq!(w.attempt(1).retire_reason, Some(RetireReason::JobDone));

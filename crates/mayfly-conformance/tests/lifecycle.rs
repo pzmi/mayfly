@@ -283,6 +283,93 @@ fn should_catch_a_mutated_decision_at_the_first_divergent_step_when_one_row_answ
     assert_eq!(lifecycle::known(&mutant), None);
 }
 
+/// `Attempt` before GH-12: a busy attempt takes no retirement, and one whose runner exited is
+/// retired at once, whatever job it bound, its registration never asked.
+#[derive(Debug, Clone, Copy, Default)]
+struct BeforeTheGrace;
+
+impl AttemptLike for BeforeTheGrace {}
+
+impl Aggregate for BeforeTheGrace {
+    const NAME: &'static str = Attempt::NAME;
+    type State = AttemptState;
+    type Body = AttemptCommand;
+    type Event = AttemptEvent;
+    type Rejection = AttemptRejection;
+
+    fn initial() -> AttemptState {
+        Attempt::initial()
+    }
+
+    fn decide(
+        state: &AttemptState,
+        command: Command<AttemptCommand>,
+    ) -> Result<Vec<AttemptEvent>, AttemptRejection> {
+        match (&command.body, state.phase) {
+            (AttemptCommand::RequestRetirement { .. }, Phase::Busy) => Err(AttemptRejection::Busy),
+            (AttemptCommand::RequestRetirement { .. }, Phase::Finished) => {
+                let unregistered = AttemptState {
+                    jit: Jit::None,
+                    ..state.clone()
+                };
+                Attempt::decide(&unregistered, command)
+            }
+            _ => Attempt::decide(state, command),
+        }
+    }
+
+    fn evolve(state: AttemptState, event: &AttemptEvent) -> AttemptState {
+        Attempt::evolve(state, event)
+    }
+}
+
+#[test]
+fn should_catch_the_rules_before_the_grace_when_a_job_half_ended() {
+    // given: GH-12's scenarios, each with the step its retirement is asked at: a busy attempt's,
+    // which the old rule refuses outright, and an exited runner's, which it grants at once,
+    // skipping the deregistration
+    let manifest = regression();
+    let cases = [
+        (
+            "lingeringRunnerRetiredAfterItsJob",
+            "retireJobDone",
+            vec!["refused", "retire_requested"],
+        ),
+        (
+            "removedRunnerRetiresABusyAttempt",
+            "retireJobDone",
+            vec!["refused", "retire_requested"],
+        ),
+        (
+            "exitWithoutJobWaitsForDeregistration",
+            "requestRetirement",
+            vec!["phase", "retire_requested"],
+        ),
+        (
+            "exitMidJobWaitsForDeregistration",
+            "retireExitedMidJob",
+            vec!["phase", "retire_requested"],
+        ),
+        (
+            "lateJobRetiredDoneAfterDeregistration",
+            "retireJobDone",
+            vec!["phase", "retire_requested"],
+        ),
+    ];
+    for (script, action, fields) in cases {
+        let (entry, trace) = load(&manifest, script);
+
+        // when
+        let real = lifecycle::replay::<Attempt>(&entry, &trace);
+        let mutant = divergence(lifecycle::replay::<BeforeTheGrace>(&entry, &trace));
+
+        // then
+        assert!(real.is_ok(), "{script}: {real:?}");
+        assert_eq!(mutant.action, action, "{script}: {mutant}");
+        assert_eq!(mutant.fields, fields, "{script}: {mutant}");
+    }
+}
+
 #[test]
 fn should_catch_a_mutated_evolve_at_the_first_divergent_step_when_a_stop_is_forgotten() {
     // given: the happy path, whose stop is answered at step 19

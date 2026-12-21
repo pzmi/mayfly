@@ -4,6 +4,7 @@
 
 use mayfly_control_domain::attempt::{
     AttemptCommand, AttemptEvent, AttemptState, DirectiveKind, DirectiveTag, Jit, Outcome, Phase,
+    RetireReason,
 };
 
 use super::support::{apply, matrix_states, stimuli};
@@ -89,6 +90,29 @@ fn broken(
         && !matches!(stimulus, AttemptCommand::ConfirmRetirement)
     {
         return Some("I21: retired before the deregistration answered");
+    }
+    // GH-12: a busy attempt's retirement waits only on the policy's word that its job is over
+    let job_done = matches!(
+        stimulus,
+        AttemptCommand::RequestRetirement {
+            reason: RetireReason::JobDone
+        }
+    );
+    if before.phase == Phase::Busy
+        && before.retirement_requested.is_none()
+        && after.phase == Phase::Busy
+        && after.retirement_requested.is_some()
+        && !job_done
+    {
+        return Some("busyRetiredOnlyOnceJobOver: a busy attempt retired with its job live");
+    }
+    if retired
+        && before.phase == Phase::Finished
+        && before.job_binding.is_none()
+        && after.vm_running
+        && !matches!(stimulus, AttemptCommand::ConfirmRetirement)
+    {
+        return Some("exitWithoutJobDeregisteredFirst: retired before the removal answered");
     }
     if matches!(before.phase, Phase::Quarantined { .. })
         && issued

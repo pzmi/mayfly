@@ -82,7 +82,8 @@ pub enum VanishDiscovery {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RetireReason {
-    /// Its job completed.
+    /// Its job completed; or, for a busy attempt with no completion recorded, GitHub holds its
+    /// runner no more, so no job runs there (GH-12).
     JobDone,
     /// The reconciler found more runners than demand.
     Surplus,
@@ -92,9 +93,10 @@ pub enum RetireReason {
     ImageReplaced,
     /// A stage failed with its retry budget spent.
     StageFailed,
-    /// The VM stopped under a job.
+    /// The VM stopped under a job, or its runner exited under one whose completion never came
+    /// (GH-12).
     GuestDied,
-    /// The VM stopped before it served a job.
+    /// The VM stopped before it served a job, or its runner exited before one was bound (GH-12).
     VmStopped,
     /// The runner registration's JIT was lost before delivery (`RegistrationIssueUnknown`).
     JitLost,

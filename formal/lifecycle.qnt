@@ -115,8 +115,16 @@ module lifecycle {
     heldBeforeAdoption: bool,
   }
 
-  /// The provider's truth, and whether the pending directive has taken effect yet.
-  type World = { exists: bool, instance: int, running: bool, applied: bool }
+  /// The provider's truth, and whether the pending directive has taken effect yet; and whether
+  /// GitHub reported the runner's job completed (`jobOver`, GH-12: `RegistrationCompleted` on the
+  /// registration's stream). The attempt's own stream never records it, so it is the attempt's
+  /// world: P12's registration manager reads it and tells the attempt by the reason it retires
+  /// with (`retireJobDone`). `runnerGone` is the registration's other word on it: deregistered
+  /// (`RegistrationDeregistered`), GitHub holds the attempt's runner no more. GitHub refuses the
+  /// removal of a runner that runs a job, so no job runs on it from then on; that is
+  /// `registration.qnt`'s to show (`deregisteredRunsNoJob`), and is taken as given here.
+  type World = { exists: bool, instance: int, running: bool, applied: bool, jobOver: bool,
+    runnerGone: bool }
 
   type Ghost = {
     // what the last action was: "init" | "saga" | "relay" | "timeout" | "command" |
@@ -330,6 +338,13 @@ module lifecycle {
       jitLeaked: x.jitLeaked or x.jit == "issued",
       unknown: x.unknown or (not(idle(x)) and x.sent), heldBeforeAdoption: false }
 
+  /// Whether a retirement for no particular evidence about the job waits for the deregistration
+  /// of the attempt's runner (I21, KER-04G, GH-12).
+  pure def retirementWaits(x: Attempt): bool = and {
+    x.jit != "none",
+    Set(ACTIVATING, LISTENING, BACKOFF).contains(x.phase) or (x.phase == FINISHED and x.job == NONE),
+  }
+
   pure def servedPhase(phase: str): bool = Set(LISTENING, BUSY, FINISHED).contains(phase)
 
   /// Records the history every action shares.
@@ -422,6 +437,31 @@ module lifecycle {
     not(x.retireRequested),
   }
 
+  /// The job of a busy attempt is known over: its completion is recorded, or, with none
+  /// recorded, GitHub holds its runner no more.
+  pure def jobKnownOver(world: World): bool = world.jobOver or world.runnerGone
+
+  /// `RequestRetirement{job_done}` (P12, GH-12). A finished attempt takes it once its job's
+  /// completion is recorded. It is the one retirement a busy attempt takes, once its job is known
+  /// over (`jobKnownOver`): its runner's exit was never reported (a lost `RunnerExited`, a runner
+  /// that lingers).
+  pure def canRetireJobDone(x: Attempt, world: World): bool = and {
+    idle(x),
+    (x.phase == BUSY and jobKnownOver(world)) or (x.phase == FINISHED and world.jobOver),
+    not(x.retireRequested),
+  }
+
+  /// `RequestRetirement{guest_died}` (P12, GH-12): the runner exited under its job, and the
+  /// job's completion never came. The job is the one the attempt bound, or one whose
+  /// `JobStarted` was read only after the exit: the attempt refuses to bind that one, so only the
+  /// registration (`Consumed`) knows it, and no field here tells it from no job at all.
+  pure def canRetireExitedMidJob(x: Attempt, jobOver: bool): bool = and {
+    idle(x),
+    not(jobOver),
+    x.phase == FINISHED,
+    not(x.retireRequested),
+  }
+
   pure def canQuarantine(x: Attempt): bool = idle(x) and not(terminal(x)) and x.phase != QUARANTINED
 
   /// `HoldCleanup`: only a delete's cleanup is held, once; whatever is pending (CP-04C).
@@ -446,7 +486,8 @@ module lifecycle {
         diagnostics: "none", runnerExited: false, vanished: false, dereg: "none", hold: false,
         heldBeforeAdoption: false,
       },
-      w' = { exists: false, instance: NONE, running: false, applied: false },
+      w' = { exists: false, instance: NONE, running: false, applied: false, jobOver: false,
+        runnerGone: false },
       g' = {
         lastKind: "init", prevUnknown: false, prevPhase: RESERVED, prevSent: false, cloneTargets: Set(), clones: 0,
         doubleIssue: false, launches: 0, jobsBound: Set(), illegalMint: false, leaked: false,
@@ -512,11 +553,12 @@ module lifecycle {
       // VM, even one an earlier delivery cloned and someone then removed, clones afresh; a
       // `VmCloned` always carries the instance id of a listed VM (VER-01F)
       if (world.exists) { ...world, applied: true }
-      else { exists: true, instance: fresh, running: false, applied: true }
+      else { ...world, exists: true, instance: fresh, running: false, applied: true }
     else if (world.applied) world
     else if (x.pending == START_VM) { ...world, running: world.exists, applied: true }
     else if (x.pending == STOP_VM) { ...world, running: false, applied: true }
-    else if (x.pending == DELETE_VM) { exists: false, instance: NONE, running: false, applied: true }
+    else if (x.pending == DELETE_VM)
+      { ...world, exists: false, instance: NONE, running: false, applied: true }
     else { ...world, applied: true }
 
   /// The attempt after the success reply of its pending directive (`world` already applied).
@@ -658,8 +700,7 @@ module lifecycle {
     g.clones >= 1,
     a.instance == NONE,
     not(terminal(a)),
-    commitWorld("world", a, { exists: true, instance: fresh, running: false, applied: w.applied },
-      g),
+    commitWorld("world", a, { ...w, exists: true, instance: fresh, running: false }, g),
   }
 
   action lateCloneLands = {
@@ -895,14 +936,54 @@ module lifecycle {
 
   /// `RequestRetirement{reason}`: a registered runner waits for its deregistration (I21),
   /// whether activating, listening or backing off from a failed fresh verification (KER-04G:
-  /// Backoff retired at once and skipped the deregistration).
+  /// Backoff retired at once and skipped the deregistration). A runner that exited before any
+  /// job was bound waits too (GH-12): it took no job, so GitHub, which removes an ephemeral
+  /// runner only with its job, may still list it, registered and offline.
   action requestRetirement = all {
     canRequestRetirement(a),
     commit("command",
-      if (Set(ACTIVATING, LISTENING, BACKOFF).contains(a.phase) and a.jit != "none")
-        { ...a, retireRequested: true }
-      else retire(a),
+      if (retirementWaits(a)) { ...a, retireRequested: true } else retire(a),
       g),
+  }
+
+  /// GitHub reports the runner's job completed (`JobCompleted`, recorded on the registration):
+  /// the attempt's stream does not move. It may come before or after the runner's exit, or never.
+  /// A job shorter than the long-poll hold may have its start and its end read only after the
+  /// exit; the attempt, finished, binds no job then (`canBindJob`), and the completion is
+  /// recorded with none bound.
+  action jobCompletes = all {
+    a.job != NONE or a.runnerExited,
+    not(w.jobOver),
+    commitWorld("world", a, { ...w, jobOver: true }, g),
+  }
+
+  /// GitHub holds the attempt's runner no more (`RegistrationDeregistered`): a presumed leaked
+  /// runner removed by its id (P13), or a retirement's removal whose attempt then bound a job
+  /// read late. The attempt's stream does not move.
+  action runnerDeregistered = all {
+    a.jit != "none",
+    not(w.runnerGone),
+    commitWorld("world", a, { ...w, runnerGone: true }, g),
+  }
+
+  /// `RequestRetirement{job_done}` once the job is known over (GH-12): a finished attempt that
+  /// bound its job retires at once (GitHub removed the ephemeral runner with its job); a busy
+  /// one, whose runner may still live in the VM, waits for its deregistration first (I21, P11).
+  /// So does a finished one that bound none: its stream shows no job, so it takes no other word
+  /// than the removal's answer (`exitWithoutJobDeregisteredFirst`). The grace G and the probe
+  /// before it are the policy's (`registration.qnt`'s `retireOnProbe`).
+  action retireJobDone = all {
+    canRetireJobDone(a, w),
+    commit("command",
+      if (a.phase == BUSY or retirementWaits(a)) { ...a, retireRequested: true } else retire(a),
+      g),
+  }
+
+  /// `RequestRetirement{guest_died}` for a runner that exited under a job whose completion
+  /// never came (GH-12): GitHub may still list it, so its removal by id comes first.
+  action retireExitedMidJob = all {
+    canRetireExitedMidJob(a, w.jobOver),
+    commit("command", { ...a, retireRequested: true }, g),
   }
 
   /// Whether P11 has a deregistration of this attempt to answer: a retirement's, or a
@@ -1021,7 +1102,11 @@ module lifecycle {
     beginActivation,
     recordJitHandle,
     bindJob,
+    jobCompletes,
+    runnerDeregistered,
     requestRetirement,
+    retireJobDone,
+    retireExitedMidJob,
     confirmRetirement,
     withdrawRetirement,
     quarantineCommand,
@@ -1052,8 +1137,13 @@ module lifecycle {
     beginActivation,
     recordJitHandle,
     bindJob,
+    jobCompletes,
+    runnerDeregistered,
     all { Set(FINISHED, ACTIVATING).contains(a.phase), requestRetirement },
+    retireJobDone,
+    retireExitedMidJob,
     confirmRetirement,
+    withdrawRetirement,
     adopt,
     close,
   }
@@ -1077,7 +1167,7 @@ module lifecycle {
         granted: activated,
         freshEpoch: if (activated) a.epoch else NONE,
       },
-      { exists: true, instance: instance, running: true, applied: true },
+      { ...w, exists: true, instance: instance, running: true, applied: true },
       {
         ...g,
         cloneTargets: g.cloneTargets.union(Set((a.name, a.generation))),
@@ -1115,7 +1205,10 @@ module lifecycle {
     beginActivation,
     recordJitHandle,
     bindJob,
+    jobCompletes,
+    runnerDeregistered,
     requestRetirement,
+    retireJobDone,
     confirmRetirement,
     quarantineCommand,
     adopt,
@@ -1240,6 +1333,41 @@ module lifecycle {
   /// word (ADR 0025).
   val i21DeregisterBeforeStop = not(g.stopBeforeDeregister)
 
+  /// I21 (GH-12), busyRetiredOnlyOnceJobOver: a busy attempt has a retirement waiting only once
+  /// GitHub reported its job completed; until then its runner is left to its job. That is the
+  /// rule for every runner GitHub still holds; one it holds no more runs no job, and is the only
+  /// other evidence taken.
+  val busyRetiredOnlyOnceJobOver = and {
+    (a.phase == BUSY and a.retireRequested and not(w.runnerGone)) implies w.jobOver,
+    (a.phase == BUSY and a.retireRequested) implies jobKnownOver(w),
+  }
+
+  /// I14, I21 (GH-12), jobNeverStoppedUnderItsRunner: an attempt whose runner was not seen
+  /// exiting retires with its VM running, which commits to stopping it, only once its bound job
+  /// is known over. An operator's resolution ends the protection (ADR 0025).
+  val jobNeverStoppedUnderItsRunner =
+    (and {
+      a.phase == RETIRING,
+      a.vmRunning,
+      a.job != NONE,
+      not(a.runnerExited),
+      not(g.operatorResolved),
+    }) implies jobKnownOver(w)
+
+  /// I20, I21 (GH-12), exitWithoutJobDeregisteredFirst: an attempt whose runner exited with no
+  /// job bound retires with its VM running only after P11 had the deregistration's answer: if the
+  /// runner took no job, GitHub may still list it, registered and offline, and nothing else
+  /// removes it by its id once the VM is gone but the reaper's daily listing.
+  val exitWithoutJobDeregisteredFirst =
+    (and {
+      a.phase == RETIRING,
+      a.vmRunning,
+      a.runnerExited,
+      a.job == NONE,
+      a.jit != "none",
+      not(g.operatorResolved),
+    }) implies g.deregistered
+
   /// heldCleanupIssuesAndSendsNothing (CP-04C; plan §10, "Deleting | present | active"): while
   /// the cleanup is held, the saga issues no directive and the relay sends none, so no delete
   /// (and no stop) reaches a VM whose runner GitHub shows active until the release.
@@ -1255,6 +1383,9 @@ module lifecycle {
     i13NoDuplicateClones,
     i14OneJob,
     i21DeregisterBeforeStop,
+    busyRetiredOnlyOnceJobOver,
+    jobNeverStoppedUnderItsRunner,
+    exitWithoutJobDeregisteredFirst,
     heldCleanupIssuesAndSendsNothing,
     i22JitMintedOnceAfterGrantAndVerification,
     i30GuestNeverDecidesOwnership,
@@ -1499,6 +1630,20 @@ module lifecycle {
       .expect(not(canBindJob(a)))
       .then(requestRetirement).then(confirmRetirement)
       .expect(a.phase == RETIRING and g.jobsBound.size() == 0 and allInvariants)
+  }
+
+  // GH-12's review: such a runner took a job all the same (its registration alone knows it). A
+  // retirement waits for the deregistration; busy withdraws it while the job runs, the attempt
+  // still listening with its VM running; the next one is confirmed and the VM stopped.
+  run orphanedRunnerRetiredAfterItsBusyAnswerTest = {
+    initWith(1, 1).then(toPrepared).then(beginActivation).then(issueNext).then(ok)
+      .then(recordJitHandle).then(issueNext).then(adopt).then(ok)
+      .then(requestRetirement).expect(a.retireRequested and not(canIssueNext(a)))
+      .then(withdrawRetirement)
+      .expect(a.phase == LISTENING and a.vmRunning and not(canBindJob(a)) and not(canIssueNext(a)))
+      .then(requestRetirement).then(confirmRetirement).expect(a.phase == RETIRING)
+      .then(issueNext).then(ok)
+      .then(issueNext).expect(a.pending == STOP_VM and allInvariants)
   }
 
   // A delete the data plane keeps refusing ends in quarantine, within the budget.
@@ -1821,8 +1966,9 @@ module lifecycle {
   }
 
   // KER-04G, negative controls of `i21DeregisterBeforeStop`: a launch refused definitely
-  // leaves no runner in the VM, and a runner that exited can take no job there, so either
-  // retirement stops the VM at once without a violation.
+  // leaves no runner in the VM, and a runner that exited after its job can take no other, so
+  // either retirement stops the VM at once without a violation. (GH-12: one that exited with no
+  // job waits, `exitWithoutJobWaitsForDeregistrationTest`.)
   run stopAfterRefusedLaunchNeedsNoDeregistrationTest = {
     initWith(1, 1).then(prepareAtOnceWith(1, true)).then(recordJitHandle).then(issueNext)
       .then(replyRefused).expect(a.phase == RETIRING and not(g.runnerMayLive))
@@ -1832,9 +1978,171 @@ module lifecycle {
 
   run stopAfterRunnerExitedNeedsNoDeregistrationTest = {
     initWith(1, 1).then(prepareAtOnceWith(1, true)).then(recordJitHandle).then(issueNext)
-      .then(ok).then(runnerExited).then(requestRetirement).expect(a.phase == RETIRING)
+      .then(ok).then(bindJobWith(1)).then(runnerExited).then(requestRetirement)
+      .expect(a.phase == RETIRING)
       .then(issueNext).then(ok)
       .then(issueNext).expect(a.pending == STOP_VM and i21DeregisterBeforeStop)
+  }
+
+  // GH-12, the first part: the job completed and the runner never reported its exit. Before the
+  // completion a busy attempt takes no retirement; after it the retirement waits for the
+  // deregistration, across a restart too, and only its answer stops the VM.
+  run lingeringRunnerRetiredAfterItsJobTest = {
+    initWith(1, 1).then(toPrepared).then(toListening).then(bindJobWith(1))
+      .expect(a.phase == BUSY and not(canRetireJobDone(a, w)))
+      .then(jobCompletes).expect(a.phase == BUSY and not(a.retireRequested))
+      .then(retireJobDone)
+      .expect(a.phase == BUSY and a.retireRequested and not(canIssueNext(a)))
+      .then(adopt).expect(a.phase == BUSY and a.retireRequested and a.epoch == 2)
+      .then(confirmRetirement).expect(a.phase == RETIRING and allInvariants)
+      .then(issueNext).then(ok)
+      .then(issueNext).expect(a.pending == STOP_VM and allInvariants)
+  }
+
+  // GH-12, I21: GitHub answers busy for that removal: only the retirement is withdrawn; the
+  // attempt stays busy with its job, and a later one may ask again. The runner's exit meanwhile
+  // finishes the attempt with the request still waiting, and the confirmation retires it there.
+  run lingeringRunnerBusyWithdrawsOnlyTheRetirementTest = {
+    initWith(1, 1).then(toPrepared).then(toListening).then(bindJobWith(1)).then(jobCompletes)
+      .then(retireJobDone).then(withdrawRetirement)
+      .expect(a.phase == BUSY and not(a.retireRequested) and a.job == 1 and a.vmRunning)
+      .expect(not(canIssueNext(a)) and canRetireJobDone(a, w))
+      .then(retireJobDone).then(runnerExited).expect(a.phase == FINISHED and a.retireRequested)
+      .then(confirmRetirement).expect(a.phase == RETIRING and allInvariants)
+  }
+
+  // GH-12: GitHub holds the busy attempt's runner no more, and neither its job's completion nor
+  // its exit was recorded (a leaked runner removed by its id: the completion of a job it ran is
+  // then refused by the settled registration). The runner may still linger in the VM, so the
+  // retirement passes P11, which confirms it at once.
+  run removedRunnerRetiresABusyAttemptTest = {
+    initWith(1, 1).then(toPrepared).then(toListening).then(bindJobWith(1))
+      .expect(not(canRetireJobDone(a, w)))
+      .then(runnerDeregistered)
+      .expect(a.phase == BUSY and not(w.jobOver) and canRetireJobDone(a, w))
+      .then(retireJobDone).expect(a.phase == BUSY and a.retireRequested and allInvariants)
+      .then(confirmRetirement).expect(a.phase == RETIRING and allInvariants)
+      .then(issueNext).then(ok)
+      .then(issueNext).expect(a.pending == STOP_VM and allInvariants)
+  }
+
+  // GH-12: the removal says nothing of how a finished attempt's job ended: with no completion
+  // recorded it is retired `guest_died`, never `job_done`.
+  run removedRunnerIsNoCompletionTest = {
+    initWith(1, 1).then(toPrepared).then(toListening).then(bindJobWith(1)).then(runnerExited)
+      .then(runnerDeregistered)
+      .expect(not(canRetireJobDone(a, w)) and canRetireExitedMidJob(a, w.jobOver))
+  }
+
+  // GH-12: a job that completed and whose runner exited is retired at once, in either order.
+  run exitAndCompletionRetireAtOnceTest = {
+    initWith(1, 1).then(toPrepared).then(toListening).then(bindJobWith(1)).then(runnerExited)
+      .expect(not(canRetireJobDone(a, w)))
+      .then(jobCompletes).then(retireJobDone)
+      .expect(a.phase == RETIRING and not(a.retireRequested) and allInvariants)
+  }
+
+  // GH-12, the second part: the runner exited before any job was bound: its retirement waits
+  // for its removal by id, and only the answer stops the VM.
+  run exitWithoutJobWaitsForDeregistrationTest = {
+    initWith(1, 1).then(toPrepared).then(toListening).then(runnerExited)
+      .expect(a.phase == FINISHED and a.job == NONE)
+      .then(requestRetirement)
+      .expect(a.phase == FINISHED and a.retireRequested and not(canIssueNext(a)))
+      .then(confirmRetirement).expect(a.phase == RETIRING and allInvariants)
+      .then(issueNext).then(ok)
+      .then(issueNext).expect(a.pending == STOP_VM and allInvariants)
+  }
+
+  // GH-12: the runner exited under its job and the completion never came: the same wait.
+  run exitMidJobWaitsForDeregistrationTest = {
+    initWith(1, 1).then(toPrepared).then(toListening).then(bindJobWith(1)).then(runnerExited)
+      .then(retireExitedMidJob)
+      .expect(a.phase == FINISHED and a.retireRequested and not(canIssueNext(a)))
+      .then(confirmRetirement).expect(a.phase == RETIRING and allInvariants)
+      .then(issueNext).then(ok)
+      .then(issueNext).expect(a.pending == STOP_VM and allInvariants)
+  }
+
+  // GH-12: a short job, its start and its end read only after the runner's exit: the attempt binds
+  // nothing, stays finished, and is retired `job_done` after the removal's answer.
+  run lateJobRetiredDoneAfterDeregistrationTest = {
+    initWith(1, 1).then(toPrepared).then(toListening).then(runnerExited)
+      .expect(a.phase == FINISHED and a.job == NONE and not(canBindJob(a)))
+      .expect(not(canRetireJobDone(a, w)))
+      .then(jobCompletes).expect(canRetireJobDone(a, w) and not(canRetireExitedMidJob(a, w.jobOver)))
+      .then(retireJobDone)
+      .expect(a.phase == FINISHED and a.retireRequested and not(canIssueNext(a)) and allInvariants)
+      .then(confirmRetirement).expect(a.phase == RETIRING and a.job == NONE and allInvariants)
+      .then(issueNext).then(ok)
+      .then(issueNext).expect(a.pending == STOP_VM and allInvariants)
+  }
+
+  // GH-12, I21: a busy answer to that removal withdraws the retirement alone.
+  run lateJobBusyWithdrawsOnlyTheRetirementTest = {
+    initWith(1, 1).then(toPrepared).then(toListening).then(runnerExited).then(jobCompletes)
+      .then(retireJobDone).then(withdrawRetirement)
+      .expect(a.phase == FINISHED and not(a.retireRequested) and a.vmRunning)
+      .expect(canRetireJobDone(a, w) and allInvariants)
+  }
+
+  // GH-12: only the late job's start was read: retired `guest_died`, with the same wait.
+  run lateStartAloneWaitsForDeregistrationTest = {
+    initWith(1, 1).then(toPrepared).then(toListening).then(runnerExited).then(retireExitedMidJob)
+      .expect(a.phase == FINISHED and a.job == NONE and a.retireRequested and not(canIssueNext(a)))
+      .then(confirmRetirement).expect(a.phase == RETIRING and allInvariants)
+  }
+
+  // GH-12: neither a quarantined attempt nor one already retiring, its cleanup held or not, is
+  // retired by the grace.
+  run graceRetiresNothingElseTest = {
+    initWith(1, 1).then(toPrepared).then(toListening).then(bindJobWith(1)).then(jobCompletes)
+      .then(quarantineCommand)
+      .expect(a.phase == QUARANTINED and not(canRetireJobDone(a, w))
+        and not(canRetireExitedMidJob(a, w.jobOver)) and not(canRequestRetirement(a)))
+  }
+
+  run graceRetiresNoHeldCleanupTest = {
+    initWith(1, 1).then(toPrepared).then(toListening).then(bindJobWith(1)).then(runnerExited)
+      .then(jobCompletes).then(retireJobDone).expect(not(canRetireJobDone(a, w)))
+      .then(issueNext).then(ok).then(issueNext).then(ok).then(issueNext)
+      .then(holdCleanup).then(adopt)
+      .expect(a.hold and a.phase == DELETING and not(canRetireJobDone(a, w))
+        and not(canRetireExitedMidJob(a, w.jobOver)))
+  }
+
+  // GH-12, negative control: a busy attempt retired before its job is known over (forced here:
+  // `retireJobDone` reads `jobOver`), then confirmed, stops the VM under its job.
+  run busyRetiredBeforeItsJobIsOverIsFlaggedTest = {
+    initWith(1, 1).then(toPrepared).then(toListening).then(bindJobWith(1))
+      .then(commit("command", { ...a, retireRequested: true }, g))
+      .expect(not(busyRetiredOnlyOnceJobOver))
+      .then(confirmRetirement)
+      .expect(a.phase == RETIRING and not(jobNeverStoppedUnderItsRunner))
+  }
+
+  // GH-12, negative control: a busy attempt retired at once once its job is over, skipping the
+  // deregistration of the runner that may linger in its VM.
+  run lingeringRunnerStoppedAtOnceIsFlaggedTest = {
+    initWith(1, 1).then(toPrepared).then(toListening).then(bindJobWith(1)).then(jobCompletes)
+      .then(commit("command", retire(a), g))
+      .expect(a.phase == RETIRING and not(i21DeregisterBeforeStop))
+  }
+
+  // GH-12, negative control: the rule before GH-12, which stopped the VM of a runner that
+  // exited without a job at once, its runner still listed.
+  run exitWithoutJobStoppedAtOnceIsFlaggedTest = {
+    initWith(1, 1).then(toPrepared).then(toListening).then(runnerExited)
+      .then(commit("command", retire(a), g))
+      .expect(a.phase == RETIRING and not(exitWithoutJobDeregisteredFirst))
+  }
+
+  // GH-12, negative control: `job_done` granted at once to a finished attempt that bound no job,
+  // on the registration's word alone.
+  run lateJobStoppedAtOnceIsFlaggedTest = {
+    initWith(1, 1).then(toPrepared).then(toListening).then(runnerExited).then(jobCompletes)
+      .then(commit("command", retire(a), g))
+      .expect(a.phase == RETIRING and not(exitWithoutJobDeregisteredFirst))
   }
 
   // KER-04G, positive control of `i21DeregisterBeforeStop`: the invariant flags a retirement
@@ -2114,6 +2422,12 @@ module lifecycle_traces {
     s("beginActivation"), ISSUE, OK, s("recordJitHandle"), ISSUE, s("adopt"), OK,
     s("requestRetirement"), s("confirmRetirement"),
   ])
+  /// GH-12: the same runner took a job; busy withdraws the first retirement.
+  pure val ORPHANED_RUNNER_RETIRED_AFTER_ITS_BUSY_ANSWER = TO_PREPARED.concat([
+    s("beginActivation"), ISSUE, OK, s("recordJitHandle"), ISSUE, s("adopt"), OK,
+    s("requestRetirement"), s("withdrawRetirement"), s("requestRetirement"),
+    s("confirmRetirement"), ISSUE, OK, ISSUE,
+  ])
   pure val DELETE_REFUSED_REPEATEDLY_QUARANTINES = TO_PREPARED.concat([
     s("requestRetirement"), ISSUE, OK, ISSUE, OK, ISSUE, s("replyRefused"), ISSUE,
     s("replyRefused"),
@@ -2223,6 +2537,36 @@ module lifecycle_traces {
     SENT, s("holdCleanup"), s("adopt"), s("vmVanishedBeforeGet"), s("close"),
   ])
 
+  // GH-12: P12's grace, see `busyRetiredOnlyOnceJobOver` and `exitWithoutJobDeregisteredFirst`.
+  /// A listening runner's job bound.
+  pure val TO_BUSY = TO_PREPARED.concat(TO_LISTENING).concat([s("bindJob")])
+  /// A job over whose runner lingers: retired after its deregistration, across a restart.
+  pure val LINGERING_RUNNER_RETIRED_AFTER_ITS_JOB = TO_BUSY.concat([
+    s("jobCompletes"), s("retireJobDone"), s("adopt"), s("confirmRetirement"), ISSUE, OK, ISSUE,
+  ])
+  /// A busy answer withdraws that retirement only; the next outlives the runner's late exit.
+  pure val LINGERING_RUNNER_BUSY_WITHDRAWS_ONLY_THE_RETIREMENT = TO_BUSY.concat([
+    s("jobCompletes"), s("retireJobDone"), s("withdrawRetirement"), s("retireJobDone"),
+    s("runnerExited"), s("confirmRetirement"),
+  ])
+  /// A busy attempt whose runner GitHub holds no more, nothing else recorded.
+  pure val REMOVED_RUNNER_RETIRES_A_BUSY_ATTEMPT = TO_BUSY.concat([
+    s("runnerDeregistered"), s("retireJobDone"), s("confirmRetirement"), ISSUE, OK, ISSUE,
+  ])
+  /// A runner that exits without a job is deregistered before its VM is stopped.
+  pure val EXIT_WITHOUT_JOB_WAITS_FOR_DEREGISTRATION = TO_PREPARED.concat(TO_LISTENING).concat([
+    s("runnerExited"), s("requestRetirement"), s("confirmRetirement"), ISSUE, OK, ISSUE,
+  ])
+  /// A job whose start and end are read only after the exit: done, after the same wait.
+  pure val LATE_JOB_RETIRED_DONE_AFTER_DEREGISTRATION = TO_PREPARED.concat(TO_LISTENING).concat([
+    s("runnerExited"), s("jobCompletes"), s("retireJobDone"), s("confirmRetirement"),
+    ISSUE, OK, ISSUE,
+  ])
+  /// A runner that exits under a job whose completion never comes: the same.
+  pure val EXIT_MID_JOB_WAITS_FOR_DEREGISTRATION = TO_BUSY.concat([
+    s("runnerExited"), s("retireExitedMidJob"), s("confirmRetirement"), ISSUE, OK, ISSUE,
+  ])
+
   action tinit = {
     nondet name = Set(1).oneOf()
     nondet generation = Set(1).oneOf()
@@ -2263,7 +2607,11 @@ module lifecycle_traces {
       all { x.kind == "beginActivation", L::beginActivation },
       all { x.kind == "recordJitHandle", L::recordJitHandle },
       all { x.kind == "bindJob", L::bindJobWith(job) },
+      all { x.kind == "jobCompletes", L::jobCompletes },
+      all { x.kind == "runnerDeregistered", L::runnerDeregistered },
       all { x.kind == "requestRetirement", L::requestRetirement },
+      all { x.kind == "retireJobDone", L::retireJobDone },
+      all { x.kind == "retireExitedMidJob", L::retireExitedMidJob },
       all { x.kind == "confirmRetirement", L::confirmRetirement },
       all { x.kind == "withdrawRetirement", L::withdrawRetirement },
       all { x.kind == "quarantineCommand", L::quarantineCommand },
@@ -2320,5 +2668,15 @@ module lifecycle_traces {
   action vmVanishedBeforeGetIsObservedAbsent = script(VM_VANISHED_BEFORE_GET_IS_OBSERVED_ABSENT)
   action deleteBetweenListAndGetIsDeleted = script(DELETE_BETWEEN_LIST_AND_GET_IS_DELETED)
   action getFailureConcludesNothing = script(GET_FAILURE_CONCLUDES_NOTHING)
+  action lingeringRunnerRetiredAfterItsJob = script(LINGERING_RUNNER_RETIRED_AFTER_ITS_JOB)
+  action lingeringRunnerBusyWithdrawsOnlyTheRetirement =
+    script(LINGERING_RUNNER_BUSY_WITHDRAWS_ONLY_THE_RETIREMENT)
+  action removedRunnerRetiresABusyAttempt = script(REMOVED_RUNNER_RETIRES_A_BUSY_ATTEMPT)
+  action exitWithoutJobWaitsForDeregistration = script(EXIT_WITHOUT_JOB_WAITS_FOR_DEREGISTRATION)
+  action exitMidJobWaitsForDeregistration = script(EXIT_MID_JOB_WAITS_FOR_DEREGISTRATION)
+  action lateJobRetiredDoneAfterDeregistration =
+    script(LATE_JOB_RETIRED_DONE_AFTER_DEREGISTRATION)
+  action orphanedRunnerRetiredAfterItsBusyAnswer =
+    script(ORPHANED_RUNNER_RETIRED_AFTER_ITS_BUSY_ANSWER)
 
 }

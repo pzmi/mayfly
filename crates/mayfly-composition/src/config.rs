@@ -37,12 +37,14 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use mayfly_adapter_github::{BaseProblem, Url, event_name, parse_base, split_full_name};
+use mayfly_control::github::LONG_POLL_HOLD;
 use mayfly_control_domain::capacity;
 use mayfly_control_domain::demand::{EventName, RepositoryName, TrustPolicy};
 use mayfly_control_domain::reconcile::PolicyOf;
 use mayfly_domain::{PoolName, SecretRef};
 use toml::{Table, Value};
 
+use crate::daemon::RUNNER_STATUS_EVERY;
 use crate::exit_code;
 
 /// The schema this build reads.
@@ -170,7 +172,26 @@ pub struct GithubConfig {
     /// organisation's fork-PR setting for private repositories and refuse its pools while
     /// workflows from fork pull requests run ("Administration: Read").
     pub check_fork_pr_setting: bool,
+    /// `job_end_grace` (P12's grace G, GH-12; owner, 2026-12-21): how long a job of which only
+    /// one end is known, its completion or its runner's exit, waits for the other before the
+    /// runner is probed at GitHub and its attempt retired. [`DEFAULT_JOB_END_GRACE`] when absent;
+    /// below [`JOB_END_GRACE_FLOOR`] it is refused. Pinned by
+    /// `tests/config.rs::should_refuse_the_job_end_grace_when_it_is_below_the_poll_hold_and_the_exit`.
+    pub job_end_grace: Duration,
 }
+
+/// `[github] job_end_grace` when absent: five minutes (owner, 2026-12-21).
+pub const DEFAULT_JOB_END_GRACE: Duration =
+    Duration::from_millis(mayfly_control::registration::DEFAULT_JOB_END_GRACE.get());
+
+/// The least `[github] job_end_grace` (the owner's rule, 2026-12-21: not below the long-poll hold
+/// plus the runner's exit time): the hold, about 50 s, for which a job's completion may wait at
+/// GitHub (`doc/github-scaleset.md` §4.1), plus the interval at which the data plane reads a
+/// runner's status, 10 s, which stands for the exit time. It is how long an exit may go unread,
+/// not how long the runner takes to shut down, which is not measured. Below the floor a healthy
+/// job's second end may not have been read yet, and such jobs would be probed.
+pub const JOB_END_GRACE_FLOOR: Duration =
+    Duration::from_millis(LONG_POLL_HOLD.get() + RUNNER_STATUS_EVERY.get());
 
 impl GithubConfig {
     /// Whether the API is github.com's, where jobs are assigned with no offer and every pool
@@ -1003,6 +1024,7 @@ fn section_keys(key: &str) -> &'static [&'static str] {
             "api_url",
             "web_url",
             "check_fork_pr_setting",
+            "job_end_grace",
         ],
         "host" => &[
             "reserve_memory_mib",
@@ -1131,6 +1153,8 @@ fn read_github(reader: &mut Reader) -> Option<GithubConfig> {
     let web_url = reader.base_url("web_url", DEFAULT_WEB_URL, "https://ghes.example");
     let check_fork_pr_setting =
         reader.boolean("check_fork_pr_setting", "check_fork_pr_setting = true");
+    let grace_range = JOB_END_GRACE_FLOOR..=Duration::from_secs(86_400);
+    let job_end_grace = reader.duration("job_end_grace", &grace_range, "5m");
 
     let organisation = organisation.filter(|text| {
         let ok = organisation_ok(text);
@@ -1181,6 +1205,7 @@ fn read_github(reader: &mut Reader) -> Option<GithubConfig> {
         api_url: api_url?,
         web_url: web_url?,
         check_fork_pr_setting: check_fork_pr_setting.unwrap_or(false),
+        job_end_grace: job_end_grace.unwrap_or(DEFAULT_JOB_END_GRACE),
     })
 }
 

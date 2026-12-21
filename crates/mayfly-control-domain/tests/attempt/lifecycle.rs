@@ -10,12 +10,12 @@ use mayfly_control_domain::{Actor, Rejection};
 
 use super::support::Step;
 use super::support::{
-    OPERATOR, SAGA, activating, apply, at, backoff_holding_registration, booting, busy, cloning,
-    deleting, directive, doubted, event, facts, finished, handle, held_delete_adopted,
-    held_delete_not_applied, held_unsent_delete_adopted, instance, issue, jit_issued, listening,
-    observe, observe_in, other_instance, prepared, quarantined, quarantined_busy,
-    quarantined_registered, reach, retiring, saga, stimuli, stopped, then, unknown, unknown_clone,
-    verified_activation, verifying,
+    OPERATOR, SAGA, activating, apply, at, backoff_holding_registration, booting, busy,
+    busy_retirement_waiting, cloning, deleting, directive, doubted, event, facts, finished,
+    finished_without_a_job, handle, held_delete_adopted, held_delete_not_applied,
+    held_unsent_delete_adopted, instance, issue, jit_issued, listening, observe, observe_in,
+    other_instance, prepared, quarantined, quarantined_busy, quarantined_registered, reach,
+    retiring, saga, stimuli, stopped, then, unknown, unknown_clone, verified_activation, verifying,
 };
 
 fn issued_kind(events: &[AttemptEvent]) -> Option<DirectiveKind> {
@@ -163,7 +163,7 @@ fn should_leave_unknown_only_on_an_observation_when_every_command_is_tried() {
         })),
     );
     // then
-    assert_eq!(after_commands.len(), 18);
+    assert_eq!(after_commands.len(), 20);
     assert!(
         after_commands.iter().all(|(_, unknown)| *unknown),
         "{after_commands:?}"
@@ -433,6 +433,142 @@ fn should_wait_for_deregistration_when_a_registered_runner_is_retired() {
     );
     let (retired, _) = confirmed.unwrap_or_else(|r| panic!("{r:?}"));
     assert_eq!(retired.phase, Phase::Retiring);
+}
+
+const REASONS: [RetireReason; 11] = [
+    RetireReason::JobDone,
+    RetireReason::Surplus,
+    RetireReason::Drain,
+    RetireReason::ImageReplaced,
+    RetireReason::StageFailed,
+    RetireReason::GuestDied,
+    RetireReason::VmStopped,
+    RetireReason::JitLost,
+    RetireReason::JitPresumedLeaked,
+    RetireReason::LaunchRefused,
+    RetireReason::QuarantineResolved,
+];
+
+#[test]
+fn should_wait_for_the_deregistration_when_a_busy_attempts_job_is_known_over() {
+    // given: GH-12, a busy attempt whose job completed and whose runner's exit was never seen
+    let (waiting, history) = reach(&busy_retirement_waiting());
+    // when: nothing answers yet; GitHub removed the runner; it answered busy; or the runner's
+    // exit is seen after all, and then GitHub answers
+    let nothing = apply(&waiting, saga(issue(6)));
+    let confirmed = apply(&waiting, saga(AttemptCommand::ConfirmRetirement));
+    let withdrawn = apply(&waiting, saga(AttemptCommand::WithdrawRetirement));
+    let exited = apply(&waiting, saga(observe(Fact::RunnerExited { code: 0 })))
+        .and_then(|(s, _)| apply(&s, saga(AttemptCommand::ConfirmRetirement)));
+    // then: the VM is stopped only on the removal's answer, and busy withdraws the retirement
+    // alone (I21)
+    assert_eq!(
+        (waiting.phase, waiting.retirement_requested),
+        (Phase::Busy, Some(RetireReason::JobDone))
+    );
+    assert!(
+        !history
+            .iter()
+            .any(|e| matches!(e, AttemptEvent::AttemptRetired(..)))
+    );
+    assert_eq!(code(nothing), Some("nothing_to_issue"));
+    for retired in [confirmed, exited] {
+        let (retired, _) = retired.unwrap_or_else(|r| panic!("{r:?}"));
+        assert_eq!(
+            (retired.phase, retired.retire_reason),
+            (Phase::Retiring, Some(RetireReason::JobDone))
+        );
+    }
+    let (kept, _) = withdrawn.unwrap_or_else(|r| panic!("{r:?}"));
+    let (busy, _) = reach(&busy());
+    assert_eq!(kept, busy);
+}
+
+#[test]
+fn should_refuse_every_other_retirement_when_the_attempt_is_busy() {
+    // given: GH-12's negative control, nobody said the job is over
+    let (busy, _) = reach(&busy());
+    // when
+    let refused: Vec<_> = REASONS
+        .into_iter()
+        .filter(|reason| *reason != RetireReason::JobDone)
+        .map(|reason| {
+            code(apply(
+                &busy,
+                saga(AttemptCommand::RequestRetirement { reason }),
+            ))
+        })
+        .collect();
+    // then
+    assert_eq!(refused, vec![Some("busy"); 10]);
+}
+
+#[test]
+fn should_wait_for_the_deregistration_when_the_runner_exited_without_a_completed_job() {
+    // given: GH-12, a runner that exited before any job was bound (`job_done` is then a job read
+    // only after the exit), and one that exited under its job
+    let (unbound, _) = reach(&finished_without_a_job());
+    let (bound, _) = reach(&finished());
+    // when
+    let requests: Vec<_> = REASONS
+        .into_iter()
+        .map(|reason| (&unbound, reason))
+        .chain([(&bound, RetireReason::GuestDied)])
+        .map(|(state, reason)| {
+            let (after, _) = apply(state, saga(AttemptCommand::RequestRetirement { reason }))
+                .unwrap_or_else(|r| panic!("{r:?}"));
+            let confirmed = apply(&after, saga(AttemptCommand::ConfirmRetirement));
+            (reason, after.phase, confirmed.map(|(s, _)| s.phase).ok())
+        })
+        .collect();
+    // then: whatever the reason, the removal's answer comes first
+    for (reason, waiting, confirmed) in requests {
+        assert_eq!(
+            (waiting, confirmed),
+            (Phase::Finished, Some(Phase::Retiring)),
+            "{reason:?}"
+        );
+    }
+}
+
+#[test]
+fn should_record_the_exit_before_the_retirement_only_when_an_unbound_exit_retires_as_vm_stopped() {
+    // given: every way an attempt ends `vm_stopped`: its VM seen stopped, recovery's request for a
+    // listening one (whose runner's exit may still be read while the request waits), and GH-12's
+    // retirement of a runner that exited with no job known
+    let request = AttemptCommand::RequestRetirement {
+        reason: RetireReason::VmStopped,
+    };
+    let exit = || observe(Fact::RunnerExited { code: 1 });
+    let confirm = AttemptCommand::ConfirmRetirement;
+    let paths = [
+        then(listening(), [observe(Fact::VmObservedStopped)]),
+        then(listening(), [request.clone(), confirm.clone()]),
+        then(listening(), [request.clone(), exit(), confirm.clone()]),
+        then(listening(), [exit(), request, confirm]),
+    ];
+
+    // when
+    let told: Vec<_> = paths
+        .iter()
+        .map(|path| {
+            let (state, history) = reach(path);
+            assert_eq!(state.retire_reason, Some(RetireReason::VmStopped));
+            let exited = history
+                .iter()
+                .position(|e| matches!(e, AttemptEvent::RunnerExited(..)));
+            let ended = history.iter().position(|e| {
+                matches!(
+                    e,
+                    AttemptEvent::RetirementRequested(..) | AttemptEvent::AttemptRetired(..)
+                )
+            });
+            exited.is_some() && exited < ended
+        })
+        .collect();
+
+    // then: the order of the events tells it apart (what P15's breaker reads, CP-06)
+    assert_eq!(told, [false, false, false, true]);
 }
 
 #[test]

@@ -24,6 +24,19 @@
 //!     `StopDeregistrationRequested` event, is answered through the pure
 //!     [`retirement_step`](mayfly_control_domain::registration::retirement_step): the removal by
 //!     id first, then `ConfirmRetirement`, or `WithdrawRetirement` on a busy answer (I21).
+//!   - **P12's grace** (GH-12): the runner's exit and its job's completion are two
+//!     observations, either may never come, and GitHub delivers a job's messages up to a long
+//!     poll late. A job of which only one end is known, and a runner that exited with no job
+//!     known, wait [`RegistrationConfig::job_end_grace`]; late facts read meanwhile finish the
+//!     attempt `job_done` as any other's (its stream binds no job then: the registration holds
+//!     the job and its result). After the grace the runner is probed by its journaled
+//!     id: gone, offline or idle, the attempt is retired (`job_done` when the job is over,
+//!     `guest_died` when its completion never came, `vm_stopped` when no job is known), the
+//!     runner removed by its id before the VM stops (P11); busy, it is reported and probed again after another grace; GitHub not
+//!     answering concludes nothing. The grace is kept in memory: a restart, and each new run of
+//!     one process, begins it again. With neither end known (the completion lost or without a
+//!     `runnerId`, and the runner lingering) no grace runs, and the attempt is held (GH-12's
+//!     open follow-up).
 //!   - **P10, an unknown issue** (in the pass): the reaper lists runners by the registration's
 //!     exact name; one listed is `RecordFoundByName` (journaled, presumed leaked, removed by its
 //!     id), and none is `RecordAbsent` only after a second empty listing at least
@@ -91,10 +104,20 @@ pub struct RegistrationConfig {
     pub listing_grace: Millis,
     /// The least time between two listings of every runner (P14: at most one an hour).
     pub listing_interval: Millis,
-    /// How long the removal of a leaked runner GitHub answered busy for waits before it is asked
-    /// again, unless the journal shows its job over first.
+    /// How long the removal of a runner GitHub answered busy for waits before it is asked again:
+    /// a leaked runner's, unless the journal shows its job over first, and that of a finished
+    /// attempt whose job completed.
     pub busy_retry: Millis,
+    /// P12's grace G (GH-12): how long one end of a job (its completion, or its runner's exit,
+    /// a job known or not) waits for the other before the runner is probed. Meanwhile the attempt
+    /// holds its VM and slot (and, when the exit is the missing end, still counts as busy): a job
+    /// newly assigned to a full host may wait this long, plus the time to the next pass. The daemon's configuration refuses a value below the
+    /// long-poll hold plus the interval of the runner-status reads.
+    pub job_end_grace: Millis,
 }
+
+/// P12's grace when none is configured: five minutes (owner, 2026-12-21).
+pub const DEFAULT_JOB_END_GRACE: Millis = Millis::new(300_000);
 
 /// The least listing grace (ten minutes): GitHub's listing lag behind a lost mint is assumed
 /// shorter ([open: HW-02], `doc/github-scaleset.md` §12), and a shorter configured grace would
@@ -103,7 +126,8 @@ pub const MIN_LISTING_GRACE: Millis = Millis::new(600_000);
 
 impl Default for RegistrationConfig {
     /// `_work`, two minutes to be seen online, ten minutes of listing grace, one listing an
-    /// hour, five minutes before a busy leaked runner is asked again.
+    /// hour, five minutes before a busy leaked runner is asked again, and P12's grace of
+    /// [`DEFAULT_JOB_END_GRACE`].
     fn default() -> Self {
         Self {
             work_folder: "_work".to_owned(),
@@ -111,6 +135,7 @@ impl Default for RegistrationConfig {
             listing_grace: MIN_LISTING_GRACE,
             listing_interval: Millis::new(3_600_000),
             busy_retry: Millis::new(300_000),
+            job_end_grace: DEFAULT_JOB_END_GRACE,
         }
     }
 }

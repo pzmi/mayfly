@@ -58,7 +58,8 @@
 //! `formal/recovery.qnt`'s restart already model exactly this, so no model changes. A run that
 //! ends before its recovery completed stops the daemon (exit 1) rather than loop.
 //! [`SessionCut`] ends a session on request: the seam a test loses the link through (production
-//! never cuts).
+//! never cuts). It is one of the run's test [`Seams`]; the other gives P12's grace a pace a test
+//! can wait for.
 //!
 //! # Shutdown (P24)
 //!
@@ -176,14 +177,14 @@ use crate::clocks::{AnchoredStoreClock, DataClock, OsRng, RandomObservationIds, 
 use crate::config::{Config, ConfigError, ConfigErrorKind, ConfigErrors, GuestOs, LoadError, Tier};
 use crate::details::{ConfigDetails, Placements};
 use crate::exit_code;
-use crate::github::{GithubRun, GithubSide, RunInputs};
+use crate::github::{GithubRun, GithubSide, JobEndPace, RunInputs};
 use crate::identity::{IdentityError, host_id, random_bytes};
 use crate::manifest::{self, Manifest};
 use crate::operator;
 use crate::operator::server::{Listener, Operators, Service};
 use crate::paths::{self, Places, PlatformEnv};
 use crate::state_dir::{StateDirError, StateDirLock};
-use crate::supervise::{Cuttable, Notifier, SessionCut, Shutdown, ShutdownSignal, Stops};
+use crate::supervise::{Cuttable, Notifier, Seams, SessionCut, Shutdown, ShutdownSignal, Stops};
 
 /// How often every consumer catches up and the reconciler passes without a kick: the
 /// level-triggered floor under the kicks (a lost kick costs at most this).
@@ -212,7 +213,7 @@ const OBSERVE_EVERY: Millis = Millis::new(30_000);
 /// (DP-09): the longest a runner's exit waits before it is seen, so the most a finished job's
 /// VM and slot are held for it. One `tart exec` per watched VM each time; the guests answer from
 /// a file.
-const RUNNER_STATUS_EVERY: Millis = Millis::new(10_000);
+pub(crate) const RUNNER_STATUS_EVERY: Millis = Millis::new(10_000);
 
 /// The deadline of the inventory asked for at the start of a run.
 const INVENTORY_DEADLINE: Millis = Millis::new(60_000);
@@ -949,6 +950,8 @@ struct Daemon<'a> {
     /// The GitHub client, the scale-set directory, the reaper's desk and the listeners' leases,
     /// kept across runs (RT-07).
     github: GithubSide,
+    /// A test's pace of P12's grace; `None` runs the configured one.
+    job_end: Option<JobEndPace>,
     /// The minted JIT configs held for their launch, which each run's control-plane link end
     /// takes from (LNK-02) and the registration manager mints into (RT-07).
     broker: Arc<JitBroker>,
@@ -985,11 +988,11 @@ pub async fn run(
     stops: Stops,
     ready: &(dyn Fn(&Ready) + Sync),
 ) -> Result<(), DaemonError> {
-    run_with(options, stops, ready, &SessionCut::default()).await
+    run_with(options, stops, ready, &Seams::default()).await
 }
 
-/// [`run`], each data-plane session ended early by `cut` when a test asks (production never
-/// cuts).
+/// [`run`] with a test's [`Seams`]: each data-plane session ended early when its `cut` asks, and
+/// P12's grace at its pace (production changes neither).
 ///
 /// # Errors
 /// As [`run`].
@@ -997,7 +1000,7 @@ pub async fn run_with(
     options: Options,
     stops: Stops,
     ready: &(dyn Fn(&Ready) + Sync),
-    cut: &SessionCut,
+    seams: &Seams,
 ) -> Result<(), DaemonError> {
     let shutdown = &stops.force;
     let loaded = load(&options.config, &options.env).map_err(DaemonError::Config)?;
@@ -1077,6 +1080,7 @@ pub async fn run_with(
         sizing,
         readied: watch::channel(false).0,
         github: GithubSide::new(github),
+        job_end: seams.job_end,
         broker: Arc::new(JitBroker::new()),
     };
     let service = Service {
@@ -1127,7 +1131,14 @@ pub async fn run_with(
     };
     let runs = async {
         let ended = daemon
-            .runs(&mut exec, &floor, shutdown, &stops.graceful, ready, cut)
+            .runs(
+                &mut exec,
+                &floor,
+                shutdown,
+                &stops.graceful,
+                ready,
+                &seams.cut,
+            )
             .await;
         stop_serving.cancel();
         ended
@@ -1587,6 +1598,7 @@ impl Daemon<'_> {
             host: &self.host,
             pools: &self.config.pools,
             github: &self.config.github,
+            job_end: self.job_end,
             sessions,
             epoch,
         })

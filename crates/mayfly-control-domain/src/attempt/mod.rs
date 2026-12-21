@@ -46,6 +46,13 @@
 //!   nothing; only `ReleaseCleanup` ends it
 //!   (`tests/attempt/lifecycle.rs::should_issue_no_delete_while_the_cleanup_is_held_when_an_adopted_delete_was_read_not_applied`,
 //!   `should_hold_an_unsent_delete_across_the_adoption_when_the_cleanup_is_held_first`).
+//! - **P12's grace (GH-12; the model's `busyRetiredOnlyOnceJobOver`,
+//!   `jobNeverStoppedUnderItsRunner`, `exitWithoutJobDeregisteredFirst`)**: a busy attempt takes
+//!   only a `job_done` retirement, and it, as one of a runner that exited without a completed
+//!   job, waits for the deregistration
+//!   (`tests/attempt/lifecycle.rs::should_wait_for_the_deregistration_when_a_busy_attempts_job_is_known_over`,
+//!   `should_refuse_every_other_retirement_when_the_attempt_is_busy`,
+//!   `should_wait_for_the_deregistration_when_the_runner_exited_without_a_completed_job`).
 //! - **Bounded cleanup**: stops and deletes count against the retry budget; refused again and
 //!   again, cleanup ends in quarantine
 //!   (`tests/attempt/lifecycle.rs::should_quarantine_when_a_delete_is_refused_again_and_again`).

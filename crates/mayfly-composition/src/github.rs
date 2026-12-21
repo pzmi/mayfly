@@ -126,6 +126,40 @@ const LISTENER_RETRY: Duration = Duration::from_secs(5);
 const WAIT_FLOOR: Duration = Duration::from_millis(100);
 const WAIT_CAP: Duration = Duration::from_secs(300);
 
+/// How P12's grace runs in a daemon (GH-12): its length, and how often the registration
+/// manager's pass comes, which is what sees it over. Production runs [`JobEndPace::configured`];
+/// another pace comes only through a test's [`crate::supervise::Seams`], since the configuration
+/// refuses a grace below [`crate::config::JOB_END_GRACE_FLOOR`], a bound on real GitHub's delays
+/// and not on a fake's. The grace's length itself is pinned on a fake clock by
+/// `mayfly-control`'s `tests/store/registration/job_end.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobEndPace {
+    /// The grace.
+    pub grace: Duration,
+    /// The least time between two passes.
+    pub pass_every: Duration,
+}
+
+impl JobEndPace {
+    /// `[github] job_end_grace`, and a pass every [`PASS_EVERY`]. Pinned by
+    /// `tests::should_take_the_configured_grace_when_the_managers_timing_is_built`.
+    #[must_use]
+    pub const fn configured(github: &GithubConfig) -> Self {
+        Self {
+            grace: github.job_end_grace,
+            pass_every: PASS_EVERY,
+        }
+    }
+}
+
+/// The registration manager's timing: its defaults, with P12's grace at `pace`.
+fn registration_config(pace: JobEndPace) -> RegistrationConfig {
+    RegistrationConfig {
+        job_end_grace: Millis::new(u64::try_from(pace.grace.as_millis()).unwrap_or(u64::MAX)),
+        ..RegistrationConfig::default()
+    }
+}
+
 /// The registration manager's delivery: each `handle` may take a mint's whole call budget, its
 /// retries and `Retry-After` waits included ([`DEFAULT_CALL_POLICY`]'s deadline), and a minute
 /// more, under a lease that outlives it (CP-05's note). Pinned by
@@ -472,7 +506,7 @@ pub struct RunInputs<'r> {
     pub store: &'r Store,
     /// Its journal, which the consumers' ledger is over.
     pub journal: &'r Journal,
-    /// The store clock the ledger reads.
+    /// The store clock the ledger reads; it times P12's grace too.
     pub store_clock: AnchoredStoreClock,
     /// The after-commit kicks.
     pub notifier: &'r Notifier,
@@ -486,6 +520,9 @@ pub struct RunInputs<'r> {
     pub pools: &'r [PoolConfig],
     /// `[github]`: its start-up checks' options.
     pub github: &'r GithubConfig,
+    /// A test's pace of P12's grace and the manager's pass ([`crate::supervise::Seams`]);
+    /// `None`, as in production, is [`JobEndPace::configured`] from `github`.
+    pub job_end: Option<JobEndPace>,
     /// The run's host sessions, which the manager reads epochs from.
     pub sessions: &'r HostSessions,
     /// The run's epoch.
@@ -507,6 +544,7 @@ pub struct GithubRun<'r> {
     inputs: RunInputs<'r>,
     listeners: Vec<(PoolName, PoolListener<'r>)>,
     manager: Manager<'r>,
+    pace: JobEndPace,
     facts: JobFacts<'r, Journal, SystemClock, OsRng, Notifier>,
     manager_worker: Worker,
     facts_worker: Worker,
@@ -584,7 +622,9 @@ async fn recovered(
 }
 
 impl<'r> GithubRun<'r> {
-    /// The run's listeners, consumers and workers.
+    /// The run's listeners, consumers and workers. The registration manager waits
+    /// `[github] job_end_grace`, timed by the ledger's store clock (pinned by
+    /// `tests::should_time_the_configured_grace_on_the_store_clock_when_a_run_is_built`).
     ///
     /// # Errors
     /// [`ClientError::Random`] when a worker's generator cannot be seeded.
@@ -608,6 +648,9 @@ impl<'r> GithubRun<'r> {
                 (pool.name.clone(), listener)
             })
             .collect();
+        let pace = inputs
+            .job_end
+            .unwrap_or_else(|| JobEndPace::configured(inputs.github));
         let manager = RegistrationManager::new(
             inputs.store,
             inputs.sessions.clone(),
@@ -615,15 +658,18 @@ impl<'r> GithubRun<'r> {
             &inputs.side.client,
             &inputs.side.directory,
             inputs.broker,
-            RegistrationConfig::default(),
-        );
+            registration_config(pace),
+        )
+        .with_grace_clock(inputs.store_clock);
         // P14's budget outlives the run (a flapping link lists at most once an hour); the busy
-        // backoffs and the online deadlines do not, on purpose: a new run waits anew, and a busy
+        // backoffs, the online deadlines and P12's graces do not, on purpose: a new run waits
+        // anew (so runs that all end within the grace never retire by it), and a busy
         // leaked runner's removal may be asked once more at its first step
         manager.seed_listing(inputs.side.reaper.listed_at());
         Ok(Self {
             listeners,
             manager,
+            pace,
             facts: JobFacts::new(inputs.store, inputs.epoch),
             manager_worker: worker(&inputs, registration_delivery())?,
             facts_worker: worker(&inputs, DeliveryConfig::default())?,
@@ -973,7 +1019,7 @@ impl<'r> GithubRun<'r> {
             return;
         }
         loop {
-            if sleep_or(&mut cancel, PASS_EVERY).await {
+            if sleep_or(&mut cancel, self.pace.pass_every).await {
                 return;
             }
             let Some(report) = unless_cancelled(&mut cancel, self.manager.pass()).await else {
@@ -1081,10 +1127,8 @@ mod tests {
         PoolName::new(name).unwrap_or_else(|e| panic!("{e:?}"))
     }
 
-    #[test]
-    fn should_scope_the_app_to_the_repository_when_the_config_names_one() {
-        // given
-        let github = GithubConfig {
+    fn github() -> GithubConfig {
+        GithubConfig {
             scope: GithubScope::Repository {
                 organisation: "acme".to_owned(),
                 repository: "widgets".to_owned(),
@@ -1099,7 +1143,85 @@ mod tests {
             web_url: mayfly_adapter_github::parse_base("https://ghes.example")
                 .unwrap_or_else(|e| panic!("{e:?}")),
             check_fork_pr_setting: false,
-        };
+            job_end_grace: Duration::from_secs(90),
+        }
+    }
+
+    #[test]
+    fn should_take_the_configured_grace_when_the_managers_timing_is_built() {
+        // given
+        let github = github();
+
+        // when
+        let pace = JobEndPace::configured(&github);
+        let config = registration_config(pace);
+
+        // then: P12's grace alone differs from the defaults
+        assert_eq!(pace.pass_every, PASS_EVERY);
+        assert_eq!(config.job_end_grace, Millis::new(90_000));
+        assert_eq!(
+            RegistrationConfig {
+                job_end_grace: RegistrationConfig::default().job_end_grace,
+                ..config
+            },
+            RegistrationConfig::default()
+        );
+    }
+
+    #[test]
+    fn should_time_the_configured_grace_on_the_store_clock_when_a_run_is_built() {
+        // given: what a daemon gives each run, its store clock anchored a second after 1970
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let journal = Journal::open(
+            &dir.path().join("journal.sqlite3"),
+            mayfly_adapter_sqlite::SqliteOptions::new(SystemClock.now()),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let notifier = Notifier::new();
+        let rng = OsRng::seeded().unwrap_or_else(|e| panic!("{e}"));
+        let store = AggregateStore::new::<mayfly_control_domain::ControlAggregates>(
+            journal.clone(),
+            SystemClock,
+            rng,
+            notifier.clone(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let github = github();
+        let secrets = UriSecretProvider::from_process(&[], Duration::from_secs(1));
+        let side = GithubSide::new(client(&github, secrets).unwrap_or_else(|e| panic!("{e:?}")));
+        let (broker, sessions) = (JitBroker::new(), HostSessions::new());
+        let host = HostId::new("host0").unwrap_or_else(|e| panic!("{e}"));
+        let anchor = Millis::new(1_000);
+
+        // when
+        let run = GithubRun::new(RunInputs {
+            store: &store,
+            journal: &journal,
+            store_clock: AnchoredStoreClock::anchored_at(anchor),
+            notifier: &notifier,
+            side: &side,
+            broker: &broker,
+            host: &host,
+            pools: &[],
+            github: &github,
+            job_end: None,
+            sessions: &sessions,
+            epoch: Epoch::new(1),
+        })
+        .unwrap_or_else(|e| panic!("{e:?}"));
+
+        // then: `[github] job_end_grace` and the minute's pass; the anchored clock, half a
+        // century behind the wall clock, times the grace
+        assert_eq!(run.pace, JobEndPace::configured(&github));
+        assert_eq!(run.manager.config().job_end_grace, Millis::new(90_000));
+        let (timed, wall) = (run.manager.grace_now(), SystemClock.now());
+        assert!(timed >= anchor && timed.get() < wall.get() / 2, "{timed:?}");
+    }
+
+    #[test]
+    fn should_scope_the_app_to_the_repository_when_the_config_names_one() {
+        // given
+        let github = github();
 
         // when
         let app = app_config(&github);

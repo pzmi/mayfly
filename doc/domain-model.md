@@ -143,9 +143,18 @@ reconciler: surplus Listening runner (no standby exists: OD8) → ATT `Retiremen
 `RegistrationDeregistered` → ATT `AttemptRetired` → stop/delete. If GitHub answers 422,
 `DeregistrationRefusedBusy` → retirement withdrawn, the attempt stays and serves the job (I21).
 
-**U7 Guest dies mid-job.** `RunnerExited{code}` or `VmStopped` while Busy → `AttemptRetired
-{reason: guest_died}` → diagnostics (likely `DiagnosticsLost`) → delete; the job result comes later
-from GitHub as `JobCompleted{abandoned}` and closes the registration.
+**U7 Guest dies mid-job.** The VM observed stopped while Busy (`VmObservedStopped`) →
+`AttemptRetired{reason: guest_died}` → diagnostics (likely `DiagnosticsLost`) → delete; the job
+result comes later from GitHub as `JobCompleted{abandoned}` and closes the registration.
+`RunnerExited{code}` while Busy → Finished, and the attempt waits for the job's completion:
+`JobCompleted` recorded → `AttemptRetired{job_done}`; none within the grace G (P12) → the runner is
+probed and, unless GitHub shows it busy, deregistered by its id → `AttemptRetired{guest_died}`.
+*Corrected 2026-12-21 (GH-12):* this path first said that `RunnerExited` while Busy retires the
+attempt `guest_died` at once. An exit is how every healthy job ends too, and it is normally
+journaled before its `JobCompleted`, which arrives up to one long-poll hold later, so that rule
+would have reported every finished job as a dead guest. The code and `formal/lifecycle.qnt` never
+followed it (`runnerExited`; `tests/attempt/matrix.rs`, `busy x runner_exited`); the exit alone is
+no evidence of a death, and G bounds the wait.
 
 **U8 Daemon crash while Busy.** next `RunStarted` → `PreviousRunEndedUnclean` → `EpochMinted{e+1}`
 → `InventoryObserved` (VM still running under its per-VM shim, OD1, ADR 0037) →
@@ -426,7 +435,7 @@ Context in brackets.
 | **Force** | Operator-only, journaled, stops Busy VMs (jobs fail). Never automatic. | — |
 | **Tripped** [Fleet] | Pool breaker open for an image digest after N stage failures in a window; reset only by an operator. | "paused" |
 | **Quarantine** [Attempt, Operations] | An attempt held because automation cannot prove ownership or an outcome: VM kept (stopped unless evidence of a live job), slot leased, never reused, **never deleted automatically** (OD9, ADR 0025); resolved only through a **quarantine case** by an operator. Reasons are a closed enum (§6.10). | "retained", safe mode, pause |
-| **Retire** [Attempt] | The decision that an attempt will serve no (further) job and cleanup begins. A decision, not an effect. A Busy attempt is never retired, only finished or forced. | "delete", "destroy" |
+| **Retire** [Attempt] | The decision that an attempt will serve no (further) job and cleanup begins. A decision, not an effect. A Busy attempt is never retired, only finished or forced, or retired `job_done` once its job is known over and its runner's exit was never seen (GH-12). | "delete", "destroy" |
 | **Withdraw** [Image] | Stop new use of an image; eviction follows when unreferenced. | "retire image" |
 | **Delete / deleted** | Delete: the provider effect. `VmDeleted`: the observed absence. "Destroy" only in prose. | — |
 | **Adopt** [Attempt] | After a restart, take responsibility for an owned VM under the new epoch without launching anything (`AttemptAdopted`). Never applied without ownership. | "import", "claim" |
@@ -870,6 +879,25 @@ one VM's capacity, not two. Beyond it, two options were put to the owner in ADR 
     nothing answers, so the VM keeps running; its quarantine holds its capacity anyway (I28).
     Neither confirmation retires the attempt: it stays quarantined, and only an operator
     resolves it.
+- **Behaviour decided by GH-12** (P12's grace; `doc/formal-models.md`, lifecycle,
+  `busyRetiredOnlyOnceJobOver`, `jobNeverStoppedUnderItsRunner`, `exitWithoutJobDeregisteredFirst`):
+  - *A busy attempt takes one retirement, `job_done`.* The registration, not this stream, holds
+    the job's completion, so the reason is the policy's word that the job is over: completed, or its
+    runner deregistered with no completion recorded. It records
+    `RetirementRequested` and waits for P11, since the runner may linger in the VM;
+    `ConfirmRetirement` retires it where it stands, Busy or Finished, and `WithdrawRetirement`
+    leaves it as it was. Every other reason is refused `busy`.
+  - *A runner that exited without a completed job is deregistered before the stop.* A retirement
+    from Finished waits for P11 when no job was bound, whatever its reason, or
+    when the reason is `guest_died` (the completion never came). GitHub removes an ephemeral
+    runner only with its completed job, so it may still list this one. `job_done` with no job
+    bound is a job whose `JobStarted` was read only after the exit: a finished attempt still
+    refuses `BindJob` (`job_already_bound`), so its stream never names that job; the registration
+    is the record of the job and its result, and P11's answer (normally "gone") is asked for
+    before the stop. This narrows KER-04G's
+    "an exited runner leaves no idle runner" above: true of the VM, not of GitHub's list.
+  - *Reasons:* the existing ones, as when a VM stops: `guest_died` under a job, `vm_stopped`
+    before one.
 - **Protects alone:** I06 and `busyNeverWarm` (no path from Listening/Busy/Finished back to
   Prepared; Retired never activates), I10 (`pending.Unknown` leaves only on an observation or an
   nothing else: no timeout, no assertion), I13 (retries reuse name and generation; at most one in-flight directive per
@@ -887,6 +915,7 @@ one VM's capacity, not two. Beyond it, two options were put to the owner in ADR 
 Reserved → Cloning → Booting → Verifying → Prepared
 Prepared → Activating → Listening → Busy → Finished
 Prepared|Activating|Listening|Backoff --RetirementRequested--> (registration held: wait deregistration) → Retiring
+Busy (job known over, exit never seen)|Finished (no completed job) --RetirementRequested--> (wait deregistration) → Retiring
 Finished|stage failure (budget spent)|Retiring → (diagnostics) → Deleting → Deleted
 Cloning|Booting|Verifying|Activating → Backoff{n} → same stage (same name, generation)
 any state ↔ pending.Unknown overlay (no transition until observed)
@@ -949,8 +978,45 @@ Quarantined --case resolved--> Deleting;  Quarantined --observed absence--> Lost
   listener's `JobFacts` consumer records `BindJob` and `RecordConsumed` on `JobStarted` and
   `RecordConsumed`, `RecordCompleted` on `JobCompleted`, keyed by the event and the fact's
   position (never `runnerRequestId`, 0 on github.com); the registration manager retires a
-  finished attempt whose registration completed (`job_done`). The grace G and its probe are
-  GH-12's (G is not defined yet; a busy attempt is not retirable).
+  finished attempt whose registration completed (`job_done`).
+- **As built (GH-12, P12's grace):** the runner's exit and its job's completion are two
+  observations, and either may never come. Once only one of a job's two is known, or the runner
+  exited and no job of it is known, the
+  registration manager waits G (`RegistrationConfig::job_end_grace`; owner, 2026-12-21: 5 minutes,
+  configurable, never below the long-poll hold plus the runner's exit time), then reads the runner
+  by its journaled id. Gone, offline or idle: `RequestRetirement`, `job_done` when the job is over
+  and the exit missing, `guest_died` when the completion is, `vm_stopped` when no job is known; P11 removes the runner by its id
+  before the VM stops. Busy (drift: a JIT runner takes one job): reported
+  (`runner_busy_after_its_end`) and probed again after another G. GitHub not answering concludes
+  nothing. *Decided by the owner, 2026-12-22:* a runner that exits with no job bound waits the same
+  G instead of being retired at once, because `JobStarted` can arrive about 48 s late (p90) and a
+  short job then looks like none. Its `JobStarted` and `JobCompleted`, read within G, are recorded
+  on the registration and the attempt ends `job_done`; a crash is probed and retired once G is
+  over. A retirement anything else requests waits for no G; the reconciler requests none for a finished
+  attempt, so a drain, and terminal mode's graceful stop, still end only once such an attempt has
+  left: G and up to one pass (a minute), longer while GitHub answers busy or not at all, and begun
+  again by each run. A G longer than what is left of `[shutdown] busy_wait` therefore ends that stop
+  in P24. A busy attempt's job is over too, with no
+  completion recorded, once its registration is deregistered (a leaked runner removed by its id):
+  GitHub refuses that removal while a job runs, so after G it is retired `job_done`. G is kept in
+  memory, timed by the ledger's clock, which a host's sleep and a clock step leave alone: a restart,
+  and each new run of one process, begins it again, so the outage's late exits and completions have
+  a whole G to arrive; a retirement already requested is journaled and goes on. A
+  quarantined attempt and one already retiring, its cleanup held or not, are left alone. Pinned
+  by `mayfly-control`'s `tests/store/registration/job_end.rs`. While G runs the attempt
+  holds its slot (it counts as busy only when the exit is the missing end), so a newly assigned job
+  may wait up to G plus the pass interval (a minute). The runner of a handle a restart orphaned may
+  take a job too: its attempt listens and never binds it, so no G runs. It is presumed leaked,
+  removed by its id once GitHub no longer answers busy, and only then retired, its exit seen or
+  not. *Limitations:* an attempt has no deadline of its own, so a daemon whose runs all end
+  sooner than G never retires it. With neither end known (the completion lost or without a
+  `runnerId`, and the runner lingering) no G runs and the attempt is held: GH-12's open follow-up.
+  Facts later than G are refused `terminal` (`mayfly-control-domain`'s
+  `tests/fixtures/matrix/registration.txt`) and that job's result is not recorded; so are those of
+  an exited runner something else retired or presumed leaked within G. The attempt's own stream has
+  no `JobBound` for a job read after its runner's exit: the result is read from the registration.
+  An image whose runner crashes at launch is still started again and again, about once per G, until
+  P15's breaker exists (CP-06).
 
 ### 6.6 `Image` [Image]
 
@@ -1155,10 +1221,10 @@ literally (F25).
 | P9 | `AttemptPrepared` ∧ shortfall > 0 for its pool | `GrantActivation` (Host) → `BeginActivation` (fresh `VerifyGuest` through `tart exec`) → on `GuestVerified` in Activating: `RequestRegistration` → mint JIT → `RecordIssued` → broker `issue` → `RecordJitHandle` + `LaunchRunner{handle}` (DP checks lock PID = shim child, then `tart exec -i` on stdin: ADR 0038) → GitHub shows the runner id online, else P13 | ATT activation manager | `attempt_id`; runner name = `vm_name` (re-mint impossible by I19) | grant: next pass; mint: once, never retried with the same name | JIT delivery deadline T_jit (≈ 2 min) | grant refused → stays Prepared; mint `Unknown` → P10; delivery `Unknown` / deadline → P13 |
 | P10 | `RegistrationIssueUnknown` | list runners by `runner_name`; `RecordFoundByName{runner_id}` → `RequestDeregistration`, or `RecordAbsent`; attempt `RequestRetirement{jit_lost}` | REG reaper | `runner_name` | GitHub budget | — | GitHub unreachable → stays on reaper list (I20), alert after T_reap |
 | P11 | `RetirementRequested` on an attempt holding a registration | `RequestDeregistration` → 204/404 → `ConfirmRetirement`; busy → `WithdrawRetirement` | ATT↔REG | `(attempt_id, retirement event_id)` | GitHub budget | T_dereg | GitHub down → retirement waits; never stop before the answer (I21); hysteresis H_idle before choosing a victim |
-| P12 | `MessageRecorded.JobStarted` / `.JobCompleted` | find registration by runner name (projection) → `BindJob` + `RecordConsumed`; on completion `RecordCompleted{result}`, then `RequestRetirement{job_done}` once `RunnerExited` or grace G expires (then probe) | DEM→ATT/REG | `request_id` | — | grace G | unknown runner name → `UnrecognisedRegistrations`; a JobStarted for a registration already completed → audit, ignore |
+| P12 | `MessageRecorded.JobStarted` / `.JobCompleted` | find registration by runner name (projection) → `BindJob` + `RecordConsumed`; on completion `RecordCompleted{result}`, then `RequestRetirement{job_done}` once `RunnerExited` or grace G expires (then probe); an exit without a completed job: after the same G and the probe, `RequestRetirement{vm_stopped}` when no job is known, `{guest_died}` when one is (GH-12; the wait with no job known: owner, 2026-12-22); P11 deregisters before each stop | DEM→ATT/REG | `request_id` | — | grace G: 5 min, `[github] job_end_grace` | unknown runner name → `UnrecognisedRegistrations`; a JobStarted for a registration already completed → audit, ignore |
 | P13 | `RunnerLaunchUnknown`, `JitHandleOrphaned`, identity doubt after delivery, redaction violation | `PresumeLeaked` → `RequestDeregistration` (if journaled id); attempt `RequestRetirement{jit_presumed_leaked}` or `Quarantine` | REG/SEC | `attempt_id` | GitHub budget | — | deregistration impossible → stays on reaper list; attempt never relaunched (I22) |
 | P14 | `RunStarted`, daily timer, `mayfly doctor`, `SessionOpened` after a long outage | list our scale set's runners; journaled + non-live → `RequestDeregistration`; our name shape, unjournaled → report only | REG reaper | `(run_no, day)` | GitHub budget, ≤ 1 listing per hour | — | report, never delete by name pattern |
-| P15 | final `AttemptBackedOff`, stage-failure `AttemptRetired`, `GuestRejected`, `VmVanished` (DEC-07) | `CountAttemptFailure{digest, stage}` on Pool; trip at N in window W → P4 closes terms | FLT breaker | source `event_id` | backoff | — | — |
+| P15 | final `AttemptBackedOff`, stage-failure `AttemptRetired`, `GuestRejected`, `VmVanished` (DEC-07); a runner that exited unbound, once P12's G is over and its probe did not say busy: `AttemptRetired{vm_stopped}` after a `RunnerExited` (owner, 2026-12-22; how it is told apart: the CP-06 card) | `CountAttemptFailure{digest, stage}` on Pool; trip at N in window W → P4 closes terms | FLT breaker | source `event_id` | backoff | — | — |
 | P16 | `AttemptQuarantined` | `QuarantineLease` (Host), `QuarantineCaseOpened` (ERROR event, metric, status), `StopVm` unless a job is live; the lease keeps counting, so a pool whose capacity is consumed admits nothing (I28) | OPS | `attempt_id` | backoff | escalation at T_q1 (ticket), T_q2 (page) | every reason → escalate only; never delete, never on a timer or a cap (ADR 0025) |
 | P17 | `ImagePinned` | `PlacementRequested` per host; on `ImageMaterialised` the pool becomes admissible there; prepared attempts on the old digest retired; old digest unreferenced → `EvictionRequested`; `WithdrawImage` refused while pinned | IMG placement manager | `(host, digest)` | backoff; single pull per host | pull deadline (large) | `PlacementFailed` → pool not admissible on that host, reason shown; drift → `ImageRejected` |
 | P18 | `ImageRunnerVersionExpired` | trip the breaker for that digest with reason `runner_version`; alert the maintainer | IMG→FLT | `digest` | — | — | admission for the pool stops with a named reason, never silent queueing |
@@ -1521,7 +1587,7 @@ New tasks:
 | KER-10 | Operations aggregates: `HostRun`, `RecoveryPlan`, `QuarantineCase`, effective mode | KER-03, KER-07 | opus | I17, I31; mode precedence pure fn with exhaustive table; plan bindings refuse when stale |
 | KER-11 | Image catalog: `Image`, `ImagePlacement` | KER-03, KER-02 | sonnet | status monotonic; single pull; eviction refused while referenced |
 | CP-05 | Registration manager and reaper | KER-09, GH-03, CP-02 | opus | F06, F32 component tests; only journaled ids deleted; unrecognised reported |
-| CP-06 | Breaker, quarantine and Unknown-escalation policies (no operator assertion: OD10) | KER-10, CP-03 | sonnet | F36, F46; P19 thresholds on fake clock; a quarantined VM is never deleted by a policy |
+| CP-06 | Breaker, quarantine and Unknown-escalation policies (no operator assertion: OD10) | KER-10, CP-03 | sonnet | F36, F46; P19 thresholds on fake clock; runners that exit unbound trip the breaker (P15); a quarantined VM is never deleted by a policy |
 | CP-07 | Image placement manager | KER-11, DP-07 | sonnet | pin → placement on every host; withdraw refused while pinned |
 | DP-07 | Image cache directives and `ImageStore` port (pull, materialise, evict, base set) | DP-04 | opus | contract suite on fake and fake-tart; base deletion refused by identity |
 | OPS-05 | Watchdog, heartbeat metric, distinct exit codes | RT-02, RT-04 | sonnet | F40; lock-refused and watchdog codes distinct |

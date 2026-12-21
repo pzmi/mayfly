@@ -315,7 +315,9 @@ api-version=6.0-preview` (here the version rides in `Accept`, not the query) and
 - **A held poll does not wake for every event**: `JobStarted` arrived on the next poll, up to a
   hold later (p90 48.5 s over 2,069 jobs) [server-observed: scaleset #122, 2026-10]. So
   nothing in mayfly waits on a timely `JobStarted`: a runner's start is confirmed through the
-  runner endpoints (ADR 0038).
+  runner endpoints (ADR 0038). A `JobCompleted` is as late, so P12's grace is never configured
+  below the hold (`LONG_POLL_HOLD`) plus the runner's exit time, for which the 10 s interval of
+  the runner-status reads stands (GH-12, §6.3).
 - **Dead connections**: a listener stalled for about 25 minutes because every retry reused one
   dead HTTP/2 connection [server-observed: scaleset #131, 2026-09-24]; the reference client
   now pings silent
@@ -650,7 +652,13 @@ registration goes is [open: HW-02, item 10]; mayfly's reaper never waits for it.
 service deregisters it but its process keeps running, "Listening for Jobs", for as long as
 observed (32 minutes) [server-observed: actions/runner #4617, 2026-08; open upstream]. So the
 guest is never trusted to exit: mayfly retires a VM whose runner id reads 404 while its VM still
-runs, and every attempt has a deadline (CP-05, KER-09 note).
+runs, before its job by the online deadline and after it by P12's grace (CP-05, GH-12). There is no
+deadline on an attempt as a whole: a runner that lingers after a job whose completion is lost holds
+its VM (GH-12's open follow-up). A runner whose job completed and whose
+exit is not seen within P12's grace is read by its id, and unless it is busy its attempt is retired,
+the runner removed by that id first (GH-12); one that exits before taking a job stays listed,
+offline, until mayfly removes it the same way, after the same grace: until then a `JobStarted` on
+its way (§4.1) may still show that it took one (owner, 2026-12-22).
 
 ## 7. Runner removal
 
