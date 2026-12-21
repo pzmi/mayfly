@@ -761,11 +761,13 @@ boundaries), not as an object model.
    gated tests included, is linted, not just compiled). A later stage joins a job in the
    commit of the task that brings it.
 2. **One aggregate job, `required`**, runs `if: always()`, needs every other job of `ci.yml`, and
-   fails unless every result is `success` (skipped and cancelled fail).
+   fails unless every result is `success` (skipped and cancelled fail), with the one exception of
+   item 6: `macos` may be `skipped` while the owner's switch is off.
 3. **Self-tests** in xtask parse `ci.yml` with a YAML parser and fail when an `in_check` stage
    is in zero jobs or in two, when `required` does not need every job, or when any step of a job
    other than `required` (a build, `doctor`, a tool install, not only `check --only`) or such a
-   job itself has `continue-on-error` or an `if:`; when such a step sets `shell:` (or a
+   job itself has `continue-on-error` or an `if:` (the one job-level `if:` allowed is item 6's
+   switch, on `macos` and in exactly that form); when such a step sets `shell:` (or a
    `defaults.run.shell` applies), its `run:` holds `set +e`, `|| true`, `|| :`, `exit 0` or a
    trailing `true`/`:`, or a workflow, job or step `env:` sets a variable the xtask preflight
    refuses (§3.6; `RUSTFLAGS: -D warnings` passes); and when any workflow uses a `<<` merge key
@@ -775,6 +777,23 @@ boundaries), not as an object model.
    are fixed, not muted.
 5. A red job is fixed, never re-run to green. One re-run is allowed only when the runner died
    before a test body ran, and the reason is written down.
+6. **The native macOS job is paused (owner, 2026-12-21; FND-07M).** The account's free hosted
+   macOS minutes are used up, and the last run on `main` could not acquire a macOS arm64 runner,
+   so the owner decided that macOS counts as passing until a runner is available again. The
+   repository variable `MAYFLY_MACOS_CI` switches the `macos` job (job-level
+   `if: ${{ vars.MAYFLY_MACOS_CI == 'on' }}`): `on` (compared case-insensitively) runs it; unset,
+   as it is today, or any other value skips it. `required` accepts that one skip only while the
+   variable is not `on` (compared the same way), and its log then
+   says, on one line, that macOS was skipped by the owner's switch; with the switch on, a
+   skipped `macos` fails like any job. While the job is off, the commits landed are **not
+   verified natively on macOS**: the `cross` job (Clippy for `aarch64-apple-darwin` over every
+   target, warnings denied) still runs on Linux, but no macOS build links and no platform test
+   runs on macOS. The last commit verified natively on macOS: b414b30 (RT-04). From 7ced147 (CP-04C) on, no native macOS run; 7ced147's Required is red because its macOS job was cancelled for want of a runner. Re-enabling is setting `MAYFLY_MACOS_CI` to `on` (no code change), then
+   running CI on `main` and fixing what fails. The switch and `required`'s handling of it are
+   pinned by `should_allow_only_the_macos_switch_when_a_gate_job_has_a_job_level_if`,
+   `should_run_every_gate_step_unconditionally_when_ci_is_read` and
+   `should_fail_the_required_job_when_a_needed_job_is_not_a_success` in
+   `tools/xtask/src/check.rs`.
 
 ### 7.3 Workflow hygiene
 

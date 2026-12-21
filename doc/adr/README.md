@@ -52,7 +52,7 @@ when it lands renumbers its record and every citation of it in the same commit.
 |---|---|---|
 | [0001](0001-record-architecture-decisions.md) | Record architecture decisions | Accepted. Amended 2026-11-09 |
 | [0002](0002-control-plane-and-data-plane-in-a-multi-crate-workspace.md) | Control plane and data plane in a multi-crate workspace | Accepted |
-| [0003](0003-platforms-macos-arm64-product-linux-buildable.md) | Platforms: macOS arm64 product, Linux-buildable | Accepted |
+| [0003](0003-platforms-macos-arm64-product-linux-buildable.md) | Platforms: macOS arm64 product, Linux-buildable | Accepted. Amended 2026-12-21 |
 | [0004](0004-port-xtask-from-site-preview.md) | Port xtask from site-preview | Accepted |
 | [0005](0005-integrate-on-main-one-signed-commit-per-task.md) | Integrate on main, one signed commit per task | Accepted |
 | [0006](0006-pinned-stable-toolchain-edition-2024-dual-licence.md) | Pinned stable toolchain, edition 2024, dual licence | Accepted |

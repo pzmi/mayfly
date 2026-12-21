@@ -307,12 +307,35 @@ mod tests {
 
     type JobMap = BTreeMap<String, Vec<String>>;
 
+    /// The one job-level condition a gate job may carry: the owner's switch that pauses the
+    /// native macOS job while no hosted macOS runner is available (FND-07M, owner 2026-12-21).
+    /// Only the `macos` job may carry it, only in exactly this form, and only at job level;
+    /// `required` accepts that job's skip only while the variable is not `on`
+    /// ([`REQUIRED_RUN`]).
+    const MACOS_SWITCH_JOB: &str = "macos";
+    const MACOS_SWITCH: &str = "${{ vars.MAYFLY_MACOS_CI == 'on' }}";
+
+    /// The whole `run` of the `required` job's one step: `macos` may be skipped only while the
+    /// owner's switch is off (compared case-insensitively, as GitHub compares the job's `if:`);
+    /// every other job, and `macos` with the switch on, must be a `success`.
+    const REQUIRED_RUN: &str = r#"echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+macos="$(echo "$NEEDS" | jq -r '.macos.result')"
+if [ "$macos" = "skipped" ] && [ "${MACOS_CI,,}" != "on" ]; then
+  echo "macos: skipped by the owner's switch (repository variable MAYFLY_MACOS_CI is not 'on'); this commit is not verified natively on macOS"
+  echo "$NEEDS" | jq -e 'del(.macos) | all(.[]; .result == "success")' > /dev/null
+else
+  echo "$NEEDS" | jq -e 'all(.[]; .result == "success")' > /dev/null
+fi
+"#;
+
     #[derive(Default)]
     struct ParsedCi {
         stages: JobMap,
         needs: JobMap,
         /// Gate steps (or their jobs) that can be red and still count as green.
         softened: Vec<String>,
+        /// Gate jobs gated by the owner's macOS switch ([`MACOS_SWITCH`]).
+        switched: Vec<String>,
     }
 
     /// Reads the job table of a workflow with the YAML parser `action_pins` uses (the tests
@@ -321,7 +344,10 @@ mod tests {
     /// but the `required` aggregate is a gate job, and every step in it is a gate step (the
     /// macOS build, `doctor`, a tool install, not only `cargo xtask check --only`): a step with
     /// `continue-on-error` or its own `if`, or a job with either key, is listed in `softened`,
-    /// because the gate could then pass without that step having run or passed. So is a gate
+    /// because the gate could then pass without that step having run or passed. The one
+    /// exception is a job-level `if:` that is exactly [`MACOS_SWITCH`] on the `macos` job,
+    /// listed in `switched` instead (the `required` job's handling of its skip is pinned by
+    /// `should_fail_the_required_job_when_a_needed_job_is_not_a_success`). So is a gate
     /// step that sets `shell` (or a `defaults.run.shell` above it), whose `run` text swallows
     /// a failure ([`swallowed`]), or that runs under an `env` (workflow, job or step) steering
     /// the build ([`crate::repo::steering`]: RUSTFLAGS other than `-D warnings`, `CLIPPY_*`,
@@ -393,6 +419,10 @@ mod tests {
             if gate_job {
                 // A job-level `if:` can skip the whole job (a skipped job satisfies `needs`).
                 for key in soft_keys(body) {
+                    if job == MACOS_SWITCH_JOB && key == format!("if: {MACOS_SWITCH}") {
+                        out.switched.push(job.clone());
+                        continue;
+                    }
                     soften(&mut out, format!("{job}: a gate job has `{key}`"));
                 }
                 for note in steering_env(&body["env"]) {
@@ -711,6 +741,60 @@ jobs:
     }
 
     #[test]
+    fn should_allow_only_the_macos_switch_when_a_gate_job_has_a_job_level_if() {
+        // given
+        let switch = "${{ vars.MAYFLY_MACOS_CI == 'on' }}";
+        let allowed = format!(
+            "jobs:\n  macos:\n    if: {switch}\n    steps:\n      - run: cargo xtask test --only platform-tests\n"
+        );
+        let other_job = format!(
+            "jobs:\n  cross:\n    if: {switch}\n    steps:\n      - run: cargo xtask check --only cross-check\n"
+        );
+        let other_form = "jobs:\n  macos:\n    if: ${{ vars.MAYFLY_MACOS_CI != 'off' }}\n    steps:\n      - run: cargo build\n";
+        let on_a_step = format!(
+            "jobs:\n  macos:\n    steps:\n      - if: {switch}\n        run: cargo build\n"
+        );
+        let with_soft_step = format!(
+            "jobs:\n  macos:\n    if: {switch}\n    continue-on-error: true\n    steps:\n      - run: cargo build\n"
+        );
+
+        // when
+        let parsed = [
+            allowed.as_str(),
+            other_job.as_str(),
+            other_form,
+            on_a_step.as_str(),
+            with_soft_step.as_str(),
+        ]
+        .map(parse_ci);
+
+        // then
+        assert_eq!(switch, MACOS_SWITCH);
+        assert!(parsed[0].softened.is_empty(), "{:?}", parsed[0].softened);
+        assert_eq!(parsed[0].switched, ["macos"]);
+        assert_eq!(
+            parsed[1].softened,
+            [format!("cross: a gate job has `if: {switch}`")]
+        );
+        assert!(parsed[1].switched.is_empty());
+        assert_eq!(
+            parsed[2].softened,
+            ["macos: a gate job has `if: ${{ vars.MAYFLY_MACOS_CI != 'off' }}`"]
+        );
+        assert!(parsed[2].switched.is_empty());
+        assert_eq!(
+            parsed[3].softened,
+            [format!("macos: a gate step has `if: {switch}`")]
+        );
+        assert!(parsed[3].switched.is_empty());
+        assert_eq!(
+            parsed[4].softened,
+            ["macos: a gate job has `continue-on-error: true`"]
+        );
+        assert_eq!(parsed[4].switched, ["macos"]);
+    }
+
+    #[test]
     fn should_flag_every_step_of_a_gate_job_when_it_has_an_if_or_continue_on_error() {
         // given: the macOS build and `doctor` gate as much as `check --only` does
         let text = "jobs:\n  macos:\n    steps:\n      - name: Build\n        if: failure()\n        run: cargo build\n      - name: Pinned tools\n        continue-on-error: true\n        run: cargo xtask doctor\n      - run: cargo xtask test --only platform-tests\n";
@@ -912,8 +996,9 @@ jobs:
         // when
         let parsed = parse_ci(&text);
 
-        // then
+        // then: no gate step or job is conditional, but for the owner's macOS switch
         assert!(parsed.softened.is_empty(), "{:?}", parsed.softened);
+        assert_eq!(parsed.switched, [MACOS_SWITCH_JOB]);
     }
 
     #[test]
@@ -929,6 +1014,22 @@ jobs:
         assert!(
             required.contains("all(.[]; .result == \"success\")"),
             "{required}"
+        );
+        // and: the step's whole script and env, so `macos` may be skipped only while the owner's
+        // switch is off (FND-07M) and every other result must be a `success`
+        let docs = yaml_rust2::YamlLoader::load_from_str(&text).expect("ci.yml parses");
+        let steps = docs[0]["jobs"]["required"]["steps"]
+            .as_vec()
+            .expect("required has steps");
+        assert_eq!(steps.len(), 1, "{required}");
+        assert_eq!(steps[0]["run"].as_str(), Some(REQUIRED_RUN), "{required}");
+        assert_eq!(
+            steps[0]["env"]["MACOS_CI"].as_str(),
+            Some("${{ vars.MAYFLY_MACOS_CI }}")
+        );
+        assert_eq!(
+            steps[0]["env"]["NEEDS"].as_str(),
+            Some("${{ toJSON(needs) }}")
         );
     }
 

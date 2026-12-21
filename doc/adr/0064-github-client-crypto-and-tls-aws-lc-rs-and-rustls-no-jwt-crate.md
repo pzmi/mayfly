@@ -68,7 +68,9 @@ GitHub App" documentation):
 7. **The cross-check stage** lints `aarch64-apple-darwin` on Linux without the macOS SDK, which
    `aws-lc-sys`'s C needs: as for `ring` before, `true` stands in for the target's C compiler
    and archiver (measured: the build script then succeeds, and fails without it), so every Rust
-   line is linted and the `macos` CI job compiles the C natively.
+   line is linted and the `macos` CI job compiles the C natively. *(Note 2026-12-21: the owner
+   paused the native `macos` CI job (FND-07M, ADR 0003's amendment, fnd §7.2 item 6), so the C
+   is not compiled natively in CI until it is switched back on.)*
 
 ## Consequences
 

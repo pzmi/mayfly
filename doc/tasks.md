@@ -23,7 +23,7 @@ Accepted. The owner's answers to `doc/domain-model.md` §10 (OD1–OD20) and `do
 | D | Decision | Status |
 |---|---|---|
 | [D1](adr/0002-control-plane-and-data-plane-in-a-multi-crate-workspace.md) | The multi-crate workspace of plan §4, with the control plane / data plane split of plan §3, is the code structure. The split is enforced by `architecture.toml` edges, not by convention. | Accepted |
-| [D2](adr/0003-platforms-macos-arm64-product-linux-buildable.md) | Platforms: the product targets `aarch64-apple-darwin`; every crate also builds and tests on Linux x86_64/arm64 (CI and agent sandbox). Platform code uses `#[cfg]` items, never `cfg!` branches. Windows is out of scope. | Accepted (owner, 2026-11-09) |
+| [D2](adr/0003-platforms-macos-arm64-product-linux-buildable.md) | Platforms: the product targets `aarch64-apple-darwin`; every crate also builds and tests on Linux x86_64/arm64 (CI and agent sandbox). Platform code uses `#[cfg]` items, never `cfg!` branches. Windows is out of scope. Amended 2026-12-21 (owner, FND-07M): the native macOS CI job is paused behind `MAYFLY_MACOS_CI` until a macOS runner is available. | Accepted (owner, 2026-11-09); amended by the owner, 2026-12-21 |
 | [D3](adr/0004-port-xtask-from-site-preview.md) | `tools/xtask` is ported from `pzmi/site-preview` (same owner, MIT OR Apache-2.0) and adapted, not rewritten: architecture checker with negative fixtures, check catalog, `doctor` with `tools/versions.toml`, `adr`, `land`, action-pin check. Site-preview-specific stages (bench, docs, release specifics) are dropped until needed. | Accepted (owner, 2026-11-09) |
 | [D4](adr/0005-integrate-on-main-one-signed-commit-per-task.md) | The whole plan is integrated directly on `main`: one DCO-signed commit per task, subject `<ID>: <summary>`, landed by the orchestrator with `cargo xtask land` after a green gate on the merged tree; implementing agents never push. ⛳ checkpoints and CI on `main` are the quality net. | Accepted |
 | [D5](adr/0006-pinned-stable-toolchain-edition-2024-dual-licence.md) | Toolchain pinned to stable 1.97.0, edition 2024, resolver 3; `Cargo.lock` committed; CI uses `--locked`. License `MIT OR Apache-2.0`; no crates.io publishing. | Accepted (owner, 2026-11-09) |
@@ -110,10 +110,14 @@ refusing the start (73), its squatter a limitation in `doc/security.md`; fnd §5
 business counter from journal rows where a projection holds them, else after commit; plan §12
 gains `{pool}` on the assigned-jobs and poll-age gauges and the assigned-jobs gap, any
 `{organisation}` label left to GH-07; the families without a producer go to RT-04B, RT-04C and
-SEC-01.
+SEC-01. Decided on 2026-12-21 (FND-07M, ADR 0003 amended): the native macOS CI job is paused
+behind the repository variable `MAYFLY_MACOS_CI` (runs only when `on`, case-insensitively) while the owner has no
+hosted macOS minutes; `required` accepts its skip only while the switch is off, and until it is
+back on commits are verified for macOS only by the Linux `cross` Clippy (fnd §7.2 item 6).
 Still planner defaults: the remaining sub-items of **OD20** (socket
 authorisation, audit). Owner items still pending: the branch ruleset (FND-04), the live remainder
-of the scale-set spec (GH-00, in HW-02's session) and the real-Tart report (HW-01).
+of the scale-set spec (GH-00, in HW-02's session), the real-Tart report (HW-01) and turning the
+macOS CI job back on (FND-07M).
 
 ## Rules for every task
 
@@ -170,6 +174,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | FND-05 | nextest profiles, testkit poll helper, coverage stage | FND-04 | sonnet | |
 | FND-06 | Formal toolchain: Quint and Apalache pins, `formal` stages | FND-04 | sonnet | |
 | FND-07 | ADR parser: `Rejected` status and decider annotations | FND-02 | haiku | |
+| FND-07M | Pause the native macOS CI job behind a repository switch | FND-04 | sonnet | |
 | ARCH-01 | Align the architecture policy with fnd §2–§3 | FND-04 | opus | |
 | ARCH-02 | Close the checker bypasses of the second FND-04 review | ARCH-01 | opus | |
 | ARCH-03 | Close the third FND-04 review's bypasses; checker threat model | ARCH-02 | opus | |
@@ -365,6 +370,22 @@ Accept: `cargo xtask adr index` clean; the new fixtures pass; a misspelt status 
 Landed in the ARCH-04 commit (a small change beside the ADR 0018 amendment): `StatusKind::Rejected`,
 `TEMPLATE_STATUS` and `doc/adr/template.md` list `Rejected`, which already ends in the optional
 `## Alternatives considered`; `Accepted (owner, …)` already parsed as annotation.
+
+#### FND-07M Pause the native macOS CI job behind a repository switch
+Cites: fnd §7.2, ADR 0003 (amended 2026-12-21), `doc/required-checks.md`. Owner decision
+(2026-12-21): the account's free hosted macOS minutes are used up and the last run on `main`
+could not acquire a macOS arm64 runner; macOS counts as passing until the owner has a runner
+again. The `macos` job of `ci.yml` gets the job-level `if: ${{ vars.MAYFLY_MACOS_CI == 'on' }}`
+(`on`, compared case-insensitively, runs it; unset or any other value skips it, and it is
+unset); `required` accepts `macos` skipped only while `MAYFLY_MACOS_CI` is not `on`
+(case-insensitively), logs that on one line, and still requires `success` of every other
+job and of `macos` with the switch on. The CI self-tests allow that one job-level `if:`, only on
+`macos` and only in exactly that form, with negative cases (another job, another form, a step).
+Accept: `cargo xtask check` green; the switch's negative cases flag; fnd §7.2 item 6 says what is
+not verified while it is off and how to turn it back on.
+Last commit verified natively on macOS: b414b30 (RT-04). From 7ced147 (CP-04C) on, no native macOS run; 7ced147's Required is red because its macOS job was cancelled for want of a runner.
+Pending (owner): set `MAYFLY_MACOS_CI` to `on` once a macOS runner is available, run CI on
+`main` and fix what fails.
 
 #### ARCH-01 Align the architecture policy with fnd §2–§3
 Cites: fnd §2.2, §3.1, §3.3. FND-02 ported site-preview's checker with the edges of the FND-02 card;

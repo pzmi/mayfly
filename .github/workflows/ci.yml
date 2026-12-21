@@ -6,8 +6,9 @@ name: CI
 # tools/xtask/src/check.rs (should_cover_each_in_check_stage_once_when_ci_jobs_are_read) fails
 # when an `in_check` stage of the catalog is in no job or in two, so no stage is dropped
 # silently, and fails when any step of a job other than `required` has `continue-on-error` or
-# an `if:` (the macOS build and `doctor` gate as much as `check --only`). Every job installs
-# only the tools its stages need.
+# an `if:` (the macOS build and `doctor` gate as much as `check --only`), or such a job has
+# either key, the one exception being the `macos` job's owner switch below (FND-07M). Every
+# job installs only the tools its stages need.
 
 on:
   push:
@@ -230,8 +231,17 @@ jobs:
   # no scanners (they are Linux x86-64 only) and so runs `cargo xtask test --only
   # platform-tests`, which leaves out the xtask package whose fixtures need them; every `check`
   # stage stays in exactly one other job.
+  #
+  # Paused by the owner (2026-12-21, FND-07M): the account's hosted macOS minutes are used up
+  # and the runner could not be acquired. The repository variable MAYFLY_MACOS_CI (Settings,
+  # Secrets and variables, Actions, Variables) switches it: `on` (compared case-insensitively)
+  # runs it; unset or any other value skips it, and `required` then accepts that one skip and
+  # says so in its log. To turn it back on, set MAYFLY_MACOS_CI to `on` (no code change), run CI
+  # on main and fix what fails. This exact `if:` is the only job-level condition the xtask CI
+  # tests allow (should_allow_only_the_macos_switch_when_a_gate_job_has_a_job_level_if).
   macos:
     name: macOS (arm64)
+    if: ${{ vars.MAYFLY_MACOS_CI == 'on' }}
     runs-on: macos-latest
     timeout-minutes: 45
     # The native build denies warnings like every other build of the gate.
@@ -324,7 +334,10 @@ jobs:
 
   # The one result to watch (and, if the owner adds a ruleset, to require). It runs even when a
   # needed job failed or was cancelled and fails then; a needed job that was skipped fails it
-  # too, so a job can never drop out of the gate by not running.
+  # too, so a job can never drop out of the gate by not running. The one exception: `macos`
+  # may be skipped while the owner's switch MAYFLY_MACOS_CI is not `on` (compared
+  # case-insensitively, as GitHub compares the job's `if:`; FND-07M), and the log
+  # then says so; with the switch on, a skipped `macos` fails like any other job.
   required:
     name: Required
     if: ${{ always() }}
@@ -344,6 +357,13 @@ jobs:
       - name: Every needed job succeeded
         env:
           NEEDS: ${{ toJSON(needs) }}
+          MACOS_CI: ${{ vars.MAYFLY_MACOS_CI }}
         run: |
           echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          echo "$NEEDS" | jq -e 'all(.[]; .result == "success")' > /dev/null
+          macos="$(echo "$NEEDS" | jq -r '.macos.result')"
+          if [ "$macos" = "skipped" ] && [ "${MACOS_CI,,}" != "on" ]; then
+            echo "macos: skipped by the owner's switch (repository variable MAYFLY_MACOS_CI is not 'on'); this commit is not verified natively on macOS"
+            echo "$NEEDS" | jq -e 'del(.macos) | all(.[]; .result == "success")' > /dev/null
+          else
+            echo "$NEEDS" | jq -e 'all(.[]; .result == "success")' > /dev/null
+          fi
