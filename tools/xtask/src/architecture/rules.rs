@@ -225,6 +225,9 @@ rules! {
     OperatorActor => "ARCH-operator-actor", "RT-03",
         "Production code of a production crate other than mayfly-control-domain names Actor::Operator (by any path, alias or re-export) outside mayfly-composition's src/operator/server.rs: only the operator socket builds an operator actor, from the connection's peer uid (KER-10F).",
         ["policy-builds-operator-actor"];
+    LogEventName => "ARCH-log-event-name", "RT-04",
+        "Production code invokes a tracing event macro (trace!, debug!, info!, warn!, error!, event!, by any import) without one fixed snake_case string literal as its message, or with format arguments after it: the event name is fixed and searchable, and data goes in fields (foundation.md section 5.1).",
+        ["log-event-formatted-message"];
     FixturesLock => "ARCH-fixtures-lock", "ES-03R",
         "A golden fixture (tests/fixtures/**) differs from its fixtures.lock line, a listed fixture is gone, a fixture is not listed, or the lock is malformed or missing.",
         ["frozen-fixture-changed"];

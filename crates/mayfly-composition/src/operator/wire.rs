@@ -176,9 +176,10 @@ impl Answer {
     }
 }
 
-/// `status`. Every field is read from the journal's committed projection rows when the request
-/// is served (each projection page by page, not one snapshot: `mayfly_control::queries`), the
-/// run from the `HostRun` stream, the sizing from the daemon's start-up reading.
+/// `status`. The fleet's fields are read from the journal's committed projection rows when the
+/// request is served (each projection page by page, not one snapshot: `mayfly_control::queries`),
+/// the run from the `HostRun` stream; the sizing and the metrics address come from the daemon's
+/// start-up (its host reading and its bound listener), not from the journal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     /// This daemon's host id.
@@ -198,6 +199,11 @@ pub struct Status {
     pub hosts: Vec<HostStatus>,
     /// The attempts.
     pub attempts: AttemptStatus,
+    /// The metrics endpoint's address when `[metrics] listen` serves one (RT-04, ADR 0092):
+    /// loopback only, shown so a widened listener is never invisible (philosophy §8). Absent
+    /// when none is served; an older client ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<String>,
 }
 
 /// The run of a [`Status`].

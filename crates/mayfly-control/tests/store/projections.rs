@@ -681,6 +681,73 @@ fn should_keep_the_evidence_on_the_row_when_a_lost_attempt_closes() {
     assert_eq!(shown, [("closed", Some(ReleaseEvidence::AttemptLost))]);
 }
 
+/// The attempts view never prunes a closed attempt's row: `mayfly_vms_vanished_total` counts
+/// the rows' `desync` (fnd §5.5, ADR 0092), so a closed attempt whose VM vanished still counts
+/// after its stream closes and other streams move on.
+#[test]
+fn should_keep_a_closed_attempt_row_and_its_desync_when_the_stream_closes() {
+    // given: two cloned attempts
+    let memory = MemoryJournal::new();
+    let store = store(&memory);
+    for n in 1..=2_u128 {
+        let save = |id, body| block_on(attempts::save(&store, n, n * 10 + id, Epoch::new(1), body));
+        save(0, attempts::start(n));
+        save(
+            1,
+            AttemptCommand::IssueNext {
+                directive_id: DirectiveId::from_u128(n * 10 + 1),
+                deadline: Deadline::at(Millis::new(1)),
+            },
+        );
+        save(
+            2,
+            attempts::observe(
+                n * 10 + 2,
+                Epoch::new(1),
+                Fact::VmCloned {
+                    directive_id: DirectiveId::from_u128(n * 10 + 1),
+                    instance_id: ProviderInstanceId::sample(),
+                },
+            ),
+        );
+    }
+
+    // when: attempt 1's VM vanishes and both streams close, then more events go elsewhere
+    let save =
+        |n: u128, id, body| block_on(attempts::save(&store, n, n * 10 + id, Epoch::new(1), body));
+    save(1, 3, attempts::observe(13, Epoch::new(1), Fact::VmAbsent));
+    let first = save(1, 4, AttemptCommand::Close);
+    save(2, 3, attempts::observe(23, Epoch::new(1), Fact::VmAbsent));
+    let second = save(2, 4, AttemptCommand::Close);
+    save(3, 0, attempts::start(3));
+
+    // then: every closed row is still there, with its desync
+    assert!(matches!(first, Outcome::Accepted { .. }), "{first:?}");
+    assert!(matches!(second, Outcome::Accepted { .. }), "{second:?}");
+    let rows =
+        block_on(queries::all_rows::<Attempts, _>(&memory)).unwrap_or_else(|e| panic!("{e}"));
+    let shown: Vec<_> = rows
+        .iter()
+        .map(|(_, row)| (row.attempt_id, row.phase.as_str(), row.desync))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (
+                AttemptId::from_u128(1),
+                "closed",
+                Some(VanishDiscovery::Inventory)
+            ),
+            (
+                AttemptId::from_u128(2),
+                "closed",
+                Some(VanishDiscovery::Inventory)
+            ),
+            (AttemptId::from_u128(3), "reserved", None),
+        ]
+    );
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 24, ..ProptestConfig::default() })]
 

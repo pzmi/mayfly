@@ -484,6 +484,17 @@ impl Daemon {
         Epoch::new(epoch)
     }
 
+    /// The exit code of a daemon that exits by itself (a start-up refusal), waited for by a
+    /// bounded poll.
+    fn exit_code(mut self, what: &str) -> Option<i32> {
+        let mut status = None;
+        mayfly_testkit_shared::poll::wait_until(BOUND, what, || {
+            status = self.child.try_wait().expect("try_wait");
+            status.is_some()
+        });
+        status.and_then(|s| s.code())
+    }
+
     fn kill(mut self) {
         self.child.kill().expect("SIGKILL");
         self.child.wait().expect("reaped");
@@ -1111,6 +1122,88 @@ fn should_refuse_before_writing_when_an_ancestor_is_open_to_others() {
 }
 
 #[test]
+fn should_serve_metrics_on_loopback_and_show_them_in_status_when_configured() {
+    // given: `[metrics] listen` on a loopback address, its port the kernel's choice
+    let world = World::new(true);
+    let text = std::fs::read_to_string(world.config()).expect("the config");
+    std::fs::write(
+        world.config(),
+        format!("{text}\n[metrics]\nlisten = \"127.0.0.1:0\"\n"),
+    )
+    .expect("the config");
+
+    // when: the status read once the ready line is out names the endpoint, and one scrape
+    let daemon = world.start();
+    daemon.ready();
+    let status = world.status();
+    let address: std::net::SocketAddr = status["metrics"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no metrics address in {status}"))
+        .parse()
+        .expect("an address");
+    let answer = {
+        use std::io::{Read as _, Write as _};
+        let mut stream = std::net::TcpStream::connect(address).expect("connect");
+        stream
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("ask");
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).expect("the answer");
+        answer
+    };
+    let code = daemon.terminate();
+
+    // then: served on loopback, the run's epoch and exactly one effective mode in it
+    assert_eq!(code, Some(0));
+    assert!(address.ip().is_loopback(), "{address}");
+    assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+    let epoch = format!("mayfly_epoch {}\n", status["run"]["epoch"]);
+    assert!(answer.contains(&epoch), "{epoch} in {answer}");
+    let modes: Vec<&str> = answer
+        .lines()
+        .filter(|line| line.starts_with("mayfly_mode{") && line.ends_with(" 1"))
+        .collect();
+    assert_eq!(modes.len(), 1, "{answer}");
+}
+
+#[test]
+fn should_refuse_to_start_and_write_nothing_when_the_metrics_port_is_taken() {
+    // given: `[metrics] listen` names a loopback port another process already holds
+    let world = World::new(true);
+    let squatter = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a loopback port");
+    let taken = squatter.local_addr().expect("its address");
+    let text = std::fs::read_to_string(world.config()).expect("the config");
+    std::fs::write(
+        world.config(),
+        format!("{text}\n[metrics]\nlisten = \"{taken}\"\n"),
+    )
+    .expect("the config");
+
+    // when
+    let code = world
+        .start()
+        .exit_code("mayflyd to refuse the start on the taken port");
+
+    // then: exit 73 naming the setting, before the journal, the host id, the operator socket
+    // or the floor exist (ADR 0092 decision 2)
+    assert_eq!(code, Some(73));
+    let report = std::fs::read_to_string(world.log()).expect("the daemon's log");
+    assert!(report.contains("[metrics] listen"), "{report}");
+    assert!(!world.state().join("journal.db").exists(), "no journal");
+    assert!(!world.state().join("host-id").exists(), "no host id");
+    assert!(
+        !world.state().join(paths::SOCKET).exists(),
+        "no operator socket"
+    );
+    assert_eq!(
+        FloorFile::in_home(&world.tart_home()).stored(),
+        Ok(None),
+        "no floor"
+    );
+    drop(squatter);
+}
+
+#[test]
 fn should_start_and_report_each_sizing_source_when_no_sizing_key_is_configured() {
     // given: the world's config without any `[host]` sizing key
     let world = World::new(true);
@@ -1635,6 +1728,73 @@ mod github {
                 .any(|e| matches!(e, ScaleSetEvent::ScaleSetEnsured(_))),
             "{events:?}"
         );
+    }
+
+    /// The GH-08 smoke for the subscriber (RT-04): the start-up trust checks' events reach
+    /// mayflyd's stderr as JSON lines, through the one subscriber `serve` installs.
+    #[test]
+    fn should_write_the_trust_checks_events_to_stderr_when_a_permission_lacks_and_forks_run() {
+        // given: `check_fork_pr_setting`, the organisation runs fork pull requests' workflows,
+        // and the installation lacks "Actions: Read"
+        let mut knobs = direct_knobs();
+        knobs.fork_pr_setting.run_workflows_from_fork_pull_requests = true;
+        let github = ServedGithub::start_granting(
+            knobs,
+            &[
+                ("metadata", "read"),
+                ("organization_self_hosted_runners", "write"),
+                ("organization_administration", "read"),
+            ],
+        );
+        let mut world = World::new(true);
+        world.serve_github(&github);
+        world.configure(
+            "check_fork_pr_setting = true",
+            "allowed_repositories = [\"example-org/app\"]",
+        );
+        let daemon = world.start();
+        daemon.ready();
+
+        // when: both checks have run (`doctor` shows the setting's refusal, read after the
+        // permissions)
+        let mut doctor = Value::Null;
+        let waited = mayfly_testkit_shared::poll::try_wait_until(
+            BOUND,
+            "the trust checks, in doctor",
+            || {
+                doctor = world.doctor();
+                trust_check(&doctor)["verdict"] == "fail"
+            },
+        );
+        if let Err(timed_out) = waited {
+            panic!(
+                "{timed_out}; doctor: {doctor}; daemon: {}",
+                daemon_output(&world)
+            );
+        }
+        let exit = daemon.terminate();
+
+        // then: each event is one JSON line with its level and fields; no secret beside them
+        assert_eq!(exit, Some(0));
+        let out = daemon_output(&world);
+        let lines: Vec<Value> = out
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}")))
+            .collect();
+        let event = |name: &str| {
+            lines
+                .iter()
+                .find(|line| line["event"] == name)
+                .cloned()
+                .unwrap_or_else(|| panic!("no {name} in: {out}"))
+        };
+        let missing = event("app_permission_missing");
+        assert_eq!(missing["level"], "WARN", "{missing}");
+        assert_eq!(missing["permission"], "actions: read", "{missing}");
+        let refused = event("pools_refused_fork_pr_setting");
+        assert_eq!(refused["level"], "ERROR", "{refused}");
+        assert_eq!(refused["pools"], 1, "{refused}");
+        assert_no_secret(&out, &github);
     }
 
     #[test]
@@ -3077,7 +3237,19 @@ mod placement {
             })
             .collect();
         assert_eq!(trusted, [20]);
-        assert_no_secret(&daemon_output(&world), &github);
+        // the GH-08 smoke for the subscriber (RT-04): the refusal reached stderr, one JSON line
+        let out = daemon_output(&world);
+        let refused = out
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|line| line["event"] == "job_refused")
+            .unwrap_or_else(|| panic!("no job_refused in: {out}"));
+        assert_eq!(
+            (&refused["level"], &refused["run_id"], &refused["reason"]),
+            (&"WARN".into(), &21.into(), &"fork".into()),
+            "{refused}"
+        );
+        assert_no_secret(&out, &github);
     }
 
     #[test]

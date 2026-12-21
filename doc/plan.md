@@ -726,6 +726,9 @@ mayfly service install|uninstall  mayfly diagnostics bundle [--out <path>]   may
 mayfly restore <backup>           mayfly uninstall --purge [--dry-run | --apply <plan-id>]
 ```
 
+`mayfly metrics` is superseded by ADR 0092 (accepted by the owner, 2026-12-21): RT-04 serves
+the metrics on an opt-in loopback HTTP endpoint instead.
+
 Config (TOML, `schema_version = 1`): `state_dir`, `[github]` (organisation, App client id,
 installation id, `private_key` as a secret reference URI), `[host]` (operator reserves for
 memory and disk), `[[pools]]` (name, `tier = "trusted"`, image manifest, guest OS, cpu/memory,
@@ -797,6 +800,12 @@ CP-06, `recover` and `safe-mode enter` with RT-08, `image withdraw` once its wit
 As built (RT-05a): `[shutdown]` takes `busy_wait` (a duration from `1s` to `7d`, default `30m`),
 how long terminal mode's graceful stop waits from the first Ctrl-C before P24 (§10, ADR 0031's
 amendment of 2026-11-12). An older build refuses the section as an unknown key.
+As built (RT-04, ADR 0092): `[log]` takes `level` (`error`, `warn`, `info`, `debug` or `trace`,
+default `info`), the level of mayfly's own events on stderr (§12). `[metrics]` takes `listen`, a
+loopback `address:port` (`127.0.0.1:9464`; port 0 lets the kernel choose); without it nothing
+listens and `mayfly doctor` notes "metrics off", a non-loopback address is refused (78), and a
+port that cannot be bound refuses the start (73; owner, 2026-12-21, ADR 0092: a local squatter
+is a limitation in `doc/security.md`). An older build refuses either section as an unknown key.
 
 ---
 
@@ -808,7 +817,8 @@ logs (almost) nothing at INFO: start/stop, migrations, config changes only; a qu
 an ERROR. Metrics (bounded labels, no ids) on a loopback HTTP endpoint: `mayfly_attempt_state{pool,state}`,
 `mayfly_provision_seconds{pool,stage}`, `mayfly_directives_total{kind,outcome}`,
 `mayfly_capacity{pool,kind}`, `mayfly_github_requests_total{op,status_class}`,
-`mayfly_github_assigned_jobs`, `mayfly_last_poll_age_seconds`, `mayfly_orphans`,
+`mayfly_github_assigned_jobs{pool}`, `mayfly_github_assigned_jobs_gap{pool}`,
+`mayfly_last_poll_age_seconds{pool}`, `mayfly_orphans`,
 `mayfly_disk_free_bytes`, `mayfly_reconcile_errors_total{kind}`, plus dm §8's `mayfly_mode{mode}`,
 `mayfly_epoch`, `mayfly_unknown_effects{age_bucket}`, `mayfly_quarantined{pool,reason}`,
 `mayfly_breaker_open{pool}`, `mayfly_vms_vanished_total{pool,discovered_by}` (DEC-07),
@@ -816,6 +826,33 @@ an ERROR. Metrics (bounded labels, no ids) on a loopback HTTP endpoint: `mayfly_
 `mayfly_heartbeat_timestamp_seconds`, `mayfly_secret_handles_outstanding`. Nothing is sent
 anywhere (ADR 0036). One trace spans poll → reconcile → clone → boot → verify → JIT → runner →
 job → stop → delete.
+
+Amended 2026-12-21 (owner, RT-04, ADR 0092 accepted): `mayfly_github_assigned_jobs` and
+`mayfly_last_poll_age_seconds` gain `{pool}` (one scale set per pool), and RT-07's assigned-jobs
+gap is the new `mayfly_github_assigned_jobs_gap{pool}`. Any `{organisation}` label is settled by
+GH-07 (one scale set per pool per organisation), not here. A pool label on a family counted from
+attempt rows (`mayfly_attempt_state`, `mayfly_quarantined`, `mayfly_vms_vanished_total`) is the
+row's pool, which may no longer be configured; still bounded (ADR 0092 decision 6).
+
+As built (RT-04, ADR 0092, accepted 2026-12-21): the endpoint is opt-in (`[metrics] listen`),
+loopback only (a request must name a loopback `Host`), shown in `status`, and `mayfly doctor`
+notes "metrics off" without it. Logs go to stderr only, as JSON lines scrubbed of secret shapes,
+mayfly's own events at INFO by default (`[log] level`); OPS-01 rotates them or documents that
+it does not. Planned families (owner, 2026-12-21), each with the card that adds its producer:
+
+| Family | Card |
+|:--|:--|
+| `mayfly_directives_total{kind,outcome}` | RT-04B |
+| `mayfly_job_result_total{pool,result}` | RT-04B |
+| `mayfly_registrations{phase}` | RT-04B |
+| `mayfly_provision_seconds{pool,stage}` | RT-04B |
+| `mayfly_capacity{pool,kind}` | RT-04C |
+| `mayfly_disk_free_bytes` | RT-04C |
+| `mayfly_orphans` | RT-04C |
+| `mayfly_reconcile_errors_total{kind}` | RT-04C |
+| `mayfly_secret_handles_outstanding` | SEC-01 |
+
+`mayfly_heartbeat_timestamp_seconds` is OPS-05's (ADR 0031).
 
 ---
 

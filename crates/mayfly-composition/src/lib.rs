@@ -19,6 +19,9 @@
 //! - [`sizing`]: the host's sizing in effect and each value's source (RT-06).
 //! - [`vm_shim`]: the per-VM shim's entry (ADR 0037).
 //! - [`exit_code`]: the daemon's distinct exit codes (ADR 0031).
+//! - [`logging`]: the daemon's JSON-lines subscriber and its secret scrub (RT-04, fnd §5).
+//! - [`metrics`]: the metric families, their exposition and the loopback endpoint (RT-04,
+//!   ADR 0092).
 
 pub mod clocks;
 pub mod config;
@@ -27,7 +30,9 @@ pub mod details;
 pub mod exit_code;
 pub mod github;
 pub mod identity;
+pub mod logging;
 pub mod manifest;
+pub mod metrics;
 pub mod operator;
 pub mod paths;
 pub mod sizing;

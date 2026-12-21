@@ -442,15 +442,10 @@ the same table). Path rules read production code unless the row says otherwise.
 | `ARCH-fixtures-lock` | a golden fixture (`crates/*/tests/fixtures/**`) whose SHA-256 differs from its `fixtures.lock` line, a listed fixture gone, a fixture not listed, a malformed or missing lock (verification.md §4) | ES-03R |
 | `ARCH-macro-export` | a `#[macro_export]` in a production crate without an `[[exceptions.lints]]` row (`lint = "macro_export"`) citing an ADR: an exported macro's body is checked under its own crate's rules but expands in another (composition's spawn in the CLI); `event_set!` is approved by ADR 0018 | ARCH-02 |
 | `ARCH-operator-actor` | production code of a production crate other than `mayfly-control-domain` naming `Actor::Operator` (any path, alias or re-export) outside `mayfly-composition/src/operator/server.rs`: only the operator socket builds an operator actor, from the connection's peer uid (KER-10F) | RT-03 |
+| `ARCH-log-event-name` | production code invoking a `tracing` event macro (`trace!` … `error!`, `event!`, under any import) whose message is missing, is not one `snake_case` string literal, or is followed by format arguments: the name is fixed and searchable, the data goes in fields (§5.1) | RT-04 |
 
 Catalog completeness is part of every run, not a rule id: each rule names at least one
 negative fixture whose `expected.txt` names it, and each fixture belongs to a rule.
-
-Rules planned by later tasks, which bind by review until then:
-
-| Rule | What will fail | Task |
-|:--|:--|:--|
-| `ARCH-log-event-name` | a `tracing` event whose message is not a literal `snake_case` name | RT-04 |
 
 ### 3.4 Fixtures
 
@@ -660,12 +655,19 @@ single responsibility and its plane.
    (D13, `ARCH-secret-serialize`). The JSON subscriber also scrubs known secret shapes from every
    string field as a second line. No token, JIT config, private key or registration token
    appears in logs, metrics, status, events, argv or child environments (RT-04, SEC-01 tests).
-4. **Metrics.** Names and labels are fixed by plan §12 and golden-tested (RT-04). Label values
-   come only from code (enums, pool names from config, status classes), never from ids, error
-   messages or upstream data. A new label needs a bounded value set stated beside it.
-5. **Counters after commit.** Business counters (`mayfly_directives_total`, attempt state
-   transitions) are bumped by a telemetry port called after `AggregateStore::save` commits, never
-   inside `evolve` or a projection, so replay and projection rebuild never re-count.
+4. **Metrics** (amended 2026-12-21, owner, RT-04, ADR 0092 decision 6). Names and labels are
+   fixed by plan §12 and golden-tested (RT-04). Label values come only from code (enums, pool
+   names from config or from an attempt row's pool, which a configuration named when the
+   attempt started, status classes), never from ids, error messages or upstream data. A new
+   label needs a bounded value set stated beside it. *Before the amendment:* a pool label came
+   from the configuration's pools only.
+5. **Counters from the journal, else after commit** (amended 2026-12-21, owner, RT-04, ADR
+   0092). A business counter is counted from rows the journal holds where a projection holds
+   them (`mayfly_vms_vanished_total` counts the attempts view's `desync`, a view that never
+   prunes a closed row); otherwise it is bumped by a telemetry port called after
+   `AggregateStore::save` commits. Never inside `evolve` or a projection, so replay and
+   projection rebuild never re-count. *Before the amendment:* every business counter was bumped
+   after commit.
 6. **Tests do not assert log lines.** Logs are instrumentation; the checker pins their shape and
    the redaction tests pin their absence of secrets.
 

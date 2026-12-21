@@ -73,6 +73,40 @@ pub struct Config {
     /// `[shutdown]`: terminal mode's graceful stop (RT-05a, ADR 0031's amendment of
     /// 2026-11-12); every key optional.
     pub shutdown: ShutdownConfig,
+    /// `[log]`: the daemon's log level (RT-04); every key optional.
+    pub log: LogConfig,
+    /// `[metrics]`: the metrics endpoint (RT-04, ADR 0092); absent, there is none.
+    pub metrics: MetricsConfig,
+}
+
+/// `[log]`: what `mayflyd` logs (plan §12, fnd §5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogConfig {
+    /// The level of mayfly's own events (`error`, `warn`, `info`, `debug`, `trace`):
+    /// `crate::logging::DEFAULT_LEVEL` (INFO) when absent; other crates' events are held to
+    /// WARN or this, whichever is stricter (`crate::logging`).
+    pub level: tracing::Level,
+}
+
+impl Default for LogConfig {
+    fn default() -> Self {
+        Self {
+            level: crate::logging::DEFAULT_LEVEL,
+        }
+    }
+}
+
+/// `[metrics]`: the loopback metrics endpoint (plan §12, dm §8, ADR 0092).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MetricsConfig {
+    /// `listen`: the loopback address and port the endpoint is served on (`127.0.0.1:9464`;
+    /// port 0 takes a free one, which `mayfly status` shows). `None`, the default, opens no
+    /// listener: a network listener is the operator's choice, never a default (philosophy
+    /// §8). Only a loopback address is accepted (ADR 0092): the endpoint has no
+    /// authentication, so anything wider would publish the host's state. Pinned by
+    /// `tests/config.rs::should_refuse_the_input_when_a_fixture_is_invalid`
+    /// (`metrics_not_loopback.toml`).
+    pub listen: Option<std::net::SocketAddr>,
 }
 
 /// `[shutdown]`: how terminal mode's first Ctrl-C stops (ADR 0031, amended 2026-11-12).
@@ -595,6 +629,8 @@ impl Config {
                 "images",
                 "pools",
                 "shutdown",
+                "log",
+                "metrics",
             ],
         );
         root.table.remove("schema_version");
@@ -604,6 +640,8 @@ impl Config {
         let provider = root.read_section("provider", false, read_provider);
         let images = root.read_section("images", false, read_images);
         let shutdown = root.read_section("shutdown", false, read_shutdown);
+        let log = root.read_section("log", false, read_log);
+        let metrics = root.read_section("metrics", false, read_metrics);
         let github_com = github.as_ref().is_none_or(GithubConfig::is_github_com);
         let pools = read_pools(&mut root, github_com);
         let errors = root.finish();
@@ -616,6 +654,8 @@ impl Config {
                 images,
                 pools,
                 shutdown: shutdown.unwrap_or_default(),
+                log: log.unwrap_or_default(),
+                metrics: metrics.unwrap_or_default(),
             }),
             _ => Err(ConfigErrors(errors)),
         }
@@ -975,6 +1015,8 @@ fn section_keys(key: &str) -> &'static [&'static str] {
         ],
         "images" => &["repository", "runners", "realm_hosts"],
         "shutdown" => &["busy_wait"],
+        "log" => &["level"],
+        "metrics" => &["listen"],
         _ => &["kind", "tart_home"],
     }
 }
@@ -1361,6 +1403,65 @@ fn read_shutdown(reader: &mut Reader) -> Option<ShutdownConfig> {
     );
     Some(ShutdownConfig {
         busy_wait: busy_wait.unwrap_or(DEFAULT_BUSY_WAIT),
+    })
+}
+
+/// `[log]`: `level`, one of [`LOG_LEVELS`]. An older build refuses the section as an unknown
+/// key (ADR 0046), loudly.
+fn read_log(reader: &mut Reader) -> Option<LogConfig> {
+    let Some(text) = reader.string("level", "level = \"info\"", false) else {
+        return Some(LogConfig::default());
+    };
+    let found = LOG_LEVELS
+        .iter()
+        .find(|(name, _)| *name == text)
+        .map(|(_, level)| *level);
+    if found.is_none() {
+        reader.push(
+            "level",
+            ConfigErrorKind::Invalid,
+            format!("{} is not a log level", enum_text(&text)),
+            "use one of `error`, `warn`, `info`, `debug` or `trace`",
+        );
+    }
+    found.map(|level| LogConfig { level })
+}
+
+/// The `[log] level` names, most severe first.
+pub const LOG_LEVELS: &[(&str, tracing::Level)] = &[
+    ("error", tracing::Level::ERROR),
+    ("warn", tracing::Level::WARN),
+    ("info", tracing::Level::INFO),
+    ("debug", tracing::Level::DEBUG),
+    ("trace", tracing::Level::TRACE),
+];
+
+/// `[metrics]`: `listen`, a loopback `address:port` (ADR 0092). An older build refuses the
+/// section as an unknown key (ADR 0046), loudly, rather than serve no metrics silently.
+fn read_metrics(reader: &mut Reader) -> Option<MetricsConfig> {
+    let example = "listen = \"127.0.0.1:9464\"";
+    let Some(text) = reader.string("listen", example, false) else {
+        return Some(MetricsConfig::default());
+    };
+    let Ok(address) = text.parse::<std::net::SocketAddr>() else {
+        reader.push(
+            "listen",
+            ConfigErrorKind::Invalid,
+            format!("{} is not an IP address and port", enum_text(&text)),
+            "write a loopback address and a port, like `listen = \"127.0.0.1:9464\"`",
+        );
+        return None;
+    };
+    if !address.ip().is_loopback() {
+        reader.invalid(
+            "listen",
+            "is not a loopback address: the metrics endpoint has no authentication and is served on loopback only (ADR 0092)",
+            "use `127.0.0.1` or `[::1]` with a port, and let a local scraper or proxy reach it",
+        );
+        return None;
+    }
+    Some(MetricsConfig {
+        listen: Some(address),
     })
 }
 

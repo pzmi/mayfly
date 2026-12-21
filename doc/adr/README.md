@@ -108,3 +108,4 @@ when it lands renumbers its record and every citation of it in the same commit.
 | [0087](0087-service-owned-image-bases-a-durable-record-a-booted-base-and-pull-verification.md) | Service-owned image bases: a durable record, a booted base and pull verification | Accepted. Amended 2026-11-12 |
 | [0090](0090-trust-on-github-com-every-assigned-job-s-run-looked-up-before-a-runner.md) | Trust on github.com: every assigned job's run looked up before a runner | Accepted. Amended 2026-11-12 |
 | [0091](0091-the-daemon-s-composition-one-run-per-session-its-configuration-and-identity.md) | The daemon's composition: one run per session, its configuration and identity | Proposed |
+| [0092](0092-the-metrics-endpoint-opt-in-loopback-only-pulled.md) | The metrics endpoint: opt-in, loopback only, pulled | Accepted |

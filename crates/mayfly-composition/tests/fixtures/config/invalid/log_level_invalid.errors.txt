@@ -1,0 +1,2 @@
+invalid configuration: 1 error
+  log.level: "verbose" is not a log level (fix: use one of `error`, `warn`, `info`, `debug` or `trace`)

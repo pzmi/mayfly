@@ -1,0 +1,11 @@
+mayfly_attempt_state gauge pool,state
+mayfly_github_requests_total counter op,status_class
+mayfly_github_assigned_jobs gauge pool
+mayfly_github_assigned_jobs_gap gauge pool
+mayfly_last_poll_age_seconds gauge pool
+mayfly_mode gauge mode
+mayfly_epoch gauge -
+mayfly_unknown_effects gauge age_bucket
+mayfly_quarantined gauge pool,reason
+mayfly_breaker_open gauge pool
+mayfly_vms_vanished_total counter pool,discovered_by

@@ -243,6 +243,11 @@ fn should_accept_every_key_when_the_full_fixture_is_parsed() {
     assert!(!lin.cancel_refused_runs);
     assert_eq!(config.pools[1].guest_os, GuestOs::Linux);
     assert_eq!(config.shutdown.busy_wait, Duration::from_secs(45 * 60));
+    assert_eq!(config.log.level, tracing::Level::DEBUG);
+    assert_eq!(
+        config.metrics.listen,
+        Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9464)))
+    );
 }
 
 #[test]
@@ -345,6 +350,15 @@ fn should_apply_the_defaults_when_the_optional_keys_are_absent() {
         ),
         ("https://api.github.com/", "https://github.com/"),
         "github.com when absent (owner, 2026-11-13)"
+    );
+    assert_eq!(
+        config.log.level,
+        tracing::Level::INFO,
+        "INFO when absent (RT-04)"
+    );
+    assert_eq!(
+        config.metrics.listen, None,
+        "no metrics listener when absent (ADR 0092)"
     );
 }
 
@@ -903,4 +917,31 @@ fn should_refuse_a_trust_list_when_it_is_not_an_array() {
             ),
         ]
     );
+}
+
+#[test]
+fn should_refuse_the_metrics_address_when_it_is_unspecified_or_ipv4_mapped() {
+    // given: `[::]` listens on every interface, and `[::ffff:127.0.0.1]` is an IPv6 address
+    // whose loopback meaning depends on the host's dual-stack settings (ADR 0092)
+    let addresses = ["[::]:9464", "[::ffff:127.0.0.1]:9464", "0.0.0.0:9464"];
+
+    // when
+    let reports: Vec<_> = addresses
+        .iter()
+        .map(|address| {
+            errors_of(&format!(
+                "{}\n[metrics]\nlisten = \"{address}\"\n",
+                minimal()
+            ))
+        })
+        .collect();
+
+    // then
+    for (address, errors) in addresses.iter().zip(reports) {
+        assert_eq!(
+            errors,
+            [("metrics.listen".to_owned(), ConfigErrorKind::Invalid)],
+            "{address}"
+        );
+    }
 }

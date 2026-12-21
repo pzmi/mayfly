@@ -319,18 +319,20 @@ pub enum DaemonError {
     Socket(crate::operator::server::BindError),
     /// The link ended before the run's recovery completed.
     SessionLost,
+    /// The metrics endpoint `[metrics] listen` names could not be bound (RT-04).
+    Metrics(std::io::Error),
 }
 
 impl DaemonError {
     /// The exit code (ADR 0031, ADR 0046): the configuration 78, the lock 69, the state
-    /// directory, `TART_HOME` or the operator socket unusable 73, anything else
+    /// directory, `TART_HOME`, the operator socket or the metrics endpoint unusable 73, anything else
     /// [`exit_code::FAILED`].
     #[must_use]
     pub const fn exit_code(&self) -> u8 {
         match self {
             Self::Config(e) => e.exit_code(),
             Self::StateDir(e) => e.exit_code(),
-            Self::Places(_) | Self::Socket(_) => exit_code::STATE_DIR_UNUSABLE,
+            Self::Places(_) | Self::Socket(_) | Self::Metrics(_) => exit_code::STATE_DIR_UNUSABLE,
             Self::Identity(_)
             | Self::Journal(_)
             | Self::Floor(_)
@@ -370,6 +372,11 @@ impl std::fmt::Display for DaemonError {
             Self::Session(why) => write!(f, "the data plane did not enter the session: {why}"),
             Self::Socket(e) => e.fmt(f),
             Self::SessionLost => f.write_str("the link ended before recovery completed"),
+            Self::Metrics(e) => write!(
+                f,
+                "cannot serve metrics on the `[metrics] listen` address: {e}; free the port or \
+                 name another"
+            ),
         }
     }
 }
@@ -1001,6 +1008,18 @@ pub async fn run_with(
     private_dir(state_dir)?;
     private_dir(&loaded.places.tart_home)?;
     let _owner = StateDirLock::acquire(state_dir).map_err(DaemonError::StateDir)?;
+    // opt-in and loopback only (ADR 0092, checked by the configuration): bound under the lock
+    // and before the socket, the identity or the journal, so a taken port refuses the start
+    // (73) with nothing of the run written. Pinned by
+    // `tests/daemon.rs::should_refuse_to_start_and_write_nothing_when_the_metrics_port_is_taken`.
+    let endpoint = match config.metrics.listen {
+        Some(address) => Some(
+            crate::metrics::Endpoint::bind(address)
+                .await
+                .map_err(DaemonError::Metrics)?,
+        ),
+        None => None,
+    };
     let listener = Listener::bind(&paths::socket(
         config.state_dir.as_deref(),
         &loaded.places,
@@ -1068,11 +1087,19 @@ pub async fn run_with(
         operators: Operators::this_user(),
         reaper: &daemon.github.reaper,
         trust: &daemon.github.trust,
+        metrics: endpoint.as_ref().map(crate::metrics::Endpoint::address),
     };
     // the socket stops with the root (its post-stop wait is bounded like the runs', in
     // parallel with them) or once the runs ended for another reason
     let stop_serving = Shutdown::new();
     let serving = operator::server::serve(&listener, &service, stop_serving.signal());
+    let scraper =
+        crate::metrics::Cached::new(Scraper { daemon: &daemon }, crate::metrics::FRESH_FOR);
+    let metrics = async {
+        if let Some(endpoint) = &endpoint {
+            crate::metrics::serve(endpoint, &scraper, stop_serving.signal()).await;
+        }
+    };
     let forward = async {
         let (mut root, mut done) = (shutdown.signal(), stop_serving.signal());
         tokio::select! {
@@ -1103,8 +1130,42 @@ pub async fn run_with(
         stop_serving.cancel();
         ended
     };
-    let ((), (), (), ended) = tokio::join!(serving, forward, expire, runs);
+    let ((), (), (), (), ended) = tokio::join!(serving, metrics, forward, expire, runs);
     ended
+}
+
+/// The metrics endpoint's source (RT-04), served through [`crate::metrics::Cached`]: a scrape
+/// reads the host run, the four views the families use (narrowly, [`crate::metrics::read_fleet`]),
+/// the pending effects and the GitHub side's counters as they are then, so nothing is counted
+/// twice (a gauge from the projections, not a running tally).
+struct Scraper<'a, 'd> {
+    daemon: &'a Daemon<'d>,
+}
+
+impl crate::metrics::Scrape for Scraper<'_, '_> {
+    async fn scrape(&self) -> Result<String, String> {
+        let daemon = self.daemon;
+        let run = daemon
+            .store
+            .load::<HostRun>(daemon.host.as_str())
+            .await
+            .map_err(|_| "the host run does not read".to_owned())?;
+        let journal = daemon.store.journal();
+        let view = crate::metrics::read_fleet(journal).await?;
+        let (effects, _) = mayfly_control::queries::pending_effects(journal)
+            .await
+            .map_err(|e| e.to_string())?;
+        let requests = daemon.github.client.auth().metrics().snapshot();
+        let polls = daemon.github.polls.snapshot();
+        Ok(crate::metrics::render(&crate::metrics::Inputs {
+            run: &run,
+            view: &view,
+            effects: &effects,
+            requests: &requests,
+            polls: &polls,
+            now: SystemClock.now(),
+        }))
+    }
 }
 
 impl Daemon<'_> {
@@ -1990,6 +2051,12 @@ pub fn serve(options: Options) -> Result<(), DaemonError> {
     // Everything the daemon creates (journal, floor, records, logs) is its user's alone (plan
     // §13), whatever umask it was started with; children inherit it.
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+    // the process's one subscriber (GH-08, RT-04), before anything can log: JSON lines on
+    // stderr at `[log] level`; a file that does not load logs at the default, and the run then
+    // refuses it with the configuration's own report
+    let level = Config::load(&options.config)
+        .map_or(crate::logging::DEFAULT_LEVEL, |config| config.log.level);
+    crate::logging::install(level);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

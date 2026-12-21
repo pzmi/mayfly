@@ -72,7 +72,7 @@ use mayfly_adapter_github::{
 use mayfly_adapter_secrets::UriSecretProvider;
 use mayfly_control::delivery::{DeliveryConfig, DeliveryWorker, Kicks};
 use mayfly_control::github::{ScaleSetApi as _, ScaleSetSpec};
-use mayfly_control::listener::{JobFacts, Listener, ListenerConfig, ListenerError, Tick};
+use mayfly_control::listener::{JobFacts, Listener, ListenerConfig, ListenerError, Recorded, Tick};
 use mayfly_control::registration::{
     JitBroker, RegistrationConfig, RegistrationManager, ScaleSetDirectory, SweepError, SweepReport,
     SweepTrigger,
@@ -88,6 +88,7 @@ use tokio::sync::{Notify, watch};
 
 use crate::clocks::{AnchoredStoreClock, OsRng, SystemClock};
 use crate::config::{GithubConfig, GithubScope, PoolConfig, Tier};
+use crate::metrics::Polls;
 use crate::operator::wire::{Reaper, Sweep, UnrecognisedRunner};
 use crate::supervise::{Notifier, ShutdownSignal};
 
@@ -152,6 +153,9 @@ pub struct GithubSide {
     pub leases: ListenerLeases,
     /// What the trust checks found (GH-08).
     pub trust: TrustDesk,
+    /// Each pool's last answered poll and its assigned-jobs gap, for the metrics endpoint
+    /// (RT-04).
+    pub polls: Polls,
 }
 
 impl GithubSide {
@@ -164,6 +168,7 @@ impl GithubSide {
             reaper: ReaperDesk::default(),
             leases: ListenerLeases::default(),
             trust: TrustDesk::default(),
+            polls: Polls::default(),
         }
     }
 }
@@ -756,7 +761,13 @@ impl<'r> GithubRun<'r> {
                     ensured.send_replace(Some(id));
                 }
                 // a poll that answered: the session lives, whatever failed around it
-                Ok(Tick::Polled(polled)) if polled.poll_failure.is_none() => lost_since = None,
+                Ok(Tick::Polled(polled)) if polled.poll_failure.is_none() => {
+                    lost_since = None;
+                    let gap = (!matches!(polled.recorded, Some(Recorded::Refused(_))))
+                        .then_some(polled.gap);
+                    let now = self.inputs.store.clock().now();
+                    self.inputs.side.polls.answered(pool, gap, now);
+                }
                 Ok(_) => {}
                 Err(ListenerError::Fenced) => {
                     tracing::warn!(pool = pool.as_str(), "listener_fenced");

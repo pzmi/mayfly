@@ -35,6 +35,12 @@ realm_hosts = ["auth.example.com"]
 [images.runners]
 "2.330.0" = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
 
+[log]
+level = "debug"
+
+[metrics]
+listen = "127.0.0.1:9464"
+
 [[pools]]
 name = "mac"
 tier = "trusted"

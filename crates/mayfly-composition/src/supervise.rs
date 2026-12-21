@@ -30,6 +30,8 @@ use mayfly_control::delivery::Kicks;
 use mayfly_control::journal::{StoredKind, StreamId};
 use mayfly_control::reconciler::kick_prepared;
 use mayfly_control::store::{Committed, StoreNotifier};
+use mayfly_control_domain::DomainEvent;
+use mayfly_control_domain::attempt::AttemptQuarantined;
 use mayfly_protocol::{Directive, DirectiveSource, LinkError};
 use tokio::sync::{Notify, broadcast, watch};
 
@@ -260,6 +262,7 @@ impl StoreNotifier for Notifier {
         self.job_facts.committed(commit);
         self.stop.committed(commit);
         self.stopping.committed(commit);
+        report_quarantine(commit);
         if self.follow.receiver_count() > 0 {
             // no follower is not an error: the send only reaches those subscribed now
             let _ = self.follow.send(commit.clone());
@@ -269,6 +272,34 @@ impl StoreNotifier for Notifier {
     fn unknown_kind(&self, _stream: &StreamId, _kind: &StoredKind) {
         self.unknown.0.store(true, Ordering::SeqCst);
         self.unknown.1.notify_waiters();
+    }
+}
+
+/// Raises the quarantine to the operator (dm §8, DEC-01): a quarantined VM is never deleted
+/// automatically (ADR 0025), so the case waits for a person and is an ERROR. Emitted here,
+/// after commit, never in `evolve` (fnd §5). `kinds` are the kinds appended to the unit's
+/// aggregate stream (`Committed`); a save appends to that one stream today, but this does not
+/// rely on it: when the unit carries an `AttemptQuarantined`, every appended `attempt-` stream
+/// is logged, and should none be named so, the ERROR is still raised without an attempt id, so
+/// the event never disappears silently. The attempt id is the only field, and the reason is in
+/// `mayfly vm list`. Logs are instrumentation and carry no test (fnd §5.6).
+fn report_quarantine(commit: &Committed) {
+    if !commit
+        .kinds
+        .iter()
+        .any(|kind| kind.event_type == AttemptQuarantined::EVENT_TYPE)
+    {
+        return;
+    }
+    let mut logged = false;
+    for appended in &commit.appended.streams {
+        if let Some(attempt) = appended.stream.as_str().strip_prefix("attempt-") {
+            tracing::error!(attempt_id = attempt, "attempt_quarantined");
+            logged = true;
+        }
+    }
+    if !logged {
+        tracing::error!("attempt_quarantined");
     }
 }
 

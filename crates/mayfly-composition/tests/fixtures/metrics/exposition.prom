@@ -1,0 +1,51 @@
+# HELP mayfly_attempt_state Attempts not closed, by pool (the attempt's, configured when it started) and state (the attempts view's phase).
+# TYPE mayfly_attempt_state gauge
+mayfly_attempt_state{pool="lin",state="prepared"} 1
+mayfly_attempt_state{pool="mac",state="busy"} 2
+mayfly_attempt_state{pool="mac",state="lost"} 1
+mayfly_attempt_state{pool="mac",state="quarantined"} 1
+# HELP mayfly_github_requests_total GitHub request attempts since start, by op (the client's operations) and status_class (2xx, 4xx, 5xx, rate_limited, other, transport, timeout).
+# TYPE mayfly_github_requests_total counter
+mayfly_github_requests_total{op="poll",status_class="2xx"} 12
+mayfly_github_requests_total{op="installation_token",status_class="rate_limited"} 1
+# HELP mayfly_github_assigned_jobs Jobs GitHub's last statistics show assigned to the pool's scale set, by pool (configured).
+# TYPE mayfly_github_assigned_jobs gauge
+mayfly_github_assigned_jobs{pool="lin"} 0
+mayfly_github_assigned_jobs{pool="mac"} 3
+# HELP mayfly_github_assigned_jobs_gap Assigned minus running jobs beyond those the pool's stream knows of, at the pool's last poll, by pool (configured).
+# TYPE mayfly_github_assigned_jobs_gap gauge
+mayfly_github_assigned_jobs_gap{pool="lin"} 0
+mayfly_github_assigned_jobs_gap{pool="mac"} 2
+# HELP mayfly_last_poll_age_seconds Seconds since the pool's listener last had a poll answered, by pool (configured); absent before the first.
+# TYPE mayfly_last_poll_age_seconds gauge
+mayfly_last_poll_age_seconds{pool="mac"} 1.250
+# HELP mayfly_mode 1 for the host's effective mode, 0 for the others (safe_mode, recovering, draining, paused, tripped, admission_closed, degraded, operating).
+# TYPE mayfly_mode gauge
+mayfly_mode{mode="safe_mode"} 0
+mayfly_mode{mode="recovering"} 0
+mayfly_mode{mode="draining"} 1
+mayfly_mode{mode="paused"} 0
+mayfly_mode{mode="tripped"} 0
+mayfly_mode{mode="admission_closed"} 0
+mayfly_mode{mode="degraded"} 0
+mayfly_mode{mode="operating"} 0
+# HELP mayfly_epoch The current run's epoch.
+# TYPE mayfly_epoch gauge
+mayfly_epoch 7
+# HELP mayfly_unknown_effects Directives of unknown outcome, by how long unknown (under_1m, under_10m, under_1h, over_1h).
+# TYPE mayfly_unknown_effects gauge
+mayfly_unknown_effects{age_bucket="under_1m"} 1
+mayfly_unknown_effects{age_bucket="under_10m"} 1
+mayfly_unknown_effects{age_bucket="under_1h"} 0
+mayfly_unknown_effects{age_bucket="over_1h"} 1
+# HELP mayfly_quarantined Quarantined attempts, by pool (the attempt's, configured when it started) and reason (the closed set of quarantine reasons).
+# TYPE mayfly_quarantined gauge
+mayfly_quarantined{pool="mac",reason="ownership_doubt"} 1
+# HELP mayfly_breaker_open 1 when a breaker of the pool is tripped, else 0, by pool (configured).
+# TYPE mayfly_breaker_open gauge
+mayfly_breaker_open{pool="lin"} 0
+mayfly_breaker_open{pool="mac"} 1
+# HELP mayfly_vms_vanished_total VMs that vanished outside mayfly, by pool (the attempt's, configured when it started) and discovered_by (inventory, stop_vm, start_vm).
+# TYPE mayfly_vms_vanished_total counter
+mayfly_vms_vanished_total{pool="lin",discovered_by="inventory"} 1
+mayfly_vms_vanished_total{pool="mac",discovered_by="stop_vm"} 1

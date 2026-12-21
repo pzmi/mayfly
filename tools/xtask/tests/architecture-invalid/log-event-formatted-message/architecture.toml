@@ -1,0 +1,13 @@
+schema = 1
+
+[workspace]
+production = ["mayfly-composition"]
+
+[dependencies.normal]
+mayfly-composition = []
+
+[purity]
+process_authority = ["mayfly-composition"]
+
+[semantic]
+absent = ["mayfly-adapter-github", "mayfly-adapter-host", "mayfly-adapter-link", "mayfly-adapter-secrets", "mayfly-adapter-sqlite", "mayfly-adapter-tart", "mayfly-cli", "mayfly-conformance", "mayfly-control", "mayfly-control-domain", "mayfly-data", "mayfly-data-domain", "mayfly-domain", "mayfly-protocol", "mayfly-testkit", "mayfly-testkit-shared"]

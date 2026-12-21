@@ -13,6 +13,7 @@ use syn::{Attribute, Item, Meta};
 use super::flow;
 use super::paths::{self, Scopes, TokenScan, Written, scan_tokens, use_leaves};
 use super::rules_events;
+use super::rules_logging;
 use super::{
     AttributeUse, Context, Declaration, Facts, HiddenItem, INCLUDE_FAMILY, ImplDecl, IncludeKind,
     IncludeUse, METAVARIABLE_ATTRIBUTE, MacroFacts, MethodCall, MutParam, RefKind, Reference,
@@ -301,6 +302,32 @@ struct Collector<'a> {
 }
 
 impl Collector<'_> {
+    /// Records `mac` when its path resolves to one of `tracing`'s event macros
+    /// (`ARCH-log-event-name`).
+    fn log_call(&mut self, mac: &syn::Macro, line: usize) {
+        let (resolved, _) =
+            self.scopes
+                .resolve_through(&self.module, &Written::from_syn(&mac.path), true);
+        let Some(name) = resolved
+            .iter()
+            .find_map(|candidate| match candidate.as_slice() {
+                [krate, name]
+                    if krate == "tracing" && rules_logging::LOG_MACROS.contains(&name.as_str()) =>
+                {
+                    Some(name.clone())
+                }
+                _ => None,
+            })
+        else {
+            return;
+        };
+        let shape = rules_logging::shape(&mac.tokens, name == "event");
+        let site = self.site(line);
+        self.facts
+            .log_calls
+            .push(super::LogCall { site, name, shape });
+    }
+
     fn site(&self, line: usize) -> Site {
         Site {
             file: self.rel.clone(),
@@ -1066,6 +1093,7 @@ impl<'ast> Visit<'ast> for Collector<'_> {
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
         let line = first_line(&mac.path);
         self.reference(&Written::from_syn(&mac.path), line, RefKind::Macro, false);
+        self.log_call(mac, line);
         for segment in &mac.path.segments {
             visit::visit_path_arguments(self, &segment.arguments);
         }

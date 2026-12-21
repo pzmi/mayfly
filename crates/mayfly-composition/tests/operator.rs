@@ -184,6 +184,7 @@ impl Kit {
                 operators,
                 reaper: &self.reaper,
                 trust: &self.trust,
+                metrics: None,
             };
             let stop = Shutdown::new();
             let script = async {

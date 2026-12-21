@@ -1,0 +1,4 @@
+rule: ARCH-log-event-name
+at: crates/mayfly-composition/src/lib.rs:5
+contains: mayfly-composition logs with `warn!` that formats its message "vm {} vanished"
+only: true

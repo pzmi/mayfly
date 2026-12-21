@@ -93,6 +93,15 @@ pub struct AttemptRow {
 }
 
 /// The `attempts` projection: one row per started attempt.
+///
+/// **A closed attempt's row is never pruned.** Once an attempt has an identity its row stays,
+/// through `closed`, for as long as the journal holds the stream: the row is the fold of the
+/// stream, never deleted by a later event. `mayfly_vms_vanished_total` counts these rows'
+/// `desync` (fnd §5.5, amended 2026-12-21, owner; ADR 0092), so pruning closed rows would make
+/// that counter go down; a view that prunes is a new spec, and the counter moves first. The
+/// cost is that a scrape walks the whole attempt history (follow-up: a count row, or a query
+/// over open attempts plus a tally; `doc/tasks.md`, RT-04's note). Pinned by
+/// `tests/store/projections.rs::should_keep_a_closed_attempt_row_and_its_desync_when_the_stream_closes`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Attempts;
 

@@ -283,6 +283,8 @@ pub struct Service<'a, J, C, R, N> {
     pub reaper: &'a ReaperDesk,
     /// The trust checks' desk (GH-08): `trust` answers what they found.
     pub trust: &'a TrustDesk,
+    /// The metrics endpoint's bound address, when one serves (RT-04): `status` shows it.
+    pub metrics: Option<std::net::SocketAddr>,
 }
 
 impl<J, C, R, N> std::fmt::Debug for Service<'_, J, C, R, N> {
@@ -543,6 +545,7 @@ where
             pools: status::pools(&view),
             hosts: status::hosts(&view),
             attempts: status::attempts(&view, effects),
+            metrics: self.metrics.map(|address| address.to_string()),
         })
     }
 

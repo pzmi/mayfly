@@ -124,6 +124,9 @@ fn status(s: &Status, out: &mut dyn Write) {
             "sizing: image {digest} not measured (its disk is unknown)"
         );
     }
+    if let Some(address) = &s.metrics {
+        let _ = writeln!(out, "metrics: http://{address}/metrics (loopback only)");
+    }
 }
 
 fn pool_lines(pool: &PoolStatus, out: &mut dyn Write) {

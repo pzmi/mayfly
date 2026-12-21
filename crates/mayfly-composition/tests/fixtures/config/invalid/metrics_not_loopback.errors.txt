@@ -1,0 +1,2 @@
+invalid configuration: 1 error
+  metrics.listen: is not a loopback address: the metrics endpoint has no authentication and is served on loopback only (ADR 0092) (fix: use `127.0.0.1` or `[::1]` with a port, and let a local scraper or proxy reach it)

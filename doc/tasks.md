@@ -76,6 +76,7 @@ Accepted. The owner's answers to `doc/domain-model.md` §10 (OD1–OD20) and `do
 | [ADR 0087](adr/0087-service-owned-image-bases-a-durable-record-a-booted-base-and-pull-verification.md) | Service-owned image bases: mayfly's own private `TART_HOME`; a durable, fail-closed registry of the bases it made, kept on the data plane as host evidence; the Reserved → … → Ready → Retiring state machine with recovery by observation; clone only from a revalidated Ready base, never delete a quarantined one; full verification from a raw manifest fetched by digest; signature policy recorded. Amends 0039. | Accepted (owner, 2026-11-11) |
 | [ADR 0090](adr/0090-trust-on-github-com-every-assigned-job-s-run-looked-up-before-a-runner.md) | Trust on github.com, where jobs are assigned with no offer: any plan, public repositories allowed, no runner group required; every assigned job's repository must be configured and its workflow run is looked up ("Actions: Read"), and a runner starts only for a job classified trusted (the pool's `allowed_events`, a default list); the hard boundary is every image's in-guest job-started hook, which fails an untrusted job before any step; refusals are journaled and logged (`job_refused`); a refused job holds nothing and goes to a refusal sink (a disposable Linux VM whose hook fails it, `maxCapacity` pinned meanwhile) or, with `cancel_refused_runs`, is cancelled; `check_fork_pr_setting` is an option; GHES keeps 0027. Partly supersedes 0027. | Accepted (owner, 2026-11-11 and 2026-11-12) |
 | [ADR 0091](adr/0091-the-daemon-s-composition-one-run-per-session-its-configuration-and-identity.md) | The daemon's composition (RT-02): the host id generated once and never replaced, `[images]` required by `mayflyd`, a link that ends is a run that ends (a new run mints the new epoch), the start-up `ReportInventory` sent outside the journal (an exception to ADR 0034), the platform's standard places when the configuration names none (owner, 2026-11-12); and (OPS-02) the image manifest, a TOML file of schema 1, digest-pinned only, the guest agent required; `Verified` means the manifest passed `mayflyd`'s checks against its deployment (a mismatch refuses the start, never a permanent rejection; the content is verified at the pull); a manifest's runner pin joins the data plane's pin table; the journal's manifest stays `{os, runner_version, revision}`. | Proposed |
+| [ADR 0092](adr/0092-the-metrics-endpoint-opt-in-loopback-only-pulled.md) | The metrics endpoint (RT-04): opt-in `[metrics] listen`, loopback only, a loopback `Host` required, shown in `status` and noted "metrics off" by `doctor`; pulled, never pushed; a taken port refuses the start (73), a local squatter recorded as a limitation in `doc/security.md`; counters counted from journal rows where a projection holds them (fnd §5.5 amended); labels bounded, an attempt row's pool included; logs JSON on stderr only, INFO by default. | Accepted (owner, 2026-12-21) |
 
 Decided by the owner on 2026-11-09 after the rows above: **OD2** upgrade and rollback (ADR 0043),
 **P1/P3** Homebrew and `mayfly uninstall --purge` (ADR 0044), **P4** the published App permission
@@ -102,7 +103,14 @@ cancelling refused runs and the fork-PR setting check are options, default off. 
 is the hard trust boundary (IMG-02); the allowed events are a per-pool default list; refused jobs
 hold nothing and go to a refusal sink (IMG-03) or, optionally, are cancelled; the hold, its
 release window and the operator release are withdrawn (GH-09); the App permission list is
-accepted.
+accepted. Decided on 2026-12-21 (RT-04, ADR 0092 accepted): the metrics endpoint is opt-in,
+loopback only and shown in `status` (`doctor` notes "metrics off"); logs go to stderr only at
+INFO by default (OPS-01 rotates them or documents that it does not); a taken metrics port keeps
+refusing the start (73), its squatter a limitation in `doc/security.md`; fnd §5.5 counts a
+business counter from journal rows where a projection holds them, else after commit; plan §12
+gains `{pool}` on the assigned-jobs and poll-age gauges and the assigned-jobs gap, any
+`{organisation}` label left to GH-07; the families without a producer go to RT-04B, RT-04C and
+SEC-01.
 Still planner defaults: the remaining sub-items of **OD20** (socket
 authorisation, audit). Owner items still pending: the branch ruleset (FND-04), the live remainder
 of the scale-set spec (GH-00, in HW-02's session) and the real-Tart report (HW-01).
@@ -231,9 +239,11 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | RT-02 | Composition: wiring, supervision tree, startup, `mayflyd` | CP-04, DP-02, DP-04, DP-06, ES-05, RT-01, SEC-02 | opus | |
 | RT-03 | Operator socket API and `mayfly` CLI | RT-02 | sonnet | |
 | RT-04 | Observability: tracing JSON, metrics, redaction tests | RT-02 | sonnet | |
+| RT-04B | Journal-derived metrics: directives, job results, registrations, provision time | RT-04 | sonnet | |
 | RT-05a | Terminal mode: escalating Ctrl-C, a graceful stop of idle and Prepared VMs | RT-02, CP-10 | opus | |
 | RT-05b | Terminal mode over real jobs: deregistration on stop and the Busy wait | RT-05a, GH-04, GH-08, GH-10, RT-07, LNK-02 | opus | |
 | RT-06 | Measured host sizing | RT-02, DP-06, DP-07 | opus | |
+| RT-04C | Host-reported metrics: capacity, disk free, orphans, reconcile errors | RT-04, CP-04B, RT-06 | sonnet | |
 | RT-07 | `mayflyd`'s GitHub wiring: the client, the registration manager and the reaper | CP-05, GH-04, RT-02 | sonnet | |
 | RT-08 | Recovery plan drawer, `mayfly recover` and `mayfly safe-mode enter` | RT-03, RT-07 | opus | |
 | RT-09 | A journal query by `recorded_at` for `mayfly events --since` | RT-03, ES-09 | sonnet | |
@@ -2113,6 +2123,49 @@ events go nowhere. The subscriber must route GH-08's `job_refused`, `pools_refus
 and `app_permission_missing` (with the rest), with a smoke test that one event of each reaches
 the output, and must land before any release (OPS-03). Logs stay unasserted otherwise (fnd §5).
 
+Note (RT-04, as built; ADR 0092, accepted by the owner 2026-12-21): **logs.** `mayflyd` installs one subscriber
+(`mayfly_composition::logging`) before anything runs: one JSON object per line on stderr, every
+key (the line's own and the event's fields) in one alphabetical order; an error field carries
+its source chain; a panic is one ERROR line, `daemon_panicked`; mayfly's targets at
+`[log] level` (default `info`), every other target at WARN or the stricter level; every string a
+line carries goes through `logging::scrub` (PEM, GitHub tokens, JWTs, long base64 runs,
+registration tokens) as fnd §5.3's second line. No log file: stderr only, which a service
+manager keeps (OPS-01 points launchd and systemd at ADR 0091 decision 5's places). `mayfly` (the
+CLI, the VM shim) installs none: it logs no event. The GH-08 smoke is
+`tests/daemon.rs::github::should_write_the_trust_checks_events_to_stderr_when_a_permission_lacks_and_forks_run`
+(`app_permission_missing`, `pools_refused_fork_pr_setting`) and the `job_refused` assertion in
+`placement::should_mint_only_for_the_trusted_job_when_a_forks_run_is_assigned_beside_it`; the
+quarantine ERROR (`attempt_quarantined`, DEC-01) is raised by the store notifier after commit,
+for the stream that carries the event (a log, so no test asserts it, fnd §5.6).
+`ARCH-log-event-name` is live. **Metrics.** `[metrics] listen` (opt-in, loopback only, shown in
+`mayfly status`) serves `GET /metrics` to a request whose `Host` is loopback (421 otherwise:
+DNS rebinding), every part of the exchange bounded (4 connections, an 8 KiB head in 5 s, else
+400 or 431; the scrape in 5 s, else 503; the answer in 10 s). A scrape reads the projections
+(narrow rows: only the fields a family uses), the client's `RequestMetrics` and the listeners'
+last polls, single-flight and cached for 5 s (`mayfly_composition::metrics`); it still walks the
+whole attempts view (ADR 0092's Consequences). A taken port exits 73 before anything is written
+(the owner's decision, 2026-12-21; the squatter is a limitation in `doc/security.md`). `mayfly
+doctor`'s `metrics` check names the address or notes "metrics off"
+(`operator::doctor::tests::should_note_metrics_off_when_no_endpoint_is_served`). The families:
+`mayfly_attempt_state`, `mayfly_github_requests_total`, `mayfly_github_assigned_jobs{pool}`,
+`mayfly_github_assigned_jobs_gap{pool}` (RT-07's gap), `mayfly_last_poll_age_seconds{pool}`,
+`mayfly_mode`, `mayfly_epoch`, `mayfly_unknown_effects`, `mayfly_quarantined`,
+`mayfly_breaker_open` and `mayfly_vms_vanished_total` (DEC-07, counted from the attempts view's
+`desync`, so no metrics port was needed; fnd §5.5 as amended 2026-12-21). Its pool label, and
+`mayfly_attempt_state`'s and `mayfly_quarantined`'s, is the attempt row's pool, which may no
+longer be configured (ADR 0092 decision 6). Left open, each now with its card (owner,
+2026-12-21): RT-04B `mayfly_directives_total`, `mayfly_job_result_total`,
+`mayfly_registrations` and `mayfly_provision_seconds`; RT-04C `mayfly_capacity`,
+`mayfly_disk_free_bytes`, `mayfly_orphans` and `mayfly_reconcile_errors_total`; SEC-01
+`mayfly_secret_handles_outstanding`; OPS-05 `mayfly_heartbeat_timestamp_seconds`. A new family
+adds its golden line in `tests/fixtures/metrics/`.
+Follow-up (RT-04, 2026-12-21): a scrape walks the whole attempts view, and its cost grows with
+the attempt history, because the view never prunes a closed row (`mayfly_vms_vanished_total`
+counts them; pinned by
+`mayfly-control/tests/store/projections.rs::should_keep_a_closed_attempt_row_and_its_desync_when_the_stream_closes`).
+A count row, or a query over open attempts plus a tally of closed ones, would bound it; no card
+yet, taken up when the walk shows beside the reconciler's reads.
+
 #### RT-05 Terminal mode: a clean stop on Ctrl-C (split into RT-05a and RT-05b)
 Cites: plan §10 (P23 drain, P24 shutdown), §11; ADR 0031; ADR 0087 decision 1. The owner runs
 `mayflyd` from a terminal as their own user (the primary deployment) and stops it with Ctrl-C.
@@ -2326,6 +2379,32 @@ display, never read by a decision, so ES-I17's "no global order" for decisions s
 serve `--since` from it.
 Accept: the contract case on memory, SQLite and PostgreSQL; `events --since` reads no stream
 outside the window.
+
+#### RT-04B Journal-derived metrics
+Cites: plan §12, fnd §5.4, §5.5 (amended 2026-12-21), ADR 0092 decisions 5-7. Created on the
+owner's decision, 2026-12-21. The control plane's families of plan §12 that RT-04 left without a producer:
+`mayfly_directives_total{kind,outcome}`, `mayfly_job_result_total{pool,result}`,
+`mayfly_registrations{phase}` and `mayfly_provision_seconds{pool,stage}`. Each is counted from
+rows the journal holds where a projection holds them (a new or versioned spec if none does),
+otherwise bumped by a telemetry port after `AggregateStore::save` commits; never in `evolve` or
+a projection. Labels from closed sets in code or a pool (fnd §5.4); a histogram's buckets fixed
+in code.
+Accept: each family's golden lines in `crates/mayfly-composition/tests/fixtures/metrics/`
+(catalogue and exposition); a projection rebuild and a restart neither re-count nor lose a
+counter (component test); no id-valued label
+(`tests/metrics.rs::should_show_no_id_when_the_fleet_holds_attempts_hosts_and_jobs` extended).
+
+#### RT-04C Host-reported metrics
+Cites: plan §12, §9, fnd §5.4, ADRs 0024, 0052, 0092. Created on the owner's decision,
+2026-12-21. The families of plan §12 that come from what the data plane reports: `mayfly_capacity{pool,kind}`
+(the reported capacity and each pool's carve, CP-04B's `base` included), `mayfly_disk_free_bytes`
+(RT-06's measured host), `mayfly_orphans` (unknown `mf-*` VMs the inventory reports, never
+deleted, plan §8.4) and `mayfly_reconcile_errors_total{kind}`. Read from what the control plane
+already holds of the reports where it holds them; a new field on a report is additive and
+follows the two-release rule (`doc/event-store.md` §6).
+Accept: each family's golden lines (catalogue and exposition); `kind` and the error kinds from
+closed sets; a component test that a report moves each gauge and a restart keeps the counter's
+meaning (since start, or counted from rows, stated beside it).
 
 #### E2E-01 ⛳ Walking skeleton
 Cites: plan §14 phase 3, ver §2. Black-box: `mayflyd` (static demand 1) + `mayfly-fake-tart` +
@@ -2999,6 +3078,11 @@ rate budgets; nothing shared between organisations but the App key. Enterprise s
 unsupported unless the owner asks (a new ADR on the classic token).
 Accept: an e2e test over two fake organisations, each with its own scale set and installation;
 a failure in one organisation leaves the other's pools running.
+Note (RT-04, owner, 2026-12-21): plan §12's per-pool GitHub gauges
+(`mayfly_github_assigned_jobs{pool}`, `mayfly_github_assigned_jobs_gap{pool}`,
+`mayfly_last_poll_age_seconds{pool}`) stay per pool, one scale set per pool per organisation;
+this card settles whether any family gains an `{organisation}` label (bounded: organisations the
+configuration names) and amends plan §12 with it.
 
 #### E2E-02 ⛳ Scale-set end to end
 Cites: plan §7.2, §9. `mayflyd` + fake-tart + fake-github: queue 1 job → 1 VM → job done → deleted;
@@ -3177,7 +3261,10 @@ memory reserve), because the data plane's gate (I33) measures the test machine's
 #### SEC-01 Threat model and secret audit
 Cites: plan §13. `doc/security.md` (assets, actors, boundaries, mitigations with tests),
 audit of every secret path, fixes as needed.
-Accept: every mitigation names its test.
+Accept: every mitigation names its test; `mayfly_secret_handles_outstanding` (plan §12, no id label)
+with its golden lines (owner,
+2026-12-21). `doc/security.md` exists (RT-04 recorded the metrics port's squatter as a
+limitation there); the threat model extends it.
 DEC-01: trust tier and fork-approval settings (ADR 0027), reachability with and without Softnet
 (ADR 0032, NET-01), the secret providers (ADR 0033), the diagnostics bundle (ADR 0036), the
 planned rule that only the GitHub adapter opens outbound connections, residual risks (a JIT config
@@ -3212,6 +3299,9 @@ install created and nothing else (philosophy §4.3); the purge of state, VMs and
 (ADR 0044). `doctor` also warns when the GitHub App holds more permissions than ADR 0045's list
 needs (once GH-02 exposes them).
 Accept: plist golden; doctor JSON golden on Linux with fakes; (owner) install on the Mac.
+The plist golden names ADR 0091 decision 5's log place for stderr, and that log is rotated by a
+`newsyslog.d` entry `service install` writes (and `service uninstall` removes), or the lack of
+rotation is documented as a limitation (owner, 2026-12-21; logs go to stderr only, ADR 0092).
 
 Note (RT-02): a P24 stop takes up to 25 s for the loops and 5 s for the runtime
 (`daemon::SHUTDOWN_DEADLINE`, `RUNTIME_SHUTDOWN`), so the plist's `ExitTimeOut` is at least 30 s;

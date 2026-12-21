@@ -36,6 +36,11 @@
       "detail": "no VM vanished outside mayfly"
     },
     {
+      "name": "metrics",
+      "verdict": "ok",
+      "detail": "metrics off: `[metrics] listen` is not set, so nothing listens"
+    },
+    {
       "name": "reaper",
       "verdict": "warn",
       "detail": "GitHub's runners have not been listed yet"

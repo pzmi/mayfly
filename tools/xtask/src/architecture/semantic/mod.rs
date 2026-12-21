@@ -39,6 +39,7 @@ mod rules_hygiene;
 mod rules_include;
 mod rules_journal_sql;
 mod rules_locks;
+mod rules_logging;
 mod rules_order;
 mod rules_projection;
 mod rules_purity;
@@ -230,6 +231,19 @@ pub struct Facts {
     /// What each macro definition or invocation holds that the event rules read
     /// (`ARCH-sample-coverage`, `ARCH-event-set-macro`).
     pub macros: Vec<MacroFacts>,
+    /// Invocations of `tracing`'s event macros (`ARCH-log-event-name`).
+    pub log_calls: Vec<LogCall>,
+}
+
+/// One invocation of a `tracing` event macro (`warn!`, `event!`, ..).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogCall {
+    /// Where the macro's path is.
+    pub site: Site,
+    /// The macro's name in `tracing` (`warn`, even when imported under another).
+    pub name: String,
+    /// Its message and whether format arguments follow it.
+    pub shape: rules_logging::LogShape,
 }
 
 /// One `#[serde(..)]` attribute: the key of each of its arguments, with the string a
@@ -490,6 +504,7 @@ pub fn check(
         out.extend(rules_projection::check(facts, policy));
         out.extend(rules_order::check(root, facts, policy));
         out.extend(rules_journal_sql::check(root, facts, policy));
+        out.extend(rules_logging::check(facts));
         out.extend(hygiene.check(facts));
     }
     out.extend(rules_types::check(&every));

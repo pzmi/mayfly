@@ -213,7 +213,10 @@ mayfly-adapter-host = { rustix = ["default", "fs", "time"], sysctl = ["default"]
 # The operator socket (RT-03): rustix `net` for the non-blocking probe of a socket left at its
 # path; tokio `net` for the Unix listener and its peer credentials,
 # `io-util` for its line reads and writes; serde and serde_json for its NDJSON wire format.
-mayfly-composition = { rustix = ["default", "fs", "process", "net"], serde = ["default", "derive"], serde_json = ["default"], sha2 = ["default"], tokio = ["rt", "rt-multi-thread", "macros", "sync", "time", "signal", "net", "io-util"], toml = ["default"], tracing = ["std"] }
+# Observability (RT-04): tracing-subscriber's registry only (no fmt, no env-filter, no ansi) as
+# the base of mayflyd's JSON-lines layer and its per-target filter; tokio `net` also serves the
+# loopback metrics endpoint (ADR 0092).
+mayfly-composition = { rustix = ["default", "fs", "process", "net"], serde = ["default", "derive"], serde_json = ["default"], sha2 = ["default"], tokio = ["rt", "rt-multi-thread", "macros", "sync", "time", "signal", "net", "io-util"], toml = ["default"], tracing = ["std"], tracing-subscriber = ["registry", "std"] }
 # signal-hook records the catchable signals a foreground `run` receives (DP-04), so a test can
 # prove mayfly never signals `tart run` (ADR 0037).
 mayfly-fake-tart = { rustix = ["default", "fs", "process"], serde = ["default", "derive"], serde_json = ["default"], sha2 = ["default"], signal-hook = ["iterator"], toml = ["default"] }

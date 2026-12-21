@@ -147,6 +147,7 @@ fn status() -> Status {
                 note: "vanished".to_owned(),
             }],
         },
+        metrics: Some("127.0.0.1:9464".to_owned()),
     }
 }
 
@@ -243,6 +244,7 @@ fn should_print_each_answer_for_a_person_when_the_daemon_serves_it() {
         "desync: attempt a1 (pool mac, vm mf-1): vanished\n",
         "sizing: vm_slots=unknown (measured, cpus_unreadable), macos_guests=2 (apple_limit)\n",
         "sizing: image sha256:ab not measured (its disk is unknown)\n",
+        "metrics: http://127.0.0.1:9464/metrics (loopback only)\n",
     ] {
         assert!(out[0].contains(line), "{line} in {}", out[0]);
     }
@@ -446,6 +448,7 @@ fn should_report_each_check_when_doctor_meets_a_daemon_in_trouble() {
          FAIL safe_mode: in safe mode (epoch_below_floor): nothing is created or destroyed\n\
          warn breakers: tripped in mac: `mayfly pool reset-breaker <pool>` once fixed\n\
          warn desync: 1 VM(s) vanished outside mayfly: a desync; send the diagnostics bundle\n\
+         ok   metrics: served at http://127.0.0.1:9464/metrics (loopback only)\n\
          warn reaper: 1 runner(s) of mayfly's name shape that no registration recorded: \
          mf-h0123456789abcde-lin-1 (id 41); mayfly never removes them: check each and remove it \
          by hand\n\

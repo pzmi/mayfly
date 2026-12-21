@@ -1,0 +1,2 @@
+invalid configuration: 1 error
+  metrics.listen: "localhost:9464" is not an IP address and port (fix: write a loopback address and a port, like `listen = "127.0.0.1:9464"`)

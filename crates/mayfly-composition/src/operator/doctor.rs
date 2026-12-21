@@ -4,7 +4,9 @@
 //! its runners of mayfly's name shape that no registration recorded, which mayfly never
 //! removes). GH-08 added `github_trust` (the daemon's start-up trust checks: the fork-PR
 //! setting, each pool's public repositories its runner group does not admit, and the App's
-//! permissions against what the options need, ADR 0045).
+//! permissions against what the options need, ADR 0045). RT-04 added `metrics`: the endpoint's
+//! address from `status`, or "metrics off" when `[metrics] listen` is not set (ADR 0092, owner,
+//! 2026-12-21); off is the default, so it is `ok`, a note rather than a warning.
 //!
 //! Each check is `ok`, `warn` or `fail`; any `fail` makes `mayfly doctor` exit 1. Pinned by
 //! `crates/mayfly-cli/tests/operator.rs::should_report_every_check_when_doctor_runs_against_a_ready_daemon`.
@@ -42,7 +44,7 @@ pub struct Check {
 }
 
 /// Every check, in a fixed order: `config`, `tart`, `daemon`, `ready`, `safe_mode`,
-/// `breakers`, `desync`, `reaper`, `github_trust`.
+/// `breakers`, `desync`, `metrics`, `reaper`, `github_trust`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
     /// The checks.
@@ -182,9 +184,32 @@ pub fn run(config: Option<&Path>, socket: &Path, from: SocketFrom, path: Option<
             ),
         )
     });
+    checks.push(metrics_check(status.metrics.as_deref()));
     checks.push(reaper_check(socket));
     checks.push(trust_check(socket));
     Report { checks }
+}
+
+/// The `metrics` check: `status`'s metrics address (RT-04, ADR 0092). Always `ok`: the endpoint
+/// is opt-in, so "metrics off" is a note, not a warning; an older daemon that reports no address
+/// serves none either. Pinned by
+/// `doctor::tests::should_note_metrics_off_when_no_endpoint_is_served`,
+/// `crates/mayfly-cli/src/operate_tests.rs::should_report_each_check_when_doctor_meets_a_daemon_in_trouble`
+/// and `crates/mayfly-cli/tests/operator.rs::should_report_every_check_when_doctor_runs_against_a_ready_daemon`.
+#[must_use]
+pub fn metrics_check(address: Option<&str>) -> Check {
+    match address {
+        Some(address) => check(
+            "metrics",
+            Verdict::Ok,
+            format!("served at http://{address}/metrics (loopback only)"),
+        ),
+        None => check(
+            "metrics",
+            Verdict::Ok,
+            "metrics off: `[metrics] listen` is not set, so nothing listens",
+        ),
+    }
 }
 
 /// The `github_trust` check: the daemon's answer to `trust` (GH-08). `fail` when the listeners
@@ -423,6 +448,23 @@ mod tests {
             judge_trust(&denied).detail.contains("Administration: Read"),
             "{}",
             judge_trust(&denied).detail
+        );
+    }
+
+    #[test]
+    fn should_note_metrics_off_when_no_endpoint_is_served() {
+        // given
+        let (off, on) = (None, Some("127.0.0.1:9464"));
+
+        // when
+        let (off, on) = (metrics_check(off), metrics_check(on));
+
+        // then
+        assert_eq!((off.verdict, on.verdict), (Verdict::Ok, Verdict::Ok));
+        assert!(off.detail.starts_with("metrics off"), "{}", off.detail);
+        assert_eq!(
+            on.detail,
+            "served at http://127.0.0.1:9464/metrics (loopback only)"
         );
     }
 
