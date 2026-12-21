@@ -193,7 +193,7 @@ const APALACHE_CONFIG: &str = r#"{"checker":{"tuning":{"search.invariant.mode":"
 /// The file name of [`APALACHE_CONFIG`] in [`out_dir`].
 const APALACHE_CONFIG_FILE: &str = "apalache-config.json";
 
-/// Apalache's output directory, a child of [`out_dir`].
+/// Apalache's output directory, a child of each bounded run's own [`run_dir`].
 const APALACHE_OUT: &str = "_apalache-out";
 
 /// A prefix of the port search; every run gets a free port at or above it.
@@ -362,8 +362,7 @@ fn preflight() -> Result<Context, String> {
     // Fetched and checked against the pinned SHA-256 here, so Quint never downloads it.
     apalache::ensure_pinned(&apalache)?;
     let out = out_dir();
-    std::fs::create_dir_all(out.join(APALACHE_OUT))
-        .map_err(|e| format!("cannot create {}: {e}", out.display()))?;
+    std::fs::create_dir_all(&out).map_err(|e| format!("cannot create {}: {e}", out.display()))?;
     std::fs::write(out.join(APALACHE_CONFIG_FILE), APALACHE_CONFIG)
         .map_err(|e| format!("cannot write the Apalache config in {}: {e}", out.display()))?;
     let fetched = apalache_binary(&apalache).is_some_and(|p| p.is_file());
@@ -493,10 +492,19 @@ struct Job<'a> {
     invariants: Vec<String>,
 }
 
-/// The `quint verify` command of one bounded run. It runs in [`out_dir`]: the Apalache server
-/// Quint starts inherits that directory and writes its run directories to `_apalache-out`
-/// under it, inside the ignored `target/`, never into the checkout (DEC-06 committed 37 such
-/// files from runs started at the repository root). Pinned by
+/// The working directory of one bounded run: its own child of [`out_dir`], so the Apalache
+/// servers of runs that execute at the same time never share an `_apalache-out` (two servers
+/// creating `_apalache-out/server` at once failed a run with "Could not find or create
+/// directory", which verified nothing). Pinned by
+/// `should_give_each_bounded_run_its_own_dir_when_runs_execute_at_once`.
+fn run_dir(out: &Path, bound: &Bound) -> PathBuf {
+    out.join(label("run", bound.file, bound.step, ""))
+}
+
+/// The `quint verify` command of one bounded run. It runs in its [`run_dir`]: the Apalache
+/// server Quint starts inherits that directory and writes its run directories to
+/// `_apalache-out` under it, inside the ignored `target/`, never into the checkout (DEC-06
+/// committed 37 such files from runs started at the repository root). Pinned by
 /// `should_run_apalache_under_the_target_dir_when_a_bounded_run_starts`.
 fn verify_command(ctx: &Context, job: &Job<'_>, port: u16) -> Command {
     let file = ctx.formal.join(job.bound.file);
@@ -510,7 +518,7 @@ fn verify_command(ctx: &Context, job: &Job<'_>, port: u16) -> Command {
             &ctx.out.join(APALACHE_CONFIG_FILE),
             port,
         ))
-        .current_dir(&ctx.out)
+        .current_dir(run_dir(&ctx.out, job.bound))
         .env("JVM_ARGS", jvm_args());
     command
 }
@@ -518,6 +526,11 @@ fn verify_command(ctx: &Context, job: &Job<'_>, port: u16) -> Command {
 /// Runs one bounded verification and returns its output and duration.
 fn verify_one(ctx: &Context, job: &Job<'_>) -> (Option<Output>, Duration) {
     let start = Instant::now();
+    let apalache_out = run_dir(&ctx.out, job.bound).join(APALACHE_OUT);
+    if let Err(err) = std::fs::create_dir_all(&apalache_out) {
+        eprintln!("xtask: cannot create {}: {err}", apalache_out.display());
+        return (None, start.elapsed());
+    }
     let command = verify_command(ctx, job, free_port());
     let output = output_of(command, "quint verify");
     if let Some(output) = &output {
@@ -722,6 +735,7 @@ fn simulate() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     #[test]
     fn should_bound_every_step_relation_when_models_are_registered() {
@@ -990,8 +1004,21 @@ mod tests {
 
         // then
         let dir = command.get_current_dir().map(Path::to_path_buf);
-        assert_eq!(dir, Some(out_dir()));
+        assert_eq!(dir, Some(out_dir().join("run-registration-step")));
         assert!(out_dir().starts_with(repo::root().join("target")));
+    }
+
+    #[test]
+    fn should_give_each_bounded_run_its_own_dir_when_runs_execute_at_once() {
+        // given
+        let out = out_dir();
+
+        // when
+        let dirs: BTreeSet<PathBuf> = BOUNDED.iter().map(|b| run_dir(&out, b)).collect();
+
+        // then
+        assert_eq!(dirs.len(), BOUNDED.len());
+        assert!(dirs.iter().all(|d| d.parent() == Some(out.as_path())));
     }
 
     #[test]
