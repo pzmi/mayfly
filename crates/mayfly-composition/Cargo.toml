@@ -26,7 +26,7 @@ mayfly-domain = { version = "0.1.0", path = "../mayfly-domain" }
 mayfly-protocol = { version = "0.1.0", path = "../mayfly-protocol" }
 rustix = { version = "1.1.6", features = ["fs", "net", "process"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 sha2 = "0.11.1"
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "signal", "net", "io-util"] }
 toml = "1.2.1"

@@ -28,6 +28,6 @@ mayfly-fake-github = { path = "../mayfly-fake-github" }
 mayfly-fake-registry = { path = "../mayfly-fake-registry" }
 mayfly-testkit-shared = { path = "../mayfly-testkit-shared" }
 rustix = { version = "1.1.6", features = ["process"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "sync"] }
