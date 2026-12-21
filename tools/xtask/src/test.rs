@@ -3,7 +3,7 @@
 //! The runner is `cargo nextest` under the `ci` profile of `.config/nextest.toml` (no retries,
 //! every test run, a bound on each): `unit-tests` runs every test compiled into a library or
 //! binary (`not kind(test)`), `integration-tests` every `tests/*.rs` binary but the end-to-end
-//! ones, and `e2e-tests` those: the `tests/e2e_*.rs` binaries (verification.md section 2, the
+//! ones, and `e2e-tests` those: the `tests/e2e_*` binaries (verification.md section 2, the
 //! e2e level; E2E-01). Together they are the whole workspace run, and `coverage` measures that
 //! whole run in one pass: it runs the e2e binaries too, under instrumentation (the binaries
 //! they start write their profiles through `LLVM_PROFILE_FILE`), within the same `ci` profile's
@@ -38,7 +38,7 @@ const UNIT_FILTER: &str = "not kind(test)";
 /// The `-E` filter of `integration-tests`: every `tests/*.rs` binary but the end-to-end ones.
 const INTEGRATION_FILTER: &str = "kind(test) and not binary(/^e2e_/)";
 
-/// The `-E` filter of `e2e-tests`: the `tests/e2e_*.rs` binaries (verification.md section 2:
+/// The `-E` filter of `e2e-tests`: the `tests/e2e_*` binaries (verification.md section 2:
 /// the built `mayflyd` and `mayfly` against the fakes, black-box). Exactly the binaries
 /// [`INTEGRATION_FILTER`] leaves out, so each test runs in one stage. Pinned by
 /// `should_split_the_workspace_run_by_test_kind_when_test_is_built`.
@@ -314,6 +314,43 @@ mod tests {
         assert_eq!(profiles["ci"]["fail-fast"].as_bool(), Some(false));
         assert!(profiles["ci"].get("junit").is_some());
         assert_eq!(profiles["serial"]["test-threads"].as_integer(), Some(1));
+    }
+
+    #[test]
+    fn should_bound_the_tests_that_start_processes_when_nextest_config_is_read() {
+        // given
+        let text = std::fs::read_to_string(crate::repo::root().join(".config/nextest.toml"))
+            .expect("the nextest configuration");
+        let config: toml::Table = text.parse().expect("parse nextest.toml");
+
+        // when
+        let overrides = config["profile"]["default"]["overrides"]
+            .as_array()
+            .expect("the default profile's overrides");
+        let grouped = overrides
+            .iter()
+            .find(|o| o.get("test-group").and_then(toml::Value::as_str) == Some("processes"))
+            .expect("the group's override");
+
+        // then: exactly these tests, each starting processes, run at most two at a time
+        assert_eq!(
+            config["test-groups"]["processes"]["max-threads"].as_integer(),
+            Some(2)
+        );
+        let filter = grouped["filter"].as_str().expect("a filter");
+        let clauses: Vec<_> = filter.trim().lines().collect();
+        assert_eq!(
+            clauses,
+            [
+                "binary(/^e2e_/)",
+                "or (package(mayfly-cli) and binary(operator))",
+                "or (package(mayfly-composition) and (binary(daemon) or binary(launch_link)))",
+                "or (package(mayfly-adapter-tart) and binary(tart))",
+                "or (package(mayfly-fake-tart) and binary(cli))",
+                "or (package(mayfly-fake-github) and test(/^process::/))",
+                "or (package(xtask) and test(/^hw01::tests::/))",
+            ]
+        );
     }
 
     #[test]

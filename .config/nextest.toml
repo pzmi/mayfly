@@ -13,6 +13,24 @@
 # A test that runs 30 s is reported slow and is terminated after four such periods, so a hang
 # is a failure, never a stuck gate.
 
+# Tests that start `mayflyd` or a fake binary (rule 4): each runs several processes that wait on
+# one another in real time, so at most a lane's two (CARGO_BUILD_JOBS) run at once, whatever the
+# stage. The default profile's overrides apply to every profile.
+[test-groups]
+processes = { max-threads = 2 }
+
+[[profile.default.overrides]]
+filter = '''
+binary(/^e2e_/)
+or (package(mayfly-cli) and binary(operator))
+or (package(mayfly-composition) and (binary(daemon) or binary(launch_link)))
+or (package(mayfly-adapter-tart) and binary(tart))
+or (package(mayfly-fake-tart) and binary(cli))
+or (package(mayfly-fake-github) and test(/^process::/))
+or (package(xtask) and test(/^hw01::tests::/))
+'''
+test-group = "processes"
+
 [profile.default]
 retries = 0
 slow-timeout = { period = "30s", terminate-after = 4 }

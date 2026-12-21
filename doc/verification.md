@@ -48,7 +48,7 @@ points here.
 | **Contract** | suites in `mayfly-testkit::contracts`, run from each implementation's crate (§5) | the port, a factory | < 2 min total | `integration-tests` | two or more implementations of one port must agree |
 | **Component** | `crates/mayfly-control/tests/`, `crates/mayfly-data/tests/` | real application code, testkit fakes, `MemoryJournal`, fake clock, paused Tokio time | < 2 min | `integration-tests` | a use case, saga, reconciler or listener behaves across several steps with no OS resource |
 | **Integration** | `crates/mayfly-adapter-*/tests/`, `crates/mayfly-composition/tests/` | real SQLite files, real processes (fake-tart, fake-github), tempdirs, port 0, `poll` | < 5 min | `integration-tests` | the reason is an OS or library fact: SQL, fsync, process groups, signals, sockets, JSON from a binary |
-| **E2E** | `crates/mayfly-cli/tests/e2e_*.rs` | built `mayflyd` and `mayfly`, fake-tart, fake-github, `assert_cmd` | < 5 min | `e2e-tests` | the promise is a process boundary: CLI, exit codes, startup, restart, the walking skeleton |
+| **E2E** | `crates/mayfly-cli/tests/e2e_*/` | built `mayflyd` and `mayfly`, fake-tart, fake-github, `assert_cmd` | < 5 min | `e2e-tests` | the promise is a process boundary: CLI, exit codes, startup, restart, the walking skeleton |
 | **Conformance** | `formal/` + `crates/mayfly-conformance` (§6) | Quint (pinned), ITF traces, real code behind drivers | < 10 min per push | `formal-*`, `conformance-*` | a model step must equal what production does |
 | **Formal verify** | `formal/` via `cargo xtask formal-verify [--model <name>]` (§6.3) | Apalache (pinned) | per model, its `formal.yml` job's timeout (up to 300 min for `event_store`) | weekly / by hand | an invariant must hold for every behaviour to a bound |
 | **Fault lab** | `tools/faultlab` (§8) | the binaries, fake-tart, fake-github, signals | ≤ 5 min per scenario | weekly, release | a claim is about what clients observed under crashes and lost replies |
@@ -66,7 +66,7 @@ Rules across levels:
    directory per test. No test reads another's state or a fixed path.
 4. **nextest.** Profiles `default`, `ci` (no fail-fast, JUnit) and `serial`; `retries = 0` in
    every profile; slow-timeout 30 s, terminated after four periods. Tests that start the daemon or
-   fake binaries share a test group bounded to the lane's parallelism.
+   fake binaries share a test group (`processes`) bounded to the lane's parallelism, two.
 5. **Nothing skips.** A test that cannot run its environment fails. The real-Tart and live-GitHub
    tests live in their own test binaries selected only by the hardware lane; run without their
    environment they fail, never pass empty.
@@ -500,8 +500,8 @@ pins the same reason, so the lab is never the only evidence.
 | F08 | Disconnect during poll | fake-github drops the long-poll | session resumes; no message lost; desired from latest statistics | I12 | ● | GH-04 component |
 | F09 | `DeleteMessage` response dropped after ack | drop-after-effect on delete | ack retried idempotently; redelivery deduped; no double reservation | I12, I13 | ● | GH-04 component |
 | F10 | Duplicate and out-of-order lifecycle messages | fake-github redelivers and reorders | inbox dedupes; stale ignored; no double provision | I13, I14 | ● | GH-04 component |
-| F11 | 100 queued jobs, 2 slots, > 50 messages | none (load) | never more than 2 VMs; all jobs complete; demand never from message count | I03, I07 | ● | E2E-02 |
-| F12 | Listening runner, then cancel or reassign | control API cancel/reassign | runner deregistered then retired, or serves the reassigned job; never two jobs | I06, I14, I21 | ● | E2E-02 |
+| F11 | 100 queued jobs, 2 slots, > 50 messages | none (load) | never more than 2 VMs; all jobs complete; demand never from message count | I03, I07 | ● | GH-04 component; E2E-02 in part: 4 of the 100 run to their end, fewer than 50 messages, "demand never from message count" not exercised there; E2E-03 in full, weekly |
+| F12 | Listening runner, then cancel or reassign | control API cancel/reassign | runner deregistered then retired, or serves the reassigned job; never two jobs | I06, I14, I21 | ● | E2E-02 (deregistered and retired only by a pool drain until CP-11) |
 | F13 | SIGKILL daemon while a job runs | SIGKILL during `Busy` | restart adopts the busy VM; **never deletes it**; job completes; then cleanup | I04, I11 | ● | recovery table |
 | F14 | Guest dies during job | fake-tart kills the guest | exit observed; attempt finished; VM deleted; slot released; never reused | I06, I14 | ● | lifecycle conformance |
 | F15 | Delete finishes, reply missed | `crash_after_effect` on delete | `Unknown` until inventory shows absence; slot released once | I10 | ● | lifecycle conformance |
@@ -522,7 +522,7 @@ pins the same reason, so the lab is never the only evidence.
 | F30 | Provider recovers after all jobs complete | fake-tart faults cleared at the end | converges to `min_prepared` and nothing more | I07, I11 | | CP-03 simulation |
 | F31 | Kill the data-plane process alone (UDS split) | SIGKILL `mayflyd --role data` | CP marks in-flight directives `Unknown`, mints epoch N+1 on reconnect, reconciles by inventory | I09, I10 | ● | LNK-01 e2e; CP-04D component (the adoption records a sent directive `Unknown`) |
 | F32 | Crash after JIT issued, before handle issue | SIGKILL after `RegistrationIssued` | `JitHandleOrphaned` at restart; registration deregistered by id; new attempt, new name | I19, I20, I22 | ● | CP-05 component |
-| F33 | Cancel while runner registered-idle; job lands during deregistration | fake-github 422 on delete | retirement withdrawn; job served; no VM stopped before the answer | I06, I21 | ● | KER-09 model |
+| F33 | Cancel while runner registered-idle; job lands during deregistration | fake-github 422 on delete | retirement withdrawn; job served; no VM stopped before the answer | I06, I21 | ● | KER-09 model; E2E-02 (by a pool drain) |
 | F34 | `tart list` unparseable / Tart upgraded mid-run | fake-tart garbage output, version change | `InventoryIncomplete`; no slot released; admission closed until re-probe | I25 | ● | KER-08 unit |
 | F35 | Journal restored from an older backup | replace state dir with an older copy | epoch below floor → safe mode; no destructive action | I17, I29 | ● | CP-04 component |
 | F36 | Broken image: every guest fails to verify | fake-tart exec hangs for one digest | ≤ N attempts per window; breaker trips; pool terms closed; other pools unaffected | I27 | ● | CP-06 component |
