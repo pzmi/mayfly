@@ -15,7 +15,9 @@ use serde_json::{Value, json};
 use super::proc::{Call, Finished};
 use super::registry::{self, Registry};
 use super::report::{CheckResult, shape};
-use super::session::{BOOT, CLONE, Entry, PRIVILEGED_PREFIX, SHORT, Session, TRANSFER, json};
+use super::session::{
+    BOOT, CLONE, Entry, PRIVILEGED_PREFIX, SHORT, Session, TRANSFER, is_missing_vm, json,
+};
 
 /// Where every mayfly image keeps its launcher (ADR 0082).
 pub const LAUNCHER: &str = "/usr/local/libexec/mayfly/launcher";
@@ -390,11 +392,24 @@ fn tart_basics(s: &mut Session<'_>, pulled: &Result<Pulled, String>) -> Result<S
         let absent = s.vm("absent");
         let mut evidence = Vec::new();
         let mut held = true;
+        // `get` with the adapter's own argv (`TartCli::get`) and read exactly as the adapter
+        // reads a missing VM (DP-10, `parse::is_missing_vm`): exit 2 and this one line, the raw
+        // stderr with exactly one trailing line break stripped; `stop` and `delete` by their
+        // stable part only
         for verb in ["get", "stop", "delete"] {
-            let done = s.tart(&[verb, &absent], SHORT);
-            let ok = done
-                .as_ref()
-                .is_ok_and(|d| d.code == Some(2) && d.err().contains("does not exist"));
+            let argv: Vec<&str> = if verb == "get" {
+                vec!["get", &absent, "--format", "json"]
+            } else {
+                vec![verb, &absent]
+            };
+            let done = s.tart(&argv, SHORT);
+            let ok = done.as_ref().is_ok_and(|d| {
+                if verb == "get" {
+                    is_missing_vm(d, &absent)
+                } else {
+                    d.code == Some(2) && d.err().contains("does not exist")
+                }
+            });
             held &= ok;
             evidence.push(json!({verb: done.map(|d| d.summary()).unwrap_or_else(|e| e)}));
         }

@@ -6,7 +6,13 @@
 //!
 //! - **inventory**: `tart list` then one `tart get` per local VM, which describes its guest,
 //!   memory, disk and MAC (ADR 0052, ADR 0026); any failed, unparseable or late call makes the
-//!   whole listing `Incomplete`, never a shorter list (I25).
+//!   whole listing `Incomplete`, never a shorter list (I25), with one exception (DP-10, ADR
+//!   0053's note of 2026-12-21): a VM the list showed whose `get` answers, in Tart's exact
+//!   shape, that it does not exist ([`parse::is_missing_vm`]) went between the two calls. That
+//!   answer observes its absence, so the VM is left out and the listing stays `Complete`
+//!   (pinned by
+//!   `tests/tart/calls.rs::should_leave_a_vm_out_of_a_complete_listing_when_it_vanishes_between_list_and_get`
+//!   and `should_report_incomplete_when_the_get_of_a_listed_vm_fails_any_other_way`).
 //! - **clone_vm**: only from a service-owned base (ADR 0039, ADR 0087), under the registry's
 //!   admission lock: the registry ([`crate::bases`]) names it `Ready`, and right before the clone
 //!   it is revalidated ([`crate::proof::ready_for_clone`]: stopped, the same file identity and
@@ -239,14 +245,15 @@ impl TartProvider {
         format!("{}-{}-{n}", std::process::id(), shim::now_ms())
     }
 
-    /// One listed VM as `tart get` describes it. A disk Tart cannot read now (`Disk` null, as
-    /// for a running VM's ASIF disk) is the one recorded when this same incarnation was cloned
-    /// ([`crate::bases::Record::clone_disk`]); with none recorded it stays unknown (ADR 0052,
-    /// TART-01). Pinned by
+    /// One listed VM as `tart get` describes it; `None` when Tart answered that it does not
+    /// exist: it went after the list showed it, which is an observation of its absence (DP-10).
+    /// A disk Tart cannot read now (`Disk` null, as for a running VM's ASIF disk) is the one
+    /// recorded when this same incarnation was cloned ([`crate::bases::Record::clone_disk`]);
+    /// with none recorded it stays unknown (ADR 0052, TART-01). Pinned by
     /// `tests/tart/calls.rs::should_count_the_disk_recorded_at_clone_time_when_tart_prints_none`.
-    async fn describe(&self, name: String) -> Result<VmObservation, InventoryGap> {
+    async fn describe(&self, name: String) -> Result<Option<VmObservation>, InventoryGap> {
         match self.tart.get(&name).await {
-            Ok(Some(info)) => Ok(VmObservation {
+            Ok(Some(info)) => Ok(Some(VmObservation {
                 instance_id: ProviderInstanceId::new(&info.instance_text()).ok(),
                 running: info.running,
                 guest: info.guest(),
@@ -258,9 +265,8 @@ impl TartProvider {
                         .clone_disk(&name, &info.instance_text())
                 }),
                 name,
-            }),
-            // Listed a moment ago and gone now: the listing is not a snapshot any more.
-            Ok(None) => Err(InventoryGap::ListFailed),
+            })),
+            Ok(None) => Ok(None),
             Err(err) => Err(gap(&err)),
         }
     }
@@ -421,7 +427,8 @@ impl VmProvider for TartProvider {
         let mut vms = Vec::with_capacity(entries.len());
         for entry in entries {
             match self.describe(entry.name).await {
-                Ok(vm) => vms.push(vm),
+                Ok(Some(vm)) => vms.push(vm),
+                Ok(None) => {}
                 Err(reason) => return Inventory::Incomplete { reason },
             }
         }

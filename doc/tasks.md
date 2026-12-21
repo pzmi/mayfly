@@ -230,6 +230,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | CP-10 | Start reserved leases: P2's driver in the reconciler pass | CP-03, CP-07, CP-09, VER-09 | opus | |
 | DP-08 | Image listing on the link: resolve `Unknown` placements after a restart | CP-07, VER-09 | opus | |
 | DP-09 | Observe a runner's exit: `RunnerExited` from the guest's runner status | DP-05, LNK-02, RT-07 | opus | |
+| DP-10 | A VM gone between `tart list` and `tart get` is observed absent; the listing stays complete, model first | DP-04, TART-01, DEC-07 | opus | |
 | DP-01 | Data-plane executor and observer, resource ledger, fake provider | KER-08 | opus | |
 | DP-02 | In-process link transport and link contract suite | KER-02 | sonnet | |
 | DP-03 | `mayfly-fake-tart` binary with fault knobs (landed) | FND-02 | sonnet | |
@@ -1643,6 +1644,91 @@ Under `mayflyd` (Linux, `tests/daemon.rs::placement`):
 `should_finish_delete_and_release_when_a_launched_runner_exits_after_its_job` and
 `should_record_an_exit_that_happened_while_mayflyd_was_down_when_it_restarts`. `RunnerStatus`
 moved to `mayfly-data-domain` beside the watch (re-exported by `mayfly_data`).
+
+#### DP-10 A VM gone between `tart list` and `tart get` is observed absent
+Cites: plan §8.2; dm I25, §9.2; ADRs 0025, 0053, 0066; TART-01 and its HW-01 note;
+`formal/lifecycle.qnt`. The Tart adapter builds its listing from `tart list` and then one `tart
+get` per listed VM. A VM removed between the two calls made the whole listing
+`Incomplete{list_failed}`. The remover may be the data plane's own delete, an operator or anyone
+else. Nothing is concluded from an incomplete listing (I25), so each such race held back the
+reading of every other VM by an inventory period, and a re-observation answered
+`Unknown{listing_incomplete}`.
+
+The owner decided on 2026-12-21 (option 1a, on I25 and ADR 0053): when `tart get` answers that a
+VM does not exist, for a VM that `tart list` just showed, that is an observed absence, not a
+failure. The VM is dropped from the listing, and the listing stays `Complete`. Any other failure
+of the get still makes the whole listing `Incomplete`; I25 is unchanged for every other gap.
+
+Model first: the race and every other failure of the get, with scenarios, regression traces, the
+driver's mapping, and a negative control that reads every failed get as absence. Then the adapter
+recognises only Tart's exact missing-VM answer, and `mayfly-fake-tart` gains a fault that removes
+a VM between the list and its get, signalled in its invocation log.
+
+Accept:
+- over fake-tart, a VM that vanishes between the list and its get is left out of a complete
+  listing;
+- every other failure of the get leaves the listing incomplete: another exit code, another
+  text, another name, a prefix, output that does not parse, a hang;
+- a daemon whose leftover `mf-*` VM vanishes mid-listing starts and reports nothing, instead of
+  refusing on an incomplete listing;
+- the model's scenarios and negative control pass, and the new regression traces replay clean
+  against the `Attempt` aggregate;
+- ADR 0053 carries a dated note of the decision.
+
+Note (DP-10, as built):
+
+- **The model.** `formal/lifecycle.qnt` gains `vmVanishedBeforeGet`: the listing showed the VM,
+  it went, and its get answered "does not exist". That step removes the VM and reads its absence
+  as `inventoryAbsent` does (`absentFrom`). It also gains `getFailedWith(removed)`: any other
+  failure of the get, the VM there or gone, read as `listingIncomplete` (`incompleteFrom`). Both
+  are in `step`. The new invariant `absenceIsObserved` says the step that records a vanish leaves
+  no VM under the name.
+- **Scenarios and controls.** The scenarios are `vmVanishedBeforeGetIsObservedAbsentTest`,
+  `deleteBetweenListAndGetIsDeletedTest` (our own delete in flight is done, ADR 0053 decision 1)
+  and `getFailureConcludesNothingTest`, each also a regression trace (`formal/traces/regression/`).
+  With CP-04C's hold, `heldCleanupVanishedBeforeGetIsDeletedTest` (also a trace): a held sent
+  delete whose VM goes between list and get is done, and nothing is sent or issued while held.
+  The negative control is `getFailureReadAsAbsentWith`, in no relation: it reads every failed get
+  as absence and violates `noAbsenceFromIncomplete` (`getFailureReadAsAbsentIsFlaggedTest`,
+  `getFailureAfterRemovalReadAsAbsentIsFlaggedTest`). While the VM is still there it also
+  violates `absenceIsObserved`, which flags a vanish beside a present VM even in a step labelled
+  an observation (`vanishBesideAPresentVmIsFlaggedTest`).
+- **The driver.** `mayfly-conformance`'s lifecycle driver sends `VmAbsent` for
+  `vmVanishedBeforeGet` and the incomplete listing's stimulus for `getFailed`. No existing trace
+  changed: the state is unchanged.
+- **The adapter.** `parse::is_missing_vm` accepts Tart 2.41.1's exact answer and nothing else:
+  exit 2 and `the specified VM "<name>" does not exist` for that very name, on one line
+  (`RuntimeError.VMDoesNotExist`, printed bare by `Root.swift`). Pinned by
+  `parse::tests::should_read_a_missing_vm_only_when_tart_answers_its_exact_shape`.
+  `TartCli::get` now reads `None` only from that answer, where it used to match any exit 2 whose
+  stderr contained "does not exist". This tightens every caller: each one treats an error at
+  least as conservatively as a missing VM.
+- **The listing.** `TartProvider::inventory` leaves such a VM out and stays `Complete`
+  (`tests/tart/calls.rs::should_leave_a_vm_out_of_a_complete_listing_when_it_vanishes_between_list_and_get`).
+  Every other failure of the get is `Incomplete`
+  (`should_report_incomplete_when_the_get_of_a_listed_vm_fails_any_other_way`: exit 2 of another
+  kind, the missing-VM text with exit 1, for another VM or behind a prefix, garbled output, a
+  hang).
+- **fake-tart.** `action = "vanish_before_effect"` (with `vm`, required) removes the named local
+  VM before the command runs, as an outside stop and delete would. Its `fault` record and a
+  `vm_vanished` effect record in the invocation log are the signal; there is no sleep
+  (`tests/cli/faults.rs::should_answer_does_not_exist_for_a_listed_vm_when_a_vanish_fault_removes_it_before_its_get`).
+- **The daemon.** Under `mayflyd`,
+  `tests/daemon.rs::should_start_and_report_nothing_when_a_leftover_vm_vanishes_between_list_and_get`:
+  on a host without its floor, an `mf-*` VM that goes between the start-up check's list and get
+  no longer refuses the start, and recovery reports nothing.
+- **Limitations.**
+  - A get that races a delete in progress and fails some other way (Tart finding the VM's
+    directory but not its `config.json`, say) stays `Incomplete` until the next listing,
+    conservatively.
+  - Storage that disappears mid-listing (a volume unmounted, `TART_HOME` removed) is read as
+    absent for every VM still to be described: bounded, since each recorded VM's attempt is
+    marked vanished and closed, VMs that come back are reported as unknown `mf-*` VMs, and
+    nothing is deleted (ADR 0053's note).
+  - The missing-VM shape is derived from Tart's source. HW-01 is to confirm it on real Tart
+    (pending, owner-gated): its `missing-vm-errors` check now runs `get` with the adapter's own
+    argv (`--format json`) and matches the exact text, as `session::inspect` does.
+
 #### CP-08 Terms policy P4
 Cites: dm P4, §6.2, §6.3; ADR 0024. Issue `ApplyPoolTerms` (`pool::terms`) to every host serving
 the pool on any `Pool` event that bumps `terms_revision` (configuration, pin, pause, resume, drain,
@@ -3700,7 +3786,9 @@ prints `Disk` the same way and lists local VMs, then OCI entries, each sorted by
 run` prints "The number of VMs exceeds the system limit (other running VMs: …)" and exits 1 at
 the hypervisor's limit; `tart exec -i` works with stdout and stderr redirected to files and
 passes the guest's exit code; `tart clone` onto an existing name exits 64 without
-`--overwrite`; `tart stop` and `tart delete` exit 2 with "does not exist" for a missing VM, `stop`
+`--overwrite`; `tart stop` and `tart delete` exit 2 with "does not exist" for a missing VM, and
+`tart get <name> --format json` exits 2 with exactly `the specified VM "<name>" does not exist`
+(the one answer DP-10 reads as absence; the check runs the adapter's own argv), `stop`
 exits 2 "is not running" for a stopped one, `delete` exits 1 "is running" for a running one; the
 run lock is still a POSIX write lock on `vms/<vm>/config.json` held by the `tart run` process;
 `tart set --random-serial` (arm64 builds only) gives a macOS clone a new `ecid` in its `config.json`, the guest

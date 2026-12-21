@@ -941,6 +941,53 @@ fn should_refuse_to_start_when_the_floor_is_missing_beside_our_vms() {
     assert_eq!(world.names(), ["mf-leftover"]);
 }
 
+/// DP-10 (ADR 0053's note of 2026-12-21): a VM that `tart list` shows and that is gone by its
+/// `tart get` is observed absent, so the listing stays complete; before DP-10 the listing was
+/// incomplete, and a host without its floor refused to start on it.
+#[test]
+fn should_start_and_report_nothing_when_a_leftover_vm_vanishes_between_list_and_get() {
+    // given
+    let world = World::new(true);
+    assert!(world.tart(&["create", "mf-leftover"]).status.success());
+    std::fs::write(
+        world.tart_home().join("faults.toml"),
+        "[[rule]]\nid = \"vanish\"\ncommand = \"get\"\nvm = \"mf-leftover\"\ntimes = 1\naction = \"vanish_before_effect\"\n",
+    )
+    .expect("the faults");
+
+    // when
+    let daemon = world.start();
+    let epoch = daemon.ready();
+    let exit = daemon.terminate();
+
+    // then
+    assert!(
+        epoch > Epoch::new(0),
+        "the daemon started and reached ready"
+    );
+    assert_eq!(exit, Some(0), "SIGTERM is a clean stop");
+    let log = std::fs::read_to_string(world.tart_home().join("invocations.jsonl"))
+        .expect("the fake's log");
+    assert!(
+        log.contains("\"vm_vanished\""),
+        "the VM went between the daemon's list and its get"
+    );
+    assert!(world.names().is_empty(), "nothing else was made");
+    let (events, _pool, _runs) = journal(&world);
+    let reported: Vec<u32> = events
+        .iter()
+        .filter_map(|e| match e {
+            HostRunEvent::RecoveryCompleted(c) => Some(c.counts.reported),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reported,
+        [0],
+        "the vanished VM is absent, not reported as an unknown mf-* VM"
+    );
+}
+
 /// Runs the daemon in this process (`daemon::run_with`) beside `script`, its sessions ended
 /// through `cut`, each ready report sent to `ready`.
 fn in_process(
@@ -3551,6 +3598,11 @@ mod placement {
     /// Ends the job of the runner launched in `vm` now, exit code 0, in the fake guest's record
     /// (`$TART_HOME/vms/<name>.json`'s `runner`, which `mayfly-fake-tart`'s launcher reads its
     /// status from), while nothing else writes it (`mayflyd` is stopped).
+    ///
+    /// The record is replaced by a rename, as the fake writes its own, never rewritten in place:
+    /// the VM's foreground `tart run` still reads it every 20 ms, and a read that met the file
+    /// truncated and not yet rewritten ended that run as if the VM were gone, so the restarted
+    /// daemon observed the VM stopped and never read the exit (about one run in 25).
     fn end_runner_job(world: &World, vm: &str) {
         let dir = world.tart_home().join("vms");
         let path = std::fs::read_dir(&dir)
@@ -3569,6 +3621,9 @@ mod placement {
             serde_json::from_slice(&std::fs::read(&path).expect("the record")).expect("json");
         assert!(record["runner"].is_object(), "no runner launched: {record}");
         record["runner"]["job"] = serde_json::json!([0, 0]);
-        std::fs::write(&path, serde_json::to_vec(&record).expect("json")).expect("the record");
+        // a dotted name, which the fake's listing skips, in the same directory as the record
+        let staged = dir.join(".end_runner_job.tmp");
+        std::fs::write(&staged, serde_json::to_vec(&record).expect("json")).expect("the record");
+        std::fs::rename(&staged, &path).expect("the record");
     }
 }

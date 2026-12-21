@@ -483,7 +483,7 @@ observation; the proposed operator assertion was declined (OD10, ADR 0025).
 | I22 | A JIT config is minted only after an activation grant and a guest verification of *this* attempt in the current epoch, and is delivered at most once; a delivery `Unknown` or an orphaned handle means presumed leaked and the attempt never serves a job. | `Attempt`, `RunnerRegistration`, broker |
 | I23 | Acquisition stops when assigned ≥ deliverable: mayfly never holds jobs it cannot serve. | `ScaleSet` (AcquirePolicy) |
 | I24 | Σ `reported_max` over the scale sets a host serves ≤ that host's deliverable (refines I07). | capacity policy + `ScaleSet` |
-| I25 | An incomplete inventory is never read as the absence of any VM. | DP observer + inbox policy |
+| I25 | An incomplete inventory is never read as the absence of any VM. A VM the provider listed and then answered, in its exact documented shape, that it does not exist (Tart: `tart get` exit 2 "does not exist", DP-10) is observed absent and left out of a listing that stays complete; any other failure to describe a listed VM makes the inventory incomplete (ADR 0053's note of 2026-12-21). | DP observer + Tart adapter + inbox policy |
 | I26 | No activation grant while host or pool terms are closed (drain, pause, trip, admission closed) (refines I08). | `Host` |
 | I27 | Stage failures per (pool, digest) are bounded per window; at N the breaker trips and nothing is admitted for that digest until an operator resets it. | `Pool` + `Host` terms |
 | I28 | A quarantined VM is never deleted automatically (no timer, no cap); its lease keeps counting against capacity until an operator resolves the case, and a pool whose capacity is consumed admits nothing (OD9, ADR 0025). | `Host` + `QuarantineCase` + DP refusal of unproven deletes |
@@ -1235,8 +1235,10 @@ only code that knows wire shapes; the domain sees neither JSON nor HTTP.
 
 - **What crosses:** argv (`clone`, `set`, `run --no-graphics`, `ip`, `stop`, `delete`, `list
   --format json`, `pull`, `exec`, `--version`, `get`); bounded stdout/stderr; JSON inventory.
-- **Translation:** `tart list` → `InventoryObserved{complete}` or `InventoryIncomplete` (any
-  parse or exit failure; I25); exit codes → `Definite`/`Ambiguous`; "2 macOS guests running"
+- **Translation:** `tart list` and a `tart get` per listed VM → `InventoryObserved{complete}`
+  or `InventoryIncomplete` (any parse or exit failure; I25), except that a listed VM whose
+  `get` answers Tart's exact missing-VM shape went meanwhile and is left out of a complete
+  listing (DP-10); exit codes → `Definite`/`Ambiguous`; "2 macOS guests running"
   refusal → `HypervisorLimitHit`; version string → capability set checked against fixture
   versions (unsupported → admission closed, R12).
 - **Process model when the daemon dies (OD1, decided: ADR 0037):** each VM runs under a per-VM

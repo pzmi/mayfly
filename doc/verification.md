@@ -215,7 +215,7 @@ Invariant ids (plan §1, §6, §8–§10):
 | I22 | A JIT config is minted only after an activation grant and a guest verification of this attempt in the current epoch, delivered at most once; a delivery `Unknown` or orphaned handle means presumed leaked and the attempt never serves a job. |
 | I23 | Acquisition stops when assigned ≥ deliverable. |
 | I24 | Σ `reported_max` over the scale sets a host serves ≤ that host's deliverable (refines I07). |
-| I25 | An incomplete inventory is never read as the absence of any VM. |
+| I25 | An incomplete inventory is never read as the absence of any VM. A listed VM whose `get` Tart answers with its exact missing-VM text was observed absent, and the listing stays complete without it (DP-10, ADR 0053's note of 2026-12-21; `absenceIsObserved`, `deletionIsObserved`); any other failed `get` leaves it incomplete. |
 | I26 | No activation grant while host or pool terms are closed (refines I08). |
 | I27 | Stage failures per (pool, digest) are bounded per window; at N the breaker trips until an operator resets it. |
 | I28 | A quarantined VM is never deleted automatically; its lease keeps counting until an operator resolves the case; a pool whose capacity is consumed admits nothing (ADR 0025). |

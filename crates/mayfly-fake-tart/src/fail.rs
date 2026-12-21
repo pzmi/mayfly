@@ -9,7 +9,8 @@
 //! convention, not read from Tart's source, so it is marked unverified).
 //!
 //! Known gaps against Tart 2.41.1, none of which the adapter relies on (it reads only exit codes
-//! and the "does not exist" text of exit 2):
+//! and, for a missing VM, exit 2 with exactly `the specified VM "<name>" does not exist`, DP-10's
+//! `parse::is_missing_vm`):
 //! - a manifest layout refusal prints `Error: <message>`; real Tart throws
 //!   `OCIManifestValidationError`, whose text is Swift's rendering of the enum case
 //!   (`invalidLayout("…")`), not read from a binary;

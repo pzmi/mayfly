@@ -60,6 +60,11 @@
 //!   never routed to an attempt (I25), and the data plane's `Unknown{listing_incomplete}` for a
 //!   directive it re-observes. The driver sends the latter, `OutcomeUnknown`, only when the
 //!   folded attempt has a clone, start, stop or delete in flight, and nothing otherwise.
+//! - DP-10's race between `tart list` and `tart get` happens inside the data plane's listing:
+//!   `vmVanishedBeforeGet` (the get answered that the VM does not exist) reaches the attempt as
+//!   the inventory's absence, `VmAbsent`, exactly as `inventoryAbsent` does, and `getFailed`
+//!   (any other failure of the get) as `listingIncomplete` does; the world's removal in the same
+//!   step is environment.
 //! - Ids, deadlines, refusal and quarantine reasons, the retirement reason, guest facts and
 //!   diagnostics digests are minted by the driver; the model has none of them.
 //! - Rust-only rows (`NotStarted`, stale observations, the run-epoch fence of I18, actor
@@ -810,6 +815,13 @@ impl<A: AttemptLike> crate::replay::Driver for LifecycleDriver<A> {
                 self.observation(Fact::VmAbsent)?;
             }
             "listingIncomplete" => self.listing_incomplete()?,
+            // DP-10: a VM gone between `tart list` and its `tart get` is left out of a listing
+            // that stays complete, so the attempt sees the inventory's absence; any other
+            // failure of the get makes the listing incomplete
+            "vmVanishedBeforeGet" => {
+                self.observation(Fact::VmAbsent)?;
+            }
+            "getFailed" => self.listing_incomplete()?,
             "vmObservedStopped" => {
                 self.observation(Fact::VmObservedStopped)?;
             }

@@ -97,6 +97,25 @@ pub struct Session<'e> {
     calm: AtomicBool,
 }
 
+/// Tart 2.41.1's answer for a missing VM `name`, as the adapter reads it from `tart get`
+/// (`mayfly-adapter-tart`'s `parse::is_missing_vm`, DP-10); xtask imports no production crate,
+/// so the text is spelled here too.
+pub fn missing_vm_text(name: &str) -> String {
+    format!("the specified VM \"{name}\" does not exist")
+}
+
+/// Whether a finished `tart get <name>` answered exactly that `name` is missing, by the
+/// adapter's own rule: exit 2 and the raw stderr equal to [`missing_vm_text`] with exactly one
+/// trailing `\n` stripped (`parse::is_missing_vm`), never trimmed, so HW-01 holds only where the
+/// adapter would read absence. Pinned by
+/// `tests::should_read_a_missing_vm_only_when_the_raw_answer_is_exact`.
+pub fn is_missing_vm(done: &Finished, name: &str) -> bool {
+    let Ok(stderr) = std::str::from_utf8(&done.stderr) else {
+        return false;
+    };
+    done.code == Some(2) && stderr.strip_suffix('\n').unwrap_or(stderr) == missing_vm_text(name)
+}
+
 /// Why a directory is not private to this user.
 fn private(path: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -358,7 +377,7 @@ impl<'e> Session<'e> {
     pub fn inspect(&self, name: &str) -> Result<Option<(String, bool)>, String> {
         let done = self.tart(&["get", name, "--format", "json"], SHORT)?;
         if !done.ok() {
-            if done.err().contains("does not exist") {
+            if is_missing_vm(&done, name) {
                 return Ok(None);
             }
             return Err(done.summary());
@@ -811,5 +830,43 @@ impl<'e> Session<'e> {
             leftovers.push(format!("run directory {}: {err}", self.run_dir.display()));
         }
         leftovers
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Finished, is_missing_vm};
+
+    fn answered(code: i32, stderr: &str) -> Finished {
+        Finished {
+            code: Some(code),
+            stdout: Vec::new(),
+            stderr: stderr.as_bytes().to_vec(),
+            timed_out: false,
+            interrupted: false,
+        }
+    }
+
+    #[test]
+    fn should_read_a_missing_vm_only_when_the_raw_answer_is_exact() {
+        // given
+        let exact = "the specified VM \"mf-a\" does not exist";
+        let looser = [
+            answered(2, &format!("{exact}\n\n")),
+            answered(2, &format!(" {exact}\n")),
+            answered(2, &format!("{exact} \n")),
+            answered(2, &format!("{exact}\r\n")),
+            answered(2, &format!("Error: {exact}\n")),
+            answered(1, &format!("{exact}\n")),
+            answered(2, "the specified VM \"mf-b\" does not exist\n"),
+        ];
+
+        // when
+        let read: Vec<bool> = looser.iter().map(|d| is_missing_vm(d, "mf-a")).collect();
+
+        // then: Tart's line with or without its one line break, and nothing else
+        assert!(is_missing_vm(&answered(2, &format!("{exact}\n")), "mf-a"));
+        assert!(is_missing_vm(&answered(2, exact), "mf-a"));
+        assert_eq!(read, vec![false; looser.len()]);
     }
 }

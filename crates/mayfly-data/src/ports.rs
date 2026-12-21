@@ -71,7 +71,11 @@ pub enum VmError {
 /// The VM provider (plan §8.1; Tart in DP-04).
 pub trait VmProvider: Send + Sync {
     /// Every VM the provider lists, foreign ones included, or [`Inventory::Incomplete`] when the
-    /// listing failed, did not parse or did not finish (I25).
+    /// listing failed, did not parse or did not finish (I25). A provider that lists names and
+    /// then describes each leaves out a VM it observed gone in between (the provider itself
+    /// answered that the VM does not exist) and stays complete; any other failure to describe a
+    /// listed VM is incomplete (DP-10, ADR 0053's note of 2026-12-21; the Tart adapter's
+    /// `tests/tart/calls.rs` pins both).
     fn inventory(&self) -> impl Future<Output = Inventory> + Send;
 
     /// Clones `name` from the local base `base` and gives it a random MAC; returns that

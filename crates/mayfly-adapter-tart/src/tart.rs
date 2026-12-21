@@ -194,7 +194,9 @@ impl TartCli {
         grace.as_secs() + u64::from(grace.subsec_nanos() > 0)
     }
 
-    /// `tart get <name> --format json`; `None` when Tart says the VM does not exist.
+    /// `tart get <name> --format json`; `None` when Tart says the VM does not exist, read only
+    /// from its exact answer ([`parse::is_missing_vm`]): any other refusal is an error, so no
+    /// caller reads absence from an answer Tart does not document for it.
     ///
     /// # Errors
     /// [`CallError`].
@@ -210,7 +212,9 @@ impl TartCli {
                 .map(Some)
                 .map_err(|_| CallError::Unparseable),
             Ok(_) => Err(CallError::Unparseable),
-            Err(CallError::Refused { code: 2, stderr }) if stderr.contains("does not exist") => {
+            Err(CallError::Refused { code, stderr })
+                if parse::is_missing_vm(code, &stderr, name) =>
+            {
                 Ok(None)
             }
             Err(err) => Err(err),

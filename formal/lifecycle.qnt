@@ -280,6 +280,26 @@ module lifecycle {
     { ...x, phase: LOST, vmRunning: false, pending: NO_DIRECTIVE, unknown: false, vanished: true,
       dereg: "none" }
 
+  /// What a complete listing without the VM concludes (`inventoryAbsent`, and DP-10's
+  /// `vmVanishedBeforeGet`): our delete took effect; an Unknown clone did not; a VM we recorded
+  /// and did not delete vanished (`vanish`, the same as a stop's or a start's `target_absent`,
+  /// DEC-07); a quarantined VM of our name that we never recorded is released when it is gone
+  /// (lost, not a desync: we never knew it was ours).
+  pure def absentFrom(x: Attempt): Attempt =
+    if (x.pending == DELETE_VM) { ...x, phase: DELETED, vmRunning: false, pending: NO_DIRECTIVE,
+                                  unknown: false }
+    else if (x.pending == CLONE_VM) (if (x.unknown) notApplied(x) else x)
+    else if (x.instance == NONE and x.phase != QUARANTINED) x
+    else if (x.instance == NONE) { ...x, phase: LOST, vmRunning: false, pending: NO_DIRECTIVE,
+                                   unknown: false }
+    else vanish(x)
+
+  /// What an incomplete listing concludes (I25): nothing, but that a directive whose
+  /// re-observation it is (a clone, start, stop or delete) has an Unknown outcome.
+  pure def incompleteFrom(x: Attempt): Attempt =
+    if (Set(CLONE_VM, START_VM, STOP_VM, DELETE_VM).contains(x.pending)) { ...x, unknown: true }
+    else x
+
   /// A stage directive failed definitely (refused, or observed not applied). Once the budget is
   /// spent the attempt retires, but one holding a registration (a JIT was issued: the activate
   /// stage) requests its retirement and waits in Backoff for the deregistration, as a policy's
@@ -736,25 +756,11 @@ module lifecycle {
     }
   }
 
-  /// A complete inventory does not list the VM: our delete took effect; an Unknown clone did
-  /// not; a VM we recorded and did not delete vanished (`vanish`, the same as a stop's or a
-  /// start's `target_absent`, DEC-07); a quarantined VM of our name that we never recorded is
-  /// released when it is gone (lost, not a desync: we never knew it was ours).
-  action inventoryAbsent = {
-    val x = a
-    val result =
-      if (x.pending == DELETE_VM) { ...x, phase: DELETED, vmRunning: false, pending: NO_DIRECTIVE,
-                                    unknown: false }
-      else if (x.pending == CLONE_VM) (if (x.unknown) notApplied(x) else x)
-      else if (x.instance == NONE and x.phase != QUARANTINED) x
-      else if (x.instance == NONE) { ...x, phase: LOST, vmRunning: false, pending: NO_DIRECTIVE,
-                                     unknown: false }
-      else vanish(x)
-    all {
-      not(w.exists),
-      not(terminal(a)),
-      commit("observation", result, g),
-    }
+  /// A complete inventory does not list the VM (`absentFrom`).
+  action inventoryAbsent = all {
+    not(w.exists),
+    not(terminal(a)),
+    commit("observation", absentFrom(a), g),
   }
 
   /// An incomplete listing (I25): the inventory's `InventoryIncomplete`, or the data plane's
@@ -762,12 +768,51 @@ module lifecycle {
   /// stop or delete; the data plane touches nothing then). Nothing is concluded from it, least
   /// of all an absence: the inventory's is never routed to the attempt, and an answer makes the
   /// pending outcome Unknown, never vanished, lost or deleted (`noAbsenceFromIncomplete`).
-  action listingIncomplete = {
-    val reobserves = Set(CLONE_VM, START_VM, STOP_VM, DELETE_VM).contains(a.pending)
-    all {
-      not(terminal(a)),
-      commit("incomplete", if (reobserves) { ...a, unknown: true } else a, g),
-    }
+  action listingIncomplete = all {
+    not(terminal(a)),
+    commit("incomplete", incompleteFrom(a), g),
+  }
+
+  // ---- the listing's race: a VM gone between `tart list` and its `tart get` (DP-10) -------
+
+  /// The listing showed the VM, someone removed it before the data plane described it, and
+  /// Tart's `get` answered that it does not exist (DP-10; ADR 0053's note of 2026-12-21, the
+  /// owner's decision 1a). That answer is an observation of the world at that moment, not a
+  /// failure: the VM is left out of a listing that stays complete, and its absence is read as
+  /// `inventoryAbsent` reads it, in the same step as the removal (`absenceIsObserved`).
+  action vmVanishedBeforeGet = all {
+    w.exists,
+    not(terminal(a)),
+    commitWorld("observation", absentFrom(a),
+      { ...w, exists: false, instance: NONE, running: false }, g),
+  }
+
+  /// The listing showed the VM and its `tart get` failed any other way (a deadline, a lost
+  /// process, output that does not parse, an exit or a text Tart does not give for a missing
+  /// VM): the whole listing is incomplete (I25) and concludes nothing, as `listingIncomplete`,
+  /// whether or not the VM went meanwhile (`removed`).
+  action getFailedWith(removed: bool): bool = all {
+    w.exists,
+    not(terminal(a)),
+    commitWorld("incomplete", incompleteFrom(a),
+      if (removed) { ...w, exists: false, instance: NONE, running: false } else w, g),
+  }
+
+  action getFailed = {
+    nondet removed = Set(true, false).oneOf()
+    getFailedWith(removed)
+  }
+
+  /// DP-10's negative control, in no relation: a classifier that reads every failed `tart get`
+  /// as the VM's absence. The listing was not observed in full (`incomplete`), and the attempt
+  /// is closed as vanished all the same, whether the VM is still there (`removed` false: a get
+  /// that timed out) or went meanwhile. `getFailureReadAsAbsentIsFlaggedTest` shows
+  /// `noAbsenceFromIncomplete` and `absenceIsObserved` reject it.
+  action getFailureReadAsAbsentWith(removed: bool): bool = all {
+    w.exists,
+    not(terminal(a)),
+    commitWorld("incomplete", absentFrom(a),
+      if (removed) { ...w, exists: false, instance: NONE, running: false } else w, g),
   }
 
   /// The provider reports the VM stopped, not by our directive (`VmObservedStopped`): a
@@ -968,6 +1013,8 @@ module lifecycle {
     inventoryPresent,
     inventoryAbsent,
     listingIncomplete,
+    vmVanishedBeforeGet,
+    getFailed,
     vmObservedStopped,
     runnerExited,
     vmReplacedOrRemoved,
@@ -1155,6 +1202,28 @@ module lifecycle {
   /// records no vanish; at most it makes a pending outcome Unknown.
   val noAbsenceFromIncomplete = not(g.concludedFromIncomplete)
 
+  /// absenceIsObserved (DP-10, I25): the step that records a vanish leaves no VM under the
+  /// name: an absence is read only where it was observed (a complete listing without the VM,
+  /// a re-observation's `target_absent`, or Tart's own answer that a VM it had just listed does
+  /// not exist), never from a get that failed any other way while the VM is still there.
+  val absenceIsObserved =
+    (a.vanished and a.phase == LOST and g.prevPhase != LOST) implies not(w.exists)
+
+  /// deletionIsObserved (DP-10, ADR 0053): the step that records a recorded VM deleted leaves
+  /// no VM under the name. A delete's success reply removes the world's VM in the same step, and
+  /// a complete listing without it reads an absence that is there, so a recorded VM is `Deleted`
+  /// only once it is gone; never from a get that failed while the VM is still there. A retirement
+  /// with no VM recorded ends `Deleted` at once (`retire`) and is outside it: a late clone it never
+  /// knew of may still exist under the name (`lateCloneRefusedRetiresTest`).
+  ///
+  /// Both invariants trust the world: `w.exists` is the provider's ground truth, and every
+  /// observation in the model is a true one. A lying `get` (Tart answering "does not exist" for
+  /// a VM it holds) cannot be expressed here; the guard against one is outside the model: the
+  /// adapter reads absence only from Tart's exact missing-VM answer (`parse::is_missing_vm`),
+  /// and HW-01 is to confirm that answer on real Tart (pending, owner-gated).
+  val deletionIsObserved =
+    (a.phase == DELETED and g.prevPhase != DELETED and a.instance != NONE) implies not(w.exists)
+
   /// retryKeepsNameAndGeneration: every clone, first or retried, targets the name and slot
   /// generation fixed at start.
   val retryKeepsNameAndGeneration =
@@ -1194,6 +1263,8 @@ module lifecycle {
     mismatchStaysQuarantined,
     vanishedClosedForGood,
     noAbsenceFromIncomplete,
+    absenceIsObserved,
+    deletionIsObserved,
     retryKeepsNameAndGeneration,
   }
 
@@ -1572,6 +1643,83 @@ module lifecycle {
       .expect(not(mismatchStaysQuarantined))
   }
 
+  // DP-10 (owner decision 1a, 2026-12-21): a listening attempt's VM listed by `tart list`
+  // vanishes before its `tart get`, which answers that it does not exist: the listing stays
+  // complete without it, and the attempt is closed as vanished, the same desync as DEC-07's.
+  run vmVanishedBeforeGetIsObservedAbsentTest = {
+    initWith(1, 1).then(toPrepared).then(toListening)
+      .then(vmVanishedBeforeGet)
+      .expect(a.phase == LOST and a.vanished and not(w.exists) and absenceIsObserved
+        and allInvariants)
+      .then(close).expect(a.phase == CLOSED and a.vanished and allInvariants)
+  }
+
+  // DP-10: our own delete takes the VM away between the inventory's list and get: the
+  // listing stays complete, and the delete in flight is done (ensure absent, ADR 0053).
+  run deleteBetweenListAndGetIsDeletedTest = {
+    initWith(1, 1).then(toPrepared).then(requestRetirement)
+      .then(issueNext).then(ok).then(issueNext).then(ok)
+      .then(issueNext).expect(a.pending == DELETE_VM)
+      .then(vmVanishedBeforeGet)
+      .expect(a.phase == DELETED and not(a.vanished) and allInvariants)
+      .then(close).expect(a.phase == CLOSED and allInvariants)
+  }
+
+  // DP-10: any other failure of the get leaves the listing incomplete and concludes nothing,
+  // whether the VM is still there or went meanwhile; the complete listing that follows decides.
+  run getFailureConcludesNothingTest = {
+    initWith(1, 1).then(toPrepared).then(requestRetirement)
+      .then(issueNext).then(ok).then(issueNext).expect(a.pending == STOP_VM)
+      .then(getFailedWith(false))
+      .expect(a.phase == RETIRING and a.unknown and not(a.vanished) and w.exists
+        and allInvariants)
+      .then(getFailedWith(true))
+      .expect(a.phase == RETIRING and not(a.vanished) and not(w.exists) and allInvariants)
+      .then(inventoryAbsent)
+      .expect(a.phase == LOST and a.vanished and allInvariants)
+  }
+
+  // DP-10, negative control: reading every failed get as the VM's absence closes the attempt
+  // as vanished from a listing that was not observed (`noAbsenceFromIncomplete`) and, when
+  // the VM is still there, records a vanish beside it (`absenceIsObserved`).
+  run getFailureReadAsAbsentIsFlaggedTest = {
+    initWith(1, 1).then(toPrepared).then(getFailureReadAsAbsentWith(false))
+      .expect(a.vanished and not(noAbsenceFromIncomplete) and not(absenceIsObserved))
+  }
+
+  // ... and, for a pending delete, records the VM deleted while it is still there
+  // (`deletionIsObserved`).
+  run getFailureOfADeleteReadAsAbsentIsFlaggedTest = {
+    initWith(1, 1).then(toPrepared).then(requestRetirement)
+      .then(issueNext).then(ok).then(issueNext).then(ok)
+      .then(issueNext).expect(a.pending == DELETE_VM)
+      .then(getFailureReadAsAbsentWith(false))
+      .expect(a.phase == DELETED and w.exists and not(noAbsenceFromIncomplete)
+        and not(deletionIsObserved))
+  }
+
+  run getFailureAfterRemovalReadAsAbsentIsFlaggedTest = {
+    initWith(1, 1).then(toPrepared).then(getFailureReadAsAbsentWith(true))
+      .expect(a.vanished and not(noAbsenceFromIncomplete))
+  }
+
+  // ... and a vanish read beside a VM still there is flagged even when the step claims to be
+  // an observation.
+  run vanishBesideAPresentVmIsFlaggedTest = {
+    initWith(1, 1).then(toPrepared)
+      .then(commit("observation", absentFrom(a), g))
+      .expect(a.vanished and noAbsenceFromIncomplete and not(absenceIsObserved))
+  }
+
+  // ... and so is a delete read beside the recorded VM still there.
+  run deleteBesideAPresentVmIsFlaggedTest = {
+    initWith(1, 1).then(toPrepared)
+      .then(commit("observation", { ...a, phase: DELETED, vmRunning: false,
+                                    pending: NO_DIRECTIVE, unknown: false }, g))
+      .expect(a.phase == DELETED and w.exists and absenceIsObserved
+        and not(deletionIsObserved))
+  }
+
   // The activation relation's shortcut lands where the preparation does.
   run prepareAtOnceTest = {
     initWith(1, 1).then(prepareAtOnceWith(1, false))
@@ -1820,6 +1968,19 @@ module lifecycle {
       .then(adopt).expect(a.hold and canReleaseCleanup(a))
   }
 
+  // DP-10 with CP-04C: a held cleanup whose VM goes between `tart list` and its `tart get`.
+  // Tart's own answer observes the absence the held delete asked for, so the delete is done
+  // whoever removed the VM (ADR 0053), as a complete listing without it concludes; the hold
+  // only stops mayfly sending or issuing a delete, and none is sent or issued while it holds.
+  run heldCleanupVanishedBeforeGetIsDeletedTest = {
+    initWith(1, 1).then(toDeleteIssued).then(relaySend).then(holdCleanup).then(adopt)
+      .expect(a.hold and a.unknown and a.pending == DELETE_VM and w.exists)
+      .then(vmVanishedBeforeGet)
+      .expect(a.phase == DELETED and not(a.vanished) and not(w.exists) and a.hold
+        and allInvariants)
+      .then(close).expect(a.phase == CLOSED and allInvariants)
+  }
+
   // CP-04C, negative control: a sink that ignores the hold (forced here: `relaySend` checks
   // it) sends the held delete, which then takes effect under a runner GitHub shows active.
   run holdIgnoredBySinkSendsTheDeleteTest = {
@@ -1898,6 +2059,7 @@ module lifecycle_traces {
   pure def replaced(other: int, removed: bool): Stim =
     { ...S0, kind: "vmReplacedOrRemoved", other: other, removed: removed }
   pure def prepare(activated: bool): Stim = { ...S0, kind: "prepareAtOnce", activated: activated }
+  pure def getFailed(removed: bool): Stim = { ...S0, kind: "getFailed", removed: removed }
 
   pure val TO_PREPARED = [ISSUE, OK, ISSUE, OK, ISSUE, OK]
   pure val TO_LISTENING = [s("beginActivation"), ISSUE, OK, s("recordJitHandle"), ISSUE, OK]
@@ -1978,6 +2140,18 @@ module lifecycle_traces {
     replaced(2, false), s("inventoryPresent"), ISSUE, s("replyProofRefused"),
     s("inventoryPresent"), replaced(2, true), s("inventoryAbsent"),
   ])
+  /// DP-10: a listening attempt's VM vanishes between the listing and its get.
+  pure val VM_VANISHED_BEFORE_GET_IS_OBSERVED_ABSENT = TO_PREPARED.concat(TO_LISTENING).concat([
+    s("vmVanishedBeforeGet"), s("close"),
+  ])
+  /// DP-10: our own delete takes the VM between the inventory's list and get.
+  pure val DELETE_BETWEEN_LIST_AND_GET_IS_DELETED = TO_STOPPING.concat([
+    OK, ISSUE, s("vmVanishedBeforeGet"), s("close"),
+  ])
+  /// DP-10: any other get failure concludes nothing, the VM there or gone.
+  pure val GET_FAILURE_CONCLUDES_NOTHING = TO_STOPPING.concat([
+    getFailed(false), getFailed(true), s("inventoryAbsent"),
+  ])
   /// DEC-07: incomplete listings conclude nothing; the complete one decides.
   pure val INCOMPLETE_LISTING_CONCLUDES_NOTHING = TO_STOPPING.concat([
     replaced(1, true), s("listingIncomplete"), s("listingIncomplete"), s("inventoryAbsent"),
@@ -2044,6 +2218,10 @@ module lifecycle_traces {
     SENT, s("holdCleanup"), s("adopt"), s("inventoryPresent"), s("releaseCleanup"), ISSUE, SENT,
     OK,
   ])
+  /// DP-10 with CP-04C: a held sent delete whose VM goes between list and get is done.
+  pure val HELD_CLEANUP_VANISHED_BEFORE_GET_IS_DELETED = TO_DELETE_ISSUED.concat([
+    SENT, s("holdCleanup"), s("adopt"), s("vmVanishedBeforeGet"), s("close"),
+  ])
 
   action tinit = {
     nondet name = Set(1).oneOf()
@@ -2077,6 +2255,8 @@ module lifecycle_traces {
       all { x.kind == "inventoryPresent", L::inventoryPresent },
       all { x.kind == "inventoryAbsent", L::inventoryAbsent },
       all { x.kind == "listingIncomplete", L::listingIncomplete },
+      all { x.kind == "vmVanishedBeforeGet", L::vmVanishedBeforeGet },
+      all { x.kind == "getFailed", L::getFailedWith(removed) },
       all { x.kind == "vmObservedStopped", L::vmObservedStopped },
       all { x.kind == "runnerExited", L::runnerExited },
       all { x.kind == "vmReplacedOrRemoved", L::vmReplacedOrRemovedWith(other, removed) },
@@ -2135,5 +2315,10 @@ module lifecycle_traces {
   action heldCleanupUnsentDeleteWaitsForRelease =
     script(HELD_CLEANUP_UNSENT_DELETE_WAITS_FOR_RELEASE)
   action heldCleanupSentDeleteNotIssuedAgain = script(HELD_CLEANUP_SENT_DELETE_NOT_ISSUED_AGAIN)
+  action heldCleanupVanishedBeforeGetIsDeleted =
+    script(HELD_CLEANUP_VANISHED_BEFORE_GET_IS_DELETED)
+  action vmVanishedBeforeGetIsObservedAbsent = script(VM_VANISHED_BEFORE_GET_IS_OBSERVED_ABSENT)
+  action deleteBetweenListAndGetIsDeleted = script(DELETE_BETWEEN_LIST_AND_GET_IS_DELETED)
+  action getFailureConcludesNothing = script(GET_FAILURE_CONCLUDES_NOTHING)
 
 }

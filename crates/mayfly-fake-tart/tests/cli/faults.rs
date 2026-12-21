@@ -106,6 +106,70 @@ fn should_fail_without_effect_when_the_action_is_fail_before_effect() {
 }
 
 #[test]
+fn should_answer_does_not_exist_for_a_listed_vm_when_a_vanish_fault_removes_it_before_its_get() {
+    // given
+    let fake = Fake::new();
+    fake.with_vm("a");
+    assert_eq!(fake.tart(&["clone", "base", "b"]).code(), Some(0));
+    fake.faults(
+        "[[rule]]\nid = \"gone\"\ncommand = \"get\"\nvm = \"a\"\naction = \"vanish_before_effect\"\n",
+    );
+    let listed = fake.tart(&["list", "--format", "json"]).stdout();
+
+    // when
+    let got_a = fake.tart(&["get", "a", "--format", "json"]);
+    let got_b = fake.tart(&["get", "b", "--format", "json"]).code();
+
+    // then
+    assert!(
+        listed.contains("\"a\"") && listed.contains("\"b\""),
+        "{listed}"
+    );
+    assert_eq!(
+        (got_a.code(), got_a.stderr().as_str()),
+        (Some(2), "the specified VM \"a\" does not exist\n")
+    );
+    assert_eq!(got_b, Some(0), "only the rule's VM goes");
+    assert!(fake.vm("a").is_none() && fake.vm("b").is_some());
+    let fault = &fake.events("fault")[0];
+    assert_eq!(
+        (&fault["rule"], &fault["action"], &fault["phase"]),
+        (
+            &json!("gone"),
+            &json!("vanish_before_effect"),
+            &json!("before_effect")
+        )
+    );
+    let vanished: Vec<_> = fake
+        .events("effect")
+        .into_iter()
+        .filter(|e| e["kind"] == json!("vm_vanished"))
+        .map(|e| e["vm"].clone())
+        .collect();
+    assert_eq!(vanished, [json!("a")]);
+}
+
+#[test]
+fn should_record_no_vanish_when_a_vanish_fault_finds_no_vm_to_remove() {
+    // given
+    let fake = Fake::new();
+    fake.faults("[[rule]]\ncommand = \"get\"\nvm = \"never\"\naction = \"vanish_before_effect\"\n");
+
+    // when
+    let got = fake.tart(&["get", "never", "--format", "json"]).code();
+
+    // then
+    assert_eq!(got, Some(2));
+    assert_eq!(fake.events("fault").len(), 1, "the fault fired");
+    assert!(
+        fake.events("effect")
+            .iter()
+            .all(|e| e["kind"] != json!("vm_vanished")),
+        "nothing vanished"
+    );
+}
+
+#[test]
 fn should_fail_with_the_effect_done_when_the_action_is_fail_after_effect() {
     // given
     let fake = Fake::new();

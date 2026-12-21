@@ -594,8 +594,10 @@ fn vm_shape(config: &Config) -> VmShape {
 /// What of mayfly's this host holds while its epoch floor is missing, if anything: a recorded
 /// base, an `mf-*` or `mfb-*` VM, or a registry or listing that cannot be read (which cannot
 /// prove there is none). A missing floor is "no session yet" only on a host with none of it
-/// (ADR 0026). Pinned by
-/// `tests/daemon.rs::should_refuse_to_start_when_the_floor_is_missing_beside_our_vms`.
+/// (ADR 0026). A VM that vanishes between `tart list` and its `tart get` is not one (DP-10).
+/// Pinned by
+/// `tests/daemon.rs::should_refuse_to_start_when_the_floor_is_missing_beside_our_vms` and
+/// `tests/daemon.rs::should_start_and_report_nothing_when_a_leftover_vm_vanishes_between_list_and_get`.
 async fn ours_without_floor(bases: &BaseRecords, provider: &TartProvider) -> Option<String> {
     match bases.read() {
         Err(_) => return Some("the base registry does not read".to_owned()),

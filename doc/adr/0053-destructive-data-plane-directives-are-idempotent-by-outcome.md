@@ -5,7 +5,9 @@ Date: 2026-11-10
 ## Status
 
 Accepted (owner, 2026-11-10). Amends ADR 0026 (an absent delete target), marked there; amended
-by 0066 (a stop of an absent target).
+by 0066 (a stop of an absent target). Noted 2026-12-21 with the owner's decision 1a (DP-10): a VM
+that `tart list` showed and `tart get` finds missing is observed absent, and the listing stays
+complete.
 
 ## Context
 
@@ -100,3 +102,54 @@ The decision stands; these record how it is carried and one consequence it left 
   `Unknown` by observation (a complete inventory, ADR 0025) and, if the effect is still wanted,
   issues it again under a new directive id; the next session's table is empty, so a re-delivery
   there executes afresh (decision 1).
+
+## Notes 2026-12-21 (owner decision 1a, DP-10): a VM gone between `tart list` and `tart get`
+
+The owner decided (2026-12-21, option 1a): when `tart get` answers that a VM does not exist, for a
+VM that `tart list` showed a moment before, that is an observed absence, not a failure. Decision 4
+stands: an incomplete listing is never `Done`. What changes is what counts as incomplete.
+
+- **Why it came up.** The Tart adapter builds its listing from `tart list` and then one `tart get`
+  per VM. A VM removed between the two calls made the whole listing `Incomplete{list_failed}`.
+  That VM may have been removed by this data plane's own delete, by an operator, or by anyone
+  else. The control plane concludes nothing from an incomplete listing (I25), so every such race
+  delayed the reading of every other VM by a full inventory period, and re-observations answered
+  `Unknown{listing_incomplete}`.
+- **The rule.** A listed VM whose `tart get` answers in Tart's exact missing-VM shape is left out,
+  and the listing stays `Complete`. On Tart 2.41.1, the only pinned release, that shape is exit 2
+  and `the specified VM "<name>" does not exist` for that very name, on one line
+  (`parse::is_missing_vm`). That answer is Tart's own observation of the world at that moment.
+  Every other failure of the get still makes the whole listing `Incomplete`: another exit code,
+  another text, another name, extra or truncated output, a deadline, a lost process, or output
+  that does not parse. I25 is unchanged for every other gap.
+- **What follows.** The listing is complete without the VM, so absence is read from it as from
+  any complete listing. A `DeleteVm` re-observed on it is `Done` with `VmDeleted` (decision 1).
+  A recorded VM that mayfly did not delete is a vanish (ADR 0066 as amended, DEC-07). An
+  unrecorded `mf-*` VM is no longer reported, because it is gone.
+- **Model first.** In `formal/lifecycle.qnt`, `vmVanishedBeforeGet` is the race. It reads the
+  absence as `inventoryAbsent` does, in the step that removes the VM. `getFailed` is any other
+  failure and reads as `listingIncomplete`. The new invariant `absenceIsObserved` says a vanish
+  is recorded only in a step that leaves no VM under the name. The negative control is
+  `getFailureReadAsAbsentWith`, which reads every failed get as absence; it violates
+  `noAbsenceFromIncomplete` and, while the VM is still there, `absenceIsObserved`.
+- **Limitations.**
+  - A get that races a delete in progress may fail in some other way. For example, Tart may find
+    the VM's directory but no longer its `config.json`. Such a listing stays `Incomplete`,
+    conservatively, until the next listing.
+  - Storage that disappears in the middle of a listing (a volume unmounted, or `TART_HOME`
+    removed) makes Tart answer "does not exist" for every VM still to be described, and they are
+    read as absent. The effect is bounded: each recorded VM's attempt is marked vanished and
+    closed, VMs that come back are reported as unknown `mf-*` VMs, and nothing is deleted.
+  - The missing-VM shape is derived from Tart's source; HW-01 is to confirm it on real Tart
+    (pending, owner-gated; its `missing-vm-errors` check runs the adapter's own `get` argv and
+    matches the exact text).
+- **Pinned by:**
+  - `mayfly-adapter-tart`'s
+    `tests/tart/calls.rs::should_leave_a_vm_out_of_a_complete_listing_when_it_vanishes_between_list_and_get`
+    and `should_report_incomplete_when_the_get_of_a_listed_vm_fails_any_other_way`;
+  - `parse::tests::should_read_a_missing_vm_only_when_tart_answers_its_exact_shape`;
+  - the model's `vmVanishedBeforeGetIsObservedAbsentTest`, `deleteBetweenListAndGetIsDeletedTest`,
+    `getFailureConcludesNothingTest` and the negative controls
+    `getFailureReadAsAbsentIsFlaggedTest`, `getFailureAfterRemovalReadAsAbsentIsFlaggedTest` and
+    `vanishBesideAPresentVmIsFlaggedTest`;
+  - the regression traces of the same names, replayed against the `Attempt` aggregate.

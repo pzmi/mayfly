@@ -264,6 +264,17 @@ fn drive(
                 fault(r, rule_id, "before_effect")?;
                 return exit(r.exit_code.unwrap_or(1), stderr, Some(&injected()));
             }
+            Action::VanishBeforeEffect => {
+                fault(r, rule_id.clone(), "before_effect")?;
+                if let Some(name) = r.vm.as_deref()
+                    && vanish(home, name)?
+                {
+                    record(Event::Effect {
+                        kind: "vm_vanished".to_owned(),
+                        vm: name.to_owned(),
+                    })?;
+                }
+            }
             _ => {}
         }
     }
@@ -339,6 +350,18 @@ fn drive(
     let exited = exit(code, stderr, None);
     drop(held);
     exited
+}
+
+/// Removes the local VM `name`, running or not, as an outside `tart stop` and `tart delete`
+/// would: its record goes, so a foreground `run` of it ends (see `commands::finish_wait`).
+/// Whether it removed one: nothing to remove is not an error (the fault describes the world
+/// after it), and then no `vm_vanished` record is written, since nothing vanished.
+fn vanish(home: &Home, name: &str) -> Result<bool, Fail> {
+    let _lock = home.lock()?;
+    match home.read_vm(name)? {
+        Some(vm) if vm.source == vm::Source::Local => home.remove_vm(name).map(|()| true),
+        _ => Ok(false),
+    }
 }
 
 /// Variables whose values the log keeps: the state directory and the fake's own controls.

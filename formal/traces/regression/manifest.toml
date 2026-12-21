@@ -27,7 +27,11 @@
 # `stageFailureHoldingRegistrationWaitsForDeregistration`) pin deregister-before-stop in Backoff;
 # DEC-06's (`quarantineStopWaitsForDeregistration`, `quarantineStopBusyKeepsRunning`) pin it for
 # the quarantine stop (ADR 0076); CP-04C's (`heldCleanupUnsentDeleteWaitsForRelease`,
-# `heldCleanupSentDeleteNotIssuedAgain`) pin a cleanup held after an adoption. The image store's scripts are `image_store_traces` in
+# `heldCleanupSentDeleteNotIssuedAgain`) pin a cleanup held after an adoption; DP-10's
+# (`vmVanishedBeforeGetIsObservedAbsent`, `deleteBetweenListAndGetIsDeleted`,
+# `getFailureConcludesNothing`, and with CP-04C's hold `heldCleanupVanishedBeforeGetIsDeleted`)
+# pin a VM gone between `tart list` and its `tart get` as observed absent, and every other get
+# failure as incomplete. The image store's scripts are `image_store_traces` in
 # `formal/image_store.qnt` (`main = "image_store_traces"`, `init = "tinit"`), one model action per
 # step: DP-08's decision B (`sentAtRestartListedResolves`, `sentAtRestartAbsentNotApplied`,
 # `heldAtRestartSentUnderNewRun`); the image store has no driver yet, so they are decoded and
@@ -713,6 +717,46 @@ main = "lifecycle_traces"
 init = "tinit"
 step = "heldCleanupSentDeleteNotIssuedAgain"
 max_steps = 20
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "lifecycle-vmVanishedBeforeGetIsObservedAbsent.itf.json"
+model = "lifecycle.qnt"
+main = "lifecycle_traces"
+init = "tinit"
+step = "vmVanishedBeforeGetIsObservedAbsent"
+max_steps = 14
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "lifecycle-deleteBetweenListAndGetIsDeleted.itf.json"
+model = "lifecycle.qnt"
+main = "lifecycle_traces"
+init = "tinit"
+step = "deleteBetweenListAndGetIsDeleted"
+max_steps = 14
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "lifecycle-getFailureConcludesNothing.itf.json"
+model = "lifecycle.qnt"
+main = "lifecycle_traces"
+init = "tinit"
+step = "getFailureConcludesNothing"
+max_steps = 13
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "lifecycle-heldCleanupVanishedBeforeGetIsDeleted.itf.json"
+model = "lifecycle.qnt"
+main = "lifecycle_traces"
+init = "tinit"
+step = "heldCleanupVanishedBeforeGetIsDeleted"
+max_steps = 17
 seed = "0x5ce1"
 invariant = "allInvariants"
 

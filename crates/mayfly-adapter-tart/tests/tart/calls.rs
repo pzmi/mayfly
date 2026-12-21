@@ -215,6 +215,95 @@ fn should_report_incomplete_when_a_vm_description_does_not_parse() {
     );
 }
 
+fn listed_names(inventory: &Inventory) -> Option<Vec<String>> {
+    match inventory {
+        Inventory::Complete { vms } => Some(vms.iter().map(|vm| vm.name.clone()).collect()),
+        Inventory::Incomplete { .. } => None,
+    }
+}
+
+#[test]
+fn should_leave_a_vm_out_of_a_complete_listing_when_it_vanishes_between_list_and_get() {
+    // given
+    let fake = Fake::new();
+    assert!(fake.tart(&["create", "foreign-a"]).status.success());
+    assert!(fake.tart(&["create", "foreign-b"]).status.success());
+    fake.faults(
+        "[[rule]]\ncommand = \"get\"\nvm = \"foreign-a\"\ntimes = 1\naction = \"vanish_before_effect\"\n",
+    );
+    let provider = fake.provider();
+
+    // when
+    let inventory = runtime().block_on(provider.inventory());
+
+    // then
+    assert_eq!(
+        listed_names(&inventory),
+        Some(vec!["foreign-b".to_owned()]),
+        "{inventory:?}"
+    );
+    let commands: Vec<Vec<String>> = fake.events("invoke").iter().map(argv).collect();
+    let listed_at = commands.iter().position(|c| c[0] == "list");
+    let got_at = commands
+        .iter()
+        .position(|c| c[0] == "get" && c[1] == "foreign-a");
+    assert!(
+        matches!((listed_at, got_at), (Some(l), Some(g)) if l < g),
+        "the list showed the VM, then its get found it gone: {commands:?}"
+    );
+    assert_eq!(fake.exists("foreign-a"), None);
+}
+
+#[test]
+fn should_report_incomplete_when_the_get_of_a_listed_vm_fails_any_other_way() {
+    // given: every answer Tart does not give for a missing VM (what the adapter sees does not
+    // depend on whether the VM went meanwhile)
+    let failures = [
+        (
+            "an exit 2 of another kind",
+            "action = \"fail_before_effect\"\nexit_code = 2\nstderr = \"VM \\\"foreign-a\\\" is not running\"",
+            InventoryGap::ListFailed,
+        ),
+        (
+            "the missing-VM text with exit 1",
+            "action = \"fail_before_effect\"\nexit_code = 1\nstderr = \"the specified VM \\\"foreign-a\\\" does not exist\"",
+            InventoryGap::ListFailed,
+        ),
+        (
+            "the missing-VM text for another VM",
+            "action = \"fail_before_effect\"\nexit_code = 2\nstderr = \"the specified VM \\\"foreign-b\\\" does not exist\"",
+            InventoryGap::ListFailed,
+        ),
+        (
+            "the missing-VM text behind a prefix",
+            "action = \"fail_before_effect\"\nexit_code = 2\nstderr = \"Error: the specified VM \\\"foreign-a\\\" does not exist\"",
+            InventoryGap::ListFailed,
+        ),
+        (
+            "a get that does not parse",
+            "action = \"corrupt_output\"\ncorrupt = \"garbage\"",
+            InventoryGap::Unparseable,
+        ),
+        ("a hung get", "action = \"hang\"", InventoryGap::Deadline),
+    ];
+
+    for (what, action, reason) in failures {
+        let fake = Fake::new();
+        assert!(fake.tart(&["create", "foreign-a"]).status.success());
+        assert!(fake.tart(&["create", "foreign-b"]).status.success());
+        fake.faults(&format!(
+            "[[rule]]\ncommand = \"get\"\nvm = \"foreign-a\"\ntimes = 1\n{action}\n"
+        ));
+        let provider = fake.provider();
+
+        // when
+        let inventory = runtime().block_on(provider.inventory());
+
+        // then
+        assert_eq!(inventory, Inventory::Incomplete { reason }, "{what}");
+    }
+}
+
 #[test]
 fn should_accept_the_pinned_version_and_refuse_another_when_probing() {
     // given
@@ -341,6 +430,39 @@ fn should_answer_done_when_tart_delete_fails_after_removing_the_vm() {
     // then
     assert_eq!(deleted, Ok(()));
     assert_eq!(fake.exists(&vm(1).to_string()), None);
+}
+
+#[test]
+fn should_refuse_definite_and_run_no_delete_when_the_re_get_answers_a_missing_text_that_is_not_exact()
+ {
+    // given: the re-observation before the delete answers Tart's missing-VM text behind a
+    // prefix, which the adapter must not read as absence (DP-10)
+    let fake = Fake::new();
+    fake.seed_base(base().as_str());
+    let provider = fake.provider();
+    let runtime = runtime();
+    let id = runtime
+        .block_on(provider.clone_vm(&base(), &vm(1)))
+        .expect("clone");
+    let name = vm(1).to_string();
+    fake.faults(&format!(
+        "[[rule]]\ncommand = \"get\"\nvm = \"{name}\"\ntimes = 1\naction = \"fail_before_effect\"\nexit_code = 2\nstderr = \"Error: the specified VM \\\"{name}\\\" does not exist\"\n"
+    ));
+    let seeding = fake.events("invoke").len();
+
+    // when
+    let deleted = runtime.block_on(provider.delete(&proof(1, &id)));
+
+    // then: refused as nothing done, no `tart delete` ran, and the VM is still there
+    assert_eq!(deleted, Err(mayfly_data::VmError::Definite));
+    let commands: Vec<String> = fake
+        .events("invoke")
+        .iter()
+        .skip(seeding)
+        .map(|c| argv(c)[0].clone())
+        .collect();
+    assert_eq!(commands, ["get"]);
+    assert_eq!(fake.exists(&name), Some(false));
 }
 
 #[test]

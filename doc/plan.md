@@ -560,7 +560,10 @@ bases; DP-07). Providers: **Tart** (v0.x), fake in-memory (testkit), `mayfly-fak
 
 **As built (DP-01).** The ports live in `mayfly-data::ports`. `inventory` returns an
 `Inventory` and no error: a failed, unparseable or unfinished listing *is*
-`Inventory::Incomplete`, so no caller can read an error as an empty list (I25). `start` returns
+`Inventory::Incomplete`, so no caller can read an error as an empty list (I25). One answer is
+not a failure (DP-10, ADR 0053's note of 2026-12-21): a VM listed by `tart list` whose `tart get`
+answers Tart's exact missing-VM text went between the two calls, was observed absent, and is left
+out of a listing that stays complete. `start` returns
 `()` (the shim is the adapter's, DP-04), `stop` takes its grace as `Millis`, and `instance_id`
 is not a port call: the re-observation before an effect reads instance ids from a fresh
 `inventory`. Like Tart, `clone_vm` onto an existing name and `start` of a running VM fail, so the

@@ -178,6 +178,25 @@ pub fn is_name_taken(code: i32, stderr: &str) -> bool {
     code == 64 && stderr.to_ascii_lowercase().contains("already exists")
 }
 
+/// Whether a refused `tart get <name>` answered that `name` does not exist, in exactly the shape
+/// Tart 2.41.1 gives (the only pinned release, [`SUPPORTED_VERSIONS`]): exit 2 and the bare
+/// description of `RuntimeError.VMDoesNotExist`, `the specified VM "<name>" does not exist`, for
+/// this very name, on one line (`VMStorageHelper.swift`, `VMStorageLocal.open`, and `Root.swift`,
+/// which prints a `RuntimeError`'s description and exits with its code; `mayfly-fake-tart`
+/// answers the same). Anything else, another code, another text, another name, more output or a
+/// truncated one, is not read as absence: the caller treats it as a failure (I25). Exactly one
+/// trailing `\n` is stripped, deliberately: Tart prints the description and a line break, and
+/// any other whitespace or a second line is an answer Tart does not document, so it is refused
+/// (conservative). The shape is derived from Tart's source; HW-01 is to confirm it on real
+/// Tart (pending, owner-gated; its `missing-vm-errors` check, TART-01's note). Pinned by
+/// `tests::should_read_a_missing_vm_only_when_tart_answers_its_exact_shape`.
+#[must_use]
+pub fn is_missing_vm(code: i32, stderr: &str, name: &str) -> bool {
+    code == 2
+        && stderr.strip_suffix('\n').unwrap_or(stderr)
+            == format!("the specified VM \"{name}\" does not exist")
+}
+
 /// Output that does not have the pinned shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unparseable;
@@ -323,6 +342,38 @@ mod tests {
         // then
         assert!(limit);
         assert!(!is_hypervisor_limit("VM \"x\" is already running!"));
+    }
+
+    #[test]
+    fn should_read_a_missing_vm_only_when_tart_answers_its_exact_shape() {
+        // given
+        let missing = "the specified VM \"mf-x\" does not exist\n";
+
+        // when
+        let read = is_missing_vm(2, missing, "mf-x");
+
+        // then
+        assert!(read);
+        assert!(is_missing_vm(2, missing.trim_end(), "mf-x"), "no newline");
+        assert!(!is_missing_vm(1, missing, "mf-x"), "another exit code");
+        assert!(!is_missing_vm(2, missing, "mf-y"), "another VM's name");
+        assert!(!is_missing_vm(2, "VM \"mf-x\" is not running\n", "mf-x"));
+        assert!(!is_missing_vm(
+            2,
+            "warning: something\nthe specified VM \"mf-x\" does not exist\n",
+            "mf-x"
+        ));
+        assert!(!is_missing_vm(
+            2,
+            "the specified VM \"mf-x\" does not ex",
+            "mf-x"
+        ));
+        assert!(!is_missing_vm(
+            2,
+            "Error: the specified VM \"mf-x\" does not exist\n",
+            "mf-x"
+        ));
+        assert!(!is_missing_vm(2, "", "mf-x"));
     }
 
     #[test]

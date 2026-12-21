@@ -13,7 +13,8 @@
 //! times = 1                      # optional: fire at most this often; absent = sticky
 //! delay_ms = 250                 # optional: sleep this long before anything else happens
 //! action = "hang"                # none | hang | hang_after_effect | fail_before_effect |
-//!                                #   fail_after_effect | crash_after_effect | corrupt_output
+//!                                #   fail_after_effect | crash_after_effect | corrupt_output |
+//!                                #   vanish_before_effect (needs vm)
 //! exit_code = 1                  # fail_*: exit code (default 1)
 //! stderr = "boom"                # fail_*: stderr text (default "fake-tart: injected failure")
 //! corrupt = "truncate"           # corrupt_output: truncate (default) | garbage | empty
@@ -35,6 +36,13 @@
 //! `state.json` keyed by rule id, so a lab that rewrites the file keeps them for unchanged ids and
 //! resets them by choosing a new id. An unknown key or an invalid rule makes the invocation exit
 //! 99 rather than run without the fault the lab meant to inject.
+//!
+//! A `vanish_before_effect` fault removes the local VM its rule names (`vm`, required) before
+//! the command runs, as an outside `tart stop` and `tart delete` would (a foreground `run` of
+//! it ends), then runs the command as usual: a `get` of a VM that `list` showed a moment ago
+//! answers exit 2 "does not exist", as real Tart does when the VM goes between the two calls
+//! (DP-10). Its `fault` record (phase `before_effect`) is in the invocation log before the
+//! command's own records, followed by a `vm_vanished` effect record only when it removed a VM.
 //!
 //! A `hang` fault writes `fake-tart: hang fault '<id>' is active` to stderr once its `fault` record
 //! is in the invocation log, so a test can wait for "the hang has landed" by reading one line
@@ -79,6 +87,8 @@ pub(crate) enum Action {
     CrashAfterEffect,
     /// Apply the effect, then damage stdout.
     CorruptOutput,
+    /// Remove the rule's `vm` before the command runs, then run it.
+    VanishBeforeEffect,
 }
 
 impl Action {
@@ -92,6 +102,7 @@ impl Action {
             Self::FailAfterEffect => "fail_after_effect",
             Self::CrashAfterEffect => "crash_after_effect",
             Self::CorruptOutput => "corrupt_output",
+            Self::VanishBeforeEffect => "vanish_before_effect",
         }
     }
 }
@@ -223,6 +234,9 @@ impl FaultFile {
             }
             if rule.version.is_some() && command != Some("--version") {
                 return Err(bad("version needs command = \"--version\""));
+            }
+            if rule.action == Action::VanishBeforeEffect && rule.vm.is_none() {
+                return Err(bad("vanish_before_effect needs vm"));
             }
             if rule.times == Some(0) {
                 return Err(bad("times = 0 never fires"));
@@ -370,6 +384,7 @@ mod tests {
             "[[rule]]\narg0 = \"x\"",
             "[[rule]]\ncommand = \"stop\"\nversion = \"1\"",
             "[[rule]]\ntimes = 0",
+            "[[rule]]\ncommand = \"get\"\naction = \"vanish_before_effect\"",
         ];
 
         for text in bad {
