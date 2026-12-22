@@ -13,6 +13,7 @@
 //! nothing admitted while the gate or the pool's terms are closed (I26), nothing admitted for a
 //! tripped breaker (I27), nothing reserved on a host held by a data-plane refusal until a newer
 //! report, no VM without its lease (a slot released under a live VM: I33's precondition), no
+//! reservation (P5, CP-11) beyond the pool's trusted waiting jobs and its `min_prepared`, no
 //! grant (P9, CP-09) beyond a pool's shortfall or the room `demand::runner_may_start` leaves
 //! beside its idle runners, and only of a Prepared attempt (racing passes and a lagging read
 //! included: the grant's save reads what the pass read), and,
@@ -52,8 +53,10 @@ use mayfly_control_domain::attempt::{
     Phase, QuarantineReason, RefusalReason, RetireReason, SagaStep, Stage, StartAttempt, next_step,
 };
 use mayfly_control_domain::capacity::{self, Footprint, ReportedCapacity};
-use mayfly_control_domain::demand::Statistics;
-use mayfly_control_domain::demand::{EventName, Offer};
+use mayfly_control_domain::demand::{
+    AssignedJob, EventName, JobKey, Offer, RepositoryName, RunFacts, RunLookup, Statistics,
+    TrustPolicy, WorkflowJobId, WorkflowRunId,
+};
 use mayfly_control_domain::host::{
     AdmissionCause, ApplyPoolTerms, Drain, Holds, Host, HostCommand, HostState, LeasePhase,
     ReleaseEvidence,
@@ -74,7 +77,7 @@ use mayfly_control_domain::scaleset::{
 use mayfly_control_domain::{Actor, Aggregate, Command, Rejection};
 use mayfly_domain::{
     AttemptId, CommandId, Deadline, DirectiveId, Epoch, EventId, Generation, HostId, ImageDigest,
-    Millis, ObservationId, PoolName, ProviderInstanceId, Resources, Sample, Slot,
+    Millis, ObservationId, OwnedVmName, PoolName, ProviderInstanceId, Resources, Sample, Slot,
 };
 
 use crate::block_on;
@@ -437,21 +440,8 @@ impl<'s> World<'s> {
                 event_name: EventName::Push,
             }));
         }
-        self.message += 1;
+        self.message(pool, assigned, items);
         let actor = Actor::Automation { policy: "listener" };
-        let _ = self.command::<ScaleSet>(
-            pool.as_str(),
-            actor,
-            ScaleSetCommand::RecordMessage(RecordMessage {
-                session_id: session(),
-                message_id: MessageId(self.message),
-                statistics: Some(Statistics {
-                    total_assigned_jobs: assigned,
-                    ..Statistics::default()
-                }),
-                items,
-            }),
-        );
         let after = self.scale_set(pool);
         if !after.acquiring.is_empty() {
             let _ = self.command::<ScaleSet>(
@@ -463,6 +453,133 @@ impl<'s> World<'s> {
                 },
             );
         }
+    }
+
+    fn message(&mut self, pool: &PoolName, assigned: u32, items: Vec<MessageItem>) {
+        self.message += 1;
+        let _ = self.command::<ScaleSet>(
+            pool.as_str(),
+            Actor::Automation { policy: "listener" },
+            ScaleSetCommand::RecordMessage(RecordMessage {
+                session_id: session(),
+                message_id: MessageId(self.message),
+                statistics: Some(Statistics {
+                    total_assigned_jobs: assigned,
+                    ..Statistics::default()
+                }),
+                items,
+            }),
+        );
+    }
+
+    fn assigned(&self, pool: &PoolName) -> u32 {
+        self.scale_set(pool)
+            .statistics
+            .map_or(0, |s| s.total_assigned_jobs)
+    }
+
+    /// GitHub assigns `jobs` more jobs to `pool`'s scale set directly (github.com's flow), its
+    /// statistics counting them; none is looked up yet, so none is demand (CP-11).
+    pub fn assign_jobs(&mut self, pool: &PoolName, jobs: u32) -> Vec<JobKey> {
+        let keys: Vec<JobKey> = (0..jobs)
+            .map(|_| {
+                self.request += 1;
+                JobKey {
+                    job_id: WorkflowJobId(format!("job-{}", self.request)),
+                    run_id: WorkflowRunId(self.request),
+                }
+            })
+            .collect();
+        let items = keys
+            .iter()
+            .map(|key| {
+                MessageItem::Fact(JobFact::Assigned {
+                    request_id: RunnerRequestId(0),
+                    job: Some(AssignedJob {
+                        key: key.clone(),
+                        repository: Some(repository()),
+                        event_name: EventName::Push,
+                        labels: vec![pool.as_str().to_owned()],
+                    }),
+                })
+            })
+            .collect();
+        let assigned = self.assigned(pool).saturating_add(jobs);
+        self.message(pool, assigned, items);
+        keys
+    }
+
+    /// The run lookup of `job` answers: a push to the pool's repository (`trusted`), or a run
+    /// whose head is a fork's (refused). The pool's trust policy is applied first.
+    pub fn look_up(&mut self, pool: &PoolName, job: &JobKey, trusted: bool) {
+        let actor = Actor::Automation { policy: "listener" };
+        let policy = TrustPolicy {
+            scale_set_name: pool.as_str().to_owned(),
+            allowed_repositories: [repository()].into_iter().collect(),
+            allowed_events: TrustPolicy::default_events(),
+            cancel_refused_runs: false,
+        };
+        let _ = self.command::<ScaleSet>(
+            pool.as_str(),
+            actor,
+            ScaleSetCommand::ApplyTrustPolicy(policy),
+        );
+        let head = if trusted {
+            repository()
+        } else {
+            RepositoryName("someone-else/fork".to_owned())
+        };
+        let _ = self.command::<ScaleSet>(
+            pool.as_str(),
+            actor,
+            ScaleSetCommand::RecordRunLookup {
+                job: job.clone(),
+                lookup: RunLookup::Found(RunFacts {
+                    repository: Some(repository()),
+                    head_repository: Some(head),
+                    event_name: EventName::Push,
+                }),
+            },
+        );
+    }
+
+    /// [`World::assign_jobs`], each job then classified trusted by its lookup.
+    pub fn trusted_jobs(&mut self, pool: &PoolName, jobs: u32) -> Vec<JobKey> {
+        let keys = self.assign_jobs(pool, jobs);
+        for key in &keys {
+            self.look_up(pool, key, true);
+        }
+        keys
+    }
+
+    /// `jobs` are cancelled before they start: GitHub completes them and stops counting them.
+    pub fn cancel_jobs(&mut self, pool: &PoolName, jobs: &[JobKey]) {
+        let items = jobs
+            .iter()
+            .map(|key| {
+                MessageItem::Fact(JobFact::Completed {
+                    request_id: RunnerRequestId(0),
+                    result: JobResult::Canceled,
+                    runner_id: None,
+                    job: Some(key.clone()),
+                })
+            })
+            .collect();
+        let gone = u32::try_from(jobs.len()).unwrap_or(u32::MAX);
+        let assigned = self.assigned(pool).saturating_sub(gone);
+        self.message(pool, assigned, items);
+    }
+
+    /// `job` starts on the runner `runner`: it stays assigned and waits no more.
+    pub fn start_job(&mut self, pool: &PoolName, job: &JobKey, runner: Option<OwnedVmName>) {
+        let assigned = self.assigned(pool);
+        let started = MessageItem::Fact(JobFact::Started {
+            request_id: RunnerRequestId(0),
+            runner_id: None,
+            runner_name: runner,
+            job: Some(job.clone()),
+        });
+        self.message(pool, assigned, vec![started]);
     }
 
     /// The scale set of `pool`.
@@ -951,6 +1068,8 @@ struct Snapshot {
     scale_sets: BTreeMap<PoolName, ScaleSetState>,
     /// The phase of every leased attempt that started, and whether its retirement is requested.
     attempts: BTreeMap<AttemptId, (Phase, bool)>,
+    /// The image each of them runs.
+    images: BTreeMap<AttemptId, ImageDigest>,
 }
 
 fn snapshot(world: &World<'_>) -> Snapshot {
@@ -977,6 +1096,11 @@ fn snapshot(world: &World<'_>) -> Snapshot {
                 let state = world.attempt(a);
                 (a, (state.phase, state.retirement_requested.is_some()))
             })
+            .collect(),
+        images: world
+            .leased_attempts()
+            .into_iter()
+            .filter_map(|(_, a)| Some((a, world.attempt(a).identity?.image_digest)))
             .collect(),
     }
 }
@@ -1147,6 +1271,7 @@ fn check(
             }
         }
     }
+    check_reservations(step, before, after, out);
     check_grants(step, before, after, out);
     for (pool, scale_set) in &after.scale_sets {
         let capacity = scale_set.capacity;
@@ -1180,14 +1305,93 @@ fn check(
     }
 }
 
+/// P5 (CP-11): the leases reserved in one step, per pool, are within the trusted jobs that waited
+/// when it began and the pool's `min_prepared`, less the VMs that served them already: its idle
+/// runners, its prepared VMs of the pinned image and those on their way. Counted from the
+/// aggregates, not from the pass's own reading, so refused and pending jobs show as an excess.
+fn check_reservations(step: usize, before: &Snapshot, after: &Snapshot, out: &mut Vec<String>) {
+    let mut reserved: BTreeMap<&PoolName, u32> = BTreeMap::new();
+    for (host_id, host) in &after.hosts {
+        let prior = before.hosts.get(host_id);
+        for (attempt, lease) in &host.leases {
+            if prior.is_none_or(|p| !p.leases.contains_key(attempt)) {
+                *reserved.entry(&lease.pool).or_default() += 1;
+            }
+        }
+    }
+    for (pool, n) in reserved {
+        let (Some(scale_set), Some(state)) = (before.scale_sets.get(pool), before.pools.get(pool))
+        else {
+            continue;
+        };
+        let (mut idle, mut on_the_way) = (0_u32, 0_u32);
+        for host in before.hosts.values() {
+            if !matches!(host.gate.drain, Drain::Open) {
+                continue;
+            }
+            for (attempt, lease) in &host.leases {
+                if &lease.pool != pool || lease.is_quarantined() {
+                    continue;
+                }
+                let granted = matches!(lease.phase, LeasePhase::Activated);
+                match before.attempts.get(attempt) {
+                    None => on_the_way += 1,
+                    Some((_, true)) => {}
+                    Some((phase, false)) => match phase {
+                        Phase::Activating | Phase::Listening => idle += 1,
+                        Phase::Reserved
+                        | Phase::Cloning
+                        | Phase::Booting
+                        | Phase::Verifying
+                        | Phase::Prepared
+                        | Phase::Backoff { .. }
+                            if granted =>
+                        {
+                            idle += 1;
+                        }
+                        Phase::Prepared => {
+                            if before.images.get(attempt) == state.image_pin.as_ref() {
+                                on_the_way += 1;
+                            }
+                        }
+                        Phase::Reserved
+                        | Phase::Cloning
+                        | Phase::Booting
+                        | Phase::Verifying
+                        | Phase::Backoff { .. } => on_the_way += 1,
+                        Phase::NotStarted
+                        | Phase::Busy
+                        | Phase::Finished
+                        | Phase::Retiring
+                        | Phase::Deleting
+                        | Phase::Deleted
+                        | Phase::Lost
+                        | Phase::Quarantined { .. }
+                        | Phase::Closed => {}
+                    },
+                }
+            }
+        }
+        let assigned = scale_set.statistics.map_or(0, |s| s.total_assigned_jobs);
+        let jobs = scale_set.waiting().min(assigned);
+        let ahead = state.config.as_ref().map_or(0, |c| c.min_prepared);
+        let wanted = (jobs.saturating_sub(idle) + ahead).saturating_sub(on_the_way);
+        if n > wanted {
+            out.push(format!(
+                "step {step}: P5 reserved {n} for {pool}, {wanted} wanted by {jobs} trusted jobs"
+            ));
+        }
+    }
+}
+
 /// P9 (CP-09): the leases granted in one step, per pool, are within the shortfall the step
-/// started from (`totalAssignedJobs` beyond the granted, listening and busy runners) and the
+/// started from (never more jobs than `totalAssignedJobs`, beyond the granted and listening
+/// runners; a busy one's job waits no more, CP-11) and the
 /// room `runner_may_start` left beside the idle ones (granted or listening), and each was the
 /// lease of a Prepared attempt. Counted from the aggregates, not from the pass's own reading.
 fn check_grants(step: usize, before: &Snapshot, after: &Snapshot, out: &mut Vec<String>) {
     let mut granted: BTreeMap<&PoolName, u32> = BTreeMap::new();
     let mut idle: BTreeMap<&PoolName, u32> = BTreeMap::new();
-    let mut busy: BTreeMap<&PoolName, u32> = BTreeMap::new();
     for host in before.hosts.values() {
         let draining = !matches!(host.gate.drain, Drain::Open);
         for (attempt, lease) in &host.leases {
@@ -1198,7 +1402,6 @@ fn check_grants(step: usize, before: &Snapshot, after: &Snapshot, out: &mut Vec<
                 continue;
             };
             match phase {
-                Phase::Busy => *busy.entry(&lease.pool).or_default() += 1,
                 _ if *retiring => {}
                 Phase::Listening if draining => {}
                 Phase::Reserved
@@ -1210,6 +1413,7 @@ fn check_grants(step: usize, before: &Snapshot, after: &Snapshot, out: &mut Vec<
                 | Phase::Listening
                 | Phase::Backoff { .. } => *idle.entry(&lease.pool).or_default() += 1,
                 Phase::NotStarted
+                | Phase::Busy
                 | Phase::Finished
                 | Phase::Retiring
                 | Phase::Deleting
@@ -1245,9 +1449,8 @@ fn check_grants(step: usize, before: &Snapshot, after: &Snapshot, out: &mut Vec<
             continue;
         };
         let idle_now = idle.get(pool).copied().unwrap_or(0);
-        let runners = idle_now.saturating_add(busy.get(pool).copied().unwrap_or(0));
         let assigned = scale_set.statistics.map_or(0, |s| s.total_assigned_jobs);
-        let shortfall = assigned.saturating_sub(runners);
+        let shortfall = assigned.saturating_sub(idle_now);
         let room = scale_set.waiting().saturating_sub(idle_now);
         if n > shortfall || n > room {
             out.push(format!(
@@ -1420,6 +1623,11 @@ enum PlacementAnswer {
     Materialised,
 }
 
+/// The repository every trusted job of the fleet comes from.
+fn repository() -> RepositoryName {
+    RepositoryName("example-org/app".to_owned())
+}
+
 /// The image a pin change alternates with the sample one.
 fn other_image() -> ImageDigest {
     ImageDigest::new(&format!("sha256:{}", "b".repeat(64))).unwrap_or_else(|e| panic!("{e}"))
@@ -1504,9 +1712,37 @@ pub fn simulate_with(seed: u64, steps: usize, options: SimOptions) -> Simulation
             }
             26..=37 => {
                 let pool = world.pools[pick(world.pools.len())].name.clone();
-                let assigned = u32::try_from(pick(7)).unwrap_or(0);
-                let offers = u32::try_from(pick(4)).unwrap_or(0);
-                world.statistics(&pool, assigned, offers, pick(3) == 0);
+                match pick(4) {
+                    // github.com's flow: jobs assigned directly, some looked up and trusted, some
+                    // refused, some left pending
+                    0 => {
+                        let jobs = u32::try_from(pick(4)).unwrap_or(0);
+                        for job in world.assign_jobs(&pool, jobs) {
+                            match pick(3) {
+                                0 => {}
+                                roll => world.look_up(&pool, &job, roll == 1),
+                            }
+                        }
+                    }
+                    // some of the trusted jobs are cancelled, or start on some runner
+                    1 => {
+                        let waiting: Vec<JobKey> =
+                            world.scale_set(&pool).trusted.keys().cloned().collect();
+                        if !waiting.is_empty() {
+                            let job = waiting[pick(waiting.len())].clone();
+                            if pick(2) == 0 {
+                                world.cancel_jobs(&pool, &[job]);
+                            } else {
+                                world.start_job(&pool, &job, None);
+                            }
+                        }
+                    }
+                    _ => {
+                        let assigned = u32::try_from(pick(7)).unwrap_or(0);
+                        let offers = u32::try_from(pick(4)).unwrap_or(0);
+                        world.statistics(&pool, assigned, offers, pick(3) == 0);
+                    }
+                }
             }
             38..=49 => {
                 let unstarted = world.unstarted();

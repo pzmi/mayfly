@@ -312,7 +312,9 @@ const fn retirable(a: &AttemptState) -> bool {
 ///    each step would keep it from the rules below, a drain's retirement included (pinned by
 ///    `tests/store/registration/job_end.rs::should_remove_and_retire_an_orphaned_handles_runner_when_its_job_completed_and_its_exit_is_lost`,
 ///    `should_serve_a_drain_only_after_the_job_when_an_orphaned_handles_runner_runs_one` and, for
-///    every command a step may choose, `tests::should_choose_no_command_its_stream_refuses_when_every_state_is_tried`);
+///    every command a step may choose,
+///    `tests::should_choose_no_command_its_stream_refuses_for_good_when_every_state_is_tried`;
+///    one refused while a directive is in flight, or before adoption, is only waiting);
 /// 4. P13: an orphaned handle, a launch of unknown outcome, or an issued config that reached no
 ///    handle and is held nowhere is presumed leaked;
 /// 5. P11: a pending retirement or quarantine stop follows `retirement_step` (I21);
@@ -1672,10 +1674,12 @@ mod tests {
         all
     }
 
+    /// Over attempts with no directive in flight, and adopted: a command refused because of
+    /// either is only waiting, and is chosen again once that is over.
     #[test]
-    fn should_choose_no_command_its_stream_refuses_when_every_state_is_tried() {
-        // given: a refused command changes nothing, so the step would choose it again for ever
-        // and never reach the rules after it
+    fn should_choose_no_command_its_stream_refuses_for_good_when_every_state_is_tried() {
+        // given: a command refused for good changes nothing, so the step would choose it again for
+        // ever and never reach the rules after it
         let key = EventId::from_u128(9);
         let mut chosen = 0;
         let mut refused = Vec::new();

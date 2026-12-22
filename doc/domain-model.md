@@ -138,8 +138,9 @@ is empty by construction) with the same retirement.
 **U5 Delivery outcome unknown.** `RunnerLaunchUnknown` → REG `RegistrationPresumedLeaked` →
 deregister if proven ours → ATT `AttemptRetired{reason: jit_presumed_leaked}`; never relaunched.
 
-**U6 Cancel before start (poisoned idle).** DEM `MessageRecorded{statistics: assigned↓}` →
-reconciler: surplus Listening runner (no standby exists: OD8) → ATT `RetirementRequested` → REG `DeregistrationRequested` →
+**U6 Cancel before start (poisoned idle).** DEM `MessageRecorded{job_facts: JobCompleted}` →
+reconciler: a Listening runner beyond the jobs that wait, for the 5-minute hysteresis (owner,
+2026-12-22, CP-11; no standby exists: OD8) → ATT `RetirementRequested` → REG `DeregistrationRequested` →
 `RegistrationDeregistered` → ATT `AttemptRetired` → stop/delete. If GitHub answers 422,
 `DeregistrationRefusedBusy` → retirement withdrawn, the attempt stays and serves the job (I21).
 
@@ -364,10 +365,11 @@ Context in brackets.
 | **Acquire** [Demand] | The `AcquireJobs` call: we commit to serving the job. Distinct from **ack**. | "claim", "reserve" (reserve is a slot word) |
 | **Ack** [Demand] | `DeleteMessage` for a recorded message. Only after the record commits (I12). | "acknowledge the job" |
 | **Message** [Demand] | One queue message (a batch of ≤ 50 job messages plus statistics). | "event" (an event is ours, in the journal), "webhook" |
-| **Statistics** [Demand] | The level snapshot carried by a message or a session open. The only demand input. | — |
-| **Assigned** [Demand] | `TotalAssignedJobs`: acquired plus running. **Demand = assigned.** | "queued", "pending" |
-| **Desired** [Demand] | Runners we owe: `min(deliverable, assigned + min_standby)`; v0.x `min_standby = 0`. Never a running sum of messages. | "target capacity" |
-| **Shortfall** [Fleet] | `max(0, desired − (Activating + Listening + Busy))`: runners still to produce. Prepared VMs serve it first; they do not count in it. | — |
+| **Statistics** [Demand] | The level snapshot carried by a message or a session open. Bounds demand, never makes it (CP-11). | — |
+| **Assigned** [Demand] | `TotalAssignedJobs`: acquired plus running, refused jobs included. The ceiling of the jobs that wait, not demand (CP-11). | "queued", "pending" |
+| **Jobs waiting** [Demand] | The demand: jobs classified trusted that wait for a runner (on GHES the acquired offers), never more than **assigned**. Only trusted jobs count (owner, 2026-12-22): a refused job, or one not classified yet, is none. The ceiling was proposed by CP-11's implementer and accepted by the owner (2026-12-22). | "assigned", "desired" |
+| **Desired** [Demand] | What GitHub asks for, as the scale set's events journal it: `min(deliverable, assigned + min_standby)`; v0.x `min_standby = 0`. Never a running sum of messages. No VM is started from it (CP-11). | "target capacity" |
+| **Shortfall** [Fleet] | `max(0, jobs waiting − (Activating + Listening))`: runners still to produce. A busy runner's job waits no more, so it is not subtracted. Prepared VMs serve the shortfall first; they do not count in it. | — |
 | **Session** [Demand] | The GitHub message-queue session of one scale set. | "epoch", "operator session", "run" |
 | **Scale set** [Demand] | The GitHub-side resource whose *name* workflows put in `runs-on:`. One pool = one scale set (OD14). | "runner group" (a GitHub access group the scale set lives in) |
 | **Refusal sink** [Demand] | A disposable Linux VM running GitHub's official runner whose job-started hook fails every job, started for a job the run lookup refused so that GitHub fails it at once (ADR 0090). | "decoy", "fake runner" (mayfly never speaks the runner protocol itself) |
@@ -430,7 +432,7 @@ Context in brackets.
 | **Mode** | A host- or pool-wide condition derived from aggregate states (safe, draining, paused, tripped, admission closed, degraded). Shown by the `OperatingMode` read model with its cause chain. **State** belongs to one aggregate instance. | — |
 | **Safe mode** [Operations] | Containment when the system cannot trust its own record of ownership or cannot write durably: no create/start/stop/delete executed, no secret minted, `reported_max = 0`, no acquire; observation, status and plan proposal continue. Left only through a completed recovery plan or a verified restart. | "degraded", "frozen" |
 | **Degraded** | An external dependency is impaired while the journal is trusted (GitHub, provider, disk, keychain). Derived, per cause; self-heals. Nothing destructive is decided from *missing* external data. | "safe mode" |
-| **Pause** [Fleet] | Pool terms closed for new admission; existing attempts continue, prepared stay prepared; `reported_max` for the pool's scale set reports only live runners (OD15). Reversible, no deadline. | "drain" |
+| **Pause** [Fleet] | Pool terms closed for new admission; existing attempts continue, prepared stay prepared; `reported_max` for the pool's scale set reports only live runners (OD15). A listening runner no trusted job waits for is still retired as surplus (CP-11). Reversible, no deadline. | "drain" |
 | **Drain** [Fleet] | Host or pool terms closed *and* prepared/standby attempts retired; Busy finish. Completes when the scope has no non-terminal lease. Never kills a Busy VM. | attempt state "Draining" (removed), session "Draining" (now `Closing`) |
 | **Force** | Operator-only, journaled, stops Busy VMs (jobs fail). Never automatic. | — |
 | **Tripped** [Fleet] | Pool breaker open for an image digest after N stage failures in a window; reset only by an operator. | "paused" |
@@ -568,6 +570,10 @@ observation; the proposed operator assertion was declined (OD10, ADR 0025).
 - **Must not protect:** that a slot exists for each desired runner (Fleet), that runners exist
   (Attempt), cross-scale-set sums (I24: capacity policy computes per-scale-set deliverable carve-
   outs and sends them with a revision), token validity (ACL).
+- **`desired` keeps its meaning** (CP-11): the journaled field is `min(deliverable,
+  totalAssignedJobs)` in every event ever written, so it is not repurposed as a count of trusted
+  jobs; that count is `ScaleSetState::waiting`, folded from the same events and shown by the
+  `scale_sets` projection, so no field is added to an event.
 - **Session open recomputes desired from the initial statistics without any message** (closes the
   acquire-before-record gap: a crash between `AcquireJobs` and `RecordMessage` is healed by the next
   session's statistics).
@@ -750,8 +756,8 @@ M2 and U1. A quarantined VM, kept until an operator resolves it (ADR 0025), now 
 one VM's capacity, not two. Beyond it, two options were put to the owner in ADR 0069:
 
 - **`DEMAND`** fixes S1 (Linux runs beside an idle macOS pool) and keeps every property, **if**
-  the demand it reads does not depend on the `maxCapacity` it sends. Our demand is `desired =
-  min(deliverable, totalAssignedJobs)` (plan §7.2), and whether `X-ScaleSetMaxCapacity` caps
+  the demand it reads does not depend on the `maxCapacity` it sends. Our demand is bounded by
+  `totalAssignedJobs` (plan §7.2), and whether `X-ScaleSetMaxCapacity` caps
   `totalAssignedJobs` was unverified (`doc/github-scaleset.md` §12 item 6 then; §5 now: public
   evidence says it caps it at 0, GH-00R). If it caps it, a pool
   carved nothing is never assigned its job, never keeps room for it and starves (the `never`
@@ -759,7 +765,8 @@ one VM's capacity, not two. Beyond it, two options were put to the owner in ADR 
   `capacity_policy` is `exact` (the default) or `demand`; a `demand` pool is carved, and keeps
   ahead of later pools, only for the VMs it waits for (`CapacityPolicy::Demand { waiting }`:
   its scale set's latest `totalAssignedJobs` beyond its live runners plus its `min_prepared`
-  deficit, never capped by its own carve-out, which would feed back). The default stays `exact`
+  deficit; since CP-11 its trusted jobs waiting beyond its idle runners, in place of the first;
+  never capped by its own carve-out, which would feed back). The default stays `exact`
   until GH-00 answers item 6; since GH-00R (ADR 0069 amended 2026-11-11) `demand` is an
   explicit, experimental opt-in, because the evidence says such a pool starves. Per pool, not per host: the keep is what each earlier pool holds
   back, so the operator relaxes exactly the pool whose idle headroom starves the others, and
@@ -1214,7 +1221,7 @@ literally (F25).
 | P2 | `SlotReserved` | `StartAttempt{attempt_id}`, saved with a read of the host stream at the revision showing the lease (a release committed first refuses it; CP-03F); driven by the reconciler's pass once the pin is placed on the host (CP-10) | FLT→ATT | `attempt_id` (minted by the reconciler, used in both streams) | backoff | T_start | no `AttemptStarted` in T_start and no directive ever issued → `ReleaseSlot{evidence: never_started}`, saved by the reconciler with a read of the attempt stream expecting no stream, so an attempt that started after the pass's read keeps its lease (CP-03F) |
 | P3 | `RecoveryCompleted`, `SafeModeEntered/Left`, unsupported Tart, `HostWoke`, incomplete inventory streak | `CloseAdmission{cause}` / `OpenAdmission{cause}` on Host | OPS→FLT | source `event_id` | backoff | — | retried until applied; admission stays closed meanwhile (safe direction) |
 | P4 | any `Pool` event that bumps `terms_revision`, a host registered | `ApplyPoolTerms{revision}` on every host serving the pool | FLT terms policy | `(pool, revision)`, per host | level-triggered; re-run next pass (kicks, ≤ 1/min) | — | older revision refused by Host, newer wins; saved with a read of the pool stream at the revision read, so superseded terms are never applied: no gap can open admission. As built (CP-08): a pass like P5, not a durable consumer, so a host registered later and a lost kick are covered; applies nothing in safe mode |
-| P5 | `MessageRecorded`, `SessionOpened`, capacity input change, `SlotReleased`, timer (≤ 1/min) | compute `CapacityReport` (pure); `ApplyCapacity` per scale set (I24 carve-out); `ReserveSlot` for shortfall and `min_prepared`; `RequestRetirement` for surplus prepared/standby, drained scope, old digests | FLT reconciler | `command_id = hash(input stream versions, ordinal)` | level-triggered; re-run next pass | — | Host refusal = nothing admitted (reason to `AdmissionExplain`); a racing pass over-reserves at most within capacity and the surplus is retired next pass |
+| P5 | `MessageRecorded`, `SessionOpened`, capacity input change, `SlotReleased`, timer (≤ 1/min) | compute `CapacityReport` (pure); `ApplyCapacity` per scale set (I24 carve-out); `ReserveSlot` for shortfall and `min_prepared`; `RequestRetirement` for surplus prepared VMs and listening runners (CP-11), drained scope, old digests | FLT reconciler | `command_id = hash(input stream versions, ordinal)` | level-triggered; re-run next pass | — | Host refusal = nothing admitted (reason to `AdmissionExplain`); a reservation is saved with reads of what the pass read, so a job that left, or another pass's reservation, refuses it, and a surplus retirement with a read of the scale set, so a job that came refuses it (CP-11) |
 | P6 | any `Attempt` event that completes a stage | `IssueNext`: the stage's directive (`CloneVm`, `StartVm`, `VerifyGuest{nonce}`, `ExportDiagnostics`, `StopVm`, `DeleteVm{proof}`) | ATT saga | `directive_id = (attempt_id, stage, try)` | stage retry budget, same name and generation | per-stage deadline per guest OS | budget spent → retire (stage failure, P15) or quarantine (identity, proof) |
 | P7 | `DirectiveIssued` (attempt, placement) | send over the link, stamped with the current epoch; in safe mode hold every create/destroy/pull/evict kind (I29) | relay | `directive_id` | at-least-once, backoff | directive deadline | deadline → `DirectiveOutcomeUnknown` + `ReportInventory`; never a new directive for the same target while `Unknown` |
 | P8 | `Observation` from the DP | route to the attempt/placement stream: `RecordObservation`; inventory: per owned VM, delta only; unrecognised `mf-*`/foreign → `ForeignVmReported` (first sighting per run) | CP inbox | `observation_id` | — | — | stale epoch/generation → `StaleObservationIgnored` (sampled), still audited when it reports a consumed JIT; incomplete inventory → no change (I25) |
@@ -1433,7 +1440,8 @@ restores), none (accept ghost-actor risk).
 **OD8 (H) Warm vs standby.** [GD H2, H12, Q2; VF HS17; SC Q9] *Recommend:* only **Prepared**
 (unregistered) VMs ahead of demand (`min_prepared`, default 0, and 0 enforced for macOS unless
 explicitly overridden: one prepared macOS VM halves the host); **standby** (registered-idle) is out
-of v0.x (`min_standby = 0`, desired = `min(deliverable, assigned)`), so poisoned-idle exists only
+of v0.x (`min_standby = 0`, desired = `min(deliverable, assigned)`; VMs start for trusted jobs only
+since CP-11), so poisoned-idle exists only
 for acquired-then-cancelled jobs, handled by P11. Prepared VMs expire after `max_prepared_age`
 and on wake. *Alternatives:* standby for latency (needs P11 at scale and more GitHub budget).
 **Decided (owner, 2026-11-09), ADR 0028:** as recommended: prepared, unregistered VMs only (`min_prepared`, default 0, 0 for macOS); no registered standby.
@@ -1522,7 +1530,7 @@ logins in job facts are pseudonymisable fields (hash + display copy in a project
 |:--|:--|:--|
 | R1 | Attempt conflates job and VM lifecycles (VF HS5, GD §6, SR §6) H | Not split (§3.1 item 4); job → `JobLedger` + `job_binding`; registration and quarantine split out; `pending` overlay |
 | R2 | "Warm" has two meanings; "drain" four; "unknown" three; "orphan" three; "generation" two (all) H | §5: Prepared/Warm/Standby/Listening; drain as a mode, session `Closing`; Unknown = outcome overlay; qualified orphans; slot generation vs image revision |
-| R3 | Demand formula mixes units (GD H12) H | desired = `min(deliverable, assigned + min_standby)`; shortfall subtracts Activating+Listening+Busy; C < A: wait, never acquire more (I23) |
+| R3 | Demand formula mixes units (GD H12) H | desired = `min(deliverable, assigned + min_standby)`; shortfall subtracts Activating+Listening+Busy; C < A: wait, never acquire more (I23). Since CP-11 the shortfall counts trusted jobs that wait, and a busy runner's job is none, so only Activating+Listening are subtracted |
 | R4 | Empty poll carries no statistics (GD H7) M | reconcile on local state only; bound staleness to one long-poll; a session re-open refreshes statistics; reported in `SessionStatus` |
 | R5 | Multiple scale sets promise the same slots (GD H5) H | per-scale-set deliverable carve-out by the capacity policy (I24) |
 | R6 | Capacity is multi-dimensional with different lifetimes; foreign VMs steal macOS tokens; flat disk reserve (VF HS3, HS4, HS10) H | Host resource vector; external consumption facts; disk reserve = Σ ceilings of live leases + reserve; quarantined stopped lease shrinks to disk + slot |

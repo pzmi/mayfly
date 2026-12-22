@@ -8,9 +8,14 @@
 //!   mutant 5) and `totalRunningJobs` is never added (it is part of `totalAssignedJobs` already:
 //!   mutant 6). Pinned by
 //!   `tests/demand.rs::should_take_demand_from_statistics_when_a_batch_shows_fewer_jobs_than_assigned`
-//!   and `tests/demand.rs::should_not_add_running_jobs_when_desired_is_computed`.
-//! - [`shortfall`]: what the reconciler still has to start; a Prepared VM serves it first and is
-//!   not counted as a runner (mutant 11, `tests/demand.rs::should_not_count_prepared_vms_when_the_shortfall_is_computed`).
+//!   and `tests/demand.rs::should_not_add_running_jobs_when_desired_is_computed`. It is what the
+//!   scale set's events journal; it starts no VM (CP-11), since it counts refused jobs and jobs
+//!   not classified yet.
+//! - [`jobs_waiting`]: what the reconciler starts VMs and runners for (CP-11, ADR 0090): the jobs
+//!   classified trusted that wait for a runner, never more than `totalAssignedJobs`.
+//! - [`shortfall`]: the VMs the reconciler still has to start for them; a Prepared VM serves it
+//!   first and is not counted as a runner (mutant 11, `tests/demand.rs::should_not_count_prepared_vms_when_the_shortfall_is_computed`),
+//!   and a busy runner serves none of them.
 //! - [`wire_max`]: the `maxCapacity` header of every poll (ADR 0029): the capacity policy's
 //!   reported max while open or paused (paused, it reports only live runners), 0 while draining or
 //!   in safe mode (`tests/demand.rs::should_send_zero_when_draining_or_in_safe_mode`); while a
@@ -54,14 +59,15 @@ use crate::pool::TrustTier;
 
 /// A scale set's statistics as GitHub reports them with a session and with every message
 /// (`doc/github-scaleset.md` §2, §5). Every field is kept so the journal shows what GitHub said;
-/// demand reads `total_assigned_jobs` only.
+/// only `total_assigned_jobs` is read, by [`desired`] and as the ceiling of [`jobs_waiting`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Statistics {
     /// `totalAvailableJobs`.
     pub total_available_jobs: u32,
     /// `totalAcquiredJobs`.
     pub total_acquired_jobs: u32,
-    /// `totalAssignedJobs`: jobs waiting for a runner and jobs running. Demand.
+    /// `totalAssignedJobs`: jobs waiting for a runner and jobs running, refused ones
+    /// included: what GitHub asks for, not what VMs are started for ([`jobs_waiting`]).
     pub total_assigned_jobs: u32,
     /// `totalRunningJobs`: part of `total_assigned_jobs`, never added to it.
     pub total_running_jobs: u32,
@@ -113,7 +119,9 @@ impl Capacity {
     };
 }
 
-/// `desired = min(deliverable, totalAssignedJobs)` (plan §7.2, ADR 0028).
+/// `desired = min(deliverable, totalAssignedJobs)` (plan §7.2, ADR 0028): the count every
+/// `MessageRecorded`, `SessionOpened` and `CapacityApplied` journals. What GitHub says it assigned,
+/// refused jobs included, so no VM is started from it: that is [`jobs_waiting`] (CP-11).
 #[must_use]
 pub const fn desired(statistics: &Statistics, deliverable: u32) -> u32 {
     if statistics.total_assigned_jobs < deliverable {
@@ -137,14 +145,33 @@ pub struct RunnerCounts {
     pub prepared: u32,
 }
 
-/// `shortfall = max(0, desired − (Activating + Listening + Busy))` (plan §7.2).
+/// The jobs the reconciler starts VMs and runners for (plan §7.2, CP-11): `trusted`, those
+/// classified trusted that wait for a runner (`ScaleSetState::waiting`: on GHES the acquired
+/// offers), so a refused job or one not classified yet starts nothing.
+///
+/// `assigned`, the latest `totalAssignedJobs`, is a ceiling and never a source: a job whose
+/// `JobCompleted` GitHub never delivered (its message expired while the daemon was down), or
+/// delivered without a job key, stays `trusted` on the stream, and without the ceiling would hold
+/// a VM for ever. The ceiling is a bound, not a repair: such a job still counts while GitHub
+/// counts any other job, so a pool that is never quiet can keep one listening runner too many for
+/// each of them (`doc/tasks.md`, CP-13). Pinned by
+/// `tests/demand.rs::should_count_only_trusted_jobs_within_the_assigned_count_when_demand_is_computed`.
 #[must_use]
-pub const fn shortfall(desired: u32, runners: &RunnerCounts) -> u32 {
-    let counted = runners
-        .activating
-        .saturating_add(runners.listening)
-        .saturating_add(runners.busy);
-    desired.saturating_sub(counted)
+pub const fn jobs_waiting(trusted: u32, assigned: Option<u32>) -> u32 {
+    match assigned {
+        Some(assigned) if trusted < assigned => trusted,
+        Some(assigned) => assigned,
+        None => 0,
+    }
+}
+
+/// `shortfall = max(0, jobs − (Activating + Listening))` (plan §7.2), over [`jobs_waiting`]: each
+/// idle runner serves one of them. A busy runner serves none, since its job left them when it
+/// started. Pinned by
+/// `tests/demand.rs::should_not_subtract_busy_runners_when_the_shortfall_is_computed`.
+#[must_use]
+pub const fn shortfall(jobs: u32, runners: &RunnerCounts) -> u32 {
+    jobs.saturating_sub(runners.activating.saturating_add(runners.listening))
 }
 
 /// The `maxCapacity` sent on every poll (ADR 0029, I07, I24). `sink_pin` is the assigned count

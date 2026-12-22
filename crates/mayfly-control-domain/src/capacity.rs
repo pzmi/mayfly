@@ -266,8 +266,8 @@ pub enum CapacityPolicy {
     /// 2026-11-11).
     Demand {
         /// The new VMs the pool waits for, not capped by its carve-out (a capped count would
-        /// feed back: carved nothing, told nothing): its scale set's latest
-        /// `totalAssignedJobs` beyond its live runners, plus its `min_prepared` deficit.
+        /// feed back: carved nothing, told nothing): its trusted jobs that wait
+        /// beyond its idle runners (CP-11), plus its `min_prepared` deficit.
         waiting: u32,
     },
 }

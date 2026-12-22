@@ -76,8 +76,8 @@ fn pass(mac_policy: &str, mac_jobs: u32) -> (usize, usize, u32) {
     }
     let mac = PoolName::new("amac").unwrap();
     let lin = PoolName::new("blin").unwrap();
-    world.statistics(&mac, mac_jobs, 0, false);
-    world.statistics(&lin, 3, 0, false);
+    world.trusted_jobs(&mac, mac_jobs);
+    world.trusted_jobs(&lin, 3);
     let mut reconciler_config = ReconcilerConfig::new(EPOCH);
     reconciler_config.policies = reconciler_policies(&config);
     let reconciler = Reconciler::new(&store, &journal, reconciler_config, Kicks::new(8));

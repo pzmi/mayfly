@@ -48,7 +48,7 @@ Accepted. The owner's answers to `doc/domain-model.md` §10 (OD1–OD20) and `do
 | [ADR 0025](adr/0025-quarantine-keeps-evidence-and-unknown-resolves-only-by-observation.md) | Quarantine whenever ownership or an outcome cannot be proven; never auto-delete a quarantined VM; capacity loss accepted; `Unknown` resolves only by re-observation, no operator assertion (OD9, OD10). | Accepted |
 | [ADR 0026](adr/0026-provider-instance-identity-in-the-ownership-proof-and-an-external-epoch-floor.md) | Ownership proof includes the provider instance id (random MAC per clone, re-observed before delete); external epoch floor in `TART_HOME` (OD6, OD7). Amended by 0053. | Accepted |
 | [ADR 0027](adr/0027-trusted-only-trust-tier-in-v0-x.md) | Trusted-only tier in v0.x; untrusted offers declined before acquire; `allow_untrusted_prs` refused (OD3). Partly superseded by 0090: classify-before-acquire on GHES only. | Accepted |
-| [ADR 0028](adr/0028-scale-sets-only-with-prepared-unregistered-vms.md) | Scale sets only, no classic mode; only prepared, unregistered VMs ahead of demand, no registered standby (OD18, OD8). Amended by 0048 (registration token as an auth-chain step only; accepted by the owner, 2026-11-10). | Accepted |
+| [ADR 0028](adr/0028-scale-sets-only-with-prepared-unregistered-vms.md) | Scale sets only, no classic mode; only prepared, unregistered VMs ahead of demand, no registered standby (OD18, OD8). Amended by 0048 (registration token as an auth-chain step only; accepted by the owner, 2026-11-10). Amended 2026-12-22 (CP-11, accepted by the owner): demand counts the trusted jobs that wait, `totalAssignedJobs` only its ceiling. | Accepted; amended by the owner, 2026-12-22 |
 | [ADR 0029](adr/0029-registration-reaper-and-the-wire-behaviour-of-pause-drain-and-safe-mode.md) | Registration aggregate and reaper; `maxCapacity` and acquisition under pause, drain and safe mode (OD11, OD15). | Accepted |
 | [ADR 0030](adr/0030-runner-baked-into-the-image-with-refresh-tooling.md) | Runner baked in, self-update off, breaker on expiry, `mayfly image refresh` (OD12). | Accepted |
 | [ADR 0031](adr/0031-service-modes-and-the-internal-watchdog.md) | `mayflyd` in the foreground by hand or under launchd; internal watchdog plus `KeepAlive` (OD16, OD17). Amended 2026-11-12: Ctrl-C escalates (a graceful stop of idle VMs, a warning, then P24); SIGTERM stays P24. | Accepted; amended by the owner, 2026-11-12 |
@@ -71,7 +71,7 @@ Accepted. The owner's answers to `doc/domain-model.md` §10 (OD1–OD20) and `do
 | [ADR 0053](adr/0053-destructive-data-plane-directives-are-idempotent-by-outcome.md) | `DeleteVm` is "ensure absent" (a complete re-observation without the target is `Done`), `StopVm` of a proven stopped VM is `Done`; a mismatching present target is still refused; an incomplete re-observation is `Unknown{listing_incomplete}`, never `Done`. Amends 0026; amended by 0066. | Accepted (owner, 2026-11-10) |
 | [ADR 0066](adr/0066-a-vanished-vm-is-quarantined-as-a-desync.md) | A `StopVm` or `StartVm` whose recorded VM a complete listing shows absent is refused `target_absent` and the attempt quarantined `vm_vanished_externally` for review (a desync, never read as stopped or lost, not released by the inventory); status and the diagnostics bundle name it; a start refused `proof_mismatch` quarantines too; protocol 1.2, written `proof_mismatch` below. Amends 0053. Amended 2026-11-11 (DEC-07): a recorded VM absent from a complete listing, found by a stop, a start or the inventory, records `VmVanished` and closes the attempt (no quarantine); the `attempts` view's `desync`, the breaker counts it; quarantine only for a present, mismatched VM. | Accepted (owner, 2026-11-10); amended 2026-11-11 (owner) |
 | [ADR 0064](adr/0064-github-client-crypto-and-tls-aws-lc-rs-and-rustls-no-jwt-crate.md) | The GitHub client's crypto and TLS: `aws-lc-rs` as the `rustls` provider and for RS256, `rustls-platform-verifier`, `reqwest` 0.13, the App JWT built by hand (no JWT crate). Amends foundation.md §2.4. | Accepted (owner, 2026-11-10) |
-| [ADR 0069](adr/0069-the-capacity-carve-keeps-the-headroom-and-what-quarantines-owe.md) | The capacity carve: an open pool keeps its headroom and what its quarantines owe ahead of later pools (`EXACT`); per pool, `capacity_policy = "demand"` keeps only for the VMs it waits for (`DEMAND`), default `"exact"` until GH-00 answers whether `maxCapacity` caps `totalAssignedJobs`. Refines 0024. Amended 2026-11-11 (owner, GH-00R): public evidence says it caps it at 0; `demand` stays an explicit, experimental opt-in. | Accepted (owner, 2026-11-10) |
+| [ADR 0069](adr/0069-the-capacity-carve-keeps-the-headroom-and-what-quarantines-owe.md) | The capacity carve: an open pool keeps its headroom and what its quarantines owe ahead of later pools (`EXACT`); per pool, `capacity_policy = "demand"` keeps only for the VMs it waits for (`DEMAND`), default `"exact"` until GH-00 answers whether `maxCapacity` caps `totalAssignedJobs`. Refines 0024. Amended 2026-11-11 (owner, GH-00R): public evidence says it caps it at 0; `demand` stays an explicit, experimental opt-in. Amended 2026-12-22 (CP-11, accepted by the owner): a `demand` pool's `waiting` counts trusted jobs. | Accepted (owner, 2026-11-10); amended 2026-12-22 (owner) |
 | [ADR 0076](adr/0076-quarantine-stops-deregister-first.md) | The automatic stop of a quarantined VM whose runner may be registered waits for P11's deregistration (I21): confirmed, it stops; busy, the VM runs until the runner exits; unanswered, it waits. Amends 0025. | Accepted (owner, 2026-11-10) |
 | [ADR 0087](adr/0087-service-owned-image-bases-a-durable-record-a-booted-base-and-pull-verification.md) | Service-owned image bases: mayfly's own private `TART_HOME`; a durable, fail-closed registry of the bases it made, kept on the data plane as host evidence; the Reserved → … → Ready → Retiring state machine with recovery by observation; clone only from a revalidated Ready base, never delete a quarantined one; full verification from a raw manifest fetched by digest; signature policy recorded. Amends 0039. | Accepted (owner, 2026-11-11) |
 | [ADR 0090](adr/0090-trust-on-github-com-every-assigned-job-s-run-looked-up-before-a-runner.md) | Trust on github.com, where jobs are assigned with no offer: any plan, public repositories allowed, no runner group required; every assigned job's repository must be configured and its workflow run is looked up ("Actions: Read"), and a runner starts only for a job classified trusted (the pool's `allowed_events`, a default list); the hard boundary is every image's in-guest job-started hook, which fails an untrusted job before any step; refusals are journaled and logged (`job_refused`); a refused job holds nothing and goes to a refusal sink (a disposable Linux VM whose hook fails it, `maxCapacity` pinned meanwhile) or, with `cancel_refused_runs`, is cancelled; `check_fork_pr_setting` is an option; GHES keeps 0027. Partly supersedes 0027. | Accepted (owner, 2026-11-11 and 2026-11-12) |
@@ -117,7 +117,9 @@ back on commits are verified for macOS only by the Linux `cross` Clippy (fnd §7
 Decided on 2026-12-22 (E2E-02's findings): the per-push backlog test queues 100 jobs and runs the
 first four to their end, and all 100 run weekly and by hand (E2E-03); only jobs classified trusted
 count as demand, before any public repository is allowed, and a surplus listening runner is retired
-after the 5-minute hysteresis, before two pools share a host (CP-11); the runner-status period stays
+after the 5-minute hysteresis, before two pools share a host (CP-11); until IMG-03, a public
+repository requires `cancel_refused_runs` (ADR 0090, amended), and neither the release nor the
+cutover waits for IMG-03; the runner-status period stays
 10 s until HW-01 measures shorter ones; the stall after a SIGKILL is reproduced and fixed with
 LNK-01.
 Still planner defaults: the remaining sub-items of **OD20** (socket
@@ -235,6 +237,8 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | CP-09 | Activation grant: P9's `GrantActivation` and `BeginActivation` from the reconciler | CP-05, CP-03, KER-06G | opus | |
 | CP-10 | Start reserved leases: P2's driver in the reconciler pass | CP-03, CP-07, CP-09, VER-09 | opus | |
 | CP-11 | Demand counts trusted waiting jobs only; surplus listening runners retired, model first | CP-05, CP-09, CP-10, GH-08, E2E-02 | opus | |
+| CP-12 | A busy orphaned runner is asked to retire once an interval, not in a loop during a graceful stop, model first | CP-11, GH-12, RT-05a | opus | |
+| CP-13 | Trusted jobs that wait beyond `totalAssignedJobs`: a WARN when it lasts, and their expiry on evidence | CP-11 | opus | |
 | DP-08 | Image listing on the link: resolve `Unknown` placements after a restart | CP-07, VER-09 | opus | |
 | DP-09 | Observe a runner's exit: `RunnerExited` from the guest's runner status | DP-05, LNK-02, RT-07 | opus | |
 | DP-10 | A VM gone between `tart list` and `tart get` is observed absent; the listing stays complete, model first | DP-04, TART-01, DEC-07 | opus | |
@@ -273,9 +277,10 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | GH-10 | Workflow-run lookup of assigned jobs and the cancel of refused runs | GH-02, KER-06G | sonnet | |
 | GH-08 | Trust on github.com: the trust config, the start-up checks, refusals wired | GH-03, GH-10, KER-06G, RT-01 | opus | |
 | GH-09 | (Withdrawn by GH-00S) Operator release of a refusal and the release window | — | — | |
+| GH-13 | Pace run lookups for a burst of assigned jobs | CP-11 | sonnet | |
 | E2E-02 | Scale-set end to end, 100-job backlog on 2 slots | GH-04, GH-08, CP-05, CP-09, LNK-02, RT-07, E2E-01, DP-09 | sonnet | ⛳ |
 | E2E-03 | The full 100-job backlog as its own weekly stage | E2E-02 | sonnet | |
-| GH-07 | Several organisations: one scale set per pool per organisation, one App | E2E-02, GH-08, CP-11 | opus | |
+| GH-07 | Several organisations: one scale set per pool per organisation, one App | E2E-02, GH-08, CP-11, VER-10 | opus | |
 | LNK-01 | UDS transport and split control/data roles | DP-02, RT-02 | sonnet | |
 | LNK-02 | The JIT config on the link: the broker to the data plane's `LaunchStore`, model first | CP-05, DP-05, DP-02 | opus | |
 | VER-01 | Conformance crate: ITF replay, lifecycle driver | KER-04, FND-06 | opus | |
@@ -287,12 +292,13 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | VER-07 | Apalache invariant verification lane | KER-07, KER-06, KER-09 | sonnet | |
 | VER-08 | Conformance driver for the image store model | VER-01, DP-07 | opus | |
 | VER-09 | Local OCI registry for daemon tests | CP-08 | sonnet | |
+| VER-10 | Split the scheduling model, at its next growth or before GH-07 | CP-11 | opus | |
 | SEC-01 | Threat model and secret-handling audit | RT-04, DP-05 | opus | |
 | OPS-01 | launchd service and foreground mode, install/uninstall, real `doctor` checks | RT-03 | sonnet | |
 | OPS-02 | Image manifest, `mayfly image verify`, digest pinning | RT-01 | sonnet | |
 | IMG-02 | In-guest job-started hook: the hard trust boundary (ADR 0090) | DP-05, GH-08 | opus | |
 | IMG-03 | Refusal sink: a disposable Linux runner VM whose hook fails its job | IMG-02, GH-10, KER-06G | opus | |
-| OPS-03 | Release workflow: macOS binaries, checksums, provenance, SBOM | FND-04, OPS-01 | sonnet | ⛳ |
+| OPS-03 | Release workflow: macOS binaries, checksums, provenance, SBOM | FND-04, OPS-01, CP-11 | sonnet | ⛳ |
 | OPS-04 | Runbooks and operator docs | OPS-01, VER-04 | haiku | |
 | OPS-05 | Watchdog, heartbeat metric, distinct exit codes | RT-02, RT-04 | sonnet | |
 | OPS-06 | `mayfly image refresh <pool>` and runner-age warnings | CP-07, DP-05, OPS-02 | sonnet | |
@@ -304,7 +310,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | HW-01 | (owner) Run `cargo xtask hw01` on the owner's Mac and send the report | HW-01X | sonnet | |
 | GH-00 | (owner) Live remainder of the scale-set spec, folded into HW-02 | GH-00R, GH-03 | sonnet | |
 | HW-02 | (owner) Live GitHub scale set on a disposable organisation | GH-04, HW-01, GH-00 | sonnet | |
-| HW-03 | (owner) Canary next to Tartelet, then cutover | E2E-02, HW-02, OPS-03, CP-11; CP-06 before the cutover | sonnet | |
+| HW-03 | (owner) Canary next to Tartelet, then cutover | E2E-02, HW-02, OPS-03, CP-11; CP-06 and CP-12 before the cutover | sonnet | |
 
 ## Tasks
 
@@ -1928,7 +1934,7 @@ attempt stream that appended `attempt_prepared`, and `Reconciler::with_prepared`
 so the grant follows the preparation at once; the prefix rule for every other kick is unchanged
 (`should_pass_at_most_once_an_interval_when_no_relevant_stream_is_kicked` as it was;
 `should_pass_at_once_when_an_attempt_becomes_prepared_and_not_on_its_other_events`;
-`mayfly-composition`'s `supervise::tests::should_kick_the_prepared_wake_only_when_an_attempt_becomes_prepared`).
+`mayfly-composition`'s `supervise::tests::should_kick_the_prepared_wake_only_when_an_attempt_is_prepared_given_its_job_or_exited`).
 (2) The rule: the surplus counts prepared VMs alone, beyond the shortfall and `min_prepared`; a
 VM still preparing never makes a prepared one surplus (it may fail or take long, and the job it
 was counted for would wait while a ready VM was retired); `waiting` still counts both, so
@@ -1998,6 +2004,114 @@ of the busy answer that keeps it. E2E-02's tests changed with it: the two refusa
 VM in all (`assert_only_vm`, not `assert_only_runner`), and the two deregistration tests retire
 their runner without `mayfly pool drain`, or, since the hysteresis outlasts a test here, keep the
 drain as an operator's drain and leave the surplus path to the component tests, on the record.
+Note (CP-11, as built, 2026-12-22):
+- **Model first.** `formal/scheduling.qnt`: `host.jobs` (trusted jobs that wait) now bounds the
+  reservations too (`needsVm`), beside `host.pending` (assigned, refused or not classified);
+  `jobClassified`, `jobStarts`, `retireSurplus`, `retireUnregistered` and `withdrawRetirement` are
+  new, `host.busy` and `host.retiring` name the runners so, and `grantsWithinDemand` counts
+  idle runners, since a busy one's job has left `jobs`. New invariants: `reservationsWithinDemand`,
+  `surplusKeepsNeededRunners`, `busyRunnerNeverRetiring`; scenarios and negative controls in
+  `doc/formal-models.md`. `formal-verify --model scheduling` passes in 77 min beside another
+  lane's runs (it was about 13 at DEC-06), so its weekly timeout is 210 min; the orchestrator set
+  `lifecycle`'s and `registration`'s to 120 min for GH-12's models. `formal/scaleset.qnt` is unchanged. No trace changes: the conformance
+  replay does not drive this model.
+- **(1)** `demand::jobs_waiting` = `min(waiting, totalAssignedJobs)`, and `demand::shortfall`
+  subtracts activating and listening runners only. Without the ceiling a trusted job whose
+  `JobCompleted` never came (its message expired while the daemon was down), or came without a job
+  key, would hold a VM for ever. It is a bound, not a repair: such a job still counts while GitHub
+  counts any other job, so a pool that is never quiet can keep one listening runner too many for
+  each (CP-13). Its cost: a message without statistics keeps the previous ones (and counts as
+  protocol drift), so a job it brings may wait under the older, lower count until a message carries
+  statistics. `min_prepared` VMs are the operator's and still start
+  with no job. The reservation is now saved with the host stream where the pass read it and reads
+  of the other hosts, the pool and its scale set, so a job that left meanwhile gets no VM; and a
+  `job_bound` or a `runner_exited` wakes a pass, as `attempt_prepared` does, so a runner that was
+  just given its job, or exited without one, does not hide a waiting one until the next interval.
+- **The journaled `desired`** and `desiredFromLatestStatistics` keep their meaning; the trusted
+  count is `ScaleSetState::waiting`, already folded and projected, so no event, field or
+  projection version changes.
+- **GHES**: `waiting` counts the acquired offers there, so the same rule holds.
+- **Lookups**: unchanged (GH-08): refused `lookup_failed`, logged, at once on a definite answer such
+  as 404 and after three tries in a row without one; at most four in one listener tick
+  (`should_look_up_at_most_the_cap_in_one_tick_when_many_jobs_are_pending`), which polls once, up to
+  about 50 s. A tick looks up before its poll and after its message, so of the jobs one message
+  assigns eight are looked up before the next poll and each four more may wait for another: the last
+  of 50, a message's most, for 11 polls, about 9 minutes (GH-13). Before this task the clone ran
+  beside the lookup.
+- **(2)** `reconcile::surplus_runners`: each listening runner is timed on its own
+  (`PassMemory::idle_since`) while its pool has more listening runners than jobs that wait. The time
+  restarts when that ends, when the session is not active, when its scope drains, in safe mode, on
+  a restart, and once the retirement is requested, so a withdrawn one is asked again only after
+  another 5 minutes. A paused pool's runners are retired too. P11 and I21 are CP-05's, unchanged. The
+  request is saved with a read of the pool's scale set, so a job classified trusted after the pass's
+  read refuses it and keeps its runner (a prepared VM's surplus likewise); the conflict leaves it to
+  the next pass with the 5 minutes kept (`reconcile::keep_idle_since`).
+- **Whose choices.** The owner decided that only trusted jobs count, and that a surplus listening
+  runner is retired after 5 minutes, removed from GitHub first. The implementer proposed the ceiling
+  and that busy runners are not subtracted; the owner accepted both on 2026-12-22 with the
+  amendments of ADRs 0028 and 0069. The implementer alone chose when the 5 minutes restart, that a
+  paused pool's idle runners are retired, and the 210-minute timeout (accepted by the orchestrator,
+  who also decided that an exited runner with no job does not count as serving a waiting job).
+- **Public repositories until IMG-03** (owner, 2026-12-22): the operator sets
+  `cancel_refused_runs = true` first (ADR 0090, amended; `doc/security.md`). Documentation only:
+  mayfly does not read a repository's visibility, so it neither refuses nor warns.
+- **Tests**: `crates/mayfly-control-domain/tests/reconcile.rs`, `tests/demand.rs`;
+  `crates/mayfly-control/tests/store/reconciler.rs`
+  (`should_reserve_only_for_the_job_its_lookup_trusts_when_three_are_assigned`,
+  `should_reserve_nothing_when_the_job_leaves_between_the_read_and_the_reservation`,
+  `should_reserve_no_second_vm_when_a_racing_pass_reserved_on_the_same_host`,
+  `should_reserve_no_second_vm_when_a_racing_pass_reserved_on_another_host`,
+  `should_reserve_nothing_when_the_pool_changed_after_the_read`,
+  `should_keep_a_prepared_vm_when_a_job_is_trusted_after_the_read`),
+  `tests/store/activation.rs`
+  (`should_keep_the_surplus_runner_when_a_job_is_trusted_after_the_read`,
+  `should_retire_the_surplus_runner_at_the_next_pass_when_its_retirement_met_a_conflict`,
+  `should_deregister_a_surplus_listening_runner_before_its_vm_stops_when_its_job_was_cancelled`,
+  `should_keep_the_surplus_runner_when_github_answers_busy_for_its_removal`); the fleet
+  simulation's new P5 check, with a control that counts every assigned job. End to end, the two
+  refusal tests assert one VM in all; the two deregistration tests keep the drain as an operator's,
+  since five minutes outlast a test.
+- **Limits.** A runner that exited with no job bound serves none, so a short job whose `JobStarted`
+  comes late may be given a second VM, which serves the next job or is retired as surplus; the first
+  attempt still holds its slot for GH-12's grace, so one short job can hold two slots. Between a
+  `JobStarted` recorded on the scale set and the `job_bound` on its attempt, the runner given the
+  job still counts as idle, so a truly idle one may be retired in its place while another job waits;
+  that job gets a new VM. A runner whose JIT handle a restart orphaned listens while it runs a job
+  (GH-12), so until that job ends it hides one other waiting job of its pool (CP-12): before this
+  task that job had a VM prepared ahead but no runner either; now it also waits for a clone. A job
+  that comes while its pool's only idle runner is being retired gets a VM of its own even if it then
+  lands on that runner. The hysteresis reads the wall clock, as the prepared surplus's does, so
+  after a host's sleep a surplus runner may be asked to go at once: GitHub's answer still decides,
+  and a job it had not told of gets a VM. A refused job still counts against `maxCapacity` at GitHub
+  until it is sunk (IMG-03), cancelled or released, so a pool can be kept from being assigned
+  trusted jobs that way.
+
+#### CP-12 A busy orphaned runner is asked to retire once an interval, not in a loop
+Open; before HW-03's cutover. Cites: GH-12's note (*An orphaned handle*), `reconcile::stopping_pass`,
+P11, plan §10. Found in GH-12's last review (2026-12-22). A restart during a launch orphans the JIT
+handle; the runner may take a job all the same, and its attempt stays `Listening` while GitHub calls
+the runner busy. With its host draining and a graceful stop requested, `reconcile_loop` passes on
+every commit and `stopping_pass` skips its `Listening` filter (`if view.draining { return
+plan(inputs) }`). Each pass requests the retirement, GitHub answers busy, and the withdrawal's commit
+wakes the next pass: a tight loop until the job ends or `[shutdown] busy_wait` runs out (measured in a
+component test: 200 passes, 200 removals and 800 events with no time passing). In normal running it
+is one a minute.
+Suggested: `PassMemory` remembers when each `Listening` attempt was last asked to retire, and asks
+again only after an interval.
+Also to settle here (found at CP-11's rebase, read in the code, no test yet): such a runner counts as
+listening while its job has left the jobs that wait, so it hides one other waiting job of its pool,
+which gets no VM until the runner's job ends. Before CP-11 it had a VM prepared ahead but no runner
+either (`demand::runner_may_start` counts the same idle runner); now it also waits for a clone.
+Accept: model first where the model covers it; a test that reproduces the loop; a bounded number of
+removals during a graceful stop; a waiting job beside a busy orphaned runner gets a VM and a runner.
+
+#### CP-13 Trusted jobs that wait beyond the assigned count
+Open. Cites: CP-11's note; ADR 0028 (amended 2026-12-22), point 2. A trusted job whose
+`JobCompleted` never came, or came without a job key, stays on the scale set's stream and counts as
+waiting while GitHub counts any other job. (1) A WARN, once per episode, when the trusted jobs that
+wait exceed `totalAssignedJobs` for long. (2) Such a job expires on evidence that it is over (its
+workflow run read as completed, for example), never on a timer alone.
+Accept: a component test of each; model first where the expiry changes `formal/scaleset.qnt`.
 
 #### DP-01 Data-plane executor and observer
 Cites: plan §3.1, §8.1, §9; ADR 0024. `mayfly-data`: ports `VmProvider`, `ImageStore`,
@@ -3178,7 +3292,9 @@ floor is unchanged.
 *Limitations.* (1) An image whose runner crashes at launch still loops, more slowly: about one start
 per G and slot, which it holds meanwhile, until CP-06's breaker. (2) A job's facts read later than G
 are refused `terminal` and its result is not recorded; so are those of an exited runner that was
-presumed leaked, or that something else retired, within G. (3) The attempt's own stream has no
+presumed leaked, or that something else retired, within G. A leaked runner that has not exited has no
+grace at all: if its removal is answered before its `JobCompleted` is read, that job's result is
+refused. (3) The attempt's own stream has no
 `JobBound` for a job read after its runner's exit: `mayfly status` shows no job for it, and a
 result must be read from the registration. Nothing reads one from the attempt's stream today
 (checked 2026-12-22: `status`, the metrics); RT-04B's counter is told so on its card. (4) The
@@ -3195,8 +3311,9 @@ good (before this task too). Such a job is no longer offered: the registration i
 runner removed by its id once GitHub stops answering busy, and the attempt retired
 (`job_end.rs::should_remove_and_retire_an_orphaned_handles_runner_when_its_job_completed_and_its_exit_is_lost`,
 `should_serve_a_drain_only_after_the_job_when_an_orphaned_handles_runner_runs_one`). No other choice of
-the manager is one its stream refuses
-(`manager.rs::tests::should_choose_no_command_its_stream_refuses_when_every_state_is_tried`).
+the manager is one its stream refuses for good; one refused while a directive is in flight, or before
+adoption, is only waiting
+(`manager.rs::tests::should_choose_no_command_its_stream_refuses_for_good_when_every_state_is_tried`).
 **Open follow-up:** a drain, or a graceful stop, retiring a finished attempt with no job bound at once.
 The attempt accepts it; the reconciler would have to request it, model first, and a short job whose
 messages are still unread would lose its result.
@@ -3403,6 +3520,13 @@ aggregate. Left to GH-08: calling them from the listener for each pending assign
 `RefusalAction::CancelRun`, with GH-04's call backoff on `Unavailable` and `Throttled`, and the
 `job_refused` log.
 
+#### GH-13 Pace run lookups for a burst
+Open. Cites: CP-11's note (Lookups); GH-08. At most four run lookups are asked per listener tick, and
+a tick can hold a poll of about 50 s, so the last VMs of a burst are cloned minutes later (about 9
+for 50 jobs). Look up the pending jobs without waiting for the poll, within GitHub's rate budget and
+without delaying the ack.
+Accept: a component test that a burst's lookups do not wait for one poll per four jobs.
+
 #### GH-07 Several organisations
 Cites: ADR 0040 (amended 2026-11-11), `doc/github-scaleset.md` §1. One daemon serves pools in
 several organisations, one scale set per pool in its organisation, with the same GitHub App
@@ -3413,6 +3537,7 @@ Accept: an e2e test over two fake organisations, each with its own scale set and
 a failure in one organisation leaves the other's pools running.
 Depends on CP-11: two organisations are at least two pools on one host, where a listening runner
 that is never retired can starve the other pool.
+Depends on VER-10: the scheduling model is split before this card makes it grow.
 Note (RT-04, owner, 2026-12-21): plan §12's per-pool GitHub gauges
 (`mayfly_github_assigned_jobs{pool}`, `mayfly_github_assigned_jobs_gap{pool}`,
 `mayfly_last_poll_age_seconds{pool}`) stay per pool, one scale set per pool per organisation;
@@ -3453,7 +3578,7 @@ rule 4).
 - The untrusted offer (GHES's flow):
   `should_decline_the_untrusted_offer_and_run_the_trusted_job_when_both_are_offered`.
 - Refusals (direct flow):
-  `should_start_no_runner_for_the_refused_jobs_and_run_the_trusted_one_beside_them_when_all_are_assigned`
+  `should_start_no_vm_for_the_refused_jobs_and_run_the_trusted_one_beside_them_when_all_are_assigned`
   (no sink exists before IMG-03, so GitHub's third release fails the refused jobs, ADR 0090's
   fallback; the sink's own e2e test is IMG-03's Accept) and
   `should_cancel_the_refused_runs_and_run_the_trusted_job_when_cancel_refused_runs_is_on`.
@@ -3473,10 +3598,10 @@ messages" is not exercised**: four jobs exchange a handful (all 100 took 119), s
 comes from a message count is shown at the component level only (GH-04) until **E2E-03**. (3) **A
 listening runner whose job was cancelled is never retired** outside a drain, though domain-model U6
 retires it as surplus: it holds its VM and slot until the pool's next job. The two deregistration
-tests drain the pool for that reason. **CP-11.** (4) **A refused job gets a VM.** The shortfall
+tests drain the pool for that reason. **CP-11** (built). (4) **A refused job gets a VM.** The shortfall
 counts `totalAssignedJobs`, refused jobs included, so a VM is prepared for each (never a runner) and
 stays until the surplus hysteresis (5 min), against plan §7.2's "a refused job holds nothing".
-**CP-11.** (5) **After a SIGKILL, an adopted attempt's next directive sometimes waits for the 60 s
+**CP-11** (built). (5) **After a SIGKILL, an adopted attempt's next directive sometimes waits for the 60 s
 catch-up** (5 of 33 runs of E2E-01's third test under load took 67 to 72 s). The cause as read in
 the code, **not confirmed** by a test: a delivery lease (30 s) the killed run held on the attempt's
 stream survives it; `claim` skips a leased stream, and the kick that asked for it is used up;
@@ -3669,6 +3794,12 @@ manifest file names the registry's repository and the image's digest, and `mayfl
 start-up. The placement worlds size the host small (1 GiB image, clone and disk reserve, 512 MiB
 memory reserve), because the data plane's gate (I33) measures the test machine's real free disk.
 
+#### VER-10 Split the scheduling model
+Open. Cites: `doc/formal-models.md` (scheduling), CP-11's note. `formal-verify --model scheduling`
+takes over an hour since CP-11. Split it so that each part verifies in its own job, with no invariant
+removed or weakened. Trigger: the model's next growth, or before GH-07.
+Accept: every invariant of `allInvariants` is still checked by Apalache at today's depth or deeper.
+
 #### SEC-01 Threat model and secret audit
 Cites: plan §13. `doc/security.md` (assets, actors, boundaries, mitigations with tests),
 audit of every secret path, fixes as needed.
@@ -3755,6 +3886,10 @@ failed, the sink VM deleted, and the wire max pinned then restored; no sink whil
 is assigned; no sink with `cancel_refused_runs`. Whether a Linux runner in a scale set whose jobs
 ask for macOS labels receives them, the sink's latency and the pin with a backlog are HW-02
 checks (spec §12 item 12, owner).
+Until this lands, a public repository requires `cancel_refused_runs = true` (owner, 2026-12-22, ADR
+0090); OPS-03 and HW-03 do not wait for it. This card lifts that rule where it is written: ADR 0090,
+plan §7.2 and its configuration paragraph, `doc/github-scaleset.md` §6.2, `doc/security.md`,
+`PoolConfig::cancel_refused_runs`'s doc, and the OPS-03, OPS-04 and HW-03 cards.
 
 #### OPS-02 Image manifest
 Cites: plan §8, OPS. Manifest schema (`schema`, provider, OS, arch, digest-pinned source, runner
@@ -3816,6 +3951,10 @@ makes those checks at start).
 Cites: fnd §7. Tag-triggered release: macOS arm64 (and Linux) archives, `SHA256SUMS`, build
 provenance attestation, CycloneDX SBOM; signing/notarisation documented as (owner) follow-up.
 Accept: dry-run on a branch produces artefacts; (owner) first tag.
+Depends on CP-11: a release lets any operator allow a public repository, where an outsider's fork
+pull requests must start no VM. It does not wait for IMG-03 (owner, 2026-12-22): the release's docs say
+that a public repository requires `cancel_refused_runs = true`, why and at what cost
+(`doc/security.md`).
 ADR 0044: Homebrew is the distribution and update channel (a formula or tap, with a caveat that
 points to `mayfly uninstall --purge`); no self-update or update check exists anywhere.
 
@@ -3824,6 +3963,7 @@ Cites: plan §10. `doc/runbook.md`: stale runner, disk full, GitHub outage, lost
 review, keychain locked, safe mode, upgrade/rollback.
 DEC-01 adds: quarantine cases (never auto-deleted; how to resolve), provider limitation reports,
 image refresh, diagnostics bundle, the external dead-man alert on the heartbeat metric.
+CP-11 adds: allowing a public repository (`cancel_refused_runs = true` first, until IMG-03).
 
 #### OPS-05 Watchdog, heartbeat metric, distinct exit codes
 Cites: dm P25, ADR 0031. Heartbeats per supervised loop, stall > T_wd exits with the watchdog code,
@@ -4097,6 +4237,12 @@ CP-11. The rest of this card does not.
 New scale set and `runs-on` label beside Tartelet; compare queue time, failures, cleanup, disk;
 (owner) moves workflows and retires Tartelet.
 Depends on CP-11: this is the first host with real workflows, where a pool may allow a public
-repository and several pools may share the host.
+repository and several pools may share the host. The cutover does not wait for IMG-03 (owner,
+2026-12-22): until it lands, a pool sets `cancel_refused_runs = true` before it lists a public
+repository, and the App has "Actions: Write" (`doc/security.md`).
 Order (owner, 2026-12-22): the watched canary may start before CP-06; the cutover may not. Until
 its breaker exists, an image whose runner crashes at launch is started again without limit (GH-12).
+CP-12 is also required before the cutover: until then a graceful stop of a draining host can ask
+GitHub to remove a busy orphaned runner in a tight loop.
+Open (CP-11): count on the canary the extra VMs started because a short job's `JobStarted` came late
+(its attempt still holds a slot for GH-12's grace beside them).

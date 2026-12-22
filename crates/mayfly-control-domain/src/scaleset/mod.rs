@@ -47,7 +47,8 @@
 //!   latest statistics by message id (a session's initial ones, or a newer message's; an older
 //!   message never replaces them). A message emitted before an open but recorded after it has no
 //!   id that tells it apart and applies its older statistics until the backlog is consumed (A6:
-//!   safe for I23, and the model shows it converges to GitHub's own count)
+//!   safe for I23, and the model shows it converges to GitHub's own count). The journaled field
+//!   keeps this meaning; the reconciler starts VMs from [`ScaleSetState::waiting`] (CP-11)
 //!   (`tests/scaleset/rules.rs::should_keep_newer_statistics_when_an_older_message_is_recorded`,
 //!   `tests/scaleset/rules.rs::should_recompute_desired_from_initial_statistics_when_a_session_opens`).
 //! - **I23**: offers are acquired only while assigned plus open reservations stay below

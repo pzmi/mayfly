@@ -8,7 +8,8 @@ Accepted (owner, 2026-11-10), with both policies: `EXACT` (KER-05D) and `DEMAND`
 pool, the default `exact` until GH-00 answers `doc/github-scaleset.md` §12 item 6. Refines the
 capacity policy of ADR 0024 (the control plane's allocation within the data plane's report);
 the data plane's accounting is unchanged. Amended 2026-11-11 (owner, GH-00R): the evidence
-says the header caps assignment; `demand` stays, an explicit opt-in marked experimental.
+says the header caps assignment; `demand` stays, an explicit opt-in marked experimental. Amended
+2026-12-22 (owner, CP-11): `waiting` counts trusted jobs.
 
 ## Context
 
@@ -135,3 +136,13 @@ lowering the header does), which decides whether any `demand` variant can see wa
 
 **Consequences.** The config documentation (`mayfly_composition::config::CapacityPolicy`, plan
 §9) marks `demand` experimental; no code path changes.
+
+## Amended 2026-12-22 (owner, CP-11): `waiting` counts trusted jobs
+
+Status: **Accepted (owner, 2026-12-22)**, proposed by the implementer, with ADR 0028's amendment of
+the same date, which it follows. In decision 3, `waiting` is the VMs the pool still has to start: its trusted jobs that wait
+(never more than `totalAssignedJobs`), less its activating and listening runners, less its prepared
+and preparing VMs, plus what those VMs leave unmet of `min_prepared`. It is no longer
+`totalAssignedJobs` beyond its live runners: a refused job no longer makes a `demand` pool keep
+room ahead of later pools. Still never capped by its own carve-out, so every property of decision
+3 holds unchanged for a fixed `waiting`.

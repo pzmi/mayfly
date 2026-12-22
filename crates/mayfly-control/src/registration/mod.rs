@@ -106,7 +106,8 @@ pub struct RegistrationConfig {
     pub listing_interval: Millis,
     /// How long the removal of a runner GitHub answered busy for waits before it is asked again:
     /// a leaked runner's, unless the journal shows its job over first, and that of a finished
-    /// attempt whose job completed.
+    /// attempt whose job completed. The removal a requested retirement needs (P11) is not held
+    /// back: each request asks at once.
     pub busy_retry: Millis,
     /// P12's grace G (GH-12): how long one end of a job (its completion, or its runner's exit,
     /// a job known or not) waits for the other before the runner is probed. Meanwhile the attempt

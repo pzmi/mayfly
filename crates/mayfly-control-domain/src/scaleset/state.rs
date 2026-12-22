@@ -248,7 +248,8 @@ pub struct ScaleSetState {
     pub statistics: Option<Statistics>,
     /// The capacity policy's last input.
     pub capacity: Capacity,
-    /// `min(deliverable, totalAssignedJobs)` of the latest statistics.
+    /// `min(deliverable, totalAssignedJobs)` of the latest statistics: what GitHub asks for, refused
+    /// jobs included. No VM is started from it: that is [`ScaleSetState::waiting`] (CP-11).
     pub desired: u32,
     /// Planned by a recorded message, acquire outcome not observed yet (A4).
     pub acquiring: BTreeSet<RunnerRequestId>,

@@ -71,6 +71,7 @@ fn host(name: &str, pools: &[(&str, u32)]) -> HostView {
     }
 }
 
+/// A Linux pool whose scale set GitHub assigned `assigned` jobs, every one trusted and waiting.
 fn linux(name: &str, assigned: Option<u32>) -> PoolView {
     PoolView {
         pool: pool(name),
@@ -83,7 +84,7 @@ fn linux(name: &str, assigned: Option<u32>) -> PoolView {
         scale_set: Some(ScaleSetView {
             assigned,
             capacity: Capacity::NONE,
-            waiting: 0,
+            waiting: assigned.unwrap_or(0),
             active: true,
         }),
     }
@@ -147,9 +148,10 @@ fn capacity_of(commands: &[PassCommand], name: &str) -> Option<Capacity> {
 }
 
 #[test]
-fn should_derive_waiting_beyond_live_runners_when_jobs_are_assigned() {
-    // given: 5 jobs assigned; 1 busy, 1 listening, 1 prepared, 1 preparing; min_prepared 1
-    let mut lin = linux("lin", Some(5));
+fn should_derive_waiting_beyond_idle_runners_when_trusted_jobs_wait() {
+    // given: 5 jobs assigned, 4 of them waiting and trusted, the fifth on the busy runner; 1
+    // busy, 1 listening, 1 prepared, 1 preparing; min_prepared 1
+    let mut lin = trusted(5, 4);
     lin.min_prepared = 1;
     let mut h = host("h1", &[("lin", 10)]);
     h.leases = vec![
@@ -170,10 +172,11 @@ fn should_derive_waiting_beyond_live_runners_when_jobs_are_assigned() {
 }
 
 #[test]
-fn should_carve_a_demand_pool_only_for_assigned_jobs_when_it_precedes_a_busy_pool() {
-    // given: a 13 GiB host; "amac" (demand, 8 GiB macOS VMs) waits for nothing, "blin" (4 GiB)
-    // has 3 jobs
-    let mut mac = linux("amac", Some(0));
+fn should_carve_a_demand_pool_only_for_trusted_jobs_when_it_precedes_a_busy_pool() {
+    // given: a 13 GiB host; "amac" (demand, 8 GiB macOS VMs) was assigned a job that is not
+    // trusted, "blin" (4 GiB) has 3 jobs
+    let mut mac = linux("amac", Some(1));
+    mac.scale_set = mac.scale_set.map(|s| ScaleSetView { waiting: 0, ..s });
     mac.os = GuestOs::Macos;
     mac.vm = Resources::new(8 * GIB, 50 * GIB);
     mac.policy = demand;
@@ -186,7 +189,7 @@ fn should_carve_a_demand_pool_only_for_assigned_jobs_when_it_precedes_a_busy_poo
     mac.scale_set = Some(ScaleSetView {
         assigned: Some(1),
         capacity: Capacity::NONE,
-        waiting: 0,
+        waiting: 1,
         active: true,
     });
     let busy = plan_pass(&inputs(vec![h], vec![mac, lin]));
@@ -849,15 +852,17 @@ fn should_start_no_reservation_on_a_host_when_a_refusal_holds_it_until_a_newer_r
 
 #[test]
 fn should_retire_no_prepared_vm_as_surplus_when_a_job_waits_and_others_are_preparing() {
-    // given: one job assigned that no runner may start for yet (no trusted job), its prepared
-    // VM and two more preparing, the surplus by the old count seen long ago
+    // given: one trusted job no runner may start for yet (the session is not active), its
+    // prepared VM and two more preparing, the surplus by the old count seen long ago
+    let mut waits = trusted(1, 1);
+    waits.scale_set = waits.scale_set.map(|s| ScaleSetView { active: false, ..s });
     let mut h = host("h1", &[("lin", 4)]);
     h.leases = vec![
         prepared(1, "lin", 1),
         lease(2, "lin", RunnerStage::Preparing),
         lease(3, "lin", RunnerStage::Preparing),
     ];
-    let mut state = inputs(vec![h.clone()], vec![trusted(1, 0)]);
+    let mut state = inputs(vec![h.clone()], vec![waits.clone()]);
     state
         .memory
         .surplus_since
@@ -868,7 +873,7 @@ fn should_retire_no_prepared_vm_as_surplus_when_a_job_waits_and_others_are_prepa
         prepared(2, "lin", 2),
         prepared(3, "lin", 3),
     ];
-    let mut later = inputs(vec![ready], vec![trusted(1, 0)]);
+    let mut later = inputs(vec![ready], vec![waits]);
     later
         .memory
         .surplus_since
@@ -1057,6 +1062,185 @@ fn should_retire_no_attempt_it_grants_when_a_surplus_has_lasted() {
     assert!(!retired(&pass.commands).iter().any(|(n, _)| *n == 1));
 }
 
+/// One host holding `leases` of `lin`, and the pool with `jobs` trusted jobs waiting.
+fn runners(leases: Vec<LeaseView>, jobs: u32) -> PassInputs {
+    let mut h = host("h1", &[("lin", 10)]);
+    h.leases = leases;
+    inputs(vec![h], vec![trusted(jobs, jobs)])
+}
+
+/// The pass over `state` `minutes` after `first`, with what the pass before it remembered.
+fn at(state: &PassInputs, minutes: u64, before: &Pass) -> Pass {
+    let mut later = state.clone();
+    later.now = Millis::new(state.now.get() + minutes * MINUTE);
+    later.memory = before.memory.clone();
+    plan_pass(&later)
+}
+
+#[test]
+fn should_reserve_nothing_when_the_assigned_jobs_are_refused_or_pending() {
+    // given: three jobs assigned, none of them trusted; then one classified trusted
+    let h = host("h1", &[("lin", 10)]);
+    let mut ahead = trusted(3, 0);
+    ahead.min_prepared = 1;
+
+    // when
+    let none = plan_pass(&inputs(vec![h.clone()], vec![trusted(3, 0)]));
+    let one = plan_pass(&inputs(vec![h.clone()], vec![trusted(3, 1)]));
+    let configured = plan_pass(&inputs(vec![h], vec![ahead]));
+
+    // then: no VM for a refused or pending job, one for the trusted one, and the VMs the
+    // operator keeps ahead of demand are no more than they configured
+    assert!(reserves(&none.commands).is_empty(), "{:?}", none.commands);
+    assert_eq!(reserves(&one.commands).len(), 1);
+    assert_eq!(reserves(&configured.commands).len(), 1);
+}
+
+#[test]
+fn should_reserve_for_each_trusted_job_when_other_runners_are_busy() {
+    // given: four jobs assigned, two on busy runners and two waiting; then a VM on its way for
+    // one of those, and a runner exited with no job beside it
+    let mut h = host("h1", &[("lin", 10)]);
+    h.leases = vec![
+        lease(1, "lin", RunnerStage::Busy),
+        lease(2, "lin", RunnerStage::Busy),
+    ];
+    let mut partly = h.clone();
+    partly.leases.push(lease(3, "lin", RunnerStage::Preparing));
+    partly.leases.push(lease(4, "lin", RunnerStage::Ending));
+
+    // when
+    let both = plan_pass(&inputs(vec![h], vec![trusted(4, 2)]));
+    let other = plan_pass(&inputs(vec![partly], vec![trusted(4, 2)]));
+
+    // then
+    assert_eq!(reserves(&both.commands).len(), 2);
+    assert_eq!(reserves(&other.commands).len(), 1);
+}
+
+#[test]
+fn should_retire_a_listening_runner_only_after_the_hysteresis_when_no_trusted_job_waits() {
+    // given: a listening runner whose job was cancelled, while GitHub counts a refused job
+    let mut state = runners(vec![lease(1, "lin", RunnerStage::Listening)], 0);
+    state.pools = vec![trusted(1, 0)];
+
+    // when
+    let seen = plan_pass(&state);
+    let early = at(&state, 4, &seen);
+    let late = at(&state, 5, &early);
+
+    // then
+    assert!(retired(&seen.commands).is_empty());
+    assert!(retired(&early.commands).is_empty());
+    assert_eq!(retired(&late.commands), vec![(1, RetireReason::Surplus)]);
+}
+
+#[test]
+fn should_retire_a_paused_pools_listening_runner_when_its_surplus_lasted() {
+    // given
+    let mut state = runners(vec![lease(1, "lin", RunnerStage::Listening)], 0);
+    state.pools[0].mode = PoolMode::Paused;
+
+    // when
+    let seen = plan_pass(&state);
+    let late = at(&state, 5, &seen);
+
+    // then: it holds its slot while paused as much as while open
+    assert_eq!(retired(&late.commands), vec![(1, RetireReason::Surplus)]);
+}
+
+#[test]
+fn should_retire_only_the_runners_beyond_the_waiting_jobs_when_a_surplus_lasted() {
+    // given: three listening runners and one job that waits; and one runner for one job
+    let three = runners(
+        (1..=3)
+            .map(|n| lease(n, "lin", RunnerStage::Listening))
+            .collect(),
+        1,
+    );
+    let needed = runners(vec![lease(1, "lin", RunnerStage::Listening)], 1);
+
+    // when
+    let late = at(&three, 5, &plan_pass(&three));
+    let kept = at(&needed, 60, &plan_pass(&needed));
+
+    // then
+    assert_eq!(
+        retired(&late.commands),
+        vec![(1, RetireReason::Surplus), (2, RetireReason::Surplus)]
+    );
+    assert!(retired(&kept.commands).is_empty(), "{:?}", kept.commands);
+    assert!(kept.memory.idle_since.is_empty());
+}
+
+#[test]
+fn should_restart_a_runners_hysteresis_when_it_stops_being_surplus() {
+    // given: a listening runner seen surplus; three minutes later one of: a trusted job waits,
+    // the session is not active, the pass is in safe mode, its host drains, its lease is
+    // quarantined, its retirement is requested
+    let state = runners(vec![lease(1, "lin", RunnerStage::Listening)], 0);
+    let seen = plan_pass(&state);
+    let job = runners(vec![lease(1, "lin", RunnerStage::Listening)], 1);
+    let mut inactive = state.clone();
+    inactive.pools[0].scale_set = inactive.pools[0]
+        .scale_set
+        .map(|s| ScaleSetView { active: false, ..s });
+    let mut safe = state.clone();
+    safe.safe_mode = true;
+    let mut draining = state.clone();
+    draining.hosts[0].draining = true;
+    let mut quarantined = state.clone();
+    quarantined.hosts[0].leases[0].quarantined = true;
+    let mut retiring = state.clone();
+    retiring.hosts[0].leases[0].retiring = true;
+
+    // when: the surplus is back six minutes after it was first seen, then for five more
+    for between in [job, inactive, safe, draining, quarantined, retiring] {
+        let gone = at(&between, 3, &seen);
+        let back = at(&state, 6, &gone);
+        let still = at(&state, 10, &back);
+        let late = at(&state, 11, &still);
+
+        // then: its time starts again
+        assert!(retired(&back.commands).is_empty(), "{between:?}");
+        assert!(retired(&still.commands).is_empty(), "{between:?}");
+        assert_eq!(retired(&late.commands), vec![(1, RetireReason::Surplus)]);
+    }
+}
+
+#[test]
+fn should_wait_the_hysteresis_again_when_a_retirement_was_withdrawn() {
+    // given: a surplus runner retired after the hysteresis; GitHub answered busy and the
+    // retirement was withdrawn before the next pass, the job's start not read yet
+    let state = runners(vec![lease(1, "lin", RunnerStage::Listening)], 0);
+    let requested = at(&state, 5, &plan_pass(&state));
+
+    // when
+    let next = at(&state, 6, &requested);
+    let late = at(&state, 11, &next);
+
+    // then: it is not asked again at once
+    assert_eq!(retired(&requested.commands).len(), 1);
+    assert!(retired(&next.commands).is_empty(), "{:?}", next.commands);
+    assert_eq!(retired(&late.commands).len(), 1);
+}
+
+#[test]
+fn should_time_each_runner_on_its_own_when_others_come_and_go() {
+    // given: a busy pool: at every pass, for longer than the hysteresis, another runner is still
+    // read listening though its job has just left the waiting ones
+    let with = |n: u128| runners(vec![lease(n, "lin", RunnerStage::Listening)], 0);
+    let mut pass = plan_pass(&with(1));
+
+    // when
+    for minute in 1..=8 {
+        pass = at(&with(u128::from(minute) + 1), minute, &pass);
+
+        // then: each was seen for one pass only, so none is retired
+        assert!(retired(&pass.commands).is_empty(), "{:?}", pass.commands);
+    }
+}
+
 fn generated() -> impl Strategy<Value = (PassInputs, u64)> {
     let lease_strategy = (
         1_u128..40,
@@ -1209,6 +1393,65 @@ proptest! {
                 *stage == RunnerStage::Granted || (*stage == RunnerStage::Prepared && !draining)
             });
             prop_assert!(planned, "{n} activated from another stage");
+        }
+    }
+
+    #[test]
+    fn should_reserve_and_retire_within_the_trusted_jobs_when_inputs_are_random(
+        (inputs, _seed) in generated(), paused in any::<bool>()
+    ) {
+        // given: random hosts, leases and pools, every surplus seen long ago
+        let mut inputs = inputs;
+        if paused {
+            inputs.pools[0].mode = PoolMode::Paused;
+        }
+        for h in &inputs.hosts {
+            for l in &h.leases {
+                inputs.memory.idle_since.insert(l.attempt_id, Millis::new(0));
+            }
+        }
+
+        // when
+        let pass = plan_pass(&inputs);
+
+        // then: per pool, counted from the leases: no more reservations than trusted jobs (and
+        // `min_prepared`) that no idle runner or VM on its way serves, and listening runners
+        // retired only beyond the jobs that wait, all of those that are
+        let listening_retired: Vec<u128> = retired(&pass.commands)
+            .into_iter()
+            .filter(|(_, reason)| *reason == RetireReason::Surplus)
+            .map(|(n, _)| n)
+            .collect();
+        for view in &inputs.pools {
+            let count = |stages: &[RunnerStage]| {
+                let n = inputs
+                    .hosts
+                    .iter()
+                    .flat_map(|h| &h.leases)
+                    .filter(|l| l.pool == view.pool && stages.contains(&l.stage))
+                    .count();
+                u32::try_from(n).unwrap_or(u32::MAX)
+            };
+            let jobs = view.scale_set.map_or(0, |s| s.waiting.min(s.assigned.unwrap_or(0)));
+            let listening = count(&[RunnerStage::Listening]);
+            let idle = listening + count(&[RunnerStage::Activating, RunnerStage::Granted]);
+            let coming = count(&[
+                RunnerStage::NotStarted,
+                RunnerStage::Preparing,
+                RunnerStage::Prepared,
+            ]);
+            let wanted = (jobs.saturating_sub(idle) + view.min_prepared).saturating_sub(coming);
+            let name = view.pool.as_str();
+            let reserved = reserves(&pass.commands).iter().filter(|(_, p)| p == name).count();
+            prop_assert!(reserved as u64 <= u64::from(wanted), "{name}: {reserved} > {wanted}");
+            let gone = inputs
+                .hosts
+                .iter()
+                .flat_map(|h| &h.leases)
+                .filter(|l| l.pool == view.pool && l.stage == RunnerStage::Listening)
+                .filter(|l| listening_retired.contains(&l.attempt_id.as_u128()))
+                .count();
+            prop_assert_eq!(gone as u64, u64::from(listening.saturating_sub(jobs)), "{}", name);
         }
     }
 

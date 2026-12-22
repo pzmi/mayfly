@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mayfly_control::delivery::Kicks;
-use mayfly_control::github::{ScaleSetApi as _, ScaleSetId, ScaleSetSpec};
+use mayfly_control::github::{RunnerId, ScaleSetApi as _, ScaleSetId, ScaleSetSpec};
 use mayfly_control::projection::views::AttemptRow;
 use mayfly_control::queries;
 use mayfly_control::reconciler::{
@@ -18,25 +18,25 @@ use mayfly_control::registration::{
     JitBroker, RegistrationConfig, RegistrationManager, ScaleSetDirectory, Step, handle_of,
 };
 use mayfly_control::sessions::{HostSession, HostSessions};
-use mayfly_control::store::{Outcome, SaveRequest};
+use mayfly_control::store::{NoNotifier, Outcome, SaveRequest};
 use mayfly_control_domain::attempt::{
     Attempt, AttemptCommand, GuestOs, Jit, Phase, RetireReason, RunnerRequestId,
 };
 use mayfly_control_domain::host::{AdmissionCause, Host, HostCommand, LeasePhase};
 use mayfly_control_domain::reconcile::{Pass, PassCommand, PassInputs, plan_pass};
 use mayfly_control_domain::registration::{
-    Phase as RegistrationPhase, RunnerRegistration, SessionHealth,
+    Phase as RegistrationPhase, RegistrationState, RunnerRegistration, SessionHealth,
 };
 use mayfly_control_domain::{Actor, Command};
 use mayfly_domain::{AttemptId, EventId, HostId, Millis, PoolName, SecretHandleId};
 use mayfly_protocol::Mode;
 use mayfly_testkit::block_on;
-use mayfly_testkit::clock::FakeClock;
+use mayfly_testkit::clock::{FakeClock, SeededRng};
 use mayfly_testkit::contracts::scaleset::Flow;
 use mayfly_testkit::fleet::{
     EPOCH, FleetStore, LaggedReads, PoolSpec, T0, World, report, simulate_with, store,
 };
-use mayfly_testkit::github::{DEFAULT_GROUP, FakeScaleSetApi};
+use mayfly_testkit::github::{DEFAULT_GROUP, FakeRunnerRegistry, FakeScaleSetApi};
 use mayfly_testkit::journal::MemoryJournal;
 
 const SECOND: u64 = 1_000;
@@ -554,6 +554,301 @@ impl ScaleSetDirectory for Directory {
     }
 }
 
+type Manager<'s> = RegistrationManager<
+    's,
+    MemoryJournal,
+    FakeClock,
+    SeededRng,
+    NoNotifier,
+    FakeScaleSetApi,
+    FakeRunnerRegistry,
+    Directory,
+>;
+
+fn registration_of(store: &FleetStore, attempt: AttemptId) -> RegistrationState {
+    block_on(store.load::<RunnerRegistration>(&attempt.to_string()))
+        .unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// GitHub's side of the pool's scale set, and what a registration manager works over.
+struct GitHub {
+    api: FakeScaleSetApi,
+    registry: FakeRunnerRegistry,
+    directory: Directory,
+    broker: JitBroker,
+}
+
+impl GitHub {
+    fn new() -> Self {
+        let api = FakeScaleSetApi::new(Flow::Direct, FakeClock::at(T0));
+        let set = block_on(api.create_scale_set(&ScaleSetSpec {
+            name: "mayfly".to_owned(),
+            runner_group: DEFAULT_GROUP.to_owned(),
+            labels: vec!["mayfly".to_owned()],
+        }))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .id;
+        let registry = api.registry();
+        Self {
+            api,
+            registry,
+            directory: Directory(set),
+            broker: JitBroker::new(),
+        }
+    }
+
+    fn manager<'s>(&'s self, store: &'s FleetStore) -> Manager<'s> {
+        let sessions = HostSessions::new();
+        sessions.open(
+            h1(),
+            HostSession {
+                epoch: EPOCH,
+                mode: Mode::Normal,
+            },
+        );
+        RegistrationManager::new(
+            store,
+            sessions,
+            &self.api,
+            &self.registry,
+            &self.directory,
+            &self.broker,
+            RegistrationConfig::default(),
+        )
+    }
+
+    /// The runner `id` takes a job at GitHub; mayfly has read nothing of it.
+    fn busy(&self, id: RunnerId) {
+        let set = self.directory.0;
+        block_on(self.api.create_session(set, "host/pool")).unwrap_or_else(|e| panic!("{e}"));
+        let job = self.api.queue_jobs(1, "mayfly", 7).remove(0);
+        block_on(self.api.poll(set, None, 1)).unwrap_or_else(|e| panic!("{e}"));
+        self.api
+            .start_job(&job, id)
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+/// The pool's only prepared VM granted for a trusted job, its runner registered, online and
+/// listening, and the job then cancelled before it starts: the attempt and its runner's id.
+fn cancelled_under_a_listening_runner(
+    store: &FleetStore,
+    world: &mut World<'_>,
+    github: &GitHub,
+    manager: &Manager<'_>,
+    pass: impl Fn() -> PassReport,
+) -> (AttemptId, RunnerId) {
+    let jobs = world.trusted_jobs(&lin(), 1);
+    let attempt = activated(&pass().accepted)[0];
+    world.progress(attempt, None);
+    world.progress(attempt, None);
+    assert_eq!(block_on(manager.step(attempt)), Ok(Step::Moved));
+    world.progress(attempt, None);
+    world.progress(attempt, None);
+    let id = registration_of(store, attempt)
+        .runner_id
+        .unwrap_or_else(|| panic!("the runner's id is journaled"));
+    github
+        .api
+        .set_runner_online(id, true)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(block_on(manager.step(attempt)), Ok(Step::Moved));
+    assert_eq!(world.attempt(attempt).phase, Phase::Listening);
+    world.cancel_jobs(&lin(), &jobs);
+    (attempt, id)
+}
+
+fn failed_retirements(report: &PassReport) -> Vec<(AttemptId, &'static str)> {
+    report
+        .failed
+        .iter()
+        .filter_map(|(c, code)| match c {
+            PassCommand::Retire { attempt_id, .. } => Some((*attempt_id, *code)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn retired(report: &PassReport) -> Vec<(AttemptId, RetireReason)> {
+    report
+        .accepted
+        .iter()
+        .filter_map(|c| match c {
+            PassCommand::Retire { attempt_id, reason } => Some((*attempt_id, *reason)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn should_deregister_a_surplus_listening_runner_before_its_vm_stops_when_its_job_was_cancelled() {
+    // given: a listening runner whose job was cancelled, no other job, one reconciler
+    let journal = MemoryJournal::new();
+    let clock = FakeClock::at(T0);
+    let store = store(&journal, &clock);
+    let (mut world, _) = prepared_fleet(&store, &journal, &clock, 1);
+    let github = GitHub::new();
+    let manager = github.manager(&store);
+    let reconciler = Reconciler::new(
+        &store,
+        &journal,
+        ReconcilerConfig::new(EPOCH),
+        Kicks::new(8),
+    );
+    let pass = || block_on(reconciler.run_pass()).unwrap_or_else(|e| panic!("{e}"));
+    let (attempt, id) =
+        cancelled_under_a_listening_runner(&store, &mut world, &github, &manager, pass);
+
+    // when: passes when the surplus is seen, a second short of 5 minutes later, and then
+    let seen = pass();
+    clock.advance(Millis::new(5 * 60 * SECOND - 1));
+    let early = pass();
+    clock.advance(Millis::new(1));
+    let late = pass();
+    let asked = world.attempt(attempt);
+    let listed_while_asked = github.api.runner(id).is_some();
+    let step = block_on(manager.step(attempt));
+
+    // then: retired only once the hysteresis passed; until GitHub answered, the attempt keeps
+    // listening with nothing pending, its runner still at GitHub; the VM's stop comes after
+    assert!(retired(&seen).is_empty() && retired(&early).is_empty());
+    assert_eq!(retired(&late), vec![(attempt, RetireReason::Surplus)]);
+    assert_eq!(asked.phase, Phase::Listening);
+    assert_eq!(asked.retirement_requested, Some(RetireReason::Surplus));
+    assert!(asked.pending.is_none(), "{:?}", asked.pending);
+    assert!(listed_while_asked);
+    assert_eq!(step, Ok(Step::Moved));
+    assert!(github.api.runner(id).is_none());
+    assert_eq!(
+        registration_of(&store, attempt).phase,
+        RegistrationPhase::Deregistered
+    );
+    assert_eq!(world.attempt(attempt).phase, Phase::Retiring);
+}
+
+#[test]
+fn should_keep_the_surplus_runner_when_a_job_is_trusted_after_the_read() {
+    // given: a listening runner whose job was cancelled, surplus for 5 minutes; a pass reads the
+    // fleet (the last capture), then a new job is classified trusted
+    let journal = MemoryJournal::new();
+    let clock = FakeClock::at(T0);
+    let store = store(&journal, &clock);
+    let (mut world, _) = prepared_fleet(&store, &journal, &clock, 1);
+    let github = GitHub::new();
+    let manager = github.manager(&store);
+    let behind = LaggedReads::new(&journal, 1);
+    let reconciler = Reconciler::new(&store, &behind, ReconcilerConfig::new(EPOCH), Kicks::new(8));
+    let run = || block_on(reconciler.run_pass()).unwrap_or_else(|e| panic!("{e}"));
+    let pass = || {
+        behind.capture();
+        run()
+    };
+    let (attempt, _) =
+        cancelled_under_a_listening_runner(&store, &mut world, &github, &manager, pass);
+    pass();
+    clock.advance(Millis::new(5 * 60 * SECOND));
+    behind.capture();
+    world.trusted_jobs(&lin(), 1);
+
+    // when: the pass runs on its earlier read, then one on the fleet as it is
+    let raced = run();
+    let after = world.attempt(attempt);
+    let next = pass();
+
+    // then: the retirement is planned and not decided; the runner is there for the job, and no
+    // other is started
+    assert_eq!(failed_retirements(&raced), vec![(attempt, "conflict")]);
+    assert!(retired(&raced).is_empty(), "{:?}", raced.accepted);
+    assert_eq!(after.retirement_requested, None);
+    assert!(retired(&next).is_empty(), "{:?}", next.accepted);
+    assert!(failed_retirements(&next).is_empty());
+    assert!(activated(&next.pass.commands).is_empty());
+    assert_eq!(world.attempt(attempt).phase, Phase::Listening);
+}
+
+#[test]
+fn should_retire_the_surplus_runner_at_the_next_pass_when_its_retirement_met_a_conflict() {
+    // given: a listening runner whose job was cancelled, surplus for 5 minutes; a pass reads the
+    // fleet (the last capture), then a message with no job for it moves the scale set
+    let journal = MemoryJournal::new();
+    let clock = FakeClock::at(T0);
+    let store = store(&journal, &clock);
+    let (mut world, _) = prepared_fleet(&store, &journal, &clock, 1);
+    let github = GitHub::new();
+    let manager = github.manager(&store);
+    let behind = LaggedReads::new(&journal, 1);
+    let reconciler = Reconciler::new(&store, &behind, ReconcilerConfig::new(EPOCH), Kicks::new(8));
+    let run = || block_on(reconciler.run_pass()).unwrap_or_else(|e| panic!("{e}"));
+    let pass = || {
+        behind.capture();
+        run()
+    };
+    let (attempt, _) =
+        cancelled_under_a_listening_runner(&store, &mut world, &github, &manager, pass);
+    pass();
+    clock.advance(Millis::new(5 * 60 * SECOND));
+    behind.capture();
+    world.statistics(&lin(), 0, 0, false);
+
+    // when: the pass meets the conflict, then another runs at the same instant
+    let raced = run();
+    let next = pass();
+
+    // then: the runner's 5 minutes were kept, not started again
+    assert_eq!(failed_retirements(&raced), vec![(attempt, "conflict")]);
+    assert_eq!(retired(&next), vec![(attempt, RetireReason::Surplus)]);
+}
+
+#[test]
+fn should_keep_the_surplus_runner_when_github_answers_busy_for_its_removal() {
+    // given: a listening runner whose job was cancelled, retired as surplus; GitHub gave it
+    // another job meanwhile, which mayfly has not read
+    let journal = MemoryJournal::new();
+    let clock = FakeClock::at(T0);
+    let store = store(&journal, &clock);
+    let (mut world, _) = prepared_fleet(&store, &journal, &clock, 1);
+    let github = GitHub::new();
+    let manager = github.manager(&store);
+    let reconciler = Reconciler::new(
+        &store,
+        &journal,
+        ReconcilerConfig::new(EPOCH),
+        Kicks::new(8),
+    );
+    let pass = || block_on(reconciler.run_pass()).unwrap_or_else(|e| panic!("{e}"));
+    let (attempt, id) =
+        cancelled_under_a_listening_runner(&store, &mut world, &github, &manager, pass);
+    pass();
+    clock.advance(Millis::new(5 * 60 * SECOND));
+    assert_eq!(retired(&pass()), vec![(attempt, RetireReason::Surplus)]);
+    github.busy(id);
+
+    // when: P11 asks GitHub, then a pass a minute later, before the job's start is read
+    let asked = block_on(manager.step(attempt));
+    let answered = block_on(manager.step(attempt));
+    let withdrawn = world.attempt(attempt);
+    clock.advance(Millis::new(60 * SECOND));
+    let next = pass();
+    world
+        .command::<Attempt>(
+            &attempt.to_string(),
+            Actor::Automation { policy: "test" },
+            AttemptCommand::BindJob {
+                request_id: RunnerRequestId(7),
+            },
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+
+    // then: the retirement is withdrawn and not asked again at once; the runner serves the job
+    assert_eq!(asked, Ok(Step::Waiting("runner_busy")));
+    assert_eq!(answered, Ok(Step::Moved));
+    assert_eq!(withdrawn.phase, Phase::Listening);
+    assert_eq!(withdrawn.retirement_requested, None);
+    assert!(retired(&next).is_empty(), "{:?}", next.accepted);
+    assert!(github.api.runner(id).is_some());
+    assert_eq!(world.attempt(attempt).phase, Phase::Busy);
+}
+
 #[test]
 fn should_mint_for_the_attempt_when_the_reconciler_activated_it() {
     // given: a prepared VM granted and activated for a trusted job, its fresh verification
@@ -569,43 +864,18 @@ fn should_mint_for_the_attempt_when_the_reconciler_activated_it() {
     world.progress(attempt, None);
     world.progress(attempt, None);
     assert!(world.attempt(attempt).fresh_verification);
-    let api = FakeScaleSetApi::new(Flow::Direct, FakeClock::at(T0));
-    let set = block_on(api.create_scale_set(&ScaleSetSpec {
-        name: "mayfly".to_owned(),
-        runner_group: DEFAULT_GROUP.to_owned(),
-        labels: vec!["mayfly".to_owned()],
-    }))
-    .unwrap_or_else(|e| panic!("{e}"))
-    .id;
-    let registry = api.registry();
-    let directory = Directory(set);
-    let broker = JitBroker::new();
-    let sessions = HostSessions::new();
-    sessions.open(
-        h1(),
-        HostSession {
-            epoch: EPOCH,
-            mode: Mode::Normal,
-        },
-    );
-    let manager = RegistrationManager::new(
-        &store,
-        sessions,
-        &api,
-        &registry,
-        &directory,
-        &broker,
-        RegistrationConfig::default(),
-    );
+    let github = GitHub::new();
+    let manager = github.manager(&store);
 
     // when
     let step = block_on(manager.step(attempt));
 
     // then: one registration issued under the VM's name and its handle on the attempt
     assert_eq!(step, Ok(Step::Moved));
-    let registration = block_on(store.load::<RunnerRegistration>(&attempt.to_string()))
-        .unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(registration.phase, RegistrationPhase::Issued);
+    assert_eq!(
+        registration_of(&store, attempt).phase,
+        RegistrationPhase::Issued
+    );
     assert_eq!(world.attempt(attempt).jit, Jit::Issued(handle_of(attempt)));
 }
 

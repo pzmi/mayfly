@@ -15,7 +15,8 @@ setting check is an option, default off. Amended 2026-11-12 (owner, GH-00S): the
 job-started hook is accepted and is the hard boundary; the allowed events are accepted as the
 default, configurable per pool; refused jobs hold nothing and go to a refusal sink (option A);
 the permission list (ADR 0045) is accepted. The hold of point 3, its release window and the
-operator release are withdrawn. See the two amendments below.
+operator release are withdrawn. Amended 2026-12-22 (owner, CP-11): until IMG-03, a public
+repository requires `cancel_refused_runs`. See the amendments below.
 
 ## Context
 
@@ -235,3 +236,40 @@ setup comes after the hook.
 - **A throwaway macOS VM** in place of the Linux sink: uses one of the host's two macOS slots
   for seconds of work; kept only for where no Linux sink can run.
 - **Keep the hold**: safe, but a refused job idles the pool for up to three releases.
+
+## Amended 2026-12-22 (owner, CP-11): until IMG-03, a public repository requires the cancel option
+
+**Context.** A refused job runs nowhere and starts no VM (CP-11), but it counts against the pool's
+`maxCapacity` at GitHub until it is gone. Until IMG-03 builds the refusal sink, only GitHub's own
+third release removes it by default. So anyone who opens pull requests from forks of a public
+repository can keep the pool's trusted jobs from being assigned. A private repository without
+outside contributors is not exposed.
+
+**Decision** (owner: "Require cancelling"). Until IMG-03 lands, an operator sets
+`cancel_refused_runs = true` on a pool before its `allowed_repositories` names a public repository.
+The release (OPS-03) and the cutover (HW-03) do not wait for IMG-03. The rule is documentation:
+mayfly does not enforce it or warn about it, and it cannot tell, since it does not read a
+repository's visibility (ADR 0045). The option's default stays false.
+
+**Consequences.**
+
+- The App needs "Actions: Write" on the pool's repositories, in place of "Actions: Read".
+- The cancel is of the whole workflow run (`POST .../actions/runs/{run_id}/cancel`), so the run's
+  jobs on other runners, GitHub-hosted ones included, are cancelled with the refused one.
+- Every refusal is cancelled, not only a fork's: also a run whose event or repository is not
+  allowed, one that cannot be classified, and one whose lookup failed, which may be a trusted job's:
+  at once on a definite answer such as 404, after three tries in a row without an answer. An
+  assignment that names no repository gets no cancel request: it is recorded refused, and holds its
+  place until GitHub's release.
+- A cancel is one answered request for each refused job: whatever GitHub answers, it is not asked
+  again, and a lost answer is.
+- It shortens the exposure and does not end it: a refused job holds its place until its run is
+  looked up and the cancel takes effect, and a cancel GitHub refuses is not asked again (GitHub's
+  release then ends the job).
+
+Pinned by `crates/mayfly-control/tests/store/listener.rs::should_cancel_each_refused_run_once_when_the_option_is_on`
+and `crates/mayfly-control-domain/tests/scaleset/trust.rs::should_cancel_only_a_refused_run_when_the_option_is_on`;
+in the same `listener.rs`, `should_refuse_a_job_at_once_when_its_run_is_not_found`,
+`should_refuse_a_job_when_its_lookups_stay_unavailable`,
+`should_hold_cancels_and_ask_again_when_a_cancel_answer_is_lost` and
+`should_record_refused_without_a_call_when_a_cancel_can_never_be_sent`.

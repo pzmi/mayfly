@@ -129,7 +129,7 @@ fn world(store: &FleetStore) -> World<'_> {
         min_prepared: 0,
         breaker: 3,
     });
-    world.statistics(&pool(), 2, 0, false);
+    world.trusted_jobs(&pool(), 2);
     world
 }
 
@@ -1064,7 +1064,7 @@ fn unsized_pool(world: &mut World<'_>) {
         }),
     );
     world.apply_terms(&pool());
-    world.statistics(&pool(), 4, 0, false);
+    world.trusted_jobs(&pool(), 4);
 }
 
 fn reserved_disks(store: &FleetStore, journal: &MemoryJournal) -> Vec<u64> {

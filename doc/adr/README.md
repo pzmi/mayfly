@@ -77,7 +77,7 @@ when it lands renumbers its record and every citation of it in the same commit.
 | [0025](0025-quarantine-keeps-evidence-and-unknown-resolves-only-by-observation.md) | Quarantine keeps evidence and Unknown resolves only by observation | Accepted. Amended by 0076. Amended 2026-12-21 |
 | [0026](0026-provider-instance-identity-in-the-ownership-proof-and-an-external-epoch-floor.md) | Provider instance identity in the ownership proof and an external epoch floor | Accepted. Amended by 0053 |
 | [0027](0027-trusted-only-trust-tier-in-v0-x.md) | Trusted-only trust tier in v0.x | Accepted. Amended by 0090 |
-| [0028](0028-scale-sets-only-with-prepared-unregistered-vms.md) | Scale sets only with prepared unregistered VMs | Accepted. Amended by 0048 |
+| [0028](0028-scale-sets-only-with-prepared-unregistered-vms.md) | Scale sets only with prepared unregistered VMs | Accepted. Amended by 0048. Amended 2026-12-22 |
 | [0029](0029-registration-reaper-and-the-wire-behaviour-of-pause-drain-and-safe-mode.md) | Registration reaper and the wire behaviour of pause, drain and safe mode | Accepted |
 | [0030](0030-runner-baked-into-the-image-with-refresh-tooling.md) | Runner baked into the image with refresh tooling | Accepted |
 | [0031](0031-service-modes-and-the-internal-watchdog.md) | Service modes and the internal watchdog | Accepted. Amended 2026-11-12 |
@@ -102,10 +102,10 @@ when it lands renumbers its record and every citation of it in the same commit.
 | [0058](0058-the-secrets-adapter-runs-its-own-commands-the-keychain-through-the-security-cli.md) | The secrets adapter runs its own commands; the Keychain through the security CLI | Accepted |
 | [0064](0064-github-client-crypto-and-tls-aws-lc-rs-and-rustls-no-jwt-crate.md) | GitHub client crypto and TLS: aws-lc-rs and rustls, no JWT crate | Accepted |
 | [0066](0066-a-vanished-vm-is-quarantined-as-a-desync.md) | A vanished VM is quarantined as a desync | Accepted. Amended 2026-11-11 |
-| [0069](0069-the-capacity-carve-keeps-the-headroom-and-what-quarantines-owe.md) | The capacity carve keeps the headroom and what quarantines owe | Accepted. Amended 2026-11-11 |
+| [0069](0069-the-capacity-carve-keeps-the-headroom-and-what-quarantines-owe.md) | The capacity carve keeps the headroom and what quarantines owe | Accepted. Amended 2026-11-11. Amended 2026-12-22 |
 | [0076](0076-quarantine-stops-deregister-first.md) | Quarantine stops deregister first | Accepted |
 | [0082](0082-jit-configs-on-the-data-plane-and-the-guest-launcher-contract.md) | JIT configs on the data plane and the guest launcher contract | Accepted |
 | [0087](0087-service-owned-image-bases-a-durable-record-a-booted-base-and-pull-verification.md) | Service-owned image bases: a durable record, a booted base and pull verification | Accepted. Amended 2026-11-12 |
-| [0090](0090-trust-on-github-com-every-assigned-job-s-run-looked-up-before-a-runner.md) | Trust on github.com: every assigned job's run looked up before a runner | Accepted. Amended 2026-11-12 |
+| [0090](0090-trust-on-github-com-every-assigned-job-s-run-looked-up-before-a-runner.md) | Trust on github.com: every assigned job's run looked up before a runner | Accepted. Amended 2026-11-12. Amended 2026-12-22 |
 | [0091](0091-the-daemon-s-composition-one-run-per-session-its-configuration-and-identity.md) | The daemon's composition: one run per session, its configuration and identity | Proposed |
 | [0092](0092-the-metrics-endpoint-opt-in-loopback-only-pulled.md) | The metrics endpoint: opt-in, loopback only, pulled | Accepted |

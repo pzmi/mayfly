@@ -42,15 +42,15 @@ jobs:
           - model: smoke
             timeout: 20
           - model: lifecycle
-            timeout: 45
+            timeout: 120
           - model: link
             timeout: 45
           - model: scheduling
-            timeout: 60
+            timeout: 210
           - model: recovery
             timeout: 90
           - model: registration
-            timeout: 45
+            timeout: 120
           - model: scaleset
             timeout: 45
           - model: event_store

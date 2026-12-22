@@ -1,5 +1,5 @@
 //! The scale set end to end (E2E-02; plan §7.2, §9; ADRs 0024, 0028, 0090): no VM is prepared
-//! ahead of demand, so every VM here exists because GitHub assigned the pool a job.
+//! ahead of demand, so every VM here exists because the pool was assigned a job mayfly trusts.
 //!
 //! A runner runs in its guest until the test ends it ([`World::end_runner`]), except in the
 //! backlog, whose runners end at once: a scripted test never races its own steps against a job's
@@ -12,8 +12,11 @@
 //!   mayfly itself sees (ADR 0045).
 //! - No refusal sink exists yet (IMG-03), so a refused job that is not cancelled is failed by
 //!   GitHub's own third release, the fallback of ADR 0090 (GH-00S, decision 5).
-//! - A runner left without a job is retired only by a drain today: nothing retires it when its job
-//!   is cancelled (CP-11), so the two deregistration tests drain the pool.
+//! - A runner whose job was cancelled is retired as surplus only after five minutes (CP-11), more
+//!   than a test here may wait, so the two deregistration tests show an operator's drain. The
+//!   surplus path, removal before the stop and busy answer included, is shown at the component
+//!   level (`crates/mayfly-control/tests/store/activation.rs::should_deregister_a_surplus_listening_runner_before_its_vm_stops_when_its_job_was_cancelled`,
+//!   `should_keep_the_surplus_runner_when_github_answers_busy_for_its_removal`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -133,21 +136,15 @@ fn assert_only_vm(world: &World, events: &Events, waiting: &Waiting) {
     assert_eq!(world.github.fake.counts().jit_configs, 1, "minted once");
 }
 
-/// Asserts that one runner was ever minted and launched, in `waiting`'s VM, and that it ran one
-/// job. Other VMs may have been prepared: mayfly prepares one for each job GitHub assigned,
-/// refused ones included (CP-11), and starts a runner in it only for a trusted one.
-fn assert_only_runner(world: &World, events: &Events, waiting: &Waiting) {
-    assert_eq!(world.github.fake.counts().jit_configs, 1, "minted once");
-    assert_eq!(
-        world.effects("runner_launched"),
-        std::slice::from_ref(&waiting.vm)
-    );
+/// Asserts [`assert_only_vm`], so no VM for a refused job (CP-11), and that `waiting`'s runner ran
+/// one job to its end.
+fn assert_only_vm_ran_one_job(world: &World, events: &Events, waiting: &Waiting) {
+    assert_only_vm(world, events, waiting);
     assert_eq!(events.payloads("job_bound").count(), 1);
     assert_eq!(
         events.attempts()[&waiting.attempt].retired.as_deref(),
         Some("job_done")
     );
-    assert!(world.effects("vm_deleted").contains(&waiting.vm));
 }
 
 /// Where `kind` first stands in the attempt's stream.
@@ -596,7 +593,7 @@ fn should_decline_the_untrusted_offer_and_run_the_trusted_job_when_both_are_offe
 /// The sink of ADR 0090 is IMG-03's; without one GitHub's release fails the refused jobs, and
 /// each time GitHub assigns one again mayfly refuses it again.
 #[test]
-fn should_start_no_runner_for_the_refused_jobs_and_run_the_trusted_one_beside_them_when_all_are_assigned()
+fn should_start_no_vm_for_the_refused_jobs_and_run_the_trusted_one_beside_them_when_all_are_assigned()
  {
     // given: a fork's pull request, an unlisted repository's push and an allowed push, all three
     // assigned together
@@ -643,7 +640,7 @@ fn should_start_no_runner_for_the_refused_jobs_and_run_the_trusted_one_beside_th
     drop(reaped);
 
     // then: each refused for its own reason at every assignment and failed by GitHub, with
-    // nothing cancelled; only the trusted job's runner was ever launched
+    // nothing cancelled; the only VM ever made is the trusted job's
     assert_eq!(stopped.code, Some(0), "SIGTERM is a clean stop");
     assert_eq!(
         beside,
@@ -663,7 +660,7 @@ fn should_start_no_runner_for_the_refused_jobs_and_run_the_trusted_one_beside_th
     assert!(world.github.finished(fork, "failed"));
     assert!(world.github.finished(unlisted, "failed"));
     assert_eq!(world.github.fake.counts().run_cancels, 0);
-    assert_only_runner(&world, &events, &waiting);
+    assert_only_vm_ran_one_job(&world, &events, &waiting);
 }
 
 #[test]
@@ -696,8 +693,8 @@ fn should_cancel_the_refused_runs_and_run_the_trusted_job_when_cancel_refused_ru
     let stopped = daemon.terminate();
     drop(reaped);
 
-    // then: each refused once and its run cancelled at GitHub once; only the trusted job's
-    // runner was ever launched
+    // then: each refused once and its run cancelled at GitHub once; the only VM ever made is the
+    // trusted job's
     assert_eq!(stopped.code, Some(0), "SIGTERM is a clean stop");
     let reasons: BTreeSet<(u64, String)> = refusals(&events).into_iter().collect();
     assert_eq!(
@@ -712,5 +709,5 @@ fn should_cancel_the_refused_runs_and_run_the_trusted_job_when_cancel_refused_ru
     assert!(world.github.finished(unlisted, "canceled"));
     assert!(world.github.finished(job, "succeeded"));
     assert_eq!(world.github.fake.counts().run_cancels, 2);
-    assert_only_runner(&world, &events, &waiting);
+    assert_only_vm_ran_one_job(&world, &events, &waiting);
 }

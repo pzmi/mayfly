@@ -287,9 +287,8 @@ recomputes demand from its initial statistics (plan §7.2).
 After a GitHub incident, `totalAssignedJobs` stayed 15 above the running jobs for about a day,
 **across listener and session re-creates**, and cleared only when the scale set was deleted and
 created again [server-observed: ARC #4397, 2026-03-06; one report, a second similar one in the
-same issue]. mayfly's `desired = min(deliverable, assigned)` bounds what such a count asks for,
-and a runner starts only for a job classified trusted (section 6.2), so a stale count starts no
-runner; it is reported instead: an `assigned − running` gap that stays wide is an operator alarm
+same issue]. A VM and its runner start only for a job classified trusted (section 6.2, plan
+§7.2), so a stale count starts nothing; it is reported instead: an `assigned − running` gap that stays wide is an operator alarm
 (GH-04 note). mayfly never deletes the scale set to clear it (ADR 0040).
 
 ## 4. Messages
@@ -404,11 +403,14 @@ client; whether it means "already acked" is [open: HW-02, item 4], and mayfly tr
 
 ## 5. Demand: statistics and capacity
 
-- **Demand** is `statistics.totalAssignedJobs`, which counts jobs waiting for a runner and jobs
+- **GitHub's demand** is `statistics.totalAssignedJobs`, which counts jobs waiting for a runner and jobs
   running (`totalAssignedJobs >= totalRunningJobs`); never count job messages, since a response
-  holds at most 50 and a backlog is truncated [scaleset: README.md]. mayfly's demand is
-  `desired = min(deliverable, assigned)` (plan §7.2, ADR 0028). On github.com a refused job
-  (section 6.2) is counted in `totalAssignedJobs` while GitHub holds it assigned.
+  holds at most 50 and a backlog is truncated [scaleset: README.md]. mayfly journals it as
+  `desired = min(deliverable, assigned)`. On github.com a refused job
+  (section 6.2) is counted in `totalAssignedJobs` while GitHub holds it assigned, so mayfly starts
+  VMs for the jobs it classified trusted that wait, with `totalAssignedJobs` as their ceiling
+  only (plan §7.2, CP-11). A truncated backlog costs nothing: the jobs of later batches count as
+  their messages come.
 - **Capacity** is the `X-ScaleSetMaxCapacity` header on every poll [scaleset: client.go,
   HeaderScaleSetMaxCapacity; session_client.go, getMessage]. It is the scale set's **total**
   capacity, not the free slots: the reference listener sends the same configured value on every
@@ -559,7 +561,10 @@ the set (ADR 0027). With no offer to decline, the owner decided (2026-11-11 and 
 4. **Refused jobs hold nothing** (owner, 2026-11-12, option A). A refused or pending job holds
    no runner: a runner starts for any trusted job beside it, and if GitHub hands it the refused
    one, its hook fails it in seconds. The refused job holds its slot of `maxCapacity` until it
-   is gone. To be rid of it:
+   is gone, so an outsider's fork pull requests can keep trusted jobs from being assigned. **Until
+   IMG-03 builds the sink, a pool that lists a public repository must set
+   `cancel_refused_runs = true`** (owner, 2026-12-22; ADR 0090; a documented rule, not enforced; its
+   costs are in `doc/security.md`). To be rid of it:
    - **refusal sink** (default): mayfly starts GitHub's official runner in a small disposable
      **Linux** VM (no macOS slot) whose hook fails every job; the VM is deleted after its job or
      at its deadline. It starts only while mayfly knows of no trusted or pending assignment, one

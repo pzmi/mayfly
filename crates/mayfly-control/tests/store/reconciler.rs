@@ -7,7 +7,7 @@ use mayfly_control::delivery::Kicks;
 use mayfly_control::journal::{Appended, AppendedStream, Journal as _, StoredKind, StreamRevision};
 use mayfly_control::projection::views::Attempts;
 use mayfly_control::queries;
-use mayfly_control::reconciler::{Reconciler, ReconcilerConfig, kick_prepared};
+use mayfly_control::reconciler::{PassReport, Reconciler, ReconcilerConfig, kick_prepared};
 use mayfly_control::store::{Clock, Committed, stream_of};
 use mayfly_control_domain::Actor;
 use mayfly_control_domain::attempt::{Attempt, GuestOs, Phase, RefusalReason, RetireReason};
@@ -148,13 +148,13 @@ fn prepare_all(world: &mut World<'_>) {
 }
 
 #[test]
-fn should_reserve_for_assigned_jobs_when_a_pass_reads_the_fleet() {
+fn should_reserve_for_trusted_jobs_when_a_pass_reads_the_fleet() {
     // given
     let journal = MemoryJournal::new();
     let clock = FakeClock::at(T0);
     let store = store(&journal, &clock);
     let mut world = fleet(&store, 0);
-    world.statistics(&lin(), 3, 0, false);
+    world.trusted_jobs(&lin(), 3);
     let reconciler = Reconciler::new(
         &store,
         &journal,
@@ -182,7 +182,7 @@ fn should_reserve_nothing_twice_when_a_pass_is_repeated_over_the_same_revisions(
         let clock = FakeClock::at(T0);
         let store = store(&journal, &clock);
         let mut world = fleet(&store, 0);
-        world.statistics(&lin(), 2, 0, false);
+        world.trusted_jobs(&lin(), 2);
         let reconciler = Reconciler::new(
             &store,
             &journal,
@@ -205,6 +205,261 @@ fn should_reserve_nothing_twice_when_a_pass_is_repeated_over_the_same_revisions(
     assert!(reserved(&again.pass.commands).is_empty());
     assert_eq!(leases.len(), 2);
     assert_eq!(leases, other);
+}
+
+#[test]
+fn should_reserve_only_for_the_job_its_lookup_trusts_when_three_are_assigned() {
+    // given: three jobs assigned, none looked up yet
+    let journal = MemoryJournal::new();
+    let clock = FakeClock::at(T0);
+    let store = store(&journal, &clock);
+    let mut world = fleet(&store, 0);
+    let jobs = world.assign_jobs(&lin(), 3);
+    // a reconciler per pass: a restart between any two of them changes nothing
+    let pass = || {
+        let config = ReconcilerConfig::new(EPOCH);
+        let reconciler = Reconciler::new(&store, &journal, config, Kicks::new(8));
+        block_on(reconciler.run_pass()).unwrap_or_else(|e| panic!("{e}"))
+    };
+
+    // when: a pass; one job is a fork's, then a pass; one is trusted, then two passes
+    let pending = pass();
+    world.look_up(&lin(), &jobs[0], false);
+    let refused = pass();
+    world.look_up(&lin(), &jobs[1], true);
+    let trusted = pass();
+    let again = pass();
+
+    // then: one VM, for the trusted job, though GitHub counts three
+    assert_eq!(
+        world
+            .scale_set(&lin())
+            .statistics
+            .map(|s| s.total_assigned_jobs),
+        Some(3)
+    );
+    assert!(reserved(&pending.pass.commands).is_empty(), "{pending:?}");
+    assert!(reserved(&refused.pass.commands).is_empty(), "{refused:?}");
+    assert_eq!(reserved(&trusted.accepted), vec!["h1/lin"]);
+    assert!(reserved(&again.pass.commands).is_empty(), "{again:?}");
+}
+
+#[test]
+fn should_reserve_nothing_when_the_job_leaves_between_the_read_and_the_reservation() {
+    // given: a trusted job; a pass reads the fleet (the capture `LaggedReads::new` takes), then
+    // the job is cancelled, its capacity input settled before
+    let journal = MemoryJournal::new();
+    let clock = FakeClock::at(T0);
+    let store = store(&journal, &clock);
+    let mut world = fleet(&store, 0);
+    let settle = Reconciler::new(
+        &store,
+        &journal,
+        ReconcilerConfig::new(EPOCH),
+        Kicks::new(8),
+    );
+    block_on(settle.run_pass()).unwrap_or_else(|e| panic!("{e}"));
+    let jobs = world.trusted_jobs(&lin(), 1);
+    let behind = LaggedReads::new(&journal, 1);
+    let stale = Reconciler::new(&store, &behind, ReconcilerConfig::new(EPOCH), Kicks::new(8));
+    world.cancel_jobs(&lin(), &jobs);
+
+    // when
+    let report = block_on(stale.run_pass()).unwrap_or_else(|e| panic!("{e}"));
+
+    // then: planned from the stale read, not decided: no VM for a job that is gone
+    assert_eq!(reserved(&report.pass.commands), vec!["h1/lin"]);
+    assert!(reserved(&report.accepted).is_empty());
+    assert!(
+        report
+            .failed
+            .iter()
+            .any(|(c, code)| matches!(c, PassCommand::ReserveSlot { .. }) && *code == "conflict"),
+        "{report:?}"
+    );
+    assert!(world.host(&h1()).leases.is_empty());
+}
+
+/// [`plan_pass`] with no room on h1: what a pass that takes h2 first plans.
+fn without_h1(inputs: &PassInputs) -> Pass {
+    let mut inputs = inputs.clone();
+    inputs.hosts.retain(|h| h.host_id != h1());
+    plan_pass(&inputs)
+}
+
+/// The reservations a pass planned that conflicted.
+fn conflicts(report: &PassReport) -> usize {
+    report
+        .failed
+        .iter()
+        .filter(|(c, code)| matches!(c, PassCommand::ReserveSlot { .. }) && *code == "conflict")
+        .count()
+}
+
+/// The `lin` pool with one trusted job over `hosts`, beside a pool nothing asks for, every
+/// capacity input settled before the job came.
+fn one_job<'s>(store: &'s FleetStore, journal: &MemoryJournal, hosts: &[&str]) -> World<'s> {
+    let mut world = World::new(store);
+    for host in hosts {
+        world.register_host(host, report(32, 0, 8));
+    }
+    world.configure_pool(spec(0));
+    world.configure_pool(PoolSpec {
+        name: other(),
+        ..spec(0)
+    });
+    pass(store, journal);
+    world.trusted_jobs(&lin(), 1);
+    world
+}
+
+fn other() -> PoolName {
+    PoolName::new("other").unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn pass(store: &FleetStore, journal: &MemoryJournal) -> PassReport {
+    let reconciler = Reconciler::new(store, journal, ReconcilerConfig::new(EPOCH), Kicks::new(8));
+    block_on(reconciler.run_pass()).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Pauses `pool` and applies its terms on no host: only its own stream moves.
+fn pause_unapplied(world: &mut World<'_>, pool: &PoolName) {
+    world
+        .command::<Pool>(
+            pool.as_str(),
+            Actor::Operator { uid: 501 },
+            PoolCommand::PausePool,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn should_reserve_no_second_vm_when_a_racing_pass_reserved_on_the_same_host() {
+    // given: one trusted job; a pass reads the fleet, then the other pool moves, so another pass
+    // plans the same reservation under another id (the same revisions would be answered by its
+    // receipt)
+    let journal = MemoryJournal::new();
+    let clock = FakeClock::at(T0);
+    let store = store(&journal, &clock);
+    let mut world = one_job(&store, &journal, &["h1"]);
+    let behind = LaggedReads::new(&journal, 1);
+    let racing = Reconciler::new(&store, &behind, ReconcilerConfig::new(EPOCH), Kicks::new(8));
+    pause_unapplied(&mut world, &other());
+
+    // when
+    let first = pass(&store, &journal);
+    let raced = block_on(racing.run_pass()).unwrap_or_else(|e| panic!("{e}"));
+
+    // then: one VM; the first pass touched no stream the racing one reads but the host's (its
+    // other command is the paused pool's capacity input)
+    assert!(
+        !first
+            .accepted
+            .iter()
+            .any(|c| matches!(c, PassCommand::ApplyCapacity { pool, .. } if *pool == lin())),
+        "{:?}",
+        first.accepted
+    );
+    assert_eq!(reserved(&first.accepted), vec!["h1/lin"]);
+    assert_eq!(reserved(&raced.pass.commands), vec!["h1/lin"]);
+    assert_eq!(conflicts(&raced), 1, "{raced:?}");
+    assert_eq!(world.host(&h1()).leases.len(), 1);
+}
+
+#[test]
+fn should_reserve_no_second_vm_when_a_racing_pass_reserved_on_another_host() {
+    // given: one trusted job, two hosts with room; a pass that takes h2 reads the fleet
+    let journal = MemoryJournal::new();
+    let clock = FakeClock::at(T0);
+    let store = store(&journal, &clock);
+    let world = one_job(&store, &journal, &["h1", "h2"]);
+    let behind = LaggedReads::new(&journal, 1);
+    let racing = Reconciler::new(
+        &store,
+        &behind,
+        ReconcilerConfig {
+            plan: |inputs| {
+                let mut pass = without_h1(inputs);
+                // its capacity input would count h2 alone and move the scale set first
+                pass.commands
+                    .retain(|c| matches!(c, PassCommand::ReserveSlot { .. }));
+                pass
+            },
+            ..ReconcilerConfig::new(EPOCH)
+        },
+        Kicks::new(8),
+    );
+
+    // when: another pass reserves on h1 first
+    let first = pass(&store, &journal);
+    let raced = block_on(racing.run_pass()).unwrap_or_else(|e| panic!("{e}"));
+
+    // then: one VM on the whole fleet
+    let h2 = HostId::new("h2").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(first.accepted.len(), 1, "{:?}", first.accepted);
+    assert_eq!(reserved(&first.accepted), vec!["h1/lin"]);
+    assert_eq!(reserved(&raced.pass.commands), vec!["h2/lin"]);
+    assert_eq!(conflicts(&raced), 1, "{raced:?}");
+    assert!(world.host(&h2).leases.is_empty());
+}
+
+#[test]
+fn should_reserve_nothing_when_the_pool_changed_after_the_read() {
+    // given: one trusted job; a pass reads the fleet, then the operator pauses the pool, its
+    // terms on the host not applied yet
+    let journal = MemoryJournal::new();
+    let clock = FakeClock::at(T0);
+    let store = store(&journal, &clock);
+    let mut world = one_job(&store, &journal, &["h1"]);
+    let behind = LaggedReads::new(&journal, 1);
+    let stale = Reconciler::new(&store, &behind, ReconcilerConfig::new(EPOCH), Kicks::new(8));
+    pause_unapplied(&mut world, &lin());
+
+    // when
+    let report = block_on(stale.run_pass()).unwrap_or_else(|e| panic!("{e}"));
+
+    // then
+    assert_eq!(reserved(&report.pass.commands), vec!["h1/lin"]);
+    assert_eq!(conflicts(&report), 1, "{report:?}");
+    assert!(world.host(&h1()).leases.is_empty());
+}
+
+#[test]
+fn should_keep_a_prepared_vm_when_a_job_is_trusted_after_the_read() {
+    // given: a prepared VM whose job was cancelled, surplus for the hysteresis; a pass reads the
+    // fleet, then a new job is classified trusted
+    let journal = MemoryJournal::new();
+    let clock = FakeClock::at(T0);
+    let store = store(&journal, &clock);
+    let mut world = fleet(&store, 0);
+    let jobs = world.trusted_jobs(&lin(), 1);
+    pass(&store, &journal);
+    prepare_all(&mut world);
+    world.cancel_jobs(&lin(), &jobs);
+    let behind = LaggedReads::new(&journal, 1);
+    let reconciler = Reconciler::new(&store, &behind, ReconcilerConfig::new(EPOCH), Kicks::new(8));
+    let run = || block_on(reconciler.run_pass()).unwrap_or_else(|e| panic!("{e}"));
+    let seen = run();
+    clock.advance(Millis::new(5 * MINUTE));
+    world.trusted_jobs(&lin(), 1);
+
+    // when: the pass runs on its earlier read, then one on the fleet as it is
+    let raced = run();
+    behind.capture();
+    let next = run();
+
+    // then: planned from the stale read, not decided; the VM serves the job
+    assert!(retired(&seen.pass.commands).is_empty());
+    assert_eq!(retired(&raced.pass.commands), vec![RetireReason::Surplus]);
+    assert!(retired(&raced.accepted).is_empty(), "{raced:?}");
+    assert!(retired(&next.pass.commands).is_empty());
+    assert!(reserved(&next.pass.commands).is_empty());
+    assert!(
+        next.accepted
+            .iter()
+            .any(|c| matches!(c, PassCommand::Activate { .. })),
+        "{next:?}"
+    );
 }
 
 #[test]
@@ -305,13 +560,70 @@ fn should_pass_at_once_when_an_attempt_becomes_prepared_and_not_on_its_other_eve
 }
 
 #[test]
+fn should_pass_at_once_when_a_runner_is_given_its_job_or_exits() {
+    // given: a reconciler woken by its prepared kicks, fed as the composition root feeds them
+    let journal = MemoryJournal::new();
+    let clock = FakeClock::at(T0);
+    let store = store(&journal, &clock);
+    let _world = fleet(&store, 0);
+    let kicks = Kicks::new(8);
+    let prepared = Kicks::new(8);
+    let reconciler = Reconciler::new(
+        &store,
+        &journal,
+        ReconcilerConfig::new(EPOCH),
+        kicks.clone(),
+    )
+    .with_prepared(prepared.clone());
+    let attempt = stream_of::<Attempt>(&AttemptId::from_u128(10).to_string())
+        .unwrap_or_else(|e| panic!("{e}"));
+    let commit = |kind: &str| Committed {
+        command_id: CommandId::from_u128(1),
+        appended: Appended {
+            streams: vec![AppendedStream {
+                stream: attempt.clone(),
+                first: StreamRevision::FIRST,
+                last: StreamRevision::FIRST,
+                event_ids: vec![EventId::from_u128(1)],
+            }],
+        },
+        kinds: vec![StoredKind {
+            event_type: kind.to_owned(),
+            schema_version: 1,
+        }],
+    };
+    let first = block_on(reconciler.tick()).unwrap_or_else(|e| panic!("{e}"));
+
+    // when: an attempt records a directive, then is given its job, then its runner exits
+    let issued = commit("directive_issued");
+    kicks.kick(&attempt);
+    kick_prepared(&prepared, &issued);
+    let on_directive = block_on(reconciler.tick()).unwrap_or_else(|e| panic!("{e}"));
+    let job_bound = commit("job_bound");
+    kicks.kick(&attempt);
+    kick_prepared(&prepared, &job_bound);
+    let on_job = block_on(reconciler.tick()).unwrap_or_else(|e| panic!("{e}"));
+    let after = block_on(reconciler.tick()).unwrap_or_else(|e| panic!("{e}"));
+    kick_prepared(&prepared, &commit("runner_exited"));
+    let on_exit = block_on(reconciler.tick()).unwrap_or_else(|e| panic!("{e}"));
+
+    // then: the binding makes a pass due before the interval, once, and so does an exit: the
+    // runner serves no waiting job any more
+    assert!(first.is_some());
+    assert!(on_directive.is_none());
+    assert!(on_job.is_some());
+    assert!(after.is_none());
+    assert!(on_exit.is_some());
+}
+
+#[test]
 fn should_start_a_reserved_lease_when_the_next_pass_runs() {
     // given: one job, reserved by a pass
     let journal = MemoryJournal::new();
     let clock = FakeClock::at(T0);
     let store = store(&journal, &clock);
     let mut world = fleet(&store, 0);
-    world.statistics(&lin(), 1, 0, false);
+    world.trusted_jobs(&lin(), 1);
     let reconciler = Reconciler::new(
         &store,
         &journal,
@@ -359,7 +671,7 @@ fn should_start_once_when_a_stale_read_plans_the_start_again() {
     let clock = FakeClock::at(T0);
     let store = store(&journal, &clock);
     let mut world = fleet(&store, 0);
-    world.statistics(&lin(), 1, 0, false);
+    world.trusted_jobs(&lin(), 1);
     let reads = LaggedReads::new(&journal, 1);
     let reconciler = Reconciler::new(&store, &reads, ReconcilerConfig::new(EPOCH), Kicks::new(8));
     block_on(reconciler.run_pass()).unwrap_or_else(|e| panic!("{e}"));
@@ -385,7 +697,7 @@ fn should_start_a_lease_once_its_placement_materialises_when_its_pin_was_not_pla
     let clock = FakeClock::at(T0);
     let store = store(&journal, &clock);
     let mut world = fleet(&store, 0);
-    world.statistics(&lin(), 1, 0, false);
+    world.trusted_jobs(&lin(), 1);
     let reads = LaggedReads::new(&journal, 1);
     let reconciler = Reconciler::new(&store, &reads, ReconcilerConfig::new(EPOCH), Kicks::new(8));
     block_on(reconciler.run_pass()).unwrap_or_else(|e| panic!("{e}"));
@@ -431,7 +743,7 @@ fn should_release_a_lease_after_the_start_grace_when_its_pin_is_never_placed() {
     let clock = FakeClock::at(T0);
     let store = store(&journal, &clock);
     let mut world = fleet(&store, 0);
-    world.statistics(&lin(), 1, 0, false);
+    world.trusted_jobs(&lin(), 1);
     let reconciler = Reconciler::new(
         &store,
         &journal,
@@ -462,12 +774,12 @@ fn should_release_a_lease_after_the_start_grace_when_its_pin_is_never_placed() {
 
 #[test]
 fn should_retire_a_prepared_surplus_only_after_the_hysteresis_when_demand_drops() {
-    // given: one job, its VM prepared, then the job is gone
+    // given: one trusted job, its VM prepared, then the job is cancelled
     let journal = MemoryJournal::new();
     let clock = FakeClock::at(T0);
     let store = store(&journal, &clock);
     let mut world = fleet(&store, 0);
-    world.statistics(&lin(), 1, 0, false);
+    let jobs = world.trusted_jobs(&lin(), 1);
     let reconciler = Reconciler::new(
         &store,
         &journal,
@@ -476,7 +788,7 @@ fn should_retire_a_prepared_surplus_only_after_the_hysteresis_when_demand_drops(
     );
     block_on(reconciler.run_pass()).unwrap_or_else(|e| panic!("{e}"));
     prepare_all(&mut world);
-    world.statistics(&lin(), 0, 0, false);
+    world.cancel_jobs(&lin(), &jobs);
 
     // when: passes when the surplus is seen, 4 minutes later and 5 minutes later
     let seen = block_on(reconciler.run_pass()).unwrap_or_else(|e| panic!("{e}"));
@@ -580,7 +892,7 @@ fn should_admit_nothing_on_the_host_until_it_reports_again_when_the_data_plane_r
     let clock = FakeClock::at(T0);
     let store = store(&journal, &clock);
     let mut world = fleet(&store, 0);
-    world.statistics(&lin(), 1, 0, false);
+    world.trusted_jobs(&lin(), 1);
     let reconciler = Reconciler::new(
         &store,
         &journal,
@@ -594,7 +906,7 @@ fn should_admit_nothing_on_the_host_until_it_reports_again_when_the_data_plane_r
     let (_, attempt) = world.leased_attempts()[0].clone();
     world.progress(attempt, None);
     world.progress(attempt, Some(RefusalReason::InsufficientResources));
-    world.statistics(&lin(), 3, 0, false);
+    world.trusted_jobs(&lin(), 2);
 
     // when: a pass reads the refusal, another runs on the same report, then the host reports
     let held = block_on(reconciler.run_pass()).unwrap_or_else(|e| panic!("{e}"));
@@ -623,7 +935,7 @@ fn should_keep_the_slot_when_the_attempt_starts_between_the_read_and_the_release
     let clock = FakeClock::at(T0);
     let store = store(&journal, &clock);
     let mut world = fleet(&store, 0);
-    world.statistics(&lin(), 1, 0, false);
+    world.trusted_jobs(&lin(), 1);
     let reads = LaggedReads::new(&journal, 1);
     let reconciler = Reconciler::new(&store, &reads, ReconcilerConfig::new(EPOCH), Kicks::new(8));
     block_on(reconciler.run_pass()).unwrap_or_else(|e| panic!("{e}"));
@@ -661,7 +973,7 @@ fn should_release_an_unstarted_lease_and_refuse_its_late_start_when_the_release_
     let clock = FakeClock::at(T0);
     let store = store(&journal, &clock);
     let mut world = fleet(&store, 0);
-    world.statistics(&lin(), 1, 0, false);
+    let jobs = world.trusted_jobs(&lin(), 1);
     let reconciler = Reconciler::new(
         &store,
         &journal,
@@ -670,7 +982,7 @@ fn should_release_an_unstarted_lease_and_refuse_its_late_start_when_the_release_
     );
     block_on(reconciler.run_pass()).unwrap_or_else(|e| panic!("{e}"));
     let (host, attempt) = world.unstarted()[0].clone();
-    world.statistics(&lin(), 0, 0, false);
+    world.cancel_jobs(&lin(), &jobs);
     // the pool paused, so the passes do not start the reservation themselves (CP-10)
     pause(&mut world);
     block_on(reconciler.run_pass()).unwrap_or_else(|e| panic!("{e}"));
@@ -698,7 +1010,7 @@ fn should_hold_the_host_until_a_newer_report_when_the_attempt_retries_before_the
     let clock = FakeClock::at(T0);
     let store = store(&journal, &clock);
     let mut world = fleet(&store, 0);
-    world.statistics(&lin(), 1, 0, false);
+    world.trusted_jobs(&lin(), 1);
     let reconciler = Reconciler::new(
         &store,
         &journal,
@@ -713,7 +1025,7 @@ fn should_hold_the_host_until_a_newer_report_when_the_attempt_retries_before_the
     world.progress(attempt, None);
     world.progress(attempt, Some(RefusalReason::InsufficientResources));
     world.progress(attempt, None);
-    world.statistics(&lin(), 3, 0, false);
+    world.trusted_jobs(&lin(), 2);
     let row = block_on(queries::all_rows::<Attempts, _>(&journal))
         .unwrap_or_else(|e| panic!("{e}"))
         .into_iter()
@@ -761,6 +1073,34 @@ fn should_find_violations_when_a_plan_ignores_admission() {
 
     // then: the checks are not vacuous
     assert!(!sim.violations.is_empty(), "{sim:?}");
+}
+
+/// A pass that takes every job GitHub assigned for a trusted one that waits: `totalAssignedJobs`
+/// as demand, as it was before CP-11.
+fn counting_assigned(inputs: &PassInputs) -> Pass {
+    let mut all = inputs.clone();
+    for scale_set in all.pools.iter_mut().filter_map(|p| p.scale_set.as_mut()) {
+        scale_set.waiting = scale_set.assigned.unwrap_or(0);
+    }
+    plan_pass(&all)
+}
+
+#[test]
+fn should_find_violations_when_a_plan_reserves_for_every_assigned_job() {
+    // given: the negative control of the simulation's P5 check
+    let options = SimOptions {
+        plan: counting_assigned,
+        ..SimOptions::default()
+    };
+
+    // when
+    let sim = simulate_with(1, 1000, options);
+
+    // then
+    assert!(
+        sim.violations.iter().any(|v| v.contains("P5 reserved")),
+        "{sim:?}"
+    );
 }
 
 #[test]

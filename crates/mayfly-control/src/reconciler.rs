@@ -7,7 +7,8 @@
 //! **When.** At most once per [`ReconcilerConfig::interval`] (a minute) by the control plane's
 //! clock, and at once when a host, pool, scale-set or placement stream moved ([`Reconciler::tick`]
 //! reads the [`Kicks`] the store fills after each commit), or when an attempt became Prepared
-//! ([`kick_prepared`], [`Reconciler::with_prepared`]: it may be granted now, CP-10). Any other
+//! ([`kick_prepared`], [`Reconciler::with_prepared`]: it may be granted now, CP-10) or was given
+//! its job, or its runner exited (either way it serves no waiting job any more, CP-11). Any other
 //! commit of an attempt stream starts no pass. A lost kick costs at most the interval: the pass
 //! is level-triggered.
 //!
@@ -54,6 +55,33 @@
 //! `formal/scheduling.qnt`'s `staleUnstartedReadKeepsTheSlotTest`; pinned by
 //! `tests/store/reconciler.rs::should_keep_the_slot_when_the_attempt_starts_between_the_read_and_the_release`).
 //!
+//! **A reservation is decided at the save too (CP-11).** A VM starts only for a job classified
+//! trusted that no VM serves, so `ReserveSlot` is saved with the host stream expected at the
+//! revision the pass read and reads of every other host stream, the pool's stream and its
+//! scale-set stream at theirs: a job that left the scale set after the read (it started, or was
+//! cancelled), or another reservation, refuses it (`failed` with `conflict`; the write that did
+//! so kicks the next pass), so a job is not given two VMs over a stale read
+//! (`formal/scheduling.qnt`'s `needsVm`, `reservationsWithinDemand`; pinned by
+//! `tests/store/reconciler.rs::should_reserve_nothing_when_the_job_leaves_between_the_read_and_the_reservation`).
+//! Another pass's reservation, on the same host or another one, and a change of the pool refuse it
+//! the same way (`should_reserve_no_second_vm_when_a_racing_pass_reserved_on_the_same_host`,
+//! `should_reserve_no_second_vm_when_a_racing_pass_reserved_on_another_host`,
+//! `should_reserve_nothing_when_the_pool_changed_after_the_read`).
+//! A retirement withdrawn after the read (a busy answer) is not read: the pool may then hold one
+//! VM too many, which the surplus rule retires.
+//!
+//! **So is a surplus retirement (CP-11).** `RequestRetirement{surplus}`, of a listening runner or
+//! a prepared VM, is saved with a read of the pool's scale-set stream where the pass knows it: a
+//! job classified trusted since refuses it (`failed` with `conflict`), so the runner is there for
+//! the job. A conflict leaves the retirement to the next pass, which the write that caused it
+//! kicks, and the runner's 5 minutes stay counted ([`keep_idle_since`]). Pinned by
+//! `tests/store/activation.rs::should_keep_the_surplus_runner_when_a_job_is_trusted_after_the_read`,
+//! `should_retire_the_surplus_runner_at_the_next_pass_when_its_retirement_met_a_conflict` and
+//! `tests/store/reconciler.rs::should_keep_a_prepared_vm_when_a_job_is_trusted_after_the_read`
+//! (`formal/scheduling.qnt`'s `retireSurplus`, `surplusKeepsNeededRunners`). The pool's other idle
+//! runners are not read: one that vanished since may have been the one the job counted on, and the
+//! job then gets a new VM. A retirement for a drain or a replaced image depends on no job.
+//!
 //! **A grant is decided at the save too (P9, CP-09).** `PassCommand::Activate` saves
 //! `GrantActivation` on the lease's host with the host stream expected at the revision the pass
 //! read and reads of every other host stream, the attempt stream, the pool's stream and its
@@ -84,13 +112,14 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use mayfly_control_domain::attempt::{Attempt, AttemptCommand};
+use mayfly_control_domain::attempt::{Attempt, AttemptCommand, RetireReason};
 use mayfly_control_domain::capacity::Footprint;
 use mayfly_control_domain::host::{Host, HostCommand, ReleaseEvidence, ReserveSlot};
 use mayfly_control_domain::pool::{Pool, PoolCommand, PoolMode};
 use mayfly_control_domain::reconcile::{
     HostReport, HostTerms, HostView, LeaseView, Pass, PassCommand, PassInputs, PassMemory,
-    PolicyOf, PoolView, RunnerStage, ScaleSetView, Settings, exact, plan_pass, stopping_pass,
+    PolicyOf, PoolView, RunnerStage, ScaleSetView, Settings, exact, keep_idle_since, plan_pass,
+    stopping_pass,
 };
 use mayfly_control_domain::scaleset::{ScaleSet, ScaleSetCommand};
 use mayfly_control_domain::{Actor, Aggregate, Command, Rejection};
@@ -112,17 +141,30 @@ use crate::store::{
 /// granted now (CP-10).
 pub const PREPARED: &str = "attempt_prepared";
 
+/// The other one: an attempt given its job. Until then the runner counts as idle though its job has
+/// left the waiting ones, so a pass in between plans one VM too few for a job that still waits;
+/// this wakes the pass that reads both (CP-11).
+pub const JOB_BOUND: &str = "job_bound";
+
+/// And an attempt whose runner exited: one that exited with no job bound was idle until then, and
+/// the job it was started for may still wait, so its VM is reserved now, not at the next interval
+/// (CP-11). An exit after a job wakes a pass that finds nothing new.
+pub const RUNNER_EXITED: &str = "runner_exited";
+
 /// The default stage retry budget of the attempts the reconciler starts: `formal/lifecycle.qnt`'s
 /// `BUDGET`, the depth its invariants are checked at.
 pub const RETRY_BUDGET: u32 = 2;
 
-/// Kicks `prepared` with every attempt stream `commit` appended an `attempt_prepared` to, and
-/// nothing for any other commit: the reconciler's own wake for a VM that became Prepared
+/// Kicks `prepared` with every attempt stream `commit` appended an `attempt_prepared`, a
+/// `job_bound` or a `runner_exited` to, and nothing for any other commit: the reconciler's own
+/// wake for a VM that became Prepared or a runner that was given its job or exited
 /// ([`Reconciler::with_prepared`]), which the stream kicks do not give, since a pass on every
 /// attempt event would pass on every directive's reply. Pinned by
-/// `tests/store/reconciler.rs::should_pass_at_once_when_an_attempt_becomes_prepared_and_not_on_its_other_events`.
+/// `tests/store/reconciler.rs::should_pass_at_once_when_an_attempt_becomes_prepared_and_not_on_its_other_events`
+/// and `should_pass_at_once_when_a_runner_is_given_its_job_or_exits`.
 pub fn kick_prepared(prepared: &Kicks, commit: &Committed) {
-    if !commit.kinds.iter().any(|k| k.event_type == PREPARED) {
+    let wakes = |kind: &str| [PREPARED, JOB_BOUND, RUNNER_EXITED].contains(&kind);
+    if !commit.kinds.iter().any(|k| wakes(&k.event_type)) {
         return;
     }
     for appended in &commit.appended.streams {
@@ -255,8 +297,9 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier, P: ProjectionStore>
     }
 
     /// Also passes at once when `prepared` was kicked: the composition root feeds it with
-    /// [`kick_prepared`] from the store's notifier, so a VM that became Prepared is granted
-    /// without waiting for the interval (CP-10).
+    /// [`kick_prepared`] from the store's notifier, so a VM that became Prepared is granted, and a
+    /// runner given its job or gone stops counting as idle, without waiting for the interval (CP-10,
+    /// CP-11).
     #[must_use]
     pub fn with_prepared(mut self, prepared: Kicks) -> Self {
         self.prepared = Some(prepared);
@@ -362,8 +405,18 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier, P: ProjectionStore>
                 Answer::Failed(code) => report.failed.push((command.clone(), code)),
             }
         }
+        let mut memory = pass.memory;
+        for (command, _) in &report.failed {
+            if let PassCommand::Retire {
+                attempt_id,
+                reason: RetireReason::Surplus,
+            } = command
+            {
+                keep_idle_since(&mut memory, &inputs.memory, *attempt_id);
+            }
+        }
         let mut timing = self.lock();
-        timing.memory = pass.memory;
+        timing.memory = memory;
         timing.last_pass = Some(now);
         Ok(report)
     }
@@ -425,19 +478,14 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier, P: ProjectionStore>
                     ],
                 );
                 *ordinal = ordinal.saturating_add(1);
-                let attempt_id = attempt_of(id);
-                self.save::<Host>(
-                    host_id.as_str(),
-                    id,
-                    HostCommand::ReserveSlot(ReserveSlot {
-                        attempt_id,
-                        pool: pool.clone(),
-                        os: *os,
-                        resources: *resources,
-                        terms_revision: *terms_revision,
-                    }),
-                )
-                .await
+                let body = HostCommand::ReserveSlot(ReserveSlot {
+                    attempt_id: attempt_of(id),
+                    pool: pool.clone(),
+                    os: *os,
+                    resources: *resources,
+                    terms_revision: *terms_revision,
+                });
+                self.reserve(host_id, pool, id, body, heads).await
             }
             PassCommand::Start {
                 host_id,
@@ -458,12 +506,14 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier, P: ProjectionStore>
                         why.as_bytes(),
                     ],
                 );
-                self.save::<Attempt>(
-                    &attempt_id.to_string(),
-                    id,
-                    AttemptCommand::RequestRetirement { reason: *reason },
-                )
-                .await
+                let body = AttemptCommand::RequestRetirement { reason: *reason };
+                if *reason == RetireReason::Surplus {
+                    self.retire_surplus(*attempt_id, id, body, view, heads)
+                        .await
+                } else {
+                    self.save::<Attempt>(&attempt_id.to_string(), id, body)
+                        .await
+                }
             }
             PassCommand::ReleaseSlot {
                 host_id,
@@ -563,6 +613,60 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier, P: ProjectionStore>
         }
     }
 
+    /// `ReserveSlot`, saved once with the host stream expected where the pass read it and reads of
+    /// every other host stream, the pool's stream and its scale set's at theirs (see the module
+    /// docs).
+    async fn reserve(
+        &self,
+        host_id: &HostId,
+        pool: &PoolName,
+        id: CommandId,
+        body: HostCommand,
+        heads: &Heads,
+    ) -> Saved {
+        let (Ok(host_stream), Ok(scale_set_stream), Ok(pool_stream)) = (
+            stream_of::<Host>(host_id.as_str()),
+            stream_of::<ScaleSet>(pool.as_str()),
+            stream_of::<Pool>(pool.as_str()),
+        ) else {
+            return Saved::failed("save_failed");
+        };
+        let reads = heads.reads(&host_stream, [&scale_set_stream, &pool_stream]);
+        let (Some(own), Some(reads)) = (heads.expected(&host_stream), reads) else {
+            return Saved::failed("conflict");
+        };
+        let mut request =
+            SaveRequest::new(host_id.as_str(), self.command(id, body)).with_expected(own);
+        for (stream, expected) in reads {
+            request = request.with_read(stream, expected);
+        }
+        saved_of(self.store.save::<Host>(request).await)
+    }
+
+    /// `RequestRetirement{surplus}`, saved once with a read of the pool's scale-set stream where
+    /// the pass knows it (see the module docs).
+    async fn retire_surplus(
+        &self,
+        attempt_id: AttemptId,
+        id: CommandId,
+        body: AttemptCommand,
+        view: &FleetView,
+        heads: &Heads,
+    ) -> Saved {
+        let Some(row) = view.attempts.get(&attempt_id) else {
+            return Saved::failed("save_failed");
+        };
+        let Ok(scale_set_stream) = stream_of::<ScaleSet>(row.pool.as_str()) else {
+            return Saved::failed("save_failed");
+        };
+        let Some(expected) = heads.expected(&scale_set_stream) else {
+            return Saved::failed("conflict");
+        };
+        let request = SaveRequest::new(attempt_id.to_string(), self.command(id, body))
+            .with_read(scale_set_stream, expected);
+        saved_of(self.store.save::<Attempt>(request).await)
+    }
+
     /// P9: `GrantActivation` with the reads of what the pass read, then `BeginActivation` with
     /// the grant's event (see the module docs). Each half is saved once; a conflict leaves the
     /// rest to the next pass.
@@ -603,12 +707,12 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier, P: ProjectionStore>
             })
             .filter_map(|slot| stream_of::<Attempt>(&slot.attempt_id.to_string()).ok())
             .collect();
-        let reads = [&attempt_stream, &scale_set_stream, &pool_stream]
-            .into_iter()
-            .chain(&retiring)
-            .chain(heads.hosts().filter(|s| **s != host_stream))
-            .map(|s| heads.expected(s).map(|e| (s.clone(), e)))
-            .collect::<Option<Vec<_>>>();
+        let reads = heads.reads(
+            &host_stream,
+            [&attempt_stream, &scale_set_stream, &pool_stream]
+                .into_iter()
+                .chain(&retiring),
+        );
         let (Some(own), Some(reads)) = (heads.expected(&host_stream), reads) else {
             return Saved::failed("conflict");
         };
@@ -774,8 +878,22 @@ impl Heads {
         }
     }
 
-    fn hosts(&self) -> impl Iterator<Item = &StreamId> {
-        self.0.keys().filter(|s| s.as_str().starts_with("host-"))
+    /// The expected revision of each of `streams` and of every host stream but `own`, or `None`
+    /// when one of them is not known any more.
+    fn reads<'a>(
+        &'a self,
+        own: &StreamId,
+        streams: impl IntoIterator<Item = &'a StreamId>,
+    ) -> Option<Vec<(StreamId, ExpectedRevision)>> {
+        let hosts = self
+            .0
+            .keys()
+            .filter(|s| s.as_str().starts_with("host-") && *s != own);
+        streams
+            .into_iter()
+            .chain(hosts)
+            .map(|s| self.expected(s).map(|e| (s.clone(), e)))
+            .collect()
     }
 
     /// Moves every stream a unit of this pass appended to its new head when the unit's first
@@ -927,7 +1045,7 @@ fn holds_of(slot: &SlotRow) -> Footprint {
 
 /// The pass's inputs from the read side: hosts with their leases joined to their attempts,
 /// configured pools with their policy and scale set. Pure. Pinned by
-/// `tests/store/reconciler.rs::should_reserve_for_assigned_jobs_when_a_pass_reads_the_fleet`.
+/// `tests/store/reconciler.rs::should_reserve_for_trusted_jobs_when_a_pass_reads_the_fleet`.
 #[must_use]
 pub fn inputs_of(
     view: &FleetView,

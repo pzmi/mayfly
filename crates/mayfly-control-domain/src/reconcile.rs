@@ -15,12 +15,20 @@
 //! - **Capacity** from each host's latest *applied* report only (ADR 0024), through
 //!   [`capacity::plan`]: never more than reported (I03), carve-outs that fit the host together
 //!   (I24), nothing while the gate or the pool's terms are closed (I08, I26, I27).
-//! - **Demand** from the pool's scale set: `totalAssignedJobs` of its latest statistics, the
-//!   shortfall over its activating, listening and busy runners ([`demand::shortfall`]), served
-//!   first by prepared and preparing VMs, plus the `min_prepared` deficit: the pool's `waiting`.
-//!   It is never capped by a carve-out or the `maxCapacity` sent (DEC-06F, ADR 0069: a capped
+//! - **Demand** from the pool's scale set: the jobs it classified trusted that wait for a runner
+//!   ([`demand::jobs_waiting`], CP-11), the shortfall over its activating and listening runners
+//!   ([`demand::shortfall`]), served first by prepared and preparing VMs, plus the `min_prepared`
+//!   deficit: the pool's `waiting`. A refused job, or one whose run is not looked up yet, counts
+//!   for nothing, whatever `totalAssignedJobs` says
+//!   (`tests/reconcile.rs::should_reserve_nothing_when_the_assigned_jobs_are_refused_or_pending`);
+//!   a busy runner's job has left the waiting ones, so it is not subtracted from them
+//!   (`tests/reconcile.rs::should_reserve_for_each_trusted_job_when_other_runners_are_busy`).
+//!   A runner that exited with no job bound serves none either: when GitHub's `JobStarted` for a
+//!   short job is late, that job may be given a second VM, which then serves the next one or is
+//!   retired as surplus; a job never waits on a runner that is gone.
+//!   The need is never capped by a carve-out or the `maxCapacity` sent (DEC-06F, ADR 0069: a capped
 //!   count feeds back, carved nothing, told nothing), and a [`CapacityPolicy::Demand`] pool is
-//!   planned with it (`tests/reconcile.rs::should_derive_waiting_beyond_live_runners_when_jobs_are_assigned`).
+//!   planned with it (`tests/reconcile.rs::should_derive_waiting_beyond_idle_runners_when_trusted_jobs_wait`).
 //! - **Each pool's policy** through its [`PolicyOf`] (the composition root maps the operator's
 //!   `capacity_policy` with `mayfly_composition::config::plan_policy`).
 //! - **Placement** (P17, CP-07): a pool is admissible on a host only once its pinned image's
@@ -50,6 +58,19 @@
 //!   hysteresis reads the surplus at each pass only: a surplus that dips and comes back between
 //!   two passes is seen as lasting (memory holds when it was first seen, not every reading), so
 //!   it times a surplus by the passes, never by the instants in between.
+//!   A **listening runner** no trusted job waits for is retired `surplus` too (U6, CP-11), once it
+//!   has been one for the same hysteresis: its job was cancelled before it started. Each runner
+//!   is timed on its own ([`PassMemory::idle_since`]), so on a busy pool a runner whose job's
+//!   start is just being read never inherits another's wait. The time starts again whenever the
+//!   pool has no surplus runner, the scale set's session is not active (its jobs are not known
+//!   then), the runner's scope drains, the pass is in safe mode or the retirement was requested;
+//!   a retirement planned but not decided (a conflict) keeps it ([`keep_idle_since`]).
+//!   P11 then removes the runner from GitHub before its VM stops, and a busy answer withdraws the
+//!   retirement (I21), after which the hysteresis runs again. A paused pool's runners are retired
+//!   as well; an activating one is not counted as serving the job a listening one may take
+//!   (`tests/reconcile.rs::should_retire_a_listening_runner_only_after_the_hysteresis_when_no_trusted_job_waits`,
+//!   `should_restart_a_runners_hysteresis_when_it_stops_being_surplus`,
+//!   `should_time_each_runner_on_its_own_when_others_come_and_go`).
 //!   An attempt whose retirement is already requested (`LeaseView::retiring`) is neither
 //!   retired again nor counted as a runner or a prepared VM.
 //! - `Start` (P2's driver, CP-10): every reservation with no `AttemptStarted` yet, on a host
@@ -64,10 +85,10 @@
 //!   `tests/reconcile.rs::should_start_a_reserved_lease_only_when_its_host_admits_and_its_pin_is_placed`).
 //! - `Activate` (P9, CP-09): the pool's prepared attempts of its current pin, the oldest first,
 //!   are granted (`Host`'s `GrantActivation`) and their activation begun (`Attempt`'s
-//!   `BeginActivation`), as many as the fewest of: the shortfall (`totalAssignedJobs` beyond
-//!   the activating, listening and busy runners), the prepared attempts, and the room
-//!   [`demand::runner_may_start`] leaves (a classified-trusted job waiting beyond the idle
-//!   runners, the pool open and its scale set's session active: ADR 0090). A pool with no
+//!   `BeginActivation`), as many as the fewest of: the shortfall (the trusted jobs waiting beyond
+//!   the activating and listening runners), the prepared attempts, and the room
+//!   [`demand::runner_may_start`] leaves (the pool open and its scale set's session active:
+//!   ADR 0090). A pool with no
 //!   scale set, or whose scale set knows of no such job, is granted nothing, and its attempts
 //!   stay prepared (pinned by
 //!   `tests/reconcile.rs::should_grant_within_the_shortfall_and_the_trusted_room_when_attempts_are_prepared`,
@@ -108,7 +129,9 @@
 //! (I29).
 //!
 //! The pass composes actions `formal/scheduling.qnt` already models: a reservation within
-//! `planOf`'s carve (`reserve`, `carveOutAdmissible`), a release on evidence (`release`),
+//! `planOf`'s carve for a trusted job no VM serves (`reserve`, `needsVm`,
+//! `reservationsWithinDemand`, `carveOutAdmissible`), the retirement of a surplus listening runner
+//! (`retireSurplus`, `surplusKeepsNeededRunners`), a release on evidence (`release`),
 //! `completeDrain`, a start once the pin is placed (`startAttempt`, CP-10: planned only where the
 //! host would admit, stricter than its guard), a grant within the pool's jobs (`grant`,
 //! `canGrant`, CP-09); its retirement
@@ -143,7 +166,8 @@ pub const fn exact(_waiting: u32) -> CapacityPolicy {
 /// The pass's timing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
-    /// How long a pool's surplus of prepared VMs must last before any is retired.
+    /// How long a pool's surplus of prepared VMs, or one listening runner's having no job to wait
+    /// for, must last before it is retired.
     pub hysteresis: Millis,
     /// How long a reservation may wait for its `AttemptStarted` (P2's T_start) before the slot
     /// is released `attempt_never_started`.
@@ -293,6 +317,9 @@ pub struct PoolView {
 pub struct PassMemory {
     /// When each pool's current surplus of prepared VMs was first seen.
     pub surplus_since: BTreeMap<PoolName, Millis>,
+    /// When each listening runner of a pool with more of them than trusted jobs waiting was first
+    /// seen so (CP-11).
+    pub idle_since: BTreeMap<AttemptId, Millis>,
     /// When each lease with no `AttemptStarted` was first seen.
     pub unstarted_since: BTreeMap<AttemptId, Millis>,
     /// The refusals already read, by attempt: the revision of each.
@@ -392,15 +419,19 @@ pub struct PoolNeed {
     pub runners: RunnerCounts,
     /// VMs on their way to Prepared, reservations not started included.
     pub preparing: u32,
-    /// `totalAssignedJobs`, 0 before any statistics.
+    /// `totalAssignedJobs`, 0 before any statistics: what GitHub says, never demand.
     pub assigned: u32,
-    /// [`demand::shortfall`] of `assigned`.
+    /// The trusted jobs that wait for a runner ([`demand::jobs_waiting`]).
+    pub jobs: u32,
+    /// [`demand::shortfall`] of `jobs`.
     pub shortfall: u32,
     /// The new VMs it waits for: the shortfall beyond prepared and preparing VMs, plus the
     /// `min_prepared` deficit; 0 while it may not admit.
     pub waiting: u32,
     /// Prepared VMs beyond the shortfall and `min_prepared`, preparing VMs not counted.
     pub surplus: u32,
+    /// Listening runners beyond `jobs`, 0 while the pool drains or its session is not active.
+    pub surplus_runners: u32,
 }
 
 /// One pass's plan.
@@ -508,8 +539,9 @@ fn need_of(pool: &PoolView, tally: Tally, safe_mode: bool) -> PoolNeed {
         busy: tally.busy,
         prepared: tally.prepared_current,
     };
-    let assigned = pool.scale_set.and_then(|s| s.assigned).unwrap_or(0);
-    let shortfall = demand::shortfall(assigned, &runners);
+    let assigned = pool.scale_set.and_then(|s| s.assigned);
+    let jobs = demand::jobs_waiting(pool.scale_set.map_or(0, |s| s.waiting), assigned);
+    let shortfall = demand::shortfall(jobs, &runners);
     let in_flight = tally.preparing.saturating_add(tally.prepared_current);
     let for_jobs = shortfall.saturating_sub(in_flight);
     let spare = in_flight.saturating_sub(shortfall);
@@ -518,10 +550,13 @@ fn need_of(pool: &PoolView, tally: Tally, safe_mode: bool) -> PoolNeed {
     // and the job it was counted for would wait for it while a ready VM was retired (CP-10)
     let spare_prepared = tally.prepared_current.saturating_sub(shortfall);
     let open = admits(pool.mode) && !safe_mode;
+    // without an active session the jobs that wait are not known, so no runner is surplus
+    let jobs_known = !safe_mode && pool.scale_set.is_some_and(|s| s.active);
     PoolNeed {
         runners,
         preparing: tally.preparing,
-        assigned,
+        assigned: assigned.unwrap_or(0),
+        jobs,
         shortfall,
         waiting: if open {
             for_jobs.saturating_add(deficit)
@@ -530,6 +565,11 @@ fn need_of(pool: &PoolView, tally: Tally, safe_mode: bool) -> PoolNeed {
         },
         surplus: if open {
             spare_prepared.saturating_sub(pool.min_prepared)
+        } else {
+            0
+        },
+        surplus_runners: if jobs_known && !drains(pool.mode) {
+            tally.listening.saturating_sub(jobs)
         } else {
             0
         },
@@ -651,6 +691,7 @@ pub fn plan_pass(inputs: &PassInputs) -> Pass {
     let reservations = commands;
     let mut commands = capacity_commands;
     if safe {
+        memory.idle_since.clear();
         commands.extend(reservations);
     } else {
         let (releases, completions) = cleanup(&hosts, &pools, now, inputs.settings, &mut memory);
@@ -796,8 +837,8 @@ fn needs_of(hosts: &[HostView], pools: &[&PoolView], safe: bool) -> BTreeMap<Poo
 }
 
 /// Retirements: the drained scope (a granted attempt whose activation did not begin included,
-/// CP-09), images no longer pinned, and a surplus that lasted the hysteresis. Never a
-/// quarantined lease, never a busy runner.
+/// CP-09), images no longer pinned, and the prepared VMs and listening runners whose surplus
+/// lasted the hysteresis. Never a quarantined lease, never a busy runner.
 fn retirements(
     hosts: &[HostView],
     pool_of: &BTreeMap<&PoolName, &PoolView>,
@@ -809,6 +850,7 @@ fn retirements(
 ) -> Vec<PassCommand> {
     let mut retired: BTreeMap<AttemptId, RetireReason> = BTreeMap::new();
     let mut surplus_candidates: BTreeMap<&PoolName, Vec<(&HostId, AttemptId)>> = BTreeMap::new();
+    let mut idle: BTreeMap<&PoolName, Vec<AttemptId>> = BTreeMap::new();
     for host in hosts {
         for lease in &host.leases {
             let Some(pool) = pool_of.get(&lease.pool) else {
@@ -832,11 +874,14 @@ fn retirements(
                         .push((&host.host_id, lease.attempt_id));
                     None
                 }
+                RunnerStage::Listening => {
+                    idle.entry(&pool.pool).or_default().push(lease.attempt_id);
+                    None
+                }
                 RunnerStage::NotStarted
                 | RunnerStage::Preparing
                 | RunnerStage::Granted
                 | RunnerStage::Activating
-                | RunnerStage::Listening
                 | RunnerStage::Busy
                 | RunnerStage::Ending
                 | RunnerStage::Gone(..)
@@ -870,6 +915,60 @@ fn retirements(
             });
         }
     }
+    for attempt_id in surplus_runners(&idle, needs, now, settings, memory) {
+        out.push(PassCommand::Retire {
+            attempt_id,
+            reason: RetireReason::Surplus,
+        });
+    }
+    out
+}
+
+/// Puts back into `memory`, a pass's, since when `attempt_id` was surplus in the memory `before`
+/// it: the pass planned its retirement (which drops the time) and the save did not decide it, so
+/// the runner has not begun to wait again. A no-op for an attempt that was not timed. Pinned by
+/// `crates/mayfly-control/tests/store/activation.rs::should_retire_the_surplus_runner_at_the_next_pass_when_its_retirement_met_a_conflict`.
+pub fn keep_idle_since(memory: &mut PassMemory, before: &PassMemory, attempt_id: AttemptId) {
+    if let Some(first) = before.idle_since.get(&attempt_id) {
+        memory.idle_since.insert(attempt_id, *first);
+    }
+}
+
+/// The listening runners (`idle`, per pool) whose surplus lasted the hysteresis, at most the
+/// pool's `surplus_runners`, the longest first (CP-11, U6). Each is timed from the pass that first
+/// saw it listening in a pool with a surplus; the time is dropped once either ends, and once its
+/// retirement is planned, so a withdrawn one (a busy answer, I21) waits the hysteresis again; the
+/// driver puts it back when the retirement was not decided ([`keep_idle_since`]).
+fn surplus_runners(
+    idle: &BTreeMap<&PoolName, Vec<AttemptId>>,
+    needs: &BTreeMap<PoolName, PoolNeed>,
+    now: Millis,
+    settings: Settings,
+    memory: &mut PassMemory,
+) -> Vec<AttemptId> {
+    let mut since = BTreeMap::new();
+    let mut out = Vec::new();
+    for (pool, runners) in idle {
+        let surplus = needs.get(*pool).map_or(0, |n| n.surplus_runners);
+        if surplus == 0 {
+            continue;
+        }
+        let mut lasted = Vec::new();
+        for attempt_id in runners {
+            let first = memory.idle_since.get(attempt_id).copied().unwrap_or(now);
+            since.insert(*attempt_id, first);
+            if now.get().saturating_sub(first.get()) >= settings.hysteresis.get() {
+                lasted.push((first, *attempt_id));
+            }
+        }
+        lasted.sort_unstable();
+        let take = usize::try_from(surplus).unwrap_or(usize::MAX);
+        for (_, attempt_id) in lasted.into_iter().take(take) {
+            since.remove(&attempt_id);
+            out.push(attempt_id);
+        }
+    }
+    memory.idle_since = since;
     out
 }
 

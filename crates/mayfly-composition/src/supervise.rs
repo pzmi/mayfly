@@ -168,8 +168,9 @@ pub struct Notifier {
     pub relay: Kicks,
     /// The reconciler.
     pub reconciler: Kicks,
-    /// The reconciler's wake for an attempt that became Prepared (CP-10): only the attempt
-    /// streams a commit appended `attempt_prepared` to ([`kick_prepared`]).
+    /// The reconciler's wake for an attempt that became Prepared (CP-10), was given its job or
+    /// whose runner exited (CP-11): only the attempt streams a commit appended `attempt_prepared`,
+    /// `job_bound` or `runner_exited` to ([`kick_prepared`]).
     pub prepared: Kicks,
     /// The image placement manager (CP-07).
     pub placement: Kicks,
@@ -248,7 +249,7 @@ impl Notifier {
 
 impl StoreNotifier for Notifier {
     /// Pinned by `tests::should_kick_every_reader_when_a_unit_commits` and
-    /// `tests::should_kick_the_prepared_wake_only_when_an_attempt_becomes_prepared`.
+    /// `tests::should_kick_the_prepared_wake_only_when_an_attempt_is_prepared_given_its_job_or_exited`.
     fn committed(&self, commit: &Committed) {
         self.saga.committed(commit);
         self.relay.committed(commit);
@@ -416,7 +417,7 @@ mod tests {
     }
 
     #[test]
-    fn should_kick_the_prepared_wake_only_when_an_attempt_becomes_prepared() {
+    fn should_kick_the_prepared_wake_only_when_an_attempt_is_prepared_given_its_job_or_exited() {
         // given
         let notifier = Notifier::new();
         let attempt = StreamId::new("attempt-1").unwrap_or_else(|e| panic!("{e}"));
@@ -441,10 +442,16 @@ mod tests {
         let on_clone = notifier.prepared.take();
         notifier.committed(&commit("attempt_prepared"));
         let on_prepared = notifier.prepared.take();
+        notifier.committed(&commit("job_bound"));
+        let on_job = notifier.prepared.take();
+        notifier.committed(&commit("runner_exited"));
+        let on_exit = notifier.prepared.take();
 
         // then
         assert!(on_clone.is_empty());
-        assert_eq!(on_prepared, [attempt]);
+        assert_eq!(on_prepared, std::slice::from_ref(&attempt));
+        assert_eq!(on_job, std::slice::from_ref(&attempt));
+        assert_eq!(on_exit, [attempt]);
     }
 
     #[test]

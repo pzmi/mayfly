@@ -371,7 +371,9 @@ pub struct PoolConfig {
     /// absent, a subset of it otherwise.
     pub allowed_events: BTreeSet<EventName>,
     /// `cancel_refused_runs` (ADR 0090, default false, "Actions: Write"): a refused run is
-    /// cancelled instead of sent to a refusal sink.
+    /// cancelled instead of sent to a refusal sink. The operator sets it before
+    /// `allowed_repositories` names a public repository, until IMG-03 builds the sink (owner,
+    /// 2026-12-22, `doc/security.md`): documented, not checked here.
     pub cancel_refused_runs: bool,
 }
 
@@ -412,7 +414,7 @@ pub enum CapacityPolicy {
 /// The capacity policy a reconciler pass hands `capacity::plan` for a pool configured with
 /// `policy` (ADR 0069, DEC-06F): `exact` is `Exact` whatever waits; `demand` is
 /// `Demand { waiting }`, where `waiting` is what the pass derives for the pool (CP-03): its
-/// scale set's latest `totalAssignedJobs` beyond its live runners, plus its `min_prepared`
+/// trusted jobs that wait beyond its idle runners (CP-11), plus its `min_prepared`
 /// deficit, never capped by the pool's carve-out (a capped count would feed back: carved
 /// nothing, told nothing). Without this mapping the key would be parsed and ignored:
 /// [`reconciler_policies`] hands it to the reconciler (CP-03), which RT-02 wires. Pinned by

@@ -97,18 +97,27 @@ module scheduling_machine {
   /// waiting for new VMs. Both are fixed at `init`: the properties are stated for a fixed demand.
   /// `pins` and `bases` are the image placement the pass reads (CP-07): each pool's pinned image
   /// (1 or 2) and, per pool, the images whose base is materialised on this host.
-  /// `jobs` is what bounds the reconciler's grants per pool (CP-09, P9): the jobs a runner may
-  /// start for, the fewer of the pool's shortfall and the room `demand::runner_may_start` leaves
-  /// (classified-trusted jobs waiting beyond the idle runners, while the pool is open and its
-  /// session active; `formal/scaleset.qnt`'s `vmMayStart`). Chosen at `init`; it only falls
-  /// (`jobLeaves`: a job leaves the scale set between a pass's read and its save), the
-  /// scale-set model owning how it rises. The Rust pass recomputes the bound at every pass from
-  /// its read and saves the grant with that read's revisions, so the guard here is read at the
-  /// commit. One host: a grant on another host moves that host's stream, which the Rust grant
-  /// reads too (`tests/store/activation.rs::should_grant_no_second_attempt_when_a_racing_pass_on_another_host_read_before_the_first_grant`).
+  /// `jobs` is the demand of each pool (CP-09, CP-11): the jobs a runner may start for, those
+  /// mayfly classified trusted that wait for one (`formal/scaleset.qnt`'s `vmWaiting`; on GHES
+  /// the acquired offers), never more than GitHub says are assigned. It bounds both the
+  /// reservations and the grants. It falls when a job leaves the scale set (`jobLeaves`: it was
+  /// cancelled) or starts on a runner (`jobStarts`), and rises when a job's run lookup classifies
+  /// it trusted (`jobClassified`). `pending` counts the jobs GitHub assigned that are not
+  /// trusted: not looked up yet, or refused. Nothing but `jobClassified` reads it: such a job
+  /// starts no VM. Both are chosen at `init`. The Rust pass recomputes the demand at every pass
+  /// from its read and saves each reservation and each grant with that read's revisions, so the
+  /// guards here are read at the commit. One host: a write on another host moves that host's
+  /// stream, which the Rust saves read too (`tests/store/activation.rs::should_grant_no_second_attempt_when_a_racing_pass_on_another_host_read_before_the_first_grant`).
+  /// A pool's `min_prepared` VMs, held ahead of any job, are 0 here.
+  /// `busy` and `retiring` are what the attempts' streams say of their runners (CP-11): those given
+  /// a job (`jobStarts`; for good, since a runner serves one job), and those whose retirement is
+  /// requested and neither confirmed nor withdrawn, which serve no waiting job. Kept here, not in
+  /// the leases: the host's stream does not know them, and the capacity plan, which folds the
+  /// leases, does not depend on them (Apalache checks the plan at every step).
   type Host = {
     report: Report, gateClosed: bool, drain: str, policy: str -> str, waiting: str -> int,
-    pins: str -> int, bases: str -> Set[int], jobs: str -> int,
+    pins: str -> int, bases: str -> Set[int], jobs: str -> int, pending: str -> int,
+    busy: Set[int], retiring: Set[int],
   }
 
   type Terms = { rev: int, open: bool }
@@ -156,8 +165,12 @@ module scheduling_machine {
     staleApplied: bool,
     // a reservation for a pool whose breaker was tripped at the terms the host holds
     trippedAdmitted: bool,
-    // a grant that left its pool with more granted leases than jobs at the commit (CP-09)
+    // a grant that left its pool with more idle runners than jobs at the commit (CP-09)
     grantedBeyondDemand: bool,
+    // a reservation that left its pool with more VMs to serve a job than jobs at the commit (CP-11)
+    reservedBeyondDemand: bool,
+    // an idle runner retired as surplus while a job waited for it (CP-11)
+    retiredNeeded: bool,
   }
 
   var host: Host
@@ -457,7 +470,7 @@ module scheduling_machine {
   pure val ALL_EXACT: str -> str = POOLS.mapBy(_ => EXACT)
   pure val NO_WAITING: str -> int = POOLS.mapBy(_ => 0)
 
-  /// Every pool with `MAX_RUNNING` jobs a runner may start for: grants bounded by its terms only.
+  /// Every pool with `MAX_RUNNING` jobs a runner may start for: bounded by its terms only.
   pure val ALL_JOBS: str -> int = POOLS.mapBy(_ => MAX_RUNNING)
 
   action initWith(foreignMem: int, foreignMacos: int): bool =
@@ -472,10 +485,17 @@ module scheduling_machine {
   action initJobs(
     foreignMem: int, foreignMacos: int, policy: str -> str, waiting: str -> int,
     jobs: str -> int,
+  ): bool = initAssigned(foreignMem, foreignMacos, policy, waiting, jobs, NO_WAITING)
+
+  /// `initJobs` with the jobs of each pool GitHub assigned that are not trusted (CP-11).
+  action initAssigned(
+    foreignMem: int, foreignMacos: int, policy: str -> str, waiting: str -> int,
+    jobs: str -> int, pending: str -> int,
   ): bool = all {
     host' = {
       report: NO_REPORT, gateClosed: false, drain: NO_DRAIN, policy: policy, waiting: waiting,
       pins: POOLS.mapBy(_ => 1), bases: POOLS.mapBy(_ => Set()), jobs: jobs,
+      pending: pending, busy: Set(), retiring: Set(),
     },
     leases' = ATTEMPTS.mapBy(_ =>
       { phase: FREE, slot: NO_SLOT, gen: 0, pool: LINUX, running: false, started: false, img: 0 }),
@@ -494,7 +514,7 @@ module scheduling_machine {
       quarantineReleasedEarly: false, autoDeleteQuarantined: false, createdUnleased: false,
       staleApplied: false,
       trippedAdmitted: false,
-      grantedBeyondDemand: false,
+      grantedBeyondDemand: false, reservedBeyondDemand: false, retiredNeeded: false,
     },
   }
 
@@ -507,10 +527,13 @@ module scheduling_machine {
     nondet macosWaiting = 0.to(MAX_RUNNING).oneOf()
     nondet linuxJobs = 0.to(MAX_RUNNING).oneOf()
     nondet macosJobs = 0.to(MAX_RUNNING).oneOf()
-    initJobs(fm, fmac,
+    nondet linuxPending = Set(0, 1).oneOf()
+    nondet macosPending = Set(0, 1).oneOf()
+    initAssigned(fm, fmac,
       Map(LINUX -> linuxPolicy, MACOS -> macosPolicy),
       Map(LINUX -> linuxWaiting, MACOS -> macosWaiting),
-      Map(LINUX -> linuxJobs, MACOS -> macosJobs))
+      Map(LINUX -> linuxJobs, MACOS -> macosJobs),
+      Map(LINUX -> linuxPending, MACOS -> macosPending))
   }
 
   // ---- the data plane ----------------------------------------------------------------------
@@ -625,8 +648,45 @@ module scheduling_machine {
     applyReport(r)
   }
 
-  /// `ReserveSlot`: the lowest free slot, its next generation, within the last report.
-  action reserve(a: int, pool: str): bool = {
+  /// A lease that can still serve a waiting job: live, not quarantined, its runner given no job
+  /// yet, not retiring, and its VM not gone. A busy runner serves none: its job left `jobs` when
+  /// it started, so counting it would leave a waiting job without a VM (CP-11).
+  def serves(ls: int -> Lease, a: int): bool = servesOn(host, ls, a)
+
+  /// `serves` on a given host: the ghosts count the leases as their step leaves them.
+  def servesOn(h: Host, ls: int -> Lease, a: int): bool = and {
+    runner(ls.get(a)),
+    not(h.busy.contains(a)),
+    not(h.retiring.contains(a)),
+    not(created.get(a) and vms.get(a) == ABSENT),
+  }
+
+  /// The leases of `pool` that can still serve a waiting job: reserved, prepared or idle runners.
+  def servingOf(ls: int -> Lease, pool: str): int =
+    ATTEMPTS.fold(0, (s, a) => if (ls.get(a).pool == pool and serves(ls, a)) s + 1 else s)
+
+  /// The idle runners among them: granted, activating or listening.
+  def idleOf(ls: int -> Lease, pool: str): int = idleOn(host, ls, pool)
+
+  def idleOn(h: Host, ls: int -> Lease, pool: str): int =
+    ATTEMPTS.fold(0, (s, a) =>
+      if (ls.get(a).pool == pool and ls.get(a).phase == ACTIVATED and servesOn(h, ls, a)) s + 1
+      else s)
+
+  /// Whether `pool` waits for one more VM (CP-11): a job a runner may start for that no lease of
+  /// the pool will serve. `pending` jobs are not read.
+  def needsVm(ls: int -> Lease, pool: str): bool = servingOf(ls, pool) < host.jobs.get(pool)
+
+  /// `ReserveSlot`, planned by the pass for a job no VM serves (`needsVm`): the lowest free slot,
+  /// its next generation, within the last report. The Rust save carries the revisions the pass
+  /// read (every host stream and the pool's scale set), so a job that left since refuses it.
+  action reserve(a: int, pool: str): bool = all {
+    needsVm(leases, pool),
+    reserveSlot(a, pool),
+  }
+
+  /// `ReserveSlot` as the `Host` aggregate decides it: capacity, gate and terms, no demand.
+  action reserveSlot(a: int, pool: str): bool = {
     val s = lowest(freeSlotsOf(host.report, leases))
     val gen = slotGen.get(s) + 1
     val after = leases.set(a,
@@ -657,18 +717,16 @@ module scheduling_machine {
         afterDrain: g.afterDrain or host.drain != NO_DRAIN,
         trippedAdmitted: g.trippedAdmitted
           or (pools.get(pool).tripped and terms.get(pool).rev == pools.get(pool).rev),
+        // counted on the leases the step leaves, not by its guard
+        reservedBeyondDemand: g.reservedBeyondDemand
+          or servingOf(after, pool) > host.jobs.get(pool),
       },
     }
   }
 
-  /// The leases of `pool` granted: runners (activating, listening or busy) as the pass counts
-  /// them, whatever their attempt has recorded since the grant.
-  pure def activatedOf(ls: int -> Lease, pool: str): int =
-    countOf(ls, pool, l => l.phase == ACTIVATED)
-
   /// Whether the reconciler's pass may grant `a` (CP-09, P9): its attempt started (the pass
   /// grants a Prepared attempt only; preparation itself is `lifecycle`'s) and its pool has a job
-  /// no granted lease serves (`jobs`). The pass saves the grant with the host stream at the
+  /// no idle runner serves (`jobs`; a busy one's job has left it). The pass saves the grant with the host stream at the
   /// revision it read and reads of every other host stream, the attempt stream, the pool stream
   /// and the scale-set stream at theirs (ADR 0041), so a grant that commits in between (a racing pass) refuses
   /// the unit: one atomic step here, the guard read at the commit
@@ -676,11 +734,12 @@ module scheduling_machine {
   def canGrant(ls: int -> Lease, a: int): bool = and {
     ls.get(a).phase == RESERVED,
     ls.get(a).started,
-    activatedOf(ls, ls.get(a).pool) < host.jobs.get(ls.get(a).pool),
+    not(host.retiring.contains(a)),
+    idleOf(ls, ls.get(a).pool) < host.jobs.get(ls.get(a).pool),
   }
 
-  /// The ghost after granting `a`: a grant beyond the pool's jobs at the commit, or while the
-  /// gate, the drain or the terms were closed.
+  /// The ghost after granting `a`: a grant beyond the pool's jobs at the commit, counted on the
+  /// leases the step leaves, or while the gate, the drain or the terms were closed.
   def grantGhost(a: int): Ghost = {
     val l = leases.get(a)
     val after = leases.set(a, { ...l, phase: ACTIVATED })
@@ -688,7 +747,7 @@ module scheduling_machine {
       grantedClosed: g.grantedClosed or not(gateOpen(host)) or not(terms.get(l.pool).open),
       afterDrain: g.afterDrain or host.drain != NO_DRAIN,
       grantedBeyondDemand: g.grantedBeyondDemand
-        or activatedOf(after, l.pool) > host.jobs.get(l.pool) }
+        or idleOf(after, l.pool) > host.jobs.get(l.pool) }
   }
 
   /// `GrantActivation`: only with the gate and the pool's terms open (I26), never after drain
@@ -703,14 +762,97 @@ module scheduling_machine {
     }
   }
 
-  /// A job leaves `pool`'s scale set (it started on a runner, completed or was cancelled): one
-  /// fewer job a new runner may start for (CP-09). The world, between a pass's read and its save.
-  action jobLeaves(pool: str): bool = all {
-    host.jobs.get(pool) > 0,
-    host' = { ...host, jobs: host.jobs.set(pool, host.jobs.get(pool) - 1) },
+  /// The world changes what the scale set and the attempts say, never the host's own stream.
+  action jobsMove(h: Host): bool = all {
+    host' = h,
     leases' = leases, slotGen' = slotGen, terms' = terms, pools' = pools, dp' = dp, vms' = vms,
     created' = created, sent' = sent,
     g' = { ...g, lastKind: "world" },
+  }
+
+  /// A job leaves `pool`'s scale set before it starts (cancelled): one fewer job a runner may
+  /// start for (CP-09). The world, between a pass's read and its save too. The runner that
+  /// waited for it stays idle until another job comes or it is retired (`retireSurplus`).
+  action jobLeaves(pool: str): bool = all {
+    host.jobs.get(pool) > 0,
+    jobsMove({ ...host, jobs: host.jobs.set(pool, host.jobs.get(pool) - 1) }),
+  }
+
+  /// A pending job's run lookup classified it trusted (`formal/scaleset.qnt`'s `lookupRun`):
+  /// only now does a VM start for it (CP-11).
+  action jobClassified(pool: str): bool = all {
+    host.pending.get(pool) > 0,
+    host.jobs.get(pool) < MAX_RUNNING,
+    jobsMove({ ...host,
+      jobs: host.jobs.set(pool, host.jobs.get(pool) + 1),
+      pending: host.pending.set(pool, host.pending.get(pool) - 1) }),
+  }
+
+  /// GitHub gives a waiting job to the idle runner of `a`, whichever it picks: the job leaves
+  /// `jobs` and the runner is busy. A job that lands on a runner being retired withdraws the
+  /// retirement (I21).
+  action jobStarts(a: int): bool = {
+    val pool = leases.get(a).pool
+    all {
+      leases.get(a).phase == ACTIVATED,
+      not(host.busy.contains(a)),
+      vms.get(a) == RUNNING,
+      host.jobs.get(pool) > 0,
+      jobsMove({ ...host,
+        jobs: host.jobs.set(pool, host.jobs.get(pool) - 1),
+        busy: host.busy.union(Set(a)),
+        retiring: host.retiring.exclude(Set(a)) }),
+    }
+  }
+
+  // ---- retirement (CP-11, U6, P11) ----------------------------------------------------------
+
+  /// Whether the idle runner of `a` is surplus: its pool has more idle runners than jobs that
+  /// wait for one.
+  def surplusRunner(ls: int -> Lease, a: int): bool = and {
+    ls.get(a).phase == ACTIVATED,
+    serves(ls, a),
+    idleOf(ls, ls.get(a).pool) > host.jobs.get(ls.get(a).pool),
+  }
+
+  /// The retirement of `a` requested: no lease of the pool counts on it any more. An idle runner
+  /// was needed when the step leaves its pool fewer idle runners than jobs that wait.
+  action requestRetirement(a: int): bool = {
+    val pool = leases.get(a).pool
+    val after = { ...host, retiring: host.retiring.union(Set(a)) }
+    commit("command", after, leases, { ...g,
+      retiredNeeded: g.retiredNeeded or (leases.get(a).phase == ACTIVATED and serves(leases, a)
+        and idleOn(after, leases, pool) < host.jobs.get(pool)) })
+  }
+
+  /// `RequestRetirement{surplus}` of a listening runner no trusted job waits for (U6). The pass
+  /// plans it only once that has lasted the hysteresis: a delay, which this untimed model leaves
+  /// out, since it only removes behaviours. Its runner is then removed from GitHub before its VM
+  /// stops: that order is `formal/registration.qnt`'s and `formal/lifecycle.qnt`'s (I21). The
+  /// jobs are read at the commit: the Rust save reads the pool's scale-set stream where the pass
+  /// did, so a job classified trusted in between refuses it (`retireOnStaleReadViolatesTest` is
+  /// the save without that read).
+  action retireSurplus(a: int): bool = all {
+    surplusRunner(leases, a),
+    requestRetirement(a),
+  }
+
+  /// A started attempt with no runner yet is retired, for whatever reason (a prepared surplus, a
+  /// replaced image, a spent retry budget): it serves no job any more, and its place may be
+  /// reserved again before its VM is gone.
+  action retireUnregistered(a: int): bool = all {
+    leases.get(a).phase == RESERVED,
+    leases.get(a).started,
+    not(host.retiring.contains(a)),
+    requestRetirement(a),
+  }
+
+  /// GitHub answers busy to the removal of a retiring runner: the retirement is withdrawn and
+  /// the runner kept (I21), before or without the job's start being read (`jobStarts`).
+  action withdrawRetirement(a: int): bool = all {
+    leases.get(a).phase == ACTIVATED,
+    host.retiring.contains(a),
+    commit("command", { ...host, retiring: host.retiring.exclude(Set(a)) }, leases, g),
   }
 
   /// `QuarantineLease{vm_running}`: the lease keeps its slot and resources; a stopped VM's lease
@@ -964,6 +1106,11 @@ module scheduling_machine {
       repin(pool),
       evict(pool, img),
       jobLeaves(pool),
+      jobClassified(pool),
+      jobStarts(a),
+      retireSurplus(a),
+      retireUnregistered(a),
+      withdrawRetirement(a),
     }
   }
 
@@ -982,6 +1129,11 @@ module scheduling_machine {
       startAttempt(a),
       grant(a),
       jobLeaves(pool),
+      jobClassified(pool),
+      jobStarts(a),
+      retireSurplus(a),
+      retireUnregistered(a),
+      withdrawRetirement(a),
       dpCreate(a),
       foreignChanges,
       quarantine(a),
@@ -1064,11 +1216,27 @@ module scheduling_machine {
   /// (or never held), so a slot is never reserved again under a live VM.
   val noVmWithoutLease = not(g.createdUnleased)
 
-  /// grantsWithinDemand (CP-09, P9): no grant leaves its pool with more granted leases than
-  /// jobs a runner may start for (the fewer of its shortfall and `runner_may_start`'s room) at
-  /// its commit, racing passes and jobs leaving included. Checked at each grant: a job that
-  /// leaves afterwards (it started on that runner) lowers `jobs` below the leases granted for it.
+  /// grantsWithinDemand (CP-09, P9): no grant leaves its pool with more idle runners than jobs a
+  /// runner may start for at its commit, racing passes and jobs leaving included. Checked at each
+  /// grant: a job that is cancelled afterwards lowers `jobs` below the runners granted for it. A
+  /// busy runner is not counted: its job has left `jobs`.
   val grantsWithinDemand = not(g.grantedBeyondDemand)
+
+  /// reservationsWithinDemand (CP-11, P5): no reservation leaves its pool with more leases to
+  /// serve a job than jobs classified trusted that wait, at its commit: a refused job, or one not
+  /// classified yet, starts no VM, and no job is given two.
+  val reservationsWithinDemand = not(g.reservedBeyondDemand)
+
+  /// surplusKeepsNeededRunners (CP-11, U6): no retirement takes an idle runner a waiting job
+  /// needs.
+  val surplusKeepsNeededRunners = not(g.retiredNeeded)
+
+  /// busyRunnerNeverRetiring (CP-11, I21): a runner whose job is not known over is never being
+  /// retired; a job that lands on a retiring one withdraws the retirement. A `busy` runner's job is
+  /// never known over here: the retirement of one whose job is (`job_done`, P12's grace) is
+  /// `formal/lifecycle.qnt`'s and `formal/registration.qnt`'s, and this model leaves it out.
+  val busyRunnerNeverRetiring =
+    ATTEMPTS.forall(a => not(host.busy.contains(a) and host.retiring.contains(a)))
 
   /// noStartWhileCapacityUnknown: the data plane never starts a VM while the memory it needs
   /// is not known; nothing unknown is assumed (ADR 0052).
@@ -1137,6 +1305,9 @@ module scheduling_machine {
     i26NoAdmissionWhileClosed,
     noGrantWhileClosed,
     grantsWithinDemand,
+    reservationsWithinDemand,
+    surplusKeepsNeededRunners,
+    busyRunnerNeverRetiring,
     i27BreakerBounded,
     i28QuarantineNeverAutoDeleted,
     i33DataPlaneNeverOvercommits,
@@ -1332,7 +1503,7 @@ module scheduling {
           report: { ...NO_REPORT, id: 1 }, gateClosed: not(t._4), drain: NO_DRAIN,
           policy: POOLS.mapBy(_ => t._2), waiting: POOLS.mapBy(_ => t._3),
           pins: POOLS.mapBy(_ => 1), bases: POOLS.mapBy(_ => if (t._6) Set(1) else Set()),
-          jobs: ALL_JOBS,
+          jobs: ALL_JOBS, pending: NO_WAITING, busy: Set(), retiring: Set(),
         }
         val ts = POOLS.mapBy(_ => { rev: 0, open: t._5 })
         shapeOf(h, ls, ts, t._1) == shapeOfCounts(countsOf(h, ls, ts, t._1))
@@ -1811,14 +1982,19 @@ module scheduling {
   /// One Linux job a runner may start for, none for macOS (CP-09).
   pure val ONE_LINUX_JOB: str -> int = Map(LINUX -> 1, MACOS -> 0)
 
+  /// Jobs for two Linux VMs and a macOS one, then all but one Linux job leave: prepared attempts
+  /// beyond the jobs, which the reservations alone no longer give (CP-11).
+  pure val JOBS_FOR_THREE: str -> int = Map(LINUX -> 2, MACOS -> 1)
+
   // CP-09 (P9): two prepared attempts and one job: the pass grants one, and a second pass (or
   // a racing one, whose save reads the host stream the first grant moved) grants nothing more;
   // a pool with no job is granted nothing, its attempts stay prepared.
   run racingGrantKeepsTheBoundTest = {
-    initJobs(0, 0, ALL_EXACT, NO_WAITING, ONE_LINUX_JOB).then(ready)
+    initJobs(0, 0, ALL_EXACT, NO_WAITING, JOBS_FOR_THREE).then(ready)
       .then(reserve(1, LINUX)).then(startAttempt(1))
       .then(reserve(2, LINUX)).then(startAttempt(2))
       .then(reserve(3, MACOS)).then(startAttempt(3))
+      .then(jobLeaves(LINUX)).then(jobLeaves(MACOS))
       .expect(canGrant(leases, 1) and canGrant(leases, 2) and not(canGrant(leases, 3)))
       .then(grant(1))
       .expect(leases.get(1).phase == ACTIVATED and not(canGrant(leases, 2)))
@@ -1851,9 +2027,10 @@ module scheduling {
   // Without the read, two passes that both read one job and two prepared attempts grant both:
   // `grantsWithinDemand` fails, so the read is needed.
   run grantOnStaleReadViolatesTest = {
-    initJobs(0, 0, ALL_EXACT, NO_WAITING, ONE_LINUX_JOB).then(ready)
+    initJobs(0, 0, ALL_EXACT, NO_WAITING, JOBS_FOR_THREE).then(ready)
       .then(reserve(1, LINUX)).then(startAttempt(1))
       .then(reserve(2, LINUX)).then(startAttempt(2))
+      .then(jobLeaves(LINUX))
       .then(grant(1))
       .then(grantOnStaleRead(2))
       .expect(not(grantsWithinDemand))
@@ -1879,6 +2056,162 @@ module scheduling {
       .then(jobLeaves(LINUX))
       .then(grantOnStaleRead(1))
       .expect(not(grantsWithinDemand))
+  }
+
+  // ---- CP-11: only trusted jobs start a VM ---------------------------------------------------
+
+  /// No job a runner may start for, one Linux job assigned that is not trusted (CP-11).
+  pure val NO_JOBS: str -> int = POOLS.mapBy(_ => 0)
+  pure val ONE_LINUX_PENDING: str -> int = Map(LINUX -> 1, MACOS -> 0)
+
+  // CP-11: a job GitHub assigned that is refused, or whose run is not looked up yet, starts no VM,
+  // whatever the host could admit; once its lookup classifies it trusted it starts one, and only
+  // one.
+  run pendingJobStartsNoVmTest = {
+    initAssigned(0, 0, ALL_EXACT, NO_WAITING, NO_JOBS, ONE_LINUX_PENDING).then(ready)
+      .expect(canReserve(host, leases, terms, 1, LINUX) and not(needsVm(leases, LINUX)))
+      .then(jobClassified(LINUX))
+      .expect(needsVm(leases, LINUX))
+      .then(reserve(1, LINUX))
+      .expect(not(needsVm(leases, LINUX)) and allInvariants)
+  }
+
+  /// The negative control of `pendingJobStartsNoVmTest`: a reservation for `totalAssignedJobs`,
+  /// the pending and refused jobs counted (the demand before CP-11).
+  action reserveForAssigned(a: int, pool: str): bool = all {
+    servingOf(leases, pool) < host.jobs.get(pool) + host.pending.get(pool),
+    reserveSlot(a, pool),
+  }
+
+  run reserveForAssignedViolatesTest = {
+    initAssigned(0, 0, ALL_EXACT, NO_WAITING, NO_JOBS, ONE_LINUX_PENDING).then(ready)
+      .then(reserveForAssigned(1, LINUX))
+      .expect(not(reservationsWithinDemand))
+  }
+
+  // CP-11: a busy runner's job has left the waiting jobs, so it serves none of them: the job
+  // beside it still gets its VM (a count that subtracted the busy runner would starve it), and
+  // while that VM is on its way nothing more is reserved.
+  run busyRunnerServesNoWaitingJobTest = {
+    initJobs(0, 0, ALL_EXACT, NO_WAITING, ONE_LINUX_JOB).then(ready)
+      .then(reserve(1, LINUX)).then(startAttempt(1)).then(dpCreate(1)).then(grant(1))
+      .expect(not(needsVm(leases, LINUX)))
+      .then(jobStarts(1))
+      .expect(host.busy.contains(1) and host.jobs.get(LINUX) == 0 and not(needsVm(leases, LINUX)))
+      .then(jobsMove({ ...host, jobs: ONE_LINUX_JOB }))
+      .expect(needsVm(leases, LINUX))
+      .then(reserve(2, LINUX))
+      .expect(not(needsVm(leases, LINUX)) and allInvariants)
+  }
+
+  // CP-11: a VM that is gone, or an attempt being retired before it had a runner, serves no job:
+  // its job gets another VM.
+  run lostVmIsReplacedTest = {
+    initJobs(0, 0, ALL_EXACT, NO_WAITING, ONE_LINUX_JOB).then(ready)
+      .then(reserve(1, LINUX)).then(startAttempt(1)).then(dpCreate(1))
+      .expect(not(needsVm(leases, LINUX)))
+      .then(vmVanishes(1))
+      .expect(needsVm(leases, LINUX))
+      .then(reserve(2, LINUX)).then(startAttempt(2)).then(retireUnregistered(2))
+      .expect(needsVm(leases, LINUX) and allInvariants)
+  }
+
+  // CP-11: the job leaves after a pass read it and before its reservation: the save, which reads
+  // the scale set where the pass did, is refused (not enabled here).
+  run jobLeavingBeforeTheReservationKeepsTheBoundTest = {
+    initJobs(0, 0, ALL_EXACT, NO_WAITING, ONE_LINUX_JOB).then(ready)
+      .expect(needsVm(leases, LINUX))
+      .then(jobLeaves(LINUX))
+      .expect(not(needsVm(leases, LINUX)) and canReserve(host, leases, terms, 1, LINUX))
+  }
+
+  // Its negative control: a reservation decided on the pass's read alone starts a VM for a job
+  // that has left.
+  run reserveOnStaleReadViolatesTest = {
+    initJobs(0, 0, ALL_EXACT, NO_WAITING, ONE_LINUX_JOB).then(ready)
+      .then(jobLeaves(LINUX))
+      .then(reserveSlot(1, LINUX))
+      .expect(not(reservationsWithinDemand))
+  }
+
+  // ---- CP-11: a surplus listening runner is retired ------------------------------------------
+
+  /// One Linux job, its runner started for it and idle.
+  action listening = initJobs(0, 0, ALL_EXACT, NO_WAITING, ONE_LINUX_JOB).then(ready)
+    .then(reserve(1, LINUX)).then(startAttempt(1)).then(dpCreate(1)).then(grant(1))
+
+  // CP-11 (U6): the runner is kept while its job waits and is surplus once the job is cancelled;
+  // retired, its slot comes back, and a job that comes meanwhile gets a VM of its own.
+  run cancelledJobRetiresItsRunnerTest = {
+    listening
+      .expect(not(surplusRunner(leases, 1)))
+      .then(jobLeaves(LINUX))
+      .expect(surplusRunner(leases, 1))
+      .then(retireSurplus(1))
+      .expect(host.retiring.contains(1) and allInvariants)
+      .then(jobsMove({ ...host, jobs: ONE_LINUX_JOB }))
+      .expect(needsVm(leases, LINUX))
+      .then(dpDelete(1)).then(release(1))
+      .expect(leases.get(1).phase == RELEASED and allInvariants)
+  }
+
+  // CP-11 (I21): a job lands on the runner being retired, and GitHub answers busy: the
+  // retirement is withdrawn whichever is read first, and the runner is not surplus again.
+  run jobOnARetiringRunnerKeepsItTest = {
+    listening
+      .then(jobLeaves(LINUX)).then(retireSurplus(1))
+      .then(jobsMove({ ...host, jobs: ONE_LINUX_JOB }))
+      .then(withdrawRetirement(1))
+      .expect(not(surplusRunner(leases, 1)) and not(needsVm(leases, LINUX)) and allInvariants)
+      .then(jobStarts(1))
+      .expect(host.busy.contains(1) and not(surplusRunner(leases, 1)) and allInvariants)
+  }
+
+  run jobStartReadBeforeTheBusyAnswerKeepsTheRunnerTest = {
+    listening
+      .then(jobLeaves(LINUX)).then(retireSurplus(1))
+      .then(jobsMove({ ...host, jobs: ONE_LINUX_JOB }))
+      .then(jobStarts(1))
+      .expect(host.busy.contains(1) and not(host.retiring.contains(1)) and allInvariants)
+  }
+
+  // The negative control of the surplus rule: a retirement that does not look at the waiting
+  // jobs takes the runner of one.
+  run retireWhileAJobWaitsViolatesTest = {
+    listening
+      .then(requestRetirement(1))
+      .expect(not(surplusKeepsNeededRunners))
+  }
+
+  // CP-11: a job is classified trusted after a pass read a surplus runner and before its
+  // retirement: the save, which reads the scale set where the pass did, is refused (not enabled
+  // here), and the runner is there for the job.
+  run jobClassifiedBeforeTheRetirementKeepsTheRunnerTest = {
+    initAssigned(0, 0, ALL_EXACT, NO_WAITING, ONE_LINUX_JOB, ONE_LINUX_PENDING).then(ready)
+      .then(reserve(1, LINUX)).then(startAttempt(1)).then(dpCreate(1)).then(grant(1))
+      .then(jobLeaves(LINUX))
+      .expect(surplusRunner(leases, 1))
+      .then(jobClassified(LINUX))
+      .expect(not(surplusRunner(leases, 1)) and not(needsVm(leases, LINUX)) and allInvariants)
+  }
+
+  // Its negative control: a retirement decided on the pass's read alone takes the runner of the
+  // job that came since.
+  run retireOnStaleReadViolatesTest = {
+    initAssigned(0, 0, ALL_EXACT, NO_WAITING, ONE_LINUX_JOB, ONE_LINUX_PENDING).then(ready)
+      .then(reserve(1, LINUX)).then(startAttempt(1)).then(dpCreate(1)).then(grant(1))
+      .then(jobLeaves(LINUX))
+      .expect(surplusRunner(leases, 1))
+      .then(jobClassified(LINUX))
+      .then(requestRetirement(1))
+      .expect(not(surplusKeepsNeededRunners))
+  }
+
+  // The negative control of I21's half here: a retirement of a runner that has its job.
+  run retireBusyRunnerViolatesTest = {
+    listening
+      .then(jobStarts(1)).then(requestRetirement(1))
+      .expect(not(busyRunnerNeverRetiring))
   }
 
   // CP-07 (P17): a pool whose pin has no base on the host is carved nothing, told only its live

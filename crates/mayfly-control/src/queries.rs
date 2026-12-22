@@ -167,7 +167,7 @@ pub struct FleetView {
 }
 
 /// The reconciler's [`FleetView`]. Pinned by
-/// `crates/mayfly-control/tests/store/reconciler.rs::should_reserve_for_assigned_jobs_when_a_pass_reads_the_fleet`.
+/// `crates/mayfly-control/tests/store/reconciler.rs::should_reserve_for_trusted_jobs_when_a_pass_reads_the_fleet`.
 ///
 /// # Errors
 /// [`QueryError`].

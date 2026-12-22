@@ -90,13 +90,49 @@ fn should_cap_desired_at_deliverable_when_more_is_assigned() {
     assert_eq!((capped, idle), (4, 0));
 }
 
+// ---- the reconciler's demand (CP-11) -----------------------------------------------------
+
+#[test]
+fn should_count_only_trusted_jobs_within_the_assigned_count_when_demand_is_computed() {
+    // given: trusted jobs waiting on the stream, and GitHub's `totalAssignedJobs`
+    let cases = [
+        (0, Some(5)),
+        (2, Some(5)),
+        (5, Some(2)),
+        (3, Some(0)),
+        (3, None),
+    ];
+    // when
+    let jobs = cases.map(|(trusted, assigned)| demand::jobs_waiting(trusted, assigned));
+    // then: assigned jobs that are not trusted are no demand, and a trusted job GitHub no longer
+    // counts (its completion never delivered) is none either
+    assert_eq!(jobs, [0, 2, 2, 0, 0]);
+}
+
+/// A busy runner's job left the waiting ones when it started: subtracting the runner as well
+/// would leave a waiting job without a VM.
+#[test]
+fn should_not_subtract_busy_runners_when_the_shortfall_is_computed() {
+    // given: two trusted jobs wait beside two busy runners
+    let runners = RunnerCounts {
+        activating: 0,
+        listening: 0,
+        busy: 2,
+        prepared: 0,
+    };
+    // when
+    let shortfall = demand::shortfall(2, &runners);
+    // then
+    assert_eq!(shortfall, 2);
+}
+
 // ---- shortfall ---------------------------------------------------------------------------
 
 /// Mutant 11 (count a Prepared VM as a registered runner): a Prepared VM serves the shortfall
 /// first and is not counted in it.
 #[test]
 fn should_not_count_prepared_vms_when_the_shortfall_is_computed() {
-    // given: 5 desired, 1 activating, 1 listening, 1 busy and 2 prepared
+    // given: 4 jobs waiting, 1 runner activating, 1 listening, 1 busy, and 2 VMs prepared
     let runners = RunnerCounts {
         activating: 1,
         listening: 1,
@@ -104,18 +140,18 @@ fn should_not_count_prepared_vms_when_the_shortfall_is_computed() {
         prepared: 2,
     };
     // when
-    let shortfall = demand::shortfall(5, &runners);
+    let shortfall = demand::shortfall(4, &runners);
     // then
     assert_eq!(shortfall, 2);
 }
 
 #[test]
-fn should_floor_the_shortfall_at_zero_when_runners_exceed_desired() {
+fn should_floor_the_shortfall_at_zero_when_idle_runners_exceed_the_jobs() {
     // given
     let runners = RunnerCounts {
-        activating: 0,
+        activating: 2,
         listening: 3,
-        busy: 2,
+        busy: 0,
         prepared: 0,
     };
     // when

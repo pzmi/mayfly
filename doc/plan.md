@@ -480,7 +480,8 @@ classifies the job its runner actually received and fails an untrusted one befor
 to a refusal sink, GitHub's runner in a small disposable Linux VM whose hook fails it, started
 while `maxCapacity` is pinned at the assigned count (IMG-03); with `cancel_refused_runs`
 ("Actions: Write") mayfly cancels the run instead; failing both, GitHub's own release fails it at
-the third release. `check_fork_pr_setting` ("Administration:
+the third release. Until IMG-03 lands, a public repository requires `cancel_refused_runs` (owner,
+2026-12-22): refused jobs otherwise fill `maxCapacity`. `check_fork_pr_setting` ("Administration:
 Read") optionally refuses to start when fork pull-request workflows run in private
 repositories. A public allowed repository behind a runner group that does not admit public
 repositories gets no jobs; mayfly reports it at start-up and in `doctor`.
@@ -502,11 +503,28 @@ Processing loop (the poller never waits on VM work):
 6. An unknown message type is recorded, acked and counted; past a threshold the session is
    `Degraded{protocol_drift}`, never safe mode.
 
-**Demand:** `desired = min(deliverable, assigned)` where `assigned = TotalAssignedJobs`; there is
-no registered standby (ADR 0028). Never count `JobAssigned` messages (≤ 50 per batch); never add
-`TotalRunningJobs`. `shortfall = max(0, desired − (Activating + Listening + Busy))`; Prepared
-VMs serve it first and do not count in it. A runner is activated only for a job classified
-trusted that waits for one (ADR 0090); a refused job holds nothing. The service
+**Demand** (CP-11): only a job classified trusted makes mayfly start a VM (owner, 2026-12-22).
+`jobs = min(trusted, assigned)`, where `trusted` counts the jobs classified trusted that wait for a
+runner (on GHES the acquired offers) and `assigned = TotalAssignedJobs` is a ceiling, never a
+source; there is no registered standby (ADR 0028).
+`shortfall = max(0, jobs − (Activating + Listening))`: an idle runner serves one waiting job; a busy
+one serves none, since its job left `trusted` when it started. Prepared VMs serve the shortfall
+first and do not count in it. A refused job, or one whose run is not looked up yet, holds nothing:
+no VM, no slot, no runner (ADR 0090); the cost is one run lookup before a clone. A lookup without
+an answer is asked three times, 30 s and then 60 s apart at least (each waits for the poll in
+progress, up to about 50 s), then the job is refused `lookup_failed` (`run_lookup_unanswered` and
+`job_refused` at WARN) and classified afresh when GitHub assigns it again. At most four are asked
+in one listener tick, and a tick includes a poll of up to about 50 s: of the jobs one message
+assigns, eight are looked up before the next poll, and each four more may wait for one more poll. A
+job GitHub counts that mayfly was never told of starts nothing either: its
+`JobAssigned` comes with a later message, and a count that stays above the jobs mayfly knows is
+`mayfly_github_assigned_jobs_gap` and, after 15 minutes, `assigned_jobs_gap_persists` at WARN. The
+scale set's events still journal `desired = min(deliverable, assigned)`, what GitHub asks for:
+never a count of `JobAssigned` messages (≤ 50 per batch), never plus `TotalRunningJobs`; no VM is
+started from it. A listening runner beyond `jobs` is retired `surplus` once that has lasted 5
+minutes, removed from GitHub before its VM stops (owner, 2026-12-22); a busy answer keeps it (I21).
+The implementer of CP-11 proposed the ceiling and that a busy runner is not subtracted, and the owner
+accepted both (2026-12-22; its note in `doc/tasks.md`). The service
 assigns nothing beyond the advertised `maxCapacity`, so a scale set advertising 0 sees no demand
 at all (`github-scaleset.md` §5).
 
@@ -759,7 +777,8 @@ scale set advertising `maxCapacity` 0 (`doc/github-scaleset.md` §5), so a `dema
 nothing never sees its job and can starve. An older build refuses the key (unknown keys are
 refused). On github.com each pool also lists its `allowed_repositories` and may set
 `allowed_events` and `cancel_refused_runs`; an organisation may set
-`check_fork_pr_setting` (ADR 0090, GH-08). As built (GH-08): github.com is `api_url` absent or
+`check_fork_pr_setting` (ADR 0090, GH-08). **Before a pool lists a public repository, set
+`cancel_refused_runs = true`** until IMG-03 lands (owner, 2026-12-22; `doc/security.md`). As built (GH-08): github.com is `api_url` absent or
 on `api.github.com`; there `allowed_repositories` is required and never empty (elsewhere it is
 optional and empty refuses every assignment), each listed once ignoring case; `allowed_events`
 takes a subset of ADR 0090's list, never empty (any other event is refused naming ADR 0090); `check_fork_pr_setting` lives in `[github]` (one organisation
