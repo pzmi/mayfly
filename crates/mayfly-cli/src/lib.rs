@@ -22,17 +22,7 @@ mod operate_tests;
 /// The exit code of a command line that does not parse (`EX_USAGE`).
 pub const USAGE: u8 = 64;
 
-/// The roles of plan §11: `all` runs both planes in this process; `control` and `data` run one
-/// plane each over the socket link (LNK-01).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    /// Both planes, joined by the in-process link.
-    All,
-    /// The control plane alone.
-    Control,
-    /// The data plane alone.
-    Data,
-}
+pub use mayfly_composition::daemon::Role;
 
 /// What `mayflyd` was asked to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,7 +65,7 @@ impl DaemonArgs {
                 }
                 _ => {
                     return Err(format!(
-                        "unexpected argument {:?}; usage: mayflyd --config <path> [--role all]",
+                        "unexpected argument {:?}; usage: mayflyd --config <path> [--role all|control|data] (control and data, one process per plane, are experimental)",
                         arg.to_string_lossy()
                     ));
                 }

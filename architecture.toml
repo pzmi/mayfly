@@ -170,8 +170,9 @@ mayfly-conformance = { serde_json = ["default"], toml = ["default"] }
 # The link transports (plan section 3.3): bounded Tokio channels for inproc, JSON frames
 # (ADR 0010) encoded and decoded on every send, in process too; serde derives the
 # deserialise-only reader of a launch frame's JIT config member (protocol 1.6, LNK-02), which
-# no Serialize type holds.
-mayfly-adapter-link = { serde = ["default", "derive"], serde_json = ["default"], tokio = ["sync"] }
+# no Serialize type holds. The Unix-socket transport reads and writes one (net, io-util; LNK-01,
+# ADR 0094).
+mayfly-adapter-link = { serde = ["default", "derive"], serde_json = ["default"], tokio = ["io-util", "net", "sync"] }
 # The link contract suite (DP-02) runs each case on its own current-thread runtime with a paused
 # clock (rt, time, test-util), and reads and writes raw JSON frames (ADR 0010).
 mayfly-testkit-shared = { serde_json = ["default"], tokio = ["rt", "time", "test-util"] }
@@ -241,6 +242,8 @@ xtask = { cargo_metadata = ["default"], clap = ["default", "derive"], proc-macro
 mayfly-domain = { proptest = ["std"] }
 # The protocol golden fixtures are JSON (ver section 4).
 mayfly-protocol = { serde_json = ["default"] }
+# The Unix-socket transport's tests hold both ends on one current-thread runtime (LNK-01).
+mayfly-adapter-link = { tokio = ["macros", "rt"] }
 # Properties of the capacity policy and the Host aggregate over generated inputs (KER-05).
 mayfly-control-domain = { proptest = ["std"] }
 # "Rebuild equals live" over random pool histories (ES-04, ES-I11).

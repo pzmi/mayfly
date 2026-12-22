@@ -64,3 +64,16 @@ warn about it: it does not read a repository's visibility.
 - **What it is not.** A trust boundary: GitHub may still hand a runner started for a trusted job a
   fork's job assigned beside it. The in-guest hook that fails such a job before any step is IMG-02's,
   not built yet.
+
+### The link between split roles trusts the daemon's user (LNK-01, ADR 0094; experimental)
+
+`mayflyd --role control` and `--role data` meet on `<state_dir>/link.sock`, which carries JIT
+configs one way and directives that delete VMs the other. The socket is `0600` in a private
+directory and each end admits only a peer of its own effective uid, pinned by
+`crates/mayfly-composition/tests/link_socket.rs`. Nothing else authenticates a peer: **a process
+that already runs as the daemon's user can pose as either plane**. Such a process can read the
+state directory and whatever App key source that user can read, so the socket adds no new holder of
+power; `--role all`, the default, opens no such socket. Both planes must run as the same user: **the
+split is no privilege separation**, and a compromised data plane is a compromised daemon. A peer of
+that user can also hold the real data plane back, 10 s for each connection it opens and leaves silent.
+The split roles are experimental (ADR 0094 lists what is missing).

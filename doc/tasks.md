@@ -15,7 +15,7 @@ then `cargo xtask check` (and `cargo xtask quick` while iterating).
 D1–D15 were the plan's first decisions; D*n* is ADR *n*+1 and stays a valid alias. From ADR 0017
 on, the ADR number is the decision id and no new D-id is minted (ADR 0001, amended 2026-11-09);
 rows below list every ADR that binds tasks. **Proposed** decisions are planner defaults the owner
-may override; until then tasks follow them as written (ADR 0091 is Proposed; the owner accepted
+may override; until then tasks follow them as written (the owner accepted
 ADRs 0003, 0004, 0006-0020, 0023, 0041 and 0042 on 2026-11-09). Only the owner flips a decision to
 Accepted. The owner's answers to `doc/domain-model.md` §10 (OD1–OD20) and `doc/event-store.md`
 §8.3 (E1–E9) are ADRs 0021 and 0024–0040; the answers on upgrades, distribution and the App's permissions are ADRs 0043–0045.
@@ -51,7 +51,7 @@ Accepted. The owner's answers to `doc/domain-model.md` §10 (OD1–OD20) and `do
 | [ADR 0028](adr/0028-scale-sets-only-with-prepared-unregistered-vms.md) | Scale sets only, no classic mode; only prepared, unregistered VMs ahead of demand, no registered standby (OD18, OD8). Amended by 0048 (registration token as an auth-chain step only; accepted by the owner, 2026-11-10). Amended 2026-12-22 (CP-11, accepted by the owner): demand counts the trusted jobs that wait, `totalAssignedJobs` only its ceiling. | Accepted; amended by the owner, 2026-12-22 |
 | [ADR 0029](adr/0029-registration-reaper-and-the-wire-behaviour-of-pause-drain-and-safe-mode.md) | Registration aggregate and reaper; `maxCapacity` and acquisition under pause, drain and safe mode (OD11, OD15). | Accepted |
 | [ADR 0030](adr/0030-runner-baked-into-the-image-with-refresh-tooling.md) | Runner baked in, self-update off, breaker on expiry, `mayfly image refresh` (OD12). | Accepted |
-| [ADR 0031](adr/0031-service-modes-and-the-internal-watchdog.md) | `mayflyd` in the foreground by hand or under launchd; internal watchdog plus `KeepAlive` (OD16, OD17). Amended 2026-11-12: Ctrl-C escalates (a graceful stop of idle VMs, a warning, then P24); SIGTERM stays P24. | Accepted; amended by the owner, 2026-11-12 |
+| [ADR 0031](adr/0031-service-modes-and-the-internal-watchdog.md) | `mayflyd` in the foreground by hand or under launchd; internal watchdog plus `KeepAlive` (OD16, OD17). Amended 2026-11-12: Ctrl-C escalates (a graceful stop of idle VMs, a warning, then P24); SIGTERM stays P24. Amended 2026-12-22 for the split roles: Ctrl-C in a shared terminal stops the data plane at once (ADR 0094). | Accepted; amended by the owner, 2026-11-12, 2026-12-22 |
 | [ADR 0032](adr/0032-support-softnet-with-the-daemon-kept-non-root.md) | Support Softnet; privilege model by NET-01's ADR; the daemon stays non-root (OD19). | Accepted |
 | [ADR 0033](adr/0033-secret-providers-selected-by-uri.md) | `SecretProvider` port, backends selected per secret by URI (`keychain:`, `file:`, `env:`, `exec:`) (OD20). | Accepted |
 | [ADR 0034](adr/0034-event-store-choices-for-directives-receipts-epochs-snapshots-and-rebuild.md) | Directives as events (no outbox table), refusal receipts bound to a revision, epochs now, model before delivery, snapshots, online projection rebuild (E2, E3, E6–E9). | Accepted |
@@ -75,9 +75,10 @@ Accepted. The owner's answers to `doc/domain-model.md` §10 (OD1–OD20) and `do
 | [ADR 0076](adr/0076-quarantine-stops-deregister-first.md) | The automatic stop of a quarantined VM whose runner may be registered waits for P11's deregistration (I21): confirmed, it stops; busy, the VM runs until the runner exits; unanswered, it waits. Amends 0025. | Accepted (owner, 2026-11-10) |
 | [ADR 0087](adr/0087-service-owned-image-bases-a-durable-record-a-booted-base-and-pull-verification.md) | Service-owned image bases: mayfly's own private `TART_HOME`; a durable, fail-closed registry of the bases it made, kept on the data plane as host evidence; the Reserved → … → Ready → Retiring state machine with recovery by observation; clone only from a revalidated Ready base, never delete a quarantined one; full verification from a raw manifest fetched by digest; signature policy recorded. Amends 0039. | Accepted (owner, 2026-11-11) |
 | [ADR 0090](adr/0090-trust-on-github-com-every-assigned-job-s-run-looked-up-before-a-runner.md) | Trust on github.com, where jobs are assigned with no offer: any plan, public repositories allowed, no runner group required; every assigned job's repository must be configured and its workflow run is looked up ("Actions: Read"), and a runner starts only for a job classified trusted (the pool's `allowed_events`, a default list); the hard boundary is every image's in-guest job-started hook, which fails an untrusted job before any step; refusals are journaled and logged (`job_refused`); a refused job holds nothing and goes to a refusal sink (a disposable Linux VM whose hook fails it, `maxCapacity` pinned meanwhile) or, with `cancel_refused_runs`, is cancelled; `check_fork_pr_setting` is an option; GHES keeps 0027. Partly supersedes 0027. | Accepted (owner, 2026-11-11 and 2026-11-12) |
-| [ADR 0091](adr/0091-the-daemon-s-composition-one-run-per-session-its-configuration-and-identity.md) | The daemon's composition (RT-02): the host id generated once and never replaced, `[images]` required by `mayflyd`, a link that ends is a run that ends (a new run mints the new epoch), the start-up `ReportInventory` sent outside the journal (an exception to ADR 0034), the platform's standard places when the configuration names none (owner, 2026-11-12); and (OPS-02) the image manifest, a TOML file of schema 1, digest-pinned only, the guest agent required; `Verified` means the manifest passed `mayflyd`'s checks against its deployment (a mismatch refuses the start, never a permanent rejection; the content is verified at the pull); a manifest's runner pin joins the data plane's pin table; the journal's manifest stays `{os, runner_version, revision}`. | Proposed |
+| [ADR 0091](adr/0091-the-daemon-s-composition-one-run-per-session-its-configuration-and-identity.md) | The daemon's composition (RT-02): the host id generated once and never replaced, `[images]` required by `mayflyd`, a link that ends is a run that ends (a new run mints the new epoch), the start-up `ReportInventory` sent outside the journal (an exception to ADR 0034), the platform's standard places when the configuration names none (owner, 2026-11-12); and (OPS-02) the image manifest, a TOML file of schema 1, digest-pinned only, the guest agent required; `Verified` means the manifest passed `mayflyd`'s checks against its deployment (a mismatch refuses the start, never a permanent rejection; the content is verified at the pull); a manifest's runner pin joins the data plane's pin table; the journal's manifest stays `{os, runner_version, revision}`. | Accepted (owner, 2026-12-21), a start refused when a manifest is writable by group or others included (OPS-10, not built); decision 3 amended by ADR 0094 |
 | [ADR 0092](adr/0092-the-metrics-endpoint-opt-in-loopback-only-pulled.md) | The metrics endpoint (RT-04): opt-in `[metrics] listen`, loopback only, a loopback `Host` required, shown in `status` and noted "metrics off" by `doctor`; pulled, never pushed; a taken port refuses the start (73), a local squatter recorded as a limitation in `doc/security.md`; counters counted from journal rows where a projection holds them (fnd §5.5 amended); labels bounded, an attempt row's pool included; logs JSON on stderr only, INFO by default. | Accepted (owner, 2026-12-21) |
 | [ADR 0093](adr/0093-a-delivery-worker-wakes-when-a-marked-stream-falls-due.md) | A delivery worker wakes when a marked stream falls due (LNK-01): a dead run's lease or a failed stream's backoff ends the wait, not the once-a-minute catch-up; a stream that keeps failing is handled about 10 times in its first minute, then about 3 times a minute. | Accepted (owner, 2026-12-22) |
+| [ADR 0094](adr/0094-split-roles-the-two-planes-as-two-processes-over-a-unix-socket.md) | Split roles (LNK-01), EXPERIMENTAL: `--role control` serves `link.sock`, `--role data` connects, each admitting only its own user (no privilege separation); a lost peer is waited for; one lock per plane; frames of at most 4 MiB, 10 s for a hello, 0.1 s to 5 s between tries. | Accepted (owner, 2026-12-22) |
 
 Decided by the owner on 2026-11-09 after the rows above: **OD2** upgrade and rollback (ADR 0043),
 **P1/P3** Homebrew and `mayfly uninstall --purge` (ADR 0044), **P4** the published App permission
@@ -224,6 +225,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | ES-10 | Store lab: worker, store workloads, Knossos checker, mutants | VER-03, ES-05, ES-09 | opus | |
 | ES-11 | Compatibility harness N → N+1 → N and upgrade matrix | OPS-03, ES-09 | sonnet | |
 | ES-12 | Online projection rebuild: shadow generations, dual writes, cutover fence | ES-04, ES-05, ES-07 | opus | |
+| ES-13 | Release a consumer's claims when a run ends in order | LNK-01 | sonnet | |
 | CP-01 | Commands and queries (CQRS rule live), operator use cases | ES-04, KER-05 | sonnet | |
 | CP-02 | Attempt saga and directive relay as durable consumers | ES-05, KER-04, KER-02 | opus | |
 | CP-03 | Reconciler: desired vs reported capacity, admission, retirement | CP-02, KER-07 | opus | |
@@ -285,6 +287,8 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | GH-07 | Several organisations: one scale set per pool per organisation, one App | E2E-02, GH-08, CP-11, VER-10 | opus | |
 | LNK-01 | UDS transport and split control/data roles | DP-02, RT-02 | sonnet | |
 | LNK-02 | The JIT config on the link: the broker to the data plane's `LaunchStore`, model first | CP-05, DP-05, DP-02 | opus | |
+| LNK-03 | Notice a hung peer: a liveness check on the link, model first | LNK-01 | opus | |
+| LNK-04 | Serve a new session while the old one's effects finish, model first | LNK-01 | opus | |
 | VER-01 | Conformance crate: ITF replay, lifecycle driver | KER-04, FND-06 | opus | |
 | VER-02 | Conformance drivers: scheduling, recovery, scaleset, link, registration | VER-01, CP-04, GH-04, KER-06G, LNK-01, KER-09 | opus | |
 | VER-03 | Fault lab: controller, history, verdicts, guardrails | E2E-01 | opus | |
@@ -306,6 +310,8 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | OPS-06 | `mayfly image refresh <pool>` and runner-age warnings | CP-07, DP-05, OPS-02 | sonnet | |
 | OPS-07 | `mayfly diagnostics bundle` | RT-03, RT-04 | sonnet | |
 | OPS-08 | `mayfly restore <backup>` and `mayfly uninstall --purge` | RT-03, OPS-01, CP-07 | opus | |
+| OPS-09 | Service install for the split roles | LNK-01, OPS-01 | sonnet | |
+| OPS-10 | Refuse an image manifest writable by group or others, at start and in `doctor` | OPS-02, LNK-01 | sonnet | |
 | TART-01 | Tart 2.28.0 → 2.41.1: re-check the CLI, fake-tart parity | DP-07 | opus | |
 | DEP-01 | Dependency and tool refresh | — | sonnet | |
 | HW-01X | `cargo xtask hw01`: real-Tart checks from a terminal | DP-05, DP-07, SEC-02 | opus | |
@@ -991,6 +997,14 @@ PC-07..PC-09 on memory, SQLite and PostgreSQL; the model's rebuild scenarios rep
 driver; `mayfly recover --rebuild-projections` triggers it.
 Accept: PC-07..PC-09 green; admission is never blocked by a version mismatch; a driver mutant that
 skips the dual write is caught.
+
+#### ES-13 Release claims when a run ends in order
+Open. Cites: ADR 0093; `doc/event-store.md` §5. A run that ends in order (SIGTERM, a session's end) may
+leave a lease on a stream it was handling, and the next run waits for it, up to 30 s (about four minutes
+for the registration manager's). Release the claims a consumer holds when its loop is stopped, without
+moving a checkpoint; a killed run's leases still run out by themselves.
+Accept: after an orderly end with a handler in flight, the next run claims that stream at once; the
+event is delivered again, never skipped.
 
 ### Phase 3 — the two planes and the walking skeleton
 
@@ -2296,7 +2310,7 @@ each), a timer loop sleeping until `AttemptSaga::next_due` then calling `expire_
 on every resend), the relay's `send` deadline through `delivery::send_deadline`, and one
 `HostSessions` shared by the handshake, the saga and the sink. The per-kind deadlines are
 `SagaConfig` (defaults; P6's per-guest-OS deadlines are config to add).
-As built (RT-02, ADR 0091, Proposed): `mayfly_composition::daemon` runs `mayflyd --role all`
+As built (RT-02, ADR 0091): `mayfly_composition::daemon` runs `mayflyd --role all`
 (`--role control|data` exits 64 until LNK-01; `--config` is required, OPS-01 passes it).
 Places (ADR 0091 decision 5, owner 2026-11-12): `state_dir` and `tart_home` are optional; the
 defaults are `mayfly_composition::paths` (macOS `~/Library/Application Support/mayfly` with
@@ -3664,10 +3678,49 @@ when the lease ends. In the wild: 48 runs of E2E-01's third test, eight at a tim
 read from outside: 11 stalled (66 to 94 s), exactly the 11 whose killed run left the saga's lease on
 the attempt's stream; with the fix, 9 of 48 left one and went on when it ended. The fix (ADR 0093):
 the ledger says when a marked stream falls due (`due_in`, DC-29), and every durable consumer's loop
-(`mayfly-composition::consume`) wakes then, for a lease's end and a `retry_at` alike. No model changes: when a worker looks is liveness, which `event_store.qnt` does not state.
+(`mayfly-composition::consume`) wakes then, for a lease's end and a `retry_at` alike. No model
+changes: when a worker looks is liveness, which `event_store.qnt` does not state.
 What remains: a restart still waits for the dead run's lease, up to 30 s, and a stream that keeps
 failing is handled about 10 times in its first minute, then about 3 times a minute (it was once):
 GH-14 makes GitHub's own reset the stream's `retry_at`.
+Note (as built: the roles; ADR 0094, EXPERIMENTAL). `mayfly-adapter-link`'s `uds` wire passes LK-01..19
+(`tests/uds.rs`, with the framing's own cases). `--role control` binds `<state_dir>/link.sock` and
+`--role data` connects to it, each admitting only its own uid (`mayfly-composition`'s
+`tests/link_socket.rs`); each plane has its lock, and `--role all` takes both. Accept: `mayfly-cli`'s
+`tests/e2e_mayflyd/walking_skeleton.rs::should_carry_the_attempt_on_and_run_its_job_when_the_data_plane_alone_is_killed_mid_clone`
+(the attempt adopted, one clone, a job run on its VM, its JIT config over the socket and in neither
+process's output) and `mayfly-composition`'s `tests/daemon.rs::roles` (the control plane killed
+alone, the locks, the stops). `LaunchStore` expiry reads the session's clock (`SessionClock`) in both
+roles that have a data plane. Limits: macOS's peer credentials and socket behaviour are untested (no
+macOS CI); a data plane finishes its effects in flight, a long pull included, before it connects
+again (LNK-04); a data plane that hangs without dying is not noticed, the run staying ready (LNK-03);
+a data plane that flaps costs a journaled run every few seconds (OPS-05's note); two services for a
+split host have no installer (OPS-09). The data role touches nothing in `TART_HOME` until a control
+plane answers, since an older `mayflyd` does not take its lock
+(`roles::should_leave_tart_alone_until_a_control_plane_answers_when_the_data_plane_starts`). Model:
+`cpRestart` in `formal/link.qnt`, the control plane restarting alone.
+
+#### LNK-03 Notice a hung peer
+Open. Cites: ADR 0094 (Consequences); plan §3.2, §12; `formal/link.qnt`. Under split roles a peer that
+dies closes its socket; one that hangs (stopped, wedged, swapped out) does not. The control plane then
+stays `ready` with no limit in time while its directives time out one by one, and a data plane waits on
+a hung control plane likewise. Model first: a session whose peer is silent past a bound ends, and
+ending it never makes an outcome definite. The bound is the owner's to choose; it must exceed what a
+busy executor may take to answer. An older peer that sends no liveness frame must stay served (a
+protocol minor).
+Accept: a data plane stopped with SIGSTOP ends the run within the bound, `status` says so, and the same
+process continued joins again at a newer epoch with nothing executed twice; a data plane busy with a
+long pull is not taken for a hung one.
+
+#### LNK-04 Serve a new session while old effects finish
+Open. Cites: ADR 0094 (Consequences); ADR 0042; `formal/link.qnt`. The executor finishes its effects in
+flight before it enters another session, so a control plane restarted during an image pull takes no job
+until the pull ends, up to an hour for each of its two tries. Model first: `dpDeliver` in two steps (start, finish), so that a
+session is entered while an older epoch's effect still runs, its target stays held, and its outcome
+reaches the new session only as an observation. Until then, or first: a WARN and a `status` field that
+say what the wait is for.
+Accept: a control plane killed during a pull has a session, and starts a job on another image, before
+the pull ends; no target has two effects at once.
 
 #### LNK-02 The JIT config on the link
 Cites: plan §3.1, §3.2 ("Secrets cross the link only as `SecretHandle`"); ADRs 0010, 0014,
@@ -3929,7 +3982,7 @@ Note (CP-07): the pin use case saves `PinImage` with a read of the image's `Imag
 refuses a withdrawn image. That closes the one window `withdraw_image` cannot: a pool stream
 created and pinned after the withdrawal's last listing of the pools. *(Superseded by OPS-02's
 correction below: the read narrows that window without closing it.)*
-As built (OPS-02, ADR 0091's OPS-02 section, Proposed): the manifest is `mayfly-composition::manifest`, a TOML
+As built (OPS-02, ADR 0091's OPS-02 section): the manifest is `mayfly-composition::manifest`, a TOML
 file of schema 1 (`schema`, `provider = "tart"`, `os`, `arch = "arm64"`, `source =
 "<repository>@sha256:<64 hex>"`, `revision`, `[runner] version sha256`, `[launcher] sha256`,
 `[capabilities] guest_agent = true`) read like the configuration: a tag-only source, a tag beside
@@ -4002,6 +4055,9 @@ Note (KER-10F/G): the crash-loop finding is the input `HostRun`'s `MintEpoch.cra
 (K starts within W before `RecoveryCompleted`, from the watchdog's own start record outside the
 journal, so it holds when the journal is what crashes). Accept adds: a component test in which
 the K-th start within W mints with `crash_loop` and that run is refused a verified restart.
+Note (LNK-01, ADR 0094): under `--role control` one process begins many runs, one for each data plane
+that says hello, so a count of process starts does not see a data plane that flaps. Count runs that
+ended before `RecoveryCompleted` too, or say why not; the daemon spaces them by up to 5 s meanwhile.
 
 #### OPS-06 `mayfly image refresh <pool>`
 Cites: ADRs 0030, 0039; dm P17, P18. The command (pull by digest and record it; base named by
@@ -4040,6 +4096,21 @@ never by an agent (CLAUDE.md); agents test them on the fakes.
 Accept: on the fake provider and fake-github, a purge removes only owned VMs, bases and
 registrations and leaves a foreign VM and a base it did not create; `--dry-run` changes nothing;
 a restore of an older backup quarantines later VMs and deletes none; (owner) on the real Mac.
+
+#### OPS-09 Service install for the split roles
+Open. Cites: ADR 0031, ADR 0094. `mayfly service install` writes one LaunchAgent for `--role all`. Two
+for `--role control` and `--role data`: same user and configuration, each restarted alone, the data role
+stopped first on an upgrade, a rollback or a change of roles, and the all-in-one agent never beside them.
+Accept: the plists as goldens; an install over the other shape is refused with what to do; (owner) on the
+real Mac.
+
+#### OPS-10 Refuse a writable image manifest
+Open. Cites: ADR 0091 decision 8 (owner, 2026-12-21); `doc/security.md`. A manifest carries the runner's
+checksum, so whoever can write it chooses the runner. `mayflyd` refuses to start when an image manifest
+is writable by group or others, naming the file and the `chmod` that mends it, and `mayfly doctor`
+reports the same. It holds in every role: `--role data` reads the manifests too.
+Accept: a test per role and one for `doctor`, passing as a non-root user; the refusal's exit code is the
+configuration's; the runbook and the release notes say what an operator with a `0664` manifest does.
 
 #### TART-01 Tart 2.28.0 → 2.41.1
 Cites: plan §8.2, ADR 0039, ADR 0087. Tart moved to github.com/openai/tart (licence FSL-1.1,

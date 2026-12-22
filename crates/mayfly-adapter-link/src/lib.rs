@@ -13,14 +13,16 @@
 //! fences it (I09, ADR 0042).
 //!
 //! - [`inproc`]: the wire of the all-in-one `mayflyd`, bounded Tokio channels (DP-02).
-//! - `uds`: length-prefixed frames over a Unix socket (LNK-01), a second [`wire::Wire`].
+//! - [`uds`]: length-prefixed frames over a Unix socket (LNK-01), the wire between the two
+//!   processes of a split `mayflyd`.
 //!
 //! Every transport passes the link contract suite of `mayfly-testkit-shared`
-//! (`tests/link_contract.rs`, ver §5).
+//! (`tests/link_contract.rs`, `tests/uds.rs`, ver §5).
 
 mod codec;
 mod endpoint;
 pub mod inproc;
+pub mod uds;
 pub mod wire;
 
 pub use endpoint::{

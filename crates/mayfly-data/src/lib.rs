@@ -18,7 +18,8 @@ pub mod ports;
 pub mod redaction;
 
 pub use executor::{
-    Config, EnterError, Executor, MIN_STATUS_EVERY, Ports, SessionEnd, StartError, Stats,
+    Config, EnterError, Executor, MIN_STATUS_EVERY, Ports, SessionClock, SessionEnd, StartError,
+    Stats,
 };
 pub use launch_store::{AlreadyHeld, LaunchBinding, LaunchStore, USED_GRACE};
 /// The reading [`HostProbe::resources`] answers with, named apart from the port.

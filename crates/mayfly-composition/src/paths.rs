@@ -197,6 +197,19 @@ pub fn socket(configured: Option<&Path>, places: &Places, env: &PlatformEnv) -> 
         .unwrap_or(chosen)
 }
 
+/// The link socket's file name (LNK-01).
+pub const LINK_SOCKET: &str = "link.sock";
+
+/// Where the roles of a split `mayflyd` meet (LNK-01, ADR 0094): always `<state_dir>/link.sock`,
+/// from the configuration both read. Unlike the operator socket's, the place never depends on the
+/// environment, which two services need not share; one too long for a socket address
+/// ([`SOCKET_PATH_MAX`]) is refused with the fix. Pinned by
+/// `tests::should_put_the_link_socket_in_the_state_dir_when_the_environment_names_a_runtime_dir`.
+#[must_use]
+pub fn link_socket(places: &Places) -> PathBuf {
+    places.state_dir.join(LINK_SOCKET)
+}
+
 /// Whether `path` is the macOS fallback place, `<TMPDIR>/mayfly-<uid>.sock`, by its name.
 #[must_use]
 pub fn is_fallback(path: &Path) -> bool {
@@ -293,6 +306,24 @@ mod tests {
             xdg_runtime_dir: None,
             tmpdir: None,
         }
+    }
+
+    #[test]
+    fn should_put_the_link_socket_in_the_state_dir_when_the_environment_names_a_runtime_dir() {
+        // given
+        let env = PlatformEnv {
+            xdg_runtime_dir: Some("/run/user/1000".into()),
+            ..env(Some("/home/u"), None, None)
+        };
+        let places = xdg_defaults(&env).unwrap_or_else(|| panic!("places"));
+
+        // when
+        let (link, operator) = (link_socket(&places), socket(None, &places, &env));
+
+        // then: no variable moves it, and it is never the operator's
+        assert_eq!(link, PathBuf::from("/home/u/.local/state/mayfly/link.sock"));
+        assert_ne!(link, operator);
+        assert_ne!(link, socket(Some(&places.state_dir), &places, &env));
     }
 
     #[test]

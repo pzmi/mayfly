@@ -2,9 +2,9 @@
 /**
  * The link model (KER-02): the CP↔DP protocol of plan §3.2 between one control plane (`cp`)
  * and one data plane (`dp`) over a network (`net`) that loses, duplicates and reorders frames
- * in both directions. The Rust published language is `mayfly_protocol`; the conformance driver
- * (DP-02, LNK-01) maps each action below onto the `inproc` and `uds` transports and the data
- * plane's executor (KER-08).
+ * in both directions. The Rust published language is `mayfly_protocol`. A conformance driver that
+ * maps each action below onto the transports and the data plane's executor (KER-08) is planned
+ * (VER-02); until then the pins `doc/formal-models.md` lists are the tie to the code.
  *
  * What it states:
  *
@@ -37,7 +37,10 @@
  *   `mayfly_data::LaunchStore` is: a launch of any epoch takes what is held for its id, so the
  *   data plane's epoch check at the put and the store emptied when a new session is entered are
  *   what keep a config in its epoch. A store entry no launch takes is dropped at its deadline
- *   (`dpExpire`); a restart empties both stores.
+ *   (`dpExpire`); a data plane's restart empties it.
+ * - a control plane that restarts alone (`--role control`, LNK-01): its session and the broker are
+ *   memory and are lost, the data plane lives on in the session it has; nothing is sent until the
+ *   next hello mints a newer epoch, and a config held at the restart is gone, never minted again.
  *
  * Three directives stand for the kinds: id 1 is a `CloneVm` (held in safe mode, needs a resource
  * fit), id 2 a `ReportInventory` (never held), id 3 a `LaunchRunner` (held in safe mode, carries
@@ -389,6 +392,26 @@ module link {
     g' = { ...g, lastAction: "cpMint", mintEpoch: cp.session },
   }
 
+  /// The control plane's process restarts while the data plane lives on (`--role control`, LNK-01,
+  /// ADR 0094): the session and the JIT broker are memory and are lost; what the journal records
+  /// (the epochs minted, the directives issued, the answers applied, that the config was minted)
+  /// stays. The data plane keeps its session, its table and its store until its next hello.
+  action cpRestart = all {
+    cp' = { ...cp, session: NONE, major: NONE, carries: false, broker: Set() },
+    dp' = dp,
+    net' = net,
+    g' = { ...g, lastAction: "cpRestart" },
+  }
+
+  /// A mutant of `cpRestart` for the negative control only (in no relation): the journal's record
+  /// of the epochs minted is lost too.
+  action cpRestartForgettingEpochs = all {
+    cp' = { ...cp, minted: NONE, session: NONE, major: NONE, carries: false, broker: Set() },
+    dp' = dp,
+    net' = net,
+    g' = { ...g, lastAction: "cpRestartForgettingEpochs" },
+  }
+
   /// `DirectiveIssued`: the intent is journaled before anything is sent; a launch only once its
   /// config was minted.
   action cpIssueWith(id: int): bool = all {
@@ -508,6 +531,7 @@ module link {
     dpDeliver,
     dpExpire,
     cpWelcome,
+    cpRestart,
     cpMint,
     cpIssue,
     relaySend,
@@ -519,7 +543,7 @@ module link {
 
   /// What the composition can do (verification §6): its control plane never sends another
   /// major, and its data plane offers the majors it speaks; the network still loses,
-  /// duplicates and reorders, and the data plane still restarts and reconnects.
+  /// duplicates and reorders, and either plane still restarts alone.
   action implStep = any {
     dpHello,
     dpRestart,
@@ -527,6 +551,7 @@ module link {
     dpDeliver,
     dpExpire,
     cpWelcome,
+    cpRestart,
     cpMint,
     cpIssue,
     relaySend,
@@ -856,5 +881,69 @@ module link {
       .then(relaySendReplayingWith(LAUNCH_ID))
       .expect(net.toDp == Set(launchFrame(1, true)) and g.configSends == 2)
       .expect(not(configSentOnce) and not(allInvariants))
+  }
+
+  // ---- the control plane restarts alone (LNK-01, ADR 0094) ----------------------------------
+
+  // The control plane is killed with a clone in flight and comes back: the data plane, still in
+  // epoch 1, runs the frame it was sent; nothing more is sent until its next hello opens epoch 2;
+  // the answer it could not give in time is applied, or the resend is the re-observation.
+  run controlPlaneRestartKeepsTheDataPlaneFencedTest = {
+    init.then(connect(NORMAL)).then(cpIssueWith(1)).then(relaySendWith(1))
+      .then(cpRestart)
+      .expect(cp.session == NONE and cp.minted == 1 and cp.issued == Set(1) and dp.epoch == 1)
+      .then(dpDeliverWith(frame(DIRECTIVE, 1, 1, 1), true, "apply"))
+      .then(loseToCpWith(answer(1, 1, 1, APPLIED, "")))
+      .then(connect(NORMAL))
+      .expect(cp.session == 2 and dp.epoch == 2 and dp.floor == 2)
+      .then(dpDeliverWith(frame(DIRECTIVE, 1, 1, 1), false, "apply"))
+      .expect(net.toCp == Set(answer(2, 1, 1, UNKNOWN, "stale_epoch")))
+      .then(relaySendWith(1))
+      .then(dpDeliverWith(frame(DIRECTIVE, 2, 1, 1), false, "apply"))
+      .then(cpReceiveWith(answer(2, 1, 1, APPLIED, ""), false))
+      .expect(g.executions == Set((1, 1), (2, 1)) and settled(cp, 1) and allInvariants)
+  }
+
+  // A control plane that restarted sends nothing before a session is open.
+  run restartedControlPlaneSendsNothingBeforeAHelloTest = {
+    init.then(connect(NORMAL)).then(cpIssueWith(1)).then(cpRestart)
+      .then(relaySendWith(1))
+      .fail()
+  }
+
+  // The broker is lost with the control plane: the config minted and not yet sent is gone, the
+  // next session's launch carries nothing and fails definitely, and nothing is minted again.
+  run brokerLostWithTheControlPlaneTest = {
+    init.then(launchReady)
+      .expect(cp.broker == Set((LAUNCH_ID, 1)))
+      .then(cpRestart)
+      .expect(cp.broker == Set() and cp.jitMinted)
+      .then(connect(NORMAL))
+      .then(relaySendWith(LAUNCH_ID))
+      .expect(net.toDp == Set(launchFrame(2, false)) and g.configSends == 0)
+      .then(dpDeliverWith(launchFrame(2, false), false, "apply"))
+      .expect(net.toCp == Set(answer(2, LAUNCH_ID, 1, REFUSED, "no_config")))
+      .expect(g.deliveries == Set() and allInvariants)
+  }
+
+  // The config was sent when the control plane died: the data plane's launch delivers it in the
+  // session it still has, once, and the answer it gave in epoch 1, received after the restart,
+  // settles the launch.
+  run configInFlightSurvivesTheControlPlaneOnceTest = {
+    init.then(launchReady).then(relaySendWith(LAUNCH_ID))
+      .then(cpRestart)
+      .then(dpDeliverWith(launchFrame(1, true), false, "apply"))
+      .expect(g.deliveries == Set((1, LAUNCH_ID)))
+      .then(connect(NORMAL))
+      .then(cpReceiveWith(answer(1, LAUNCH_ID, 1, APPLIED, ""), false))
+      .expect(settled(cp, LAUNCH_ID) and cp.broker == Set())
+      .expect(g.deliveries == Set((1, LAUNCH_ID)) and allInvariants)
+  }
+
+  // Negative control: a control plane whose restart forgets the epochs it minted is below the
+  // floor the data plane still holds, which `i17EpochsIncrease` flags.
+  run restartForgettingEpochsIsFlaggedTest = {
+    init.then(connect(NORMAL)).then(cpRestartForgettingEpochs)
+      .expect(not(i17EpochsIncrease) and not(allInvariants))
   }
 }

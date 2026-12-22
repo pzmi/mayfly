@@ -441,9 +441,24 @@ max_running = 2
 
     /// Starts `mayflyd`, its stderr to [`World::log`].
     fn start(&self) -> Daemon {
-        let log = std::fs::File::create(self.log()).expect("the daemon's log");
-        let mut child = self
-            .mayflyd(&["--config", &self.config().display().to_string()])
+        self.launch(&[], &self.log())
+    }
+
+    /// Starts `mayflyd --role <role>` (LNK-01), its stderr to a file of its own. A data plane
+    /// gets no App key: it must need none.
+    fn start_role(&self, role: &str) -> Daemon {
+        self.launch(&["--role", role], &self.path(&format!("{role}.stderr")))
+    }
+
+    fn launch(&self, role: &[&str], log: &Path) -> Daemon {
+        let log = std::fs::File::create(log).expect("the daemon's log");
+        let config = self.config().display().to_string();
+        let mut command = self.mayflyd(&["--config", &config]);
+        if role.contains(&"data") {
+            command.env_remove("MAYFLY_APP_KEY");
+        }
+        let mut child = command
+            .args(role)
             .stdout(Stdio::piped())
             .stderr(log)
             .spawn()
@@ -476,6 +491,21 @@ impl Daemon {
             .unwrap_or_else(|e| panic!("no ready line within {BOUND:?}: {e}"));
         assert!(line.starts_with("mayflyd ready "), "{line}");
         assert!(line.ends_with(" mode=normal"), "{line}");
+        Self::epoch_in(&line)
+    }
+
+    /// The epoch of a data plane's next ready line (its documented "entered the session" signal,
+    /// `mayfly_composition::data_role::DataReady`).
+    fn joined(&self) -> Epoch {
+        let line = self
+            .received
+            .recv_timeout(BOUND)
+            .unwrap_or_else(|e| panic!("no data plane ready line within {BOUND:?}: {e}"));
+        assert!(line.starts_with("mayflyd data plane ready host="), "{line}");
+        Self::epoch_in(&line)
+    }
+
+    fn epoch_in(line: &str) -> Epoch {
         let epoch = line
             .split(' ')
             .find_map(|part| part.strip_prefix("epoch="))
@@ -500,15 +530,14 @@ impl Daemon {
         self.child.wait().expect("reaped");
     }
 
-    fn terminate(mut self) -> Option<i32> {
+    fn terminate(self) -> Option<i32> {
+        self.stop_by(rustix::process::Signal::TERM)
+    }
+
+    fn stop_by(self, signal: rustix::process::Signal) -> Option<i32> {
         let pid = rustix::process::Pid::from_child(&self.child);
-        rustix::process::kill_process(pid, rustix::process::Signal::TERM).expect("SIGTERM");
-        let mut status = None;
-        mayfly_testkit_shared::poll::wait_until(BOUND, "mayflyd to exit after SIGTERM", || {
-            status = self.child.try_wait().expect("try_wait");
-            status.is_some()
-        });
-        status.and_then(|s| s.code())
+        rustix::process::kill_process(pid, signal).expect("the signal");
+        self.exit_code("mayflyd to exit after the signal")
     }
 }
 
@@ -882,10 +911,18 @@ fn should_refuse_to_start_when_the_role_or_the_images_are_missing() {
     let config = world.config().display().to_string();
 
     // when
-    let split = world
-        .mayflyd(&["--config", &config, "--role", "control"])
+    let split = ["control", "data"].map(|role| {
+        world
+            .mayflyd(&["--config", &config, "--role", role])
+            .output()
+            .expect("mayflyd in one role")
+            .status
+            .code()
+    });
+    let no_role = world
+        .mayflyd(&["--config", &config, "--role", "both"])
         .output()
-        .expect("mayflyd --role control");
+        .expect("mayflyd --role both");
     let no_images = world
         .mayflyd(&["--config", &config])
         .output()
@@ -896,7 +933,8 @@ fn should_refuse_to_start_when_the_role_or_the_images_are_missing() {
         .expect("mayflyd without --config");
 
     // then
-    assert_eq!(split.status.code(), Some(64));
+    assert_eq!(split, [Some(78), Some(78)]);
+    assert_eq!(no_role.status.code(), Some(64));
     assert_eq!(no_images.status.code(), Some(78));
     let report = String::from_utf8_lossy(&no_images.stderr);
     assert!(
@@ -1966,6 +2004,390 @@ mod github {
         let detail = check["detail"].as_str().unwrap_or_default();
         assert!(!detail.contains("example-org/"), "{doctor}");
         assert!(!detail.contains("fork pull requests"), "{doctor}");
+    }
+}
+
+/// `--role control` and `--role data` as two processes of one host (LNK-01, ADR 0094).
+mod roles {
+    use std::io::Write as _;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    use mayfly_adapter_link::DataPlaneLink;
+    use mayfly_adapter_link::uds::UdsWire;
+    use mayfly_composition::data_role;
+    use mayfly_composition::link_socket::{LinkListener, connect};
+    use mayfly_composition::operator::server::Operators;
+    use mayfly_composition::state_dir::{DATA_LOCK_FILE_NAME, StateDirLock};
+    use mayfly_control::recovery::StartupError;
+    use mayfly_control::registration::JitBroker;
+    use mayfly_data::FloorStore as _;
+    use mayfly_domain::HostId;
+    use mayfly_protocol::{HandshakeInitiator as _, Hello, SUPPORTED};
+    use rustix::process::Signal;
+    use tokio::io::AsyncReadExt as _;
+
+    use super::*;
+
+    /// A data plane's hello for the host whose id is `host`.
+    fn hello(host: &str) -> Hello {
+        Hello {
+            host_id: HostId::new(host.trim()).expect("the host id"),
+            boot_id: "boot".to_owned(),
+            dp_version: "0.1.0".to_owned(),
+            supported: SUPPORTED.to_vec(),
+            capabilities: std::collections::BTreeSet::new(),
+            epoch_floor: Epoch::new(0),
+        }
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+    }
+
+    /// The bytes a data plane's hello is on the socket.
+    fn hello_bytes(host: &str) -> Vec<u8> {
+        runtime().block_on(async {
+            let (ours, mut theirs) = tokio::net::UnixStream::pair().expect("a socket pair");
+            let mut link = DataPlaneLink::new(UdsWire::new(ours), SUPPORTED.to_vec());
+            let read = async {
+                let length = theirs.read_u32().await.expect("the prefix");
+                let mut frame = vec![0; usize::try_from(length).expect("a length")];
+                theirs.read_exact(&mut frame).await.expect("the frame");
+                [length.to_be_bytes().to_vec(), frame].concat()
+            };
+            tokio::select! {
+                answered = link.hello(hello(host)) => panic!("nobody answers: {answered:?}"),
+                bytes = read => bytes,
+            }
+        })
+    }
+
+    /// What a data plane run in this process is given.
+    fn data_options(world: &World) -> Options {
+        Options {
+            config: world.config(),
+            tart: world.path("bin").join("tart"),
+            shim_program: sibling("mayfly"),
+            environment: child_environment(std::env::vars_os()),
+            version: "0.1.0".to_owned(),
+            env: world.env.clone(),
+        }
+    }
+
+    /// Runs the data plane in this process until it said hello to `control`, or, with none, until
+    /// it first waits; then stops it. The `tart` commands it had run by then.
+    async fn data_plane_until(
+        world: &World,
+        control: Option<&LinkListener>,
+    ) -> (Result<(), DaemonError>, Vec<String>) {
+        let stops = Stops::default();
+        let force = stops.force.clone();
+        let options = data_options(world);
+        let host = HostId::new(HOST).expect("a host id");
+        let script = async {
+            let greeted = match control {
+                Some(listener) => mayfly_testkit_shared::poll::within(
+                    BOUND,
+                    "the data plane's hello",
+                    listener.greet(&host, Arc::new(JitBroker::new())),
+                )
+                .await
+                .ok(),
+                None => None,
+            };
+            let commands = world.commands();
+            force.cancel();
+            drop(greeted);
+            commands
+        };
+        // polled in this order: the data plane reaches its first wait before the script looks,
+        // and a start-up it began is finished before the stop is seen
+        let (ended, seen) = tokio::join!(data_role::run(options, stops, &|_| {}), script);
+        let commands = if control.is_none() {
+            world.commands()
+        } else {
+            seen
+        };
+        (ended, commands)
+    }
+
+    /// The id an earlier daemon wrote.
+    const HOST: &str = "h0123456789abcde";
+
+    /// Starts `--role control` and waits until its operator socket answers, which it opens
+    /// before the link socket's first hello can be read; and its host's id.
+    fn control_of(world: &World) -> (Daemon, String) {
+        let control = world.start_role("control");
+        mayfly_testkit_shared::poll::wait_until(BOUND, "mayfly status answered", || {
+            world.try_status() != Value::Null
+        });
+        let host = std::fs::read_to_string(world.state().join("host-id")).expect("the host id");
+        (control, host)
+    }
+
+    /// Every `HostRun` event of the world's one host, once its daemons exited.
+    fn runs(world: &World) -> Vec<HostRunEvent> {
+        let host = std::fs::read_to_string(world.state().join("host-id")).expect("the host id");
+        let stream = stream_of::<HostRun>(host.trim()).expect("the run's stream");
+        block_on(open_journal(world).read_stream(&stream, None, None))
+            .expect("the run's events")
+            .iter()
+            .map(|e| decode_event::<HostRunEvent>(e).expect("a run event"))
+            .collect()
+    }
+
+    fn started(events: &[HostRunEvent]) -> usize {
+        events
+            .iter()
+            .filter(|e| matches!(e, HostRunEvent::RunStarted(_)))
+            .count()
+    }
+
+    #[test]
+    fn should_run_the_control_plane_again_when_the_data_plane_alone_is_killed() {
+        // given: a control plane that waits for its data plane, answering its operator
+        // meanwhile; then a session of the two
+        let world = World::new(true);
+        let control = world.start_role("control");
+        mayfly_testkit_shared::poll::wait_until(BOUND, "mayfly status answered", || {
+            world.try_status() != Value::Null
+        });
+        let waiting = world.status();
+        let first = world.start_role("data");
+        let (joined, ready) = (first.joined(), control.ready());
+
+        // when: the data plane is SIGKILLed, and started again
+        first.kill();
+        let second = world.start_role("data");
+        let (rejoined, ready_again) = (second.joined(), control.ready());
+        let data_exit = second.terminate();
+        let control_exit = control.terminate();
+
+        // then: the same control plane recovered in a session of a newer epoch; it journaled no
+        // run while it waited, and the one the kill ended is recorded unclean
+        assert_eq!(waiting["run"]["ready"], Value::Bool(false), "{waiting}");
+        assert_eq!(joined, ready);
+        assert_eq!(rejoined, ready_again);
+        assert!(rejoined > joined, "{joined:?}, then {rejoined:?}");
+        assert_eq!((data_exit, control_exit), (Some(0), Some(0)));
+        let events = runs(&world);
+        assert_eq!(started(&events), 2, "{events:?}");
+        assert!(!world.state().join(paths::LINK_SOCKET).exists());
+    }
+
+    #[test]
+    fn should_wait_for_the_next_data_plane_when_one_dies_before_recovery_completes() {
+        // given: a control plane, its socket open and its host's id written
+        let world = World::new(true);
+        let (control, host) = control_of(&world);
+
+        // when: a data plane is welcomed and leaves without the inventory recovery waits for;
+        // then another comes
+        let welcomed = runtime().block_on(async {
+            let wire = connect(
+                &world.state().join(paths::LINK_SOCKET),
+                Operators::this_user(),
+            )
+            .await
+            .expect("connected");
+            DataPlaneLink::new(wire, SUPPORTED.to_vec())
+                .hello(hello(&host))
+                .await
+                .expect("a welcome")
+        });
+        let data = world.start_role("data");
+        let (joined, ready) = (data.joined(), control.ready());
+        let exits = (data.terminate(), control.terminate());
+
+        // then: the control plane stayed up, and only the second session's recovery completed
+        assert_eq!(joined, ready);
+        assert!(joined > welcomed.epoch, "{joined:?} after {welcomed:?}");
+        assert_eq!(exits, (Some(0), Some(0)));
+        let completed = runs(&world)
+            .iter()
+            .filter(|e| matches!(e, HostRunEvent::RecoveryCompleted(_)))
+            .count();
+        assert_eq!(completed, 1);
+    }
+
+    #[test]
+    fn should_space_the_runs_and_take_the_next_data_plane_when_peers_die_before_their_welcome() {
+        // given: a control plane
+        let world = World::new(true);
+        let (control, host) = control_of(&world);
+        let bytes = hello_bytes(&host);
+
+        // when: four data planes say hello and can no longer be answered, as one killed between
+        // the two; then a sound one comes
+        let began = std::time::Instant::now();
+        let dead: Vec<UnixStream> = (0..4)
+            .map(|_| {
+                let mut peer =
+                    UnixStream::connect(world.state().join(paths::LINK_SOCKET)).expect("connected");
+                peer.shutdown(std::net::Shutdown::Read).expect("shut");
+                peer.write_all(&bytes).expect("said hello");
+                peer
+            })
+            .collect();
+        let data = world.start_role("data");
+        let (joined, ready) = (data.joined(), control.ready());
+        let took = began.elapsed();
+        drop(dead);
+        let exits = (data.terminate(), control.terminate());
+
+        // then: the control plane stayed up through each; it began a run for each, the waits
+        // between them doubling from 100 ms, and recovered only with the last
+        assert_eq!(joined, ready);
+        assert_eq!(exits, (Some(0), Some(0)));
+        let events = runs(&world);
+        assert_eq!(started(&events), 5, "{events:?}");
+        let completed = events
+            .iter()
+            .filter(|e| matches!(e, HostRunEvent::RecoveryCompleted(_)))
+            .count();
+        assert_eq!(completed, 1);
+        assert!(
+            took >= Duration::from_millis(100 + 200 + 400 + 800),
+            "{took:?}"
+        );
+    }
+
+    #[test]
+    fn should_leave_tart_alone_until_a_control_plane_answers_when_the_data_plane_starts() {
+        // given: what a daemon of an older build leaves a data plane to see: it holds
+        // `mayflyd.lock` alone, its host's id is written, and no socket answers (a stale one is
+        // there)
+        let world = World::new(true);
+        let older = StateDirLock::acquire(&world.state()).expect("the older daemon's lock");
+        std::fs::write(world.state().join("host-id"), format!("{HOST}\n")).expect("the host id");
+        let socket = world.state().join(paths::LINK_SOCKET);
+        drop(std::os::unix::net::UnixListener::bind(&socket).expect("a stale socket"));
+
+        // when: first with no control plane; then with one, up to the data plane's hello
+        let (alone, before) = runtime().block_on(data_plane_until(&world, None));
+        let locked = world.state().join(DATA_LOCK_FILE_NAME).exists();
+        drop(older);
+        let (joined, by_the_hello) = runtime().block_on(async {
+            let listener = LinkListener::bind(&socket).expect("the control plane's socket");
+            data_plane_until(&world, Some(&listener)).await
+        });
+
+        // then: no `tart` ran without a control plane; the start-up work was done by the hello
+        assert!(locked, "the data plane had started");
+        assert!(alone.is_ok() && joined.is_ok(), "{alone:?} {joined:?}");
+        assert_eq!(before, Vec::<String>::new());
+        assert!(
+            by_the_hello.iter().any(|c| c == "list"),
+            "the host is listed before the hello: {by_the_hello:?}"
+        );
+    }
+
+    #[test]
+    fn should_end_the_data_plane_when_no_epoch_is_above_its_own_floor() {
+        // given: a control plane's socket, and a stored floor with no successor
+        let world = World::new(true);
+        std::fs::write(world.state().join("host-id"), format!("{HOST}\n")).expect("the host id");
+        let _listener = runtime()
+            .block_on(async { LinkListener::bind(&world.state().join(paths::LINK_SOCKET)) })
+            .expect("the control plane's socket");
+        let floor = FloorFile::in_home(&world.tart_home());
+
+        // when
+        let ended = runtime().block_on(async {
+            floor.raise(Epoch::new(u64::MAX)).await.expect("raised");
+            mayfly_testkit_shared::poll::within(
+                BOUND,
+                "the data plane's end",
+                data_role::run(data_options(&world), Stops::default(), &|_| {}),
+            )
+            .await
+        });
+
+        // then: it ends instead of asking again for ever
+        assert!(
+            matches!(
+                ended,
+                Ok(Err(DaemonError::Startup(StartupError::Refused(
+                    "epoch_exhausted"
+                ))))
+            ),
+            "{ended:?}"
+        );
+    }
+
+    #[test]
+    fn should_join_the_next_control_plane_when_the_control_plane_alone_is_killed() {
+        // given: a data plane started first, before the state directory holds a host id
+        let world = World::new(true);
+        let data = world.start_role("data");
+        let first = world.start_role("control");
+        let (joined, ready) = (data.joined(), first.ready());
+
+        // when: the control plane is SIGKILLed (its socket left behind) and started again
+        first.kill();
+        assert!(world.state().join(paths::LINK_SOCKET).exists());
+        let second = world.start_role("control");
+        let (rejoined, ready_again) = (data.joined(), second.ready());
+        let exits = (data.terminate(), second.terminate());
+
+        // then
+        assert_eq!(joined, ready);
+        assert_eq!(rejoined, ready_again);
+        assert!(rejoined > joined, "{joined:?}, then {rejoined:?}");
+        assert_eq!(exits, (Some(0), Some(0)));
+    }
+
+    #[test]
+    fn should_refuse_a_second_plane_when_one_holds_its_lock() {
+        // given
+        let world = World::new(true);
+        let both = world.start();
+        both.ready();
+
+        // when: either role beside both planes; then both planes beside a data plane
+        let beside_both =
+            ["control", "data"].map(|role| world.start_role(role).exit_code("a refused role"));
+        let stopped = both.terminate();
+        let control = world.start_role("control");
+        let data = world.start_role("data");
+        data.joined();
+        let second_data = world.start_role("data").exit_code("a second data plane");
+        let control_exit = control.terminate();
+        let both_beside_data = world.start().exit_code("both planes beside a data plane");
+        let data_exit = data.terminate();
+
+        // then: 69, the lock's exit code, each time
+        assert_eq!(beside_both, [Some(69), Some(69)]);
+        assert_eq!(second_data, Some(69));
+        assert_eq!(both_beside_data, Some(69));
+        assert_eq!(
+            (stopped, control_exit, data_exit),
+            (Some(0), Some(0), Some(0))
+        );
+    }
+
+    #[test]
+    fn should_stop_at_once_when_ctrl_c_is_pressed_and_no_data_plane_is_connected() {
+        // given: a control plane whose data plane was stopped by one Ctrl-C of its own
+        let world = World::new(true);
+        let control = world.start_role("control");
+        let data = world.start_role("data");
+        data.joined();
+        control.ready();
+        let data_exit = data.stop_by(Signal::INT);
+        mayfly_testkit_shared::poll::wait_until(BOUND, "the session's end in status", || {
+            world.try_status()["run"]["ready"] == Value::Bool(false)
+        });
+
+        // when
+        let control_exit = control.stop_by(Signal::INT);
+
+        // then: no wait for the `busy_wait` of a graceful stop
+        assert_eq!((data_exit, control_exit), (Some(0), Some(0)));
     }
 }
 

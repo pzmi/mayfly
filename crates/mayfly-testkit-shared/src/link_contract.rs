@@ -118,7 +118,8 @@ pub struct DiscardCounts {
 
 /// Makes the links the suite runs against.
 ///
-/// Every method is required (but [`LinkFactory::paused_clock`]), so a transport cannot skip a
+/// Every method is required (but [`LinkFactory::paused_clock`] and
+/// [`LinkFactory::waiting_bound`]), so a transport cannot skip a
 /// case by omission.
 pub trait LinkFactory {
     /// The data plane's handshake end.
@@ -147,6 +148,13 @@ pub trait LinkFactory {
     /// does not elapse while the kernel still has work to do.
     fn paused_clock(&self) -> bool {
         true
+    }
+
+    /// How long a send must stay pending before LK-11 reads it as waiting: [`STEP_BOUND`], which
+    /// costs nothing under the paused clock. A transport on a real clock may name less. Too
+    /// little only makes LK-11 stop filling early; what it then checks is the same.
+    fn waiting_bound(&self) -> Duration {
+        STEP_BOUND
     }
 
     /// A connected pair: the data plane speaking `dp`, the control plane speaking `cp`.
@@ -509,9 +517,13 @@ async fn step_ok<T, E: Display, F: Future<Output = Result<T, E>>>(
     ok(what, step(what, future).await?)
 }
 
-/// Polls `future` once more for at most the bound and expects it still waiting.
-async fn still_waits<F: Future>(what: &str, future: Pin<&mut F>) -> Result<bool, String> {
-    match within(STEP_BOUND, what, future).await {
+/// Polls `future` once more for at most `bound` and tells whether it still waits.
+async fn still_waits<F: Future>(
+    what: &str,
+    bound: Duration,
+    future: Pin<&mut F>,
+) -> Result<bool, String> {
+    match within(bound, what, future).await {
         Err(_) => Ok(true),
         Ok(_) => Ok(false),
     }
@@ -1658,7 +1670,7 @@ async fn at_least_once<F: LinkFactory>(f: &F) -> Check {
 /// then reads everything back, the waiting send included.
 async fn fill_and_drain<T: Clone + Debug, K: Ord + Clone + Debug>(
     what: &str,
-    capacity: usize,
+    (capacity, bound): (usize, Duration),
     make: impl Fn(u128) -> T,
     sink: &impl Transmit<T>,
     source: &mut impl Receive<T>,
@@ -1669,7 +1681,7 @@ async fn fill_and_drain<T: Clone + Debug, K: Ord + Clone + Debug>(
         let item = make(u128::try_from(i).map_err(|e| e.to_string())?);
         let mut sending = pin!(sink.transmit(item.clone()));
         accepted.push(item);
-        if still_waits(what, sending.as_mut()).await? {
+        if still_waits(what, bound, sending.as_mut()).await? {
             let want = set(accepted.iter().map(key));
             let (sent, got) = join2(sending, collect(what, source, &want, &want, key)).await;
             ok(&format!("{what}: the waiting send"), sent)?;
@@ -1684,11 +1696,11 @@ async fn fill_and_drain<T: Clone + Debug, K: Ord + Clone + Debug>(
 
 async fn backpressure<F: LinkFactory>(f: &F) -> Check {
     let (mut s, _) = open_session(f, SUPPORTED, SUPPORTED).await?;
-    let capacity = f.capacity();
+    let bounds = (f.capacity(), f.waiting_bound());
     let cp_directives = &s.cp_directives;
     fill_and_drain(
         "directives",
-        capacity,
+        bounds,
         |i| directive(i, SESSION_EPOCH),
         cp_directives,
         &mut s.dp_directives,
@@ -1698,7 +1710,7 @@ async fn backpressure<F: LinkFactory>(f: &F) -> Check {
     let dp_observations = &s.dp_observations;
     fill_and_drain(
         "observations",
-        capacity,
+        bounds,
         booted,
         dp_observations,
         &mut s.cp_observations,

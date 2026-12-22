@@ -411,19 +411,55 @@ max_running = {max_running}
     /// and waits for its ready line within the test's budget. Its stdout (ready lines only) goes
     /// to a channel through a reader thread the [`Daemon`] joins, its stderr to [`World::log`].
     pub fn start(&self) -> Daemon {
+        let mut daemon = self.launch(&self.log(), |command| {
+            command
+                .env("MAYFLY_APP_KEY", &self.github.private_pem)
+                .env("SSL_CERT_FILE", self.path("registry-ca.pem"));
+        });
+        daemon.ready(self.budget.waits());
+        daemon
+    }
+
+    /// Starts `mayflyd --role control` (LNK-01): the App key, and no registry trust, since it
+    /// pulls nothing. Its first ready line follows only once a data plane joined.
+    pub fn start_control(&self) -> Daemon {
+        self.launch(&self.log(), |command| {
+            command
+                .env("MAYFLY_APP_KEY", &self.github.private_pem)
+                .args(["--role", "control"]);
+        })
+    }
+
+    /// Where [`World::start_data`] writes the data plane's stderr.
+    pub fn data_log(&self) -> PathBuf {
+        self.path("mayflyd-data.stderr")
+    }
+
+    /// Starts `mayflyd --role data`: the registry's trust, and no App key, since it asks GitHub
+    /// nothing.
+    pub fn start_data(&self) -> Daemon {
+        self.launch(&self.data_log(), |command| {
+            command
+                .env("SSL_CERT_FILE", self.path("registry-ca.pem"))
+                .args(["--role", "data"]);
+        })
+    }
+
+    fn launch(&self, log: &Path, with: impl FnOnce(&mut Command)) -> Daemon {
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(self.log())
+            .open(log)
             .expect("the daemon's log");
-        let mut child = Command::new(assert_cmd::cargo::cargo_bin("mayflyd"))
+        let mut command = Command::new(assert_cmd::cargo::cargo_bin("mayflyd"));
+        command
             .env_clear()
             .env("PATH", self.path("bin"))
-            .env("MAYFLY_APP_KEY", &self.github.private_pem)
-            .env("SSL_CERT_FILE", self.path("registry-ca.pem"))
             .envs(profile_env())
             .arg("--config")
-            .arg(self.config())
+            .arg(self.config());
+        with(&mut command);
+        let mut child = command
             .stdout(Stdio::piped())
             .stderr(log)
             .spawn()
@@ -439,15 +475,13 @@ max_running = {max_running}
             }
             let _ = done.send(());
         });
-        let mut daemon = Daemon {
+        Daemon {
             child,
             received,
             reader: Some((reader, finished)),
             stdout: Vec::new(),
             budget: self.budget,
-        };
-        daemon.ready(self.budget.waits());
-        daemon
+        }
     }
 
     /// `mayfly --config <config> <args>` (the built binary), with a cleared environment.

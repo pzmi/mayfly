@@ -4,9 +4,10 @@ Date: 2026-11-12
 
 ## Status
 
-Proposed. Extended 2026-11-12 (OPS-02) by the section "Image manifests and pinning",
-proposed with it. Extended 2026-11-13 (RT-07) by the section "The GitHub side", whose
-configuration keys and scale-set names the owner agreed (2026-11-13); proposed with it.
+Accepted (owner, 2026-12-21), with its two extensions: "Image manifests and pinning" (OPS-02,
+2026-11-12), decision 8's question answered there, and "The GitHub side" (RT-07, 2026-11-13).
+Amended 2026-12-22 (owner, ADR 0094): decision 3, for the split roles: under
+`--role control` a link that ends, at any point, is followed by the wait for the next data plane.
 
 ## Context
 
@@ -41,7 +42,8 @@ by the plan and the ADRs it builds on:
    ledger kept. `formal/link.qnt` (a reconnect enters a newer epoch) and `formal/recovery.qnt`
    (a restart) already model this, so no model changes. A link that ends before recovery
    completed stops the daemon (exit 1) instead of looping. An in-run reconnect would need
-   `HostRun` to mint twice; LNK-01, where a data plane really disconnects, may revisit it.
+   `HostRun` to mint twice; LNK-01, where a data plane really disconnects, may revisit it
+   (it did not: ADR 0094).
 4. **Start-up asks for an inventory outside the journal**, an explicit exception to ADR 0034's
    "directives are events": right after the welcome, the control plane sends `ReportInventory`
    straight on the link. It is a read with no effect on any VM, attempt or host, so it has
@@ -101,7 +103,7 @@ by the plan and the ADRs it builds on:
 
 ## Image manifests and pinning (OPS-02, 2026-11-12)
 
-Proposed with this record: the owner accepts these decisions with it.
+Accepted with this record (owner, 2026-12-21).
 
 ### Context
 
@@ -150,9 +152,9 @@ Numbered on from the decisions above.
    (`osx-arm64` or `linux-arm64`), so a manifest is enough to run its image and
    `[images.runners]` stays optional; a configured pin of the same package must agree.
    Manifests are operator-owned files with the configuration's trust, and their integrity now
-   carries the runner checksum. **Open question for the owner:** whether `mayflyd` should refuse
-   a manifest that is writable by group or others (today it is read whatever its mode, as the
-   configuration is).
+   carries the runner checksum. **So `mayflyd` refuses to start when a manifest is writable by
+   group or others, and `mayfly doctor` shows the same** (owner, 2026-12-21). Not built yet
+   (OPS-10): today a manifest is read whatever its mode, as the configuration is.
 9. **The journal records `{os, runner_version, revision}`** (`ImageRegistered` v1, unchanged):
    what the control plane decides with. The rest stays in the file: the runner's checksum joins
    the data plane's pin table, which checks the package at the materialisation (ADR 0087
@@ -193,7 +195,7 @@ Numbered on from the decisions above.
 
 ## The GitHub side (RT-07, 2026-11-13)
 
-Proposed with this record. Decisions 11 and 12 are the owner's (2026-11-13).
+Accepted with this record (owner, 2026-12-21). Decisions 11 and 12 are the owner's (2026-11-13).
 
 ### Context
 

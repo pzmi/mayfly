@@ -227,6 +227,29 @@ enum DeadlineClock {
     WallAtReceipt,
 }
 
+/// The control plane's clock as the session entered last reads it: the offset taken at its
+/// handshake over this host's monotonic clock ([`Executor::session_clock`]). What compares a
+/// directive's deadline outside the executor (the owner of a
+/// [`LaunchStore`](crate::LaunchStore), which expires what it holds) reads it here, so it judges
+/// as the executor does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionClock(DeadlineClock);
+
+impl SessionClock {
+    /// As a welcome carrying `cp_clock`, received when the monotonic clock read `monotonic`,
+    /// gives it.
+    #[must_use]
+    pub fn of(cp_clock: Option<Millis>, monotonic: Millis) -> Self {
+        Self(DeadlineClock::of(cp_clock, monotonic))
+    }
+
+    /// The control plane's clock now, `clock` being the executor's own. Pinned by
+    /// `tests/executor/session.rs::should_read_the_control_planes_clock_outside_the_executor_when_a_session_was_entered`.
+    pub fn now<C: ProcessClock>(self, clock: &C) -> Millis {
+        admission_now(clock, self.0)
+    }
+}
+
 impl DeadlineClock {
     /// The clock for a session opened by a welcome carrying `cp_clock`, received when the
     /// monotonic clock read `monotonic`.
@@ -514,6 +537,12 @@ where
     #[must_use]
     pub const fn stats(&self) -> Stats {
         self.core.stats
+    }
+
+    /// How the session entered last reads the control plane's clock.
+    #[must_use]
+    pub const fn session_clock(&self) -> SessionClock {
+        SessionClock(self.core.deadlines)
     }
 
     /// The ports.

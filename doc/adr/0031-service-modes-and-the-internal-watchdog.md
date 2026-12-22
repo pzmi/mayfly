@@ -7,6 +7,9 @@ Date: 2026-11-09
 Accepted (owner, 2026-11-09)
 Amended 2026-11-12 (owner, RT-05): Ctrl-C in a terminal escalates, its first press a graceful
 stop of the host's idle VMs (see the amendment below).
+Amended 2026-12-22 (owner, ADR 0094) for the experimental split roles only: Ctrl-C in a terminal that
+`--role control` and `--role data` share reaches both; the data plane stops at the first press, so the
+graceful stop ends at once and idle VMs stay until the next start. `--role all` is unchanged.
 
 ## Context
 

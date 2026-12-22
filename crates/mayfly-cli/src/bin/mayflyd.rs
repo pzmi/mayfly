@@ -3,7 +3,7 @@
 
 use std::process::ExitCode;
 
-use mayfly_cli::{DaemonArgs, Role};
+use mayfly_cli::DaemonArgs;
 
 fn main() -> ExitCode {
     let args = match DaemonArgs::parse(std::env::args_os().skip(1).collect()) {
@@ -21,12 +21,6 @@ fn main() -> ExitCode {
         }
     };
     let (config, role) = args;
-    if role != Role::All {
-        eprintln!(
-            "mayflyd: --role control and --role data arrive with the socket link (LNK-01); use --role all"
-        );
-        return ExitCode::from(mayfly_cli::USAGE);
-    }
     let options = match mayfly_cli::daemon_options(
         config,
         env!("CARGO_PKG_VERSION"),
@@ -38,7 +32,7 @@ fn main() -> ExitCode {
             return ExitCode::from(mayfly_composition::exit_code::FAILED);
         }
     };
-    match mayfly_composition::daemon::serve(options) {
+    match mayfly_composition::daemon::serve(options, role) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("mayflyd: {error}");

@@ -466,3 +466,27 @@ fn should_compare_deadlines_in_the_control_planes_clock_when_the_welcome_carries
         );
     });
 }
+
+#[test]
+fn should_read_the_control_planes_clock_outside_the_executor_when_a_session_was_entered() {
+    run(async {
+        // given: the control plane's clock is 100 s ahead of this host's
+        let fakes = Fakes::new(probe(4));
+        let mut exec = fakes.start(2).await;
+        let cp = Millis::new(START.get() + 100_000);
+        let mut link = StaticWelcome::new(Ok(welcome_at(EPOCH, cp)));
+        assert_eq!(exec.enter(&mut link, &fakes.floor).await, Ok(EPOCH));
+
+        // when: read at the handshake, after a step of this host's wall clock, and 5 s later
+        let at = exec.session_clock();
+        let entered = at.now(&fakes.clock);
+        fakes.clock.set_wall(Millis::new(1));
+        let stepped = at.now(&fakes.clock);
+        fakes.clock.advance(Millis::new(5_000));
+        let later = at.now(&fakes.clock);
+
+        // then
+        assert_eq!((entered, stepped), (cp, cp));
+        assert_eq!(later, Millis::new(cp.get() + 5_000));
+    });
+}

@@ -214,6 +214,18 @@ A send's `Ok` means accepted; an accepted frame is delivered while the link is o
 wire makes the send wait, and a close reports the frames it discarded unread. `uds` (LNK-01) is
 a second wire under the same endpoints.
 
+**As built (LNK-01, ADR 0094). EXPERIMENTAL.** `mayflyd --role control` binds `<state_dir>/link.sock`
+(`0600`, each end admitting only its own uid) and `--role data` of the same configuration connects
+to it. The control plane holds `mayflyd.lock`, the journal, the operator socket and GitHub; the data
+plane holds `mayflyd-data.lock`, the epoch floor, the base registry, the shims and every `tart`
+call; `--role all` holds both locks. A data plane that dies ends the control plane's run, not its
+process: the next one gets a newer epoch and a full recovery. A control plane that dies is waited
+for by the data plane, its ledger kept. Both run as one user, so this isolates faults and is no
+privilege separation; the control role probes its host's memory, disk, CPUs, boot id and `tart_home`
+itself, an exception to §3.1. `--role all` stays the supported way to run mayfly until a macOS
+hardware check, a service install (OPS-09), a session served during a long effect (LNK-04), OPS-05
+covering a flapping data plane, and a check that notices a hung peer (LNK-03).
+
 ### 3.4 Enforcement
 
 `architecture.toml` makes the split structural: no `mayfly-control*` crate depends on a
@@ -892,7 +904,7 @@ it does not. Planned families (owner, 2026-12-21), each with the card that adds 
 ## 13. Security
 
 Host service runs as a non-root user (Softnet's privilege lives outside it, ADR 0032); state dir
-`0700`, DB/socket `0600`; `TART_HOME` `0700` under a dedicated user; single instance via `flock`.
+`0700`, DB/socket `0600`; `TART_HOME` `0700` under a dedicated user; single instance of each plane via `flock`.
 No host directory, socket, key or credential is shared with a guest. JIT configs are single-use,
 in memory, delivered over `tart exec` stdin to the exact VM after its identity checks (ADR 0038).
 No token in argv, env of child processes, logs, metrics, status, diagnostics or the diagnostics

@@ -100,6 +100,29 @@ pub enum BindError {
     Io(std::io::Error),
 }
 
+impl BindError {
+    /// What is wrong, for the link socket of a split `mayflyd` (LNK-01), which has no other
+    /// place than the state directory.
+    pub(crate) fn of_the_link(&self) -> String {
+        match self {
+            Self::Directory(e) | Self::FallbackDirectory(e) => {
+                format!("the link socket's directory is not private to this user: {e:?}")
+            }
+            Self::Occupied(path) => format!(
+                "{} is in use, or it is not this user's socket; stop the mayflyd that answers \
+                 there or remove the file",
+                path.display()
+            ),
+            Self::TooLong(path) => format!(
+                "the link socket path {} is longer than {SOCKET_PATH_MAX} bytes, the most a \
+                 socket address holds; configure a short state_dir, or run --role all",
+                path.display()
+            ),
+            Self::Io(e) => format!("cannot open the link socket: {e}"),
+        }
+    }
+}
+
 impl std::fmt::Display for BindError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -195,6 +218,14 @@ impl Listener {
             path: path.to_path_buf(),
             identity: (meta.dev(), meta.ino()),
         })
+    }
+
+    /// The next connection. Cancel-safe.
+    ///
+    /// # Errors
+    /// The operating system's: a connection that died in the queue, no descriptor left.
+    pub async fn accept(&self) -> std::io::Result<UnixStream> {
+        self.inner.accept().await.map(|(stream, _)| stream)
     }
 
     /// Where it listens.
@@ -329,7 +360,7 @@ pub async fn serve<J, C, R, N>(
     loop {
         let accepted = tokio::select! {
             () = cancel.cancelled() => break,
-            accepted = listener.inner.accept(), if backoff.is_none() => Some(accepted),
+            accepted = listener.accept(), if backoff.is_none() => Some(accepted),
             () = tokio::time::sleep_until(backoff.unwrap_or_else(tokio::time::Instant::now)),
                 if backoff.is_some() => {
                 backoff = None;
@@ -338,10 +369,10 @@ pub async fn serve<J, C, R, N>(
             () = drive(&mut connections), if !connections.is_empty() => None,
         };
         match accepted {
-            Some(Ok((stream, _))) if connections.len() < MAX_CONNECTIONS => {
+            Some(Ok(stream)) if connections.len() < MAX_CONNECTIONS => {
                 connections.push(Box::pin(service.connection(stream, stop.clone())));
             }
-            Some(Ok((stream, _))) => {
+            Some(Ok(stream)) => {
                 tracing::warn!(limit = MAX_CONNECTIONS, "operator_connection_refused");
                 busy(&stream);
             }

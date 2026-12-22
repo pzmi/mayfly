@@ -118,10 +118,20 @@
 //! pass at once (`Notifier::prepared`), so a grant does not wait for the interval (nothing
 //! grants under `mayflyd` until a trusted job is recorded: on github.com's direct flow only
 //! once GH-08 and GH-10 classify assignments; an acquired GHES offer is one). Logging (RT-04),
-//! terminal mode over real jobs (deregistration and the Busy wait, RT-05b), the watchdog's
-//! `crash_loop` (OPS-05) and split roles (LNK-01) are separate tasks.
+//! terminal mode over real jobs (deregistration and the Busy wait, RT-05b) and the watchdog's
+//! `crash_loop` (OPS-05) are separate tasks.
+//!
+//! # The control plane alone (`--role control`, LNK-01, ADR 0094)
+//!
+//! [`run_control`] is the same start-up and the same runs, with three differences. It builds no
+//! data plane: it reads its host's facts itself (`host_facts`, never `tart`) and binds the link
+//! socket ([`crate::link_socket`]). Each run begins when a data plane it can serve said hello, so
+//! nothing is journaled while none is there. And a link that ends, before recovery completed
+//! included, is followed by the wait for the next data plane instead of an exit, the runs spaced
+//! while sessions stay short (`run_joined`). It answers its operator throughout, `run.ready` false
+//! between runs. Pinned by `tests/daemon.rs::roles`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -161,15 +171,17 @@ use mayfly_control_domain::image::Verification;
 use mayfly_control_domain::operations::hostrun::{HostRun, HostRunCommand, SafeModeReason};
 use mayfly_control_domain::pool::{ConfigurePool, Pool, PoolCommand, PoolConfig, TrustTier};
 use mayfly_control_domain::{Actor, Command, ControlAggregates};
-use mayfly_data::{Config as DataConfig, Executor, Inventory, LaunchSecrets, LaunchStore, Ports};
+use mayfly_data::{
+    Config as DataConfig, Executor, HostReading, Inventory, LaunchSecrets, LaunchStore, Ports,
+};
 use mayfly_data_domain::Sizing;
 use mayfly_domain::{
-    CommandId, Deadline, DirectiveId, Epoch, HostId, Millis, OwnedVmName, PoolName,
+    CommandId, Deadline, DirectiveId, Epoch, HostId, ImageDigest, Millis, OwnedVmName, PoolName,
     ProviderInstanceId, Resources, Secret,
 };
 use mayfly_protocol::{
-    Directive, DirectiveKind, DirectiveSink as _, LaunchConfigSink, LaunchTarget, Mode,
-    ObservationKind, PutRefused, SUPPORTED, SecretHandle,
+    Directive, DirectiveKind, LaunchConfigSink, LaunchTarget, Mode, ObservationKind, PutRefused,
+    SUPPORTED, SecretHandle,
 };
 use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
@@ -177,10 +189,12 @@ use tokio::sync::watch;
 use crate::clocks::{AnchoredStoreClock, DataClock, OsRng, RandomObservationIds, SystemClock};
 use crate::config::{Config, ConfigError, ConfigErrorKind, ConfigErrors, GuestOs, LoadError, Tier};
 use crate::consume::Consuming;
+use crate::data_role::Pace;
 use crate::details::{ConfigDetails, Placements};
 use crate::exit_code;
 use crate::github::{GithubRun, GithubSide, JobEndPace, RunInputs};
 use crate::identity::{IdentityError, host_id, random_bytes};
+use crate::link_socket::{Greeted, LinkListener};
 use crate::manifest::{self, Manifest};
 use crate::operator;
 use crate::operator::server::{Listener, Operators, Service};
@@ -227,6 +241,18 @@ const GIB: u64 = 1024 * MIB;
 const SHUTDOWN: &str = "shutdown";
 
 const ID_DOMAIN: &[u8] = b"mayfly-daemon-v1\n";
+
+/// Which planes a `mayflyd` runs (`--role`; LNK-01, ADR 0094). `Control` and `Data` are
+/// experimental.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// Both planes, joined by the in-process link: the default.
+    All,
+    /// The control plane alone, which a data plane of the same host joins over the link socket.
+    Control,
+    /// The data plane alone ([`crate::data_role`]).
+    Data,
+}
 
 /// What `mayflyd` is started with besides its configuration.
 #[derive(Debug, Clone)]
@@ -320,6 +346,8 @@ pub enum DaemonError {
     Session(String),
     /// The operator socket could not be opened.
     Socket(crate::operator::server::BindError),
+    /// The link socket of `--role control` could not be opened (LNK-01).
+    LinkSocket(crate::operator::server::BindError),
     /// The link ended before the run's recovery completed.
     SessionLost,
     /// The metrics endpoint `[metrics] listen` names could not be bound (RT-04).
@@ -328,14 +356,16 @@ pub enum DaemonError {
 
 impl DaemonError {
     /// The exit code (ADR 0031, ADR 0046): the configuration 78, the lock 69, the state
-    /// directory, `TART_HOME`, the operator socket or the metrics endpoint unusable 73, anything else
-    /// [`exit_code::FAILED`].
+    /// directory, `TART_HOME`, the operator or link socket or the metrics endpoint unusable 73,
+    /// anything else [`exit_code::FAILED`].
     #[must_use]
     pub const fn exit_code(&self) -> u8 {
         match self {
             Self::Config(e) => e.exit_code(),
             Self::StateDir(e) => e.exit_code(),
-            Self::Places(_) | Self::Socket(_) | Self::Metrics(_) => exit_code::STATE_DIR_UNUSABLE,
+            Self::Places(_) | Self::Socket(_) | Self::LinkSocket(_) | Self::Metrics(_) => {
+                exit_code::STATE_DIR_UNUSABLE
+            }
             Self::Identity(_)
             | Self::Journal(_)
             | Self::Floor(_)
@@ -374,6 +404,7 @@ impl std::fmt::Display for DaemonError {
             Self::Startup(e) => write!(f, "start-up failed: {e}"),
             Self::Session(why) => write!(f, "the data plane did not enter the session: {why}"),
             Self::Socket(e) => e.fmt(f),
+            Self::LinkSocket(e) => f.write_str(&e.of_the_link()),
             Self::SessionLost => f.write_str("the link ended before recovery completed"),
             Self::Metrics(e) => write!(
                 f,
@@ -477,7 +508,7 @@ type Journal = SqliteJournal;
 type Store = AggregateStore<Journal, SystemClock, OsRng, Notifier>;
 type Ledger = SqliteLedger<AnchoredStoreClock>;
 type Worker = DeliveryWorker<Journal, Ledger, OsRng, SystemClock>;
-type Exec = Executor<
+pub(crate) type Exec = Executor<
     TartProvider,
     TartImageStore<RegistryManifests>,
     TartGuestTransport<SharedLaunches>,
@@ -490,7 +521,7 @@ type Exec = Executor<
 /// end (ADR 0082, LNK-02), which fills it with the configs the control plane's broker hands the
 /// link (CP-05).
 #[derive(Debug, Clone, Default)]
-pub struct SharedLaunches(Arc<LaunchStore>);
+pub struct SharedLaunches(pub(crate) Arc<LaunchStore>);
 
 impl LaunchConfigSink for SharedLaunches {
     fn put(
@@ -640,8 +671,65 @@ fn tart_config(places: &Places, options: &Options) -> TartConfig {
     }
 }
 
+/// The host probe's configuration.
+fn probe_config(config: &Config, tart_home: &Path) -> ProbeConfig {
+    ProbeConfig {
+        provider_home: tart_home.to_path_buf(),
+        vm_slots: config.host.vm_slots,
+        vm_shape: vm_shape(config),
+        macos_guests: config.host.macos_guests(),
+        reserve_memory_bytes: config.host.reserve_memory_bytes(),
+        reserve_disk_bytes: config.host.reserve_disk_bytes(),
+        reserve_cpus: config.host.reserve_cpus(),
+        disk_low_water_bytes: config.host.reserve_disk_bytes(),
+        memory_low_water_bytes: None,
+        wake_gap: Duration::from_secs(60),
+    }
+}
+
+/// The provider as `--role control` sees it: not at all. Its probe reads the host (its boot id,
+/// memory, disk and CPUs), never `tart`; which VMs exist is the data plane's to report.
+#[derive(Debug)]
+struct NoProvider;
+
+impl ProviderView for NoProvider {
+    async fn inventory(&self) -> Inventory {
+        Inventory::Complete { vms: Vec::new() }
+    }
+
+    async fn version(&self) -> Result<String, ReadFailed> {
+        Err(ReadFailed)
+    }
+}
+
+/// What a control plane needs to know of its host before a data plane is there: the reserves a
+/// host is registered with, the start-up sizing and the boot id. Under `--role control` both
+/// processes are on one host, so it reads them itself; none of them depends on a VM.
+struct StartFacts {
+    reading: HostReading,
+    /// The listed images whose disk did not measure: only a data plane knows them.
+    unmeasured: BTreeSet<ImageDigest>,
+    boot_id: String,
+}
+
+async fn host_facts(loaded: &Loaded) -> Result<StartFacts, DaemonError> {
+    let probe = OsProbe::new(
+        probe_config(&loaded.config, &loaded.places.tart_home),
+        NoProvider,
+    );
+    Ok(StartFacts {
+        reading: mayfly_data::HostProbe::resources(&probe)
+            .await
+            .map_err(|_| DaemonError::Start("a probe of the host"))?,
+        unmeasured: BTreeSet::new(),
+        boot_id: probe
+            .boot_id()
+            .map_err(|_| DaemonError::Start("the host's boot id"))?,
+    })
+}
+
 /// The data plane, built from observation only.
-async fn data_plane(
+pub(crate) async fn data_plane(
     loaded: &Loaded,
     options: &Options,
     host: &HostId,
@@ -691,21 +779,7 @@ async fn data_plane(
     if store.recover().await.is_err() {
         tracing::warn!("image_bases_not_recovered");
     }
-    let probe = OsProbe::new(
-        ProbeConfig {
-            provider_home: tart.tart_home.clone(),
-            vm_slots: config.host.vm_slots,
-            vm_shape: vm_shape(config),
-            macos_guests: config.host.macos_guests(),
-            reserve_memory_bytes: config.host.reserve_memory_bytes(),
-            reserve_disk_bytes: config.host.reserve_disk_bytes(),
-            reserve_cpus: config.host.reserve_cpus(),
-            disk_low_water_bytes: config.host.reserve_disk_bytes(),
-            memory_low_water_bytes: None,
-            wake_gap: Duration::from_secs(60),
-        },
-        view,
-    );
+    let probe = OsProbe::new(probe_config(config, &tart.tart_home), view);
     let boot_id = probe
         .boot_id()
         .map_err(|_| DaemonError::Start("the host's boot id"))?;
@@ -751,9 +825,6 @@ async fn data_plane(
     .map_err(|_| DaemonError::Start("a probe of the host"))?;
     Ok((exec, floor, boot_id))
 }
-
-/// How often the data plane's JIT store drops the configs whose launch's deadline passed.
-const LAUNCH_EXPIRY_EVERY: Millis = Millis::new(30_000);
 
 /// The first wait after a failed start-up `catch_up`; it doubles up to [`CATCH_UP_BACKOFF_MAX`].
 const CATCH_UP_BACKOFF_FIRST: Duration = Duration::from_millis(500);
@@ -975,8 +1046,30 @@ struct Session<'r, 's, D, O> {
 enum RunEnd {
     /// The root was cancelled: the daemon stops.
     Shutdown,
-    /// The link ended after recovery completed: a new run follows.
+    /// The link ended, after recovery completed unless the data plane is a process of its own: a
+    /// new run follows.
     SessionEnded,
+}
+
+/// The data plane the runs are joined to.
+enum DataSide<'e> {
+    /// This process's own, over the in-process link.
+    Here {
+        exec: Box<Exec>,
+        floor: FloorFile,
+        cut: &'e SessionCut,
+    },
+    /// A process of its own, which connects to the link socket, and the wait between two runs.
+    Joining(LinkListener, Pace),
+}
+
+/// The run's own state over the daemon's: the hosts' open sessions and the placement directives
+/// pending. One index of those for the run: recovery fills it and settles the directives an older
+/// run sent (DP-08), the manager, relay and inbox share it.
+#[derive(Default)]
+struct RunState {
+    sessions: HostSessions,
+    placements: PlacementIndex,
 }
 
 /// Runs the daemon until `stops.force` is cancelled, or `stops.graceful` ended the run clean
@@ -1004,17 +1097,56 @@ pub async fn run_with(
     ready: &(dyn Fn(&Ready) + Sync),
     seams: &Seams,
 ) -> Result<(), DaemonError> {
-    let shutdown = &stops.force;
+    run_control_plane(options, stops, ready, seams, false).await
+}
+
+/// Runs `--role control` as [`run`] runs both planes: each run waits for a data plane to connect
+/// to the link socket, and a session that ends, at any point, is followed by the wait for the
+/// next (ADR 0094): a data plane that dies never stops it.
+///
+/// # Errors
+/// As [`run`].
+pub async fn run_control(
+    options: Options,
+    stops: Stops,
+    ready: &(dyn Fn(&Ready) + Sync),
+) -> Result<(), DaemonError> {
+    run_control_plane(options, stops, ready, &Seams::default(), true).await
+}
+
+/// The configuration loaded and its two places made: what every role does first. Both places are
+/// checked, ancestors included, before anything is written in either.
+pub(crate) fn prepared(options: &Options) -> Result<Loaded, DaemonError> {
     let loaded = load(&options.config, &options.env).map_err(DaemonError::Config)?;
+    let Places {
+        state_dir,
+        tart_home,
+    } = &loaded.places;
+    mayfly_adapter_tart::verify::check_path(state_dir).map_err(DaemonError::Places)?;
+    mayfly_adapter_tart::verify::check_path(tart_home).map_err(DaemonError::Places)?;
+    private_dir(state_dir)?;
+    private_dir(tart_home)?;
+    Ok(loaded)
+}
+
+/// The control plane, with its data plane in this process unless `split`.
+async fn run_control_plane(
+    options: Options,
+    stops: Stops,
+    ready: &(dyn Fn(&Ready) + Sync),
+    seams: &Seams,
+    split: bool,
+) -> Result<(), DaemonError> {
+    let shutdown = &stops.force;
+    let loaded = prepared(&options)?;
     let config = &loaded.config;
     let state_dir = &loaded.places.state_dir;
-    // Both places are checked, ancestors included, before anything is written in either.
-    mayfly_adapter_tart::verify::check_path(state_dir).map_err(DaemonError::Places)?;
-    mayfly_adapter_tart::verify::check_path(&loaded.places.tart_home)
-        .map_err(DaemonError::Places)?;
-    private_dir(state_dir)?;
-    private_dir(&loaded.places.tart_home)?;
     let _owner = StateDirLock::acquire(state_dir).map_err(DaemonError::StateDir)?;
+    let _data_owner = if split {
+        None
+    } else {
+        Some(StateDirLock::acquire_data(state_dir).map_err(DaemonError::StateDir)?)
+    };
     // opt-in and loopback only (ADR 0092, checked by the configuration): bound under the lock
     // and before the socket, the identity or the journal, so a taken port refuses the start
     // (73) with nothing of the run written. Pinned by
@@ -1033,6 +1165,14 @@ pub async fn run_with(
         &options.env,
     ))
     .map_err(DaemonError::Socket)?;
+    let link_listener = if split {
+        Some(
+            LinkListener::bind(&paths::link_socket(&loaded.places))
+                .map_err(DaemonError::LinkSocket)?,
+        )
+    } else {
+        None
+    };
     let journal_path = state_dir.join("journal.db");
     let host = host_id(state_dir, &journal_path).map_err(DaemonError::Identity)?;
     let secrets = UriSecretProvider::from_process(
@@ -1043,13 +1183,27 @@ pub async fn run_with(
         .map_err(|_| DaemonError::Start("the GitHub client"))?;
     let journal = SqliteJournal::open(&journal_path, SqliteOptions::new(SystemClock.now()))
         .map_err(DaemonError::Journal)?;
-    let (mut exec, floor, boot_id) = data_plane(&loaded, &options, &host).await?;
-    let reading = exec.ledger().probe.clone();
-    let sizing = crate::sizing::report(
-        &config.host,
-        Some(&reading),
-        &exec.ledger().unmeasured_listed(),
-    );
+    let (mut data, facts) = match link_listener {
+        Some(listener) => (
+            DataSide::Joining(listener, Pace::new()),
+            host_facts(&loaded).await?,
+        ),
+        None => {
+            let (exec, floor, boot_id) = data_plane(&loaded, &options, &host).await?;
+            let facts = StartFacts {
+                reading: exec.ledger().probe.clone(),
+                unmeasured: exec.ledger().unmeasured_listed(),
+                boot_id,
+            };
+            let here = DataSide::Here {
+                exec: Box::new(exec),
+                floor,
+                cut: &seams.cut,
+            };
+            (here, facts)
+        }
+    };
+    let sizing = crate::sizing::report(&config.host, Some(&facts.reading), &facts.unmeasured);
     let notifier = Notifier::new();
     let rng = OsRng::seeded().map_err(|_| DaemonError::Start("the random generator"))?;
     let projections =
@@ -1067,8 +1221,8 @@ pub async fn run_with(
     let daemon = Daemon {
         config,
         manifests: &loaded.manifests,
-        reserves: reading.reserve.resources,
-        boot_id,
+        reserves: facts.reading.reserve.resources,
+        boot_id: facts.boot_id,
         host,
         version: options.version.clone(),
         journal,
@@ -1133,14 +1287,7 @@ pub async fn run_with(
     };
     let runs = async {
         let ended = daemon
-            .runs(
-                &mut exec,
-                &floor,
-                shutdown,
-                &stops.graceful,
-                ready,
-                &seams.cut,
-            )
+            .runs(&mut data, shutdown, &stops.graceful, ready)
             .await;
         stop_serving.cancel();
         ended
@@ -1187,12 +1334,10 @@ impl Daemon<'_> {
     /// Runs until `shutdown` is cancelled or a run fails: one run per data-plane session.
     async fn runs(
         &self,
-        exec: &mut Exec,
-        floor: &FloorFile,
+        data: &mut DataSide<'_>,
         shutdown: &Shutdown,
         graceful: &Shutdown,
         ready: &(dyn Fn(&Ready) + Sync),
-        cut: &SessionCut,
     ) -> Result<(), DaemonError> {
         let readied = &self.readied;
         // the flag is set before the line is out, so a reader of the line sees it set
@@ -1210,8 +1355,20 @@ impl Daemon<'_> {
                 root.cancelled().await;
                 tokio::time::sleep(SHUTDOWN_DEADLINE).await;
             };
+            let run = async {
+                match data {
+                    DataSide::Here { exec, floor, cut } => {
+                        self.run_here(exec, floor, shutdown, graceful, &report, cut)
+                            .await
+                    }
+                    DataSide::Joining(listener, pace) => {
+                        self.run_joined(listener, pace, shutdown, graceful, &report)
+                            .await
+                    }
+                }
+            };
             let ended = tokio::select! {
-                ended = self.run_once(exec, floor, shutdown, graceful, &report, cut) => ended?,
+                ended = run => ended?,
                 () = bounded => {
                     tracing::error!("shutdown_deadline_passed");
                     RunEnd::Shutdown
@@ -1226,22 +1383,11 @@ impl Daemon<'_> {
         }
     }
 
-    async fn run_once(
-        &self,
-        exec: &mut Exec,
-        floor: &FloorFile,
-        shutdown: &Shutdown,
-        graceful: &Shutdown,
-        ready: &(dyn Fn(&Ready) + Sync),
-        cut: &SessionCut,
-    ) -> Result<RunEnd, DaemonError> {
-        let sessions = HostSessions::new();
-        // one index of the placement directives pending for the run: recovery fills it and
-        // settles the directives an older run sent (DP-08), the manager, relay and inbox share it
-        let placements = PlacementIndex::default();
-        let startup = Startup::new(
+    /// Start-up of one run.
+    fn startup(&self, state: &RunState) -> Startup<'_, Journal, SystemClock, OsRng, Notifier> {
+        Startup::new(
             &self.store,
-            sessions.clone(),
+            state.sessions.clone(),
             StartupConfig {
                 host: self.host.clone(),
                 boot_id: self.boot_id.clone(),
@@ -1250,7 +1396,138 @@ impl Daemon<'_> {
                 crash_loop: false,
             },
         )
-        .with_placements(placements.clone());
+        .with_placements(state.placements.clone())
+    }
+
+    /// Steps 5 and 6 of start-up, once the session is open: the pools and their images, then the
+    /// inventory recovery waits for.
+    async fn begin(&self, epoch: Epoch, directives: &impl mayfly_protocol::DirectiveSink) {
+        self.configure_pools(epoch).await;
+        self.pin_images(epoch).await;
+        let inventory = Directive {
+            directive_id: DirectiveId::from_u128(derive(&[
+                b"report_inventory",
+                self.host.as_str().as_bytes(),
+                &epoch.get().to_be_bytes(),
+            ])),
+            epoch,
+            attempt: None,
+            deadline: Deadline::after(self.store.clock().now(), INVENTORY_DEADLINE),
+            kind: DirectiveKind::ReportInventory,
+        };
+        if directives.send(inventory).await.is_err() {
+            tracing::warn!("inventory_request_not_sent");
+        }
+    }
+
+    /// One run with a data plane of its own process, from its connection to the end of its
+    /// session. Nothing is journaled while none is connected. A link that ends, before the
+    /// welcome or before recovery completed included, is a data plane that died: the run is over
+    /// and the next waits for another ([`RunEnd::SessionEnded`]). A graceful stop with none
+    /// connected has nothing it could delete, so it is P24 at once. Pinned by
+    /// `tests/daemon.rs::roles`.
+    ///
+    /// **Runs are spaced.** A data plane that dies right after its hello has begun a run: that it
+    /// was there a moment before proves nothing, so the hello cannot be checked away. The next
+    /// data plane is greeted only after `pace`'s wait, which doubles while sessions stay short, so
+    /// a peer that flaps costs the journal a run every few seconds at most. Pinned by
+    /// `tests/daemon.rs::roles::should_space_the_runs_and_take_the_next_data_plane_when_peers_die_before_their_welcome`.
+    async fn run_joined(
+        &self,
+        listener: &LinkListener,
+        pace: &mut Pace,
+        shutdown: &Shutdown,
+        graceful: &Shutdown,
+        ready: &(dyn Fn(&Ready) + Sync),
+    ) -> Result<RunEnd, DaemonError> {
+        let (mut root, mut stop) = (shutdown.signal(), graceful.signal());
+        let greeted = tokio::select! {
+            biased;
+            () = root.cancelled() => return Ok(RunEnd::Shutdown),
+            () = stop.cancelled() => {
+                tracing::warn!("terminal_stop_without_data_plane");
+                return Ok(RunEnd::Shutdown);
+            }
+            greeted = listener.greet(&self.host, self.broker.clone()) => greeted,
+        };
+        let began = tokio::time::Instant::now();
+        let ended = self
+            .run_with_joined(greeted, shutdown, graceful, ready)
+            .await?;
+        if matches!(ended, RunEnd::SessionEnded) {
+            pace.after(began.elapsed());
+            pace.wait(async {
+                tokio::select! {
+                    () = root.cancelled() => {}
+                    () = stop.cancelled() => {}
+                }
+            })
+            .await;
+        }
+        Ok(ended)
+    }
+
+    /// The run of a data plane that said hello.
+    async fn run_with_joined(
+        &self,
+        mut greeted: Greeted,
+        shutdown: &Shutdown,
+        graceful: &Shutdown,
+        ready: &(dyn Fn(&Ready) + Sync),
+    ) -> Result<RunEnd, DaemonError> {
+        let state = RunState::default();
+        let startup = self.startup(&state);
+        let opened = startup
+            .open(
+                &mut greeted,
+                &self.journal,
+                (&self.journal, self.store.projections(), &self.build),
+            )
+            .await;
+        let opened = match opened {
+            Ok(opened) => opened,
+            Err(StartupError::Link(_)) => return Ok(RunEnd::SessionEnded),
+            Err(error) => return Err(DaemonError::Startup(error)),
+        };
+        let (directives, observations) = greeted
+            .link
+            .split()
+            .map_err(|e| DaemonError::Session(e.to_string()))?;
+        self.begin(opened.epoch, &directives).await;
+        let ended = Box::pin(self.control_plane(
+            Session {
+                startup: &startup,
+                sessions: &state.sessions,
+                placements: state.placements.clone(),
+                epoch: opened.epoch,
+                mode: opened.mode,
+                directives,
+                observations,
+            },
+            shutdown,
+            graceful,
+            ready,
+        ))
+        .await;
+        session_ended(&state.sessions, &self.host);
+        match ended {
+            Err(DaemonError::SessionLost) => Ok(RunEnd::SessionEnded),
+            ended => ended,
+        }
+    }
+
+    /// One run with this process's data plane, over an in-process link of its own.
+    async fn run_here(
+        &self,
+        exec: &mut Exec,
+        floor: &FloorFile,
+        shutdown: &Shutdown,
+        graceful: &Shutdown,
+        ready: &(dyn Fn(&Ready) + Sync),
+        cut: &SessionCut,
+    ) -> Result<RunEnd, DaemonError> {
+        let state = RunState::default();
+        let startup = self.startup(&state);
         let (dp_link, cp_link) = inproc::link(
             inproc::DEFAULT_CAPACITY,
             SUPPORTED.to_vec(),
@@ -1279,22 +1556,8 @@ impl Daemon<'_> {
         let (dp_directives, dp_observations) = dp_link
             .split()
             .map_err(|e| DaemonError::Session(e.to_string()))?;
-        self.configure_pools(opened.epoch).await;
-        self.pin_images(opened.epoch).await;
-        let inventory = Directive {
-            directive_id: DirectiveId::from_u128(derive(&[
-                b"report_inventory",
-                self.host.as_str().as_bytes(),
-                &opened.epoch.get().to_be_bytes(),
-            ])),
-            epoch: opened.epoch,
-            attempt: None,
-            deadline: Deadline::after(self.store.clock().now(), INVENTORY_DEADLINE),
-            kind: DirectiveKind::ReportInventory,
-        };
-        if cp_directives.send(inventory).await.is_err() {
-            tracing::warn!("inventory_request_not_sent");
-        }
+        let (clock, at) = (exec.ports().clock, exec.session_clock());
+        self.begin(opened.epoch, &cp_directives).await;
         let data = async move {
             let (mut source, sink) = (Cuttable::new(dp_directives, cut.clone()), dp_observations);
             exec.serve(&mut source, &sink).await
@@ -1302,8 +1565,8 @@ impl Daemon<'_> {
         let control = self.control_plane(
             Session {
                 startup: &startup,
-                sessions: &sessions,
-                placements,
+                sessions: &state.sessions,
+                placements: state.placements.clone(),
                 epoch: opened.epoch,
                 mode: opened.mode,
                 directives: cp_directives,
@@ -1318,24 +1581,13 @@ impl Daemon<'_> {
         let planes = Box::pin(async { tokio::join!(data, control) });
         let (served, ended) = tokio::select! {
             both = planes => both,
-            never = self.expire_launches(&launches) => match never {},
+            never = crate::data_role::expire_launches(clock, || at, &launches) => match never {},
         };
-        session_ended(&sessions, &self.host);
+        session_ended(&state.sessions, &self.host);
         if !matches!(ended, Ok(RunEnd::Shutdown)) {
             tracing::warn!(end = ?served, "data_plane_serve_ended");
         }
         ended
-    }
-
-    /// Drops the JIT configs no launch took once their directive's deadline passed (ADR 0082),
-    /// every [`LAUNCH_EXPIRY_EVERY`], read on the control plane's clock, the one the deadlines
-    /// are written in (both planes read one host's clock under `--role all`; split roles will
-    /// read it through the handshake's offset, LNK-01). Never returns: the run's end drops it.
-    async fn expire_launches(&self, launches: &SharedLaunches) -> std::convert::Infallible {
-        loop {
-            self.store.clock().sleep(LAUNCH_EXPIRY_EVERY).await;
-            launches.0.expire(self.store.clock().now());
-        }
     }
 
     /// Applies each configured pool to its `Pool` stream when it changed (`ConfigurePool` at
@@ -2042,14 +2294,14 @@ impl Daemon<'_> {
     }
 }
 
-/// Runs `mayflyd --role all` on its own runtime until SIGTERM, or Ctrl-C's escalation ends it
+/// Runs `mayflyd` in `role` on its own runtime until SIGTERM, or Ctrl-C's escalation ends it
 /// ([`crate::supervise::on_signals`]: the graceful stop, a warning on stderr, then P24): the
 /// binary's whole body, under umask `077`. Each run's ready line goes to stdout ([`Ready`]'s
-/// `Display`), flushed.
+/// `Display`, or [`crate::data_role::DataReady`]'s), flushed.
 ///
 /// # Errors
 /// [`DaemonError`]; its [`DaemonError::exit_code`] is the process's.
-pub fn serve(options: Options) -> Result<(), DaemonError> {
+pub fn serve(options: Options, role: Role) -> Result<(), DaemonError> {
     // Everything the daemon creates (journal, floor, records, logs) is its user's alone (plan
     // §13), whatever umask it was started with; children inherit it.
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
@@ -2065,7 +2317,7 @@ pub fn serve(options: Options) -> Result<(), DaemonError> {
         .map_err(|_| DaemonError::Start("the async runtime"))?;
     let ended = runtime.block_on(async {
         let stops = Stops::default();
-        let print = |ready: &Ready| {
+        let print = |ready: &dyn std::fmt::Display| {
             use std::io::Write as _;
             let mut out = std::io::stdout().lock();
             let _ = writeln!(out, "{ready}");
@@ -2077,11 +2329,20 @@ pub fn serve(options: Options) -> Result<(), DaemonError> {
             let _ = writeln!(err, "{line}");
             let _ = err.flush();
         };
-        let daemon = run(options, stops.clone(), &print);
+        let daemon = async {
+            let ready = |line: &Ready| print(line);
+            match role {
+                Role::All => run(options, stops.clone(), &ready).await,
+                Role::Control => run_control(options, stops.clone(), &ready).await,
+                Role::Data => {
+                    crate::data_role::run(options, stops.clone(), &|line| print(line)).await
+                }
+            }
+        };
         tokio::pin!(daemon);
         tokio::select! {
             ended = &mut daemon => ended,
-            installed = crate::supervise::on_signals(stops, warn) => {
+            installed = crate::supervise::on_signals(stops.clone(), warn) => {
                 if installed.is_err() {
                     return Err(DaemonError::Start("the signal handlers"));
                 }

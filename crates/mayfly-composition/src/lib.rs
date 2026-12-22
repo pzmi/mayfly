@@ -6,7 +6,10 @@
 //!   deployment (OPS-02, ADR 0091).
 //! - [`state_dir`]: the state-dir lock, the store's owner lease on SQLite (plan §13).
 //! - [`daemon`]: `mayflyd --role all`, both planes wired over the in-process link, the
-//!   start-up sequence of plan §10 and the P24 stop (RT-02, ADR 0091).
+//!   start-up sequence of plan §10 and the P24 stop (RT-02, ADR 0091); and `--role control`, the
+//!   same control plane over the link socket.
+//! - [`data_role`]: `mayflyd --role data`, the data plane alone (LNK-01, ADR 0094).
+//! - [`link_socket`]: the socket the two roles meet on, and who may use it.
 //! - [`supervise`]: the supervision tree's root cancellation, signals and the store's
 //!   after-commit notifier.
 //! - [`clocks`], [`identity`], [`details`]: the production clocks and randomness, the host's
@@ -27,10 +30,12 @@ pub mod clocks;
 pub mod config;
 mod consume;
 pub mod daemon;
+pub mod data_role;
 pub mod details;
 pub mod exit_code;
 pub mod github;
 pub mod identity;
+pub mod link_socket;
 pub mod logging;
 pub mod manifest;
 pub mod metrics;

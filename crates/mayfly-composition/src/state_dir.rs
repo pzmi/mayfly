@@ -5,7 +5,8 @@
 //! the kernel drops it when the holder dies, however it dies, so a crash never leaves a stale
 //! lock and nothing needs a pid check or a cleanup. Rejected alternatives: a pid file (stale
 //! after a crash, racy to take over) and `fcntl` record locks (dropped when any descriptor of
-//! the file closes in the process).
+//! the file closes in the process). A second lock of the same kind beside it, `mayflyd-data.lock`,
+//! keeps one data plane at a time (LNK-01): the roles of a split `mayflyd` hold one each.
 //!
 //! The directory must be owned by the service user and `0700`; the lock file `0600`. A wider
 //! mode is refused with the command that fixes it, never repaired silently: the operator
@@ -29,6 +30,9 @@ use crate::exit_code;
 /// The lock file's name under the state dir. Never renamed (compatibility rule): an older
 /// and a newer build must contend on the same file.
 pub const LOCK_FILE_NAME: &str = "mayflyd.lock";
+
+/// The data plane's lock file under the state dir (LNK-01, ADR 0094). Never renamed either.
+pub const DATA_LOCK_FILE_NAME: &str = "mayflyd-data.lock";
 
 /// The mode of the state dir.
 const DIR_MODE: u32 = 0o700;
@@ -219,10 +223,26 @@ impl StateDirLock {
     /// `tests/state_dir.rs::should_refuse_the_second_instance_when_the_first_holds_the_lock`),
     /// another variant when the directory or file is unsafe or an operating-system call fails.
     pub fn acquire(state_dir: &Path) -> Result<Self, StateDirError> {
+        Self::acquire_file(state_dir, LOCK_FILE_NAME)
+    }
+
+    /// Takes the data plane's lock, [`DATA_LOCK_FILE_NAME`], the same way: one data plane acts on
+    /// a state dir's VMs, image bases and shims at a time, whichever role runs it (`--role data`
+    /// takes this one alone, `--role all` both, `--role control` only [`StateDirLock::acquire`]'s).
+    /// Pinned by
+    /// `tests/state_dir.rs::should_refuse_a_second_data_plane_when_one_holds_the_data_lock`.
+    ///
+    /// # Errors
+    /// As [`StateDirLock::acquire`].
+    pub fn acquire_data(state_dir: &Path) -> Result<Self, StateDirError> {
+        Self::acquire_file(state_dir, DATA_LOCK_FILE_NAME)
+    }
+
+    fn acquire_file(state_dir: &Path, name: &str) -> Result<Self, StateDirError> {
         let daemon = rustix::process::geteuid().as_raw();
         prepare_dir(state_dir, daemon)?;
 
-        let lock_path = state_dir.join(LOCK_FILE_NAME);
+        let lock_path = state_dir.join(name);
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)

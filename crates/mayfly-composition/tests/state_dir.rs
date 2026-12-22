@@ -8,7 +8,9 @@ use std::path::Path;
 use std::sync::Barrier;
 
 use mayfly_composition::exit_code;
-use mayfly_composition::state_dir::{LOCK_FILE_NAME, StateDirError, StateDirLock};
+use mayfly_composition::state_dir::{
+    DATA_LOCK_FILE_NAME, LOCK_FILE_NAME, StateDirError, StateDirLock,
+};
 
 fn set_mode(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
@@ -46,6 +48,26 @@ fn should_write_the_holder_pid_when_the_lock_is_taken() {
     // then
     let text = fs::read_to_string(root.path().join(LOCK_FILE_NAME)).unwrap();
     assert_eq!(text, format!("{}\n", std::process::id()));
+}
+
+#[test]
+fn should_refuse_a_second_data_plane_when_one_holds_the_data_lock() {
+    // given: a data plane's lock, and a control plane's beside it
+    let root = private_dir();
+    let data = StateDirLock::acquire_data(root.path()).unwrap();
+    let control = StateDirLock::acquire(root.path());
+    // when
+    let second = StateDirLock::acquire_data(root.path()).unwrap_err();
+    // then
+    assert!(control.is_ok(), "{control:?}");
+    assert!(
+        matches!(&second, StateDirError::Locked { lock_file, .. }
+            if *lock_file == root.path().join(DATA_LOCK_FILE_NAME)),
+        "{second:?}"
+    );
+    assert_eq!(mode_of(&root.path().join(DATA_LOCK_FILE_NAME)), 0o600);
+    drop(data);
+    assert!(StateDirLock::acquire_data(root.path()).is_ok());
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! The walking skeleton (E2E-01, plan §14 phase 3). Three runs:
+//! The walking skeleton (E2E-01, plan §14 phase 3). Four runs:
 //!
 //! 1. a static demand of one prepared VM and one job: the job runs to its end, the VM is
 //!    deleted and its slot released;
@@ -6,7 +6,10 @@
 //!    leases at any point;
 //! 3. `mayflyd` killed (SIGKILL) while a clone is in flight, then started again: the restart
 //!    adopts the cloning attempt and resolves its clone by the recovery inventory, and the
-//!    attempt reaches `prepared` with one lease, one VM and one clone, no name cloned twice.
+//!    attempt reaches `prepared` with one lease, one VM and one clone, no name cloned twice;
+//! 4. the two planes as two processes over the link socket (LNK-01): the data plane alone killed
+//!    while a clone is in flight, then started again; the control plane, never restarted, adopts
+//!    the attempt and one job runs to its end on its VM.
 //!
 //! The test hands a queued job to the runner registered for a VM once that VM's runner is
 //! launched (`runner_launched`), and completes the job once mayfly recorded the runner's exit
@@ -25,6 +28,10 @@ use crate::harness::{Budget, Demand, Events, Reaped, Setup, World};
 /// launch's record. A runner that ended first would only leave its job to the next runner: each
 /// test waits for its jobs to finish, not for a number of runners.
 const JOB_MS: u64 = 5_000;
+
+/// Holds the attempt's clone once it has cloned (the base's clone of the pulled image is the
+/// first clone and passes): the VM exists, the clone never answers.
+const CLONE_HANGS: &str = "\n[[rule]]\nid = \"attempt-clone-hangs\"\ncommand = \"clone\"\nskip = 1\ntimes = 1\naction = \"hang_after_effect\"\n";
 
 /// GHES's offer flow over `demand`, each runner running for [`JOB_MS`], with fake-tart's
 /// `faults`.
@@ -46,6 +53,45 @@ fn setup(demand: Demand, faults: &'static str) -> Setup {
 struct HungClone(Option<rustix::process::Pid>, Budget);
 
 impl HungClone {
+    /// Waits for the `attempt-clone-hangs` fault to hold the attempt's clone; the clone and its
+    /// argv.
+    fn landed(world: &World) -> (Self, Vec<String>) {
+        let mut held = None;
+        poll::wait_until(
+            world.budget.waits(),
+            "the attempt's clone held, in fake-tart's invocation log",
+            || {
+                let log = world.invocations();
+                held = log
+                    .iter()
+                    .find(|r| r["event"] == "fault" && r["rule"] == "attempt-clone-hangs")
+                    .and_then(|fault| {
+                        log.iter()
+                            .find(|r| r["event"] == "invoke" && r["inv"] == fault["inv"])
+                    })
+                    .cloned();
+                held.is_some()
+            },
+        );
+        let held = held.expect("the held clone");
+        let hung = Self(
+            held["pid"]
+                .as_u64()
+                .and_then(|p| i32::try_from(p).ok())
+                .and_then(rustix::process::Pid::from_raw),
+            world.budget,
+        );
+        assert!(hung.0.is_some(), "the clone's pid: {held}");
+        let argv = held["argv"]
+            .as_array()
+            .expect("argv")
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        (hung, argv)
+    }
+
     fn end(&mut self) {
         let Some(pid) = self.0.take() else {
             return;
@@ -270,43 +316,11 @@ fn should_adopt_the_clone_without_a_duplicate_when_mayflyd_is_killed_mid_clone_a
             min_prepared: 1,
             max_running: 2,
         },
-        "\n[[rule]]\nid = \"attempt-clone-hangs\"\ncommand = \"clone\"\nskip = 1\ntimes = 1\naction = \"hang_after_effect\"\n",
+        CLONE_HANGS,
     ));
     let reaped = Reaped(&world);
     let first = world.start();
-    let mut held = None;
-    poll::wait_until(
-        world.budget.waits(),
-        "the attempt's clone held, in fake-tart's invocation log",
-        || {
-            let log = world.invocations();
-            held = log
-                .iter()
-                .find(|r| r["event"] == "fault" && r["rule"] == "attempt-clone-hangs")
-                .and_then(|fault| {
-                    log.iter()
-                        .find(|r| r["event"] == "invoke" && r["inv"] == fault["inv"])
-                })
-                .cloned();
-            held.is_some()
-        },
-    );
-    let held = held.expect("the held clone");
-    let mut hung = HungClone(
-        held["pid"]
-            .as_u64()
-            .and_then(|p| i32::try_from(p).ok())
-            .and_then(rustix::process::Pid::from_raw),
-        world.budget,
-    );
-    assert!(hung.0.is_some(), "the clone's pid: {held}");
-    let argv: Vec<String> = held["argv"]
-        .as_array()
-        .expect("argv")
-        .iter()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect();
+    let (mut hung, argv) = HungClone::landed(&world);
     let hung_vm = argv.get(2).cloned().unwrap_or_default();
     // The relay hands a frame to the link before it records `DirectiveSent`, so the fault alone
     // does not say the send is on record. A kill between the two takes the held path (the clone
@@ -390,5 +404,111 @@ fn should_adopt_the_clone_without_a_duplicate_when_mayflyd_is_killed_mid_clone_a
         "attempt_prepared",
     ] {
         assert!(adopted.has(kind), "{kind}: {adopted:?}");
+    }
+}
+
+/// LNK-01's Accept (F31): the data plane is a process of its own and is SIGKILLed with a clone in
+/// flight. The control plane, the same process throughout, waits for the next data plane, mints a
+/// newer epoch for it, makes the clone sent and unanswered `Unknown`, resolves it by that session's
+/// inventory and carries the attempt on; a job then runs on its VM, its JIT config having crossed
+/// the socket. Nothing is cloned twice, and no secret is in either process's output.
+#[test]
+fn should_carry_the_attempt_on_and_run_its_job_when_the_data_plane_alone_is_killed_mid_clone() {
+    // given: two processes, one VM prepared ahead of demand, and the attempt's clone held once it
+    // has cloned
+    let world = World::new(&setup(
+        Demand {
+            vm_slots: 1,
+            min_prepared: 1,
+            max_running: 1,
+        },
+        CLONE_HANGS,
+    ));
+    let reaped = Reaped(&world);
+    let mut control = world.start_control();
+    let first = world.start_data();
+    control.ready(world.budget.waits());
+    let (mut hung, argv) = HungClone::landed(&world);
+    let vm = argv.get(2).cloned().unwrap_or_default();
+    // as in the third test: the path where the send is on record when the kill lands
+    let _sent = world.await_events(
+        world.budget.waits(),
+        "the held clone's send recorded (`directive_sent`), in mayfly events",
+        |events| {
+            events
+                .attempts()
+                .values()
+                .any(|h| h.vm.as_deref() == Some(vm.as_str()) && h.has("directive_sent"))
+        },
+    );
+
+    // when: the data plane alone is killed and started again, and a job is queued for the pool
+    first.kill();
+    hung.end();
+    let second = world.start_data();
+    control.ready(world.budget.waits());
+    let job = world.github.queue_job(9);
+    let mut completed = BTreeSet::new();
+    let events = world.await_events(
+        world.budget.waits(),
+        "the job run on the adopted attempt's VM and the VM deleted, in mayfly events",
+        |events| {
+            play_github(&world, events, &[job], &mut completed);
+            completed.contains(&job)
+                && events.attempts().iter().any(|(id, h)| {
+                    h.vm.as_deref() == Some(vm.as_str())
+                        && h.has("runner_exited")
+                        && h.has("vm_deleted")
+                        && events.released(id)
+                })
+        },
+    );
+    let control_stopped = control.terminate();
+    let data_stopped = second.terminate();
+    drop(reaped);
+
+    // then: one control plane recovered twice, the second time from the killed session
+    assert_eq!(
+        (control_stopped.code, data_stopped.code),
+        (Some(0), Some(0))
+    );
+    let kinds = events.host_run_kinds();
+    let count = |kind: &str| kinds.iter().filter(|k| *k == kind).count();
+    assert_eq!(count("run_started"), 2, "{kinds:?}");
+    assert_eq!(count("previous_run_ended_unclean"), 1, "{kinds:?}");
+    assert_eq!(count("recovery_completed"), 2, "{kinds:?}");
+    assert!(world.github.finished(job, "succeeded"), "the job finished");
+    assert_eq!(
+        world.github.fake.counts().jit_configs,
+        1,
+        "minted once (I19)"
+    );
+    let attempts = events.attempts();
+    let ran = attempts
+        .values()
+        .find(|h| h.vm.as_deref() == Some(vm.as_str()))
+        .expect("the adopted attempt");
+    for kind in [
+        "attempt_adopted",
+        "directive_outcome_unknown",
+        "vm_cloned",
+        "attempt_prepared",
+        "runner_launched",
+        "runner_exited",
+    ] {
+        assert!(ran.has(kind), "{kind}: {ran:?}");
+    }
+    assert_eq!(ran.retired.as_deref(), Some("job_done"), "{ran:?}");
+    let clones = world.effects("vm_cloned");
+    assert_eq!(clones.iter().filter(|c| **c == vm).count(), 1, "{clones:?}");
+    assert!(events.peak_leases() <= 1 && world.peak_vms() <= 1);
+    let data_log = std::fs::read_to_string(world.data_log()).expect("the data plane's stderr");
+    for (output, of) in [
+        (&world.daemon_output(), "the control plane's stderr"),
+        (&control_stopped.stdout, "the control plane's stdout"),
+        (&data_log, "the data plane's stderr"),
+        (&data_stopped.stdout, "the data plane's stdout"),
+    ] {
+        world.github.assert_absent_from(output, of);
     }
 }
