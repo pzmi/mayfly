@@ -2092,9 +2092,8 @@ Note (CP-11, as built, 2026-12-22):
   attempt still holds its slot for GH-12's grace, so one short job can hold two slots. Between a
   `JobStarted` recorded on the scale set and the `job_bound` on its attempt, the runner given the
   job still counts as idle, so a truly idle one may be retired in its place while another job waits;
-  that job gets a new VM. A runner whose JIT handle a restart orphaned listens while it runs a job
-  (GH-12), so until that job ends it hides one other waiting job of its pool (CP-12): before this
-  task that job had a VM prepared ahead but no runner either; now it also waits for a clone. A job
+  that job gets a new VM. A runner whose JIT handle a restart orphaned listened while it ran a job
+  (GH-12) and hid one other waiting job of its pool until that job ended (fixed by CP-12). A job
   that comes while its pool's only idle runner is being retired gets a VM of its own even if it then
   lands on that runner. The hysteresis reads the wall clock, as the prepared surplus's does, so
   after a host's sleep a surplus runner may be asked to go at once: GitHub's answer still decides,
@@ -2120,6 +2119,49 @@ which gets no VM until the runner's job ends. Before CP-11 it had a VM prepared 
 either (`demand::runner_may_start` counts the same idle runner); now it also waits for a clone.
 Accept: model first where the model covers it; a test that reproduces the loop; a bounded number of
 removals during a graceful stop; a waiting job beside a busy orphaned runner gets a VM and a runner.
+
+As built (CP-12, 2026-12-22):
+- **The rule.** After GitHub answers busy for a runner, whoever asked leaves it alone for 5 minutes,
+  unless the journal shows an end of its job first. Two parts of mayfly ask: the reconciler, for a
+  drain's, a stop's or a surplus's retirement (`reconcile::Settings::busy_retry`, kept in
+  `PassMemory::asked`), and the registration manager, for a leaked runner's own removal
+  (`RegistrationConfig::busy_retry`, now set by the busy answer to a retirement too). Each keeps
+  its own wait, so a leaked runner gets at most two removals in 5 minutes, with these exceptions:
+  - each end of the job newly recorded lifts the manager's wait, so it adds one request;
+  - an operator's or a quarantine's request is not held back;
+  - a restart forgets both waits, and each asker may ask once more;
+  - a wall clock set back ends a wait begun before it, so each asker may ask once more;
+  - the reconciler's wait runs from the last pass that saw the request pending, not from GitHub's
+    answer, so it can end up to a pass's interval (about a minute) short of 5 minutes after it.
+- **The bound is the owner's** (2026-12-22, "Keep 5 minutes"): for stops and drains alike, with no
+  setting. Its cost: a runner GitHub wrongly calls busy (its job just cancelled, say) can hold a stop
+  or a drain for about 5 minutes more; an ordinary drain used to ask again every minute.
+- **How it relates to the others.** CP-11's 5 minutes of surplus come before the first request and
+  run again after a withdrawal, so a surplus runner already waited. GH-12's grace starts at an end of
+  the job and asks for the retirement itself, so a finished job is cleaned up without waiting for
+  this interval.
+- **Measured** on a draining host with a busy listening runner, 600 passes over 5 minutes of a
+  graceful stop: 600 removals before, 2 after. An hour of an ordinary drain, a pass a minute: 60
+  before, 12 after.
+- **Beside LNK-01a's retries.** A busy answer is no failure of the manager's `handle`, so the delivery
+  worker does not come back for it and the counts above hold (pinned by
+  `activation/busy.rs::should_ask_no_more_when_the_delivery_worker_carries_the_busy_answers`). A
+  removal GitHub fails to answer is one: it is asked again on the worker's backoff, about 10 times in
+  the first minute and 3 times a minute after (ADR 0093, GH-14), which no wait here changes.
+- **The orphan's job.** A runner whose registration consumed a job counts as busy even when its
+  attempt never binds it (`reconciler::stage_of`), so a waiting job beside it gets a VM and a
+  runner; `registration_consumed` wakes the pass. A drain or stop asks such a runner nothing: the
+  manager removes it when GitHub lets it and retires it once its job is over. GitHub's busy answer
+  alone does not make it busy here: until `JobStarted` is read, that job still counts as waiting.
+- **Decided by the implementer**: one rule and one length for both askers; and that a new end of the job lifts the manager's wait even when the other end was
+  already known.
+- **Models**: `formal/registration.qnt` (`busyAskedOnceAWait`, flagged by the request itself, so a
+  request without the rule violates it), `formal/scheduling.qnt` (the control
+  `orphanedRunnersJobUncountedStarvesTest`).
+- **Tests**: `mayfly-control`'s `tests/store/activation/busy.rs`, `tests/store/registration/job_end.rs`
+  (`should_not_repeat_a_drains_busy_answer_when_the_runner_is_leaked`,
+  `should_retire_at_once_when_the_completion_follows_a_busy_answer_given_after_the_exit`);
+  `mayfly-control-domain`'s `tests/reconcile.rs`.
 
 #### CP-13 Trusted jobs that wait beyond the assigned count
 Open. Cites: CP-11's note; ADR 0028 (amended 2026-12-22), point 2. A trusted job whose
@@ -4341,7 +4383,6 @@ repository and several pools may share the host. The cutover does not wait for I
 repository, and the App has "Actions: Write" (`doc/security.md`).
 Order (owner, 2026-12-22): the watched canary may start before CP-06; the cutover may not. Until
 its breaker exists, an image whose runner crashes at launch is started again without limit (GH-12).
-CP-12 is also required before the cutover: until then a graceful stop of a draining host can ask
-GitHub to remove a busy orphaned runner in a tight loop.
+CP-12 was also required before the cutover, and is built.
 Open (CP-11): count on the canary the extra VMs started because a short job's `JobStarted` came late
 (its attempt still holds a slot for GH-12's grace beside them).

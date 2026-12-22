@@ -104,10 +104,14 @@ pub struct RegistrationConfig {
     pub listing_grace: Millis,
     /// The least time between two listings of every runner (P14: at most one an hour).
     pub listing_interval: Millis,
-    /// How long the removal of a runner GitHub answered busy for waits before it is asked again:
-    /// a leaked runner's, unless the journal shows its job over first, and that of a finished
-    /// attempt whose job completed. The removal a requested retirement needs (P11) is not held
-    /// back: each request asks at once.
+    /// How long a runner GitHub answered busy for is left alone before it is asked to go again,
+    /// whoever asked, unless the journal shows an end of its job first (CP-12). It holds back the
+    /// removals the manager asks for itself: a leaked runner's, and that of a finished attempt
+    /// whose job completed. The retirements of the reconciler wait as long in its pass
+    /// (`reconcile::Settings::busy_retry`, the same five minutes: pinned by
+    /// `tests/store/activation/busy.rs::should_wait_equally_long_after_a_busy_answer_when_the_reconciler_or_the_manager_asks`);
+    /// a retirement once requested (P11) is not held back here, an operator's included: each
+    /// request asks at once.
     pub busy_retry: Millis,
     /// P12's grace G (GH-12): how long one end of a job (its completion, or its runner's exit,
     /// a job known or not) waits for the other before the runner is probed. Meanwhile the attempt
@@ -127,7 +131,7 @@ pub const MIN_LISTING_GRACE: Millis = Millis::new(600_000);
 
 impl Default for RegistrationConfig {
     /// `_work`, two minutes to be seen online, ten minutes of listing grace, one listing an
-    /// hour, five minutes before a busy leaked runner is asked again, and P12's grace of
+    /// hour, five minutes before a busy runner is asked again, and P12's grace of
     /// [`DEFAULT_JOB_END_GRACE`].
     fn default() -> Self {
         Self {

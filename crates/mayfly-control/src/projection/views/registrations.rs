@@ -23,6 +23,15 @@ pub struct OpenRegistrationRow {
     pub revision: u64,
 }
 
+impl OpenRegistrationRow {
+    /// The registration consumed its one job, completed or not. Pinned by
+    /// `tests::should_say_a_runner_was_given_a_job_when_its_registration_consumed_or_completed_one`.
+    #[must_use]
+    pub fn given_a_job(&self) -> bool {
+        [phase_code(Phase::Consumed), phase_code(Phase::Completed)].contains(&self.phase.as_str())
+    }
+}
+
 /// The `open_registrations` projection: a row per registration stream until it settles.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OpenRegistrations;
@@ -76,5 +85,40 @@ const fn phase_code(phase: Phase) -> &'static str {
         Phase::Completed => "completed",
         Phase::Deregistered => "deregistered",
         Phase::Absent => "absent",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_say_a_runner_was_given_a_job_when_its_registration_consumed_or_completed_one() {
+        // given: a row in every phase
+        let phases = [
+            (Phase::Unrequested, false),
+            (Phase::Requested, false),
+            (Phase::IssueUnknown, false),
+            (Phase::Issued, false),
+            (Phase::Delivered, false),
+            (Phase::Connected, false),
+            (Phase::Consumed, true),
+            (Phase::Completed, true),
+            (Phase::Deregistered, false),
+            (Phase::Absent, false),
+        ];
+
+        // when
+        let given = phases.map(|(phase, _)| {
+            let row = OpenRegistrationRow {
+                attempt_id: AttemptId::from_u128(1),
+                phase: phase_code(phase).to_owned(),
+                revision: 0,
+            };
+            (phase, row.given_a_job())
+        });
+
+        // then
+        assert_eq!(given, phases);
     }
 }

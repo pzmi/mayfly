@@ -903,6 +903,78 @@ fn should_serve_a_drain_only_after_the_job_when_an_orphaned_handles_runner_runs_
 }
 
 #[test]
+fn should_not_repeat_a_drains_busy_answer_when_the_runner_is_leaked() {
+    // given: an orphaned runner under its job, which a drain asks to retire
+    let w = fixture();
+    let (_, _listener) = orphaned_runner_with_a_job(&w);
+    let registry = Watched::over(&w);
+    let m = manager(&w, &registry);
+    let reason = RetireReason::Drain;
+    w.apply(
+        1,
+        0x9701,
+        RESTARTED,
+        AttemptCommand::RequestRetirement { reason },
+    );
+    let before = w.api.runner_removals();
+
+    // when: GitHub answers busy and the retirement is withdrawn, then the manager is woken again
+    // and again; then the backoff ends
+    let answered = block_on(m.step(attempt(1)));
+    let repeats: Vec<_> = (0..5).map(|_| block_on(m.step(attempt(1)))).collect();
+    let asked = w.api.runner_removals() - before;
+    w.h.clock.advance(RegistrationConfig::default().busy_retry);
+    let later = block_on(m.step(attempt(1)));
+
+    // then: the drain's answer holds for the leaked runner's own removal too
+    assert_eq!(answered, Ok(Step::Waiting("runner_busy")));
+    assert_eq!(repeats, vec![Ok(Step::Waiting("runner_busy")); 5]);
+    assert_eq!(asked, 1);
+    assert_eq!(w.attempt(1).retirement_requested, None);
+    assert_eq!(later, Ok(Step::Waiting("runner_busy")));
+    assert_eq!(w.api.runner_removals() - before, 2);
+}
+
+#[test]
+fn should_retire_at_once_when_the_completion_follows_a_busy_answer_given_after_the_exit() {
+    // given: a short job's runner exited before anything of the job was read, and a drain asked
+    // for it while GitHub still called it busy
+    let w = fixture();
+    let (runner, listener) = exited_before_its_start_is_read(&w);
+    let registry = Watched::over(&w);
+    let m = manager(&w, &registry);
+    let reason = RetireReason::Drain;
+    w.apply(
+        1,
+        0x9701,
+        EPOCH,
+        AttemptCommand::RequestRetirement { reason },
+    );
+    assert_eq!(
+        block_on(m.step(attempt(1))),
+        Ok(Step::Waiting("runner_busy"))
+    );
+    assert_eq!(block_on(m.step(attempt(1))), WAITING);
+    assert_eq!(w.attempt(1).phase, AttemptPhase::Finished);
+
+    // when: the job's start and completion are read, no time passing
+    w.api
+        .complete_job(runner, JobResult::Succeeded)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let _refused = read_late(&w, &listener);
+    let _refused = read_late(&w, &listener);
+    let done = block_on(m.step(attempt(1)));
+
+    // then: both ends known, the attempt is done, not held for the rest of the 5 minutes
+    assert_eq!(done, Ok(Step::Moved));
+    let a = w.attempt(1);
+    assert_eq!(
+        (a.phase, a.retire_reason),
+        (AttemptPhase::Retiring, Some(RetireReason::JobDone))
+    );
+}
+
+#[test]
 fn should_leave_a_quarantined_attempt_alone_when_its_grace_expires() {
     // given
     let w = fixture();

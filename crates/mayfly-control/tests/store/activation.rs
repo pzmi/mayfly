@@ -22,13 +22,14 @@ use mayfly_control::store::{NoNotifier, Outcome, SaveRequest};
 use mayfly_control_domain::attempt::{
     Attempt, AttemptCommand, GuestOs, Jit, Phase, RetireReason, RunnerRequestId,
 };
+use mayfly_control_domain::demand::JobKey;
 use mayfly_control_domain::host::{AdmissionCause, Host, HostCommand, LeasePhase};
 use mayfly_control_domain::reconcile::{Pass, PassCommand, PassInputs, plan_pass};
 use mayfly_control_domain::registration::{
     Phase as RegistrationPhase, RegistrationState, RunnerRegistration, SessionHealth,
 };
 use mayfly_control_domain::{Actor, Command};
-use mayfly_domain::{AttemptId, EventId, HostId, Millis, PoolName, SecretHandleId};
+use mayfly_domain::{AttemptId, Epoch, EventId, HostId, Millis, PoolName, SecretHandleId};
 use mayfly_protocol::Mode;
 use mayfly_testkit::block_on;
 use mayfly_testkit::clock::{FakeClock, SeededRng};
@@ -38,6 +39,8 @@ use mayfly_testkit::fleet::{
 };
 use mayfly_testkit::github::{DEFAULT_GROUP, FakeRunnerRegistry, FakeScaleSetApi};
 use mayfly_testkit::journal::MemoryJournal;
+
+mod busy;
 
 const SECOND: u64 = 1_000;
 
@@ -598,11 +601,16 @@ impl GitHub {
     }
 
     fn manager<'s>(&'s self, store: &'s FleetStore) -> Manager<'s> {
+        self.manager_of(store, EPOCH)
+    }
+
+    /// The manager of the run whose session has `epoch`.
+    fn manager_of<'s>(&'s self, store: &'s FleetStore, epoch: Epoch) -> Manager<'s> {
         let sessions = HostSessions::new();
         sessions.open(
             h1(),
             HostSession {
-                epoch: EPOCH,
+                epoch,
                 mode: Mode::Normal,
             },
         );
@@ -630,15 +638,15 @@ impl GitHub {
 }
 
 /// The pool's only prepared VM granted for a trusted job, its runner registered, online and
-/// listening, and the job then cancelled before it starts: the attempt and its runner's id.
-fn cancelled_under_a_listening_runner(
+/// listening: the attempt, its runner's id and the job, which still waits.
+fn listening_for_a_job(
     store: &FleetStore,
     world: &mut World<'_>,
     github: &GitHub,
     manager: &Manager<'_>,
     pass: impl Fn() -> PassReport,
-) -> (AttemptId, RunnerId) {
-    let jobs = world.trusted_jobs(&lin(), 1);
+) -> (AttemptId, RunnerId, JobKey) {
+    let job = world.trusted_jobs(&lin(), 1).remove(0);
     let attempt = activated(&pass().accepted)[0];
     world.progress(attempt, None);
     world.progress(attempt, None);
@@ -654,7 +662,20 @@ fn cancelled_under_a_listening_runner(
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(block_on(manager.step(attempt)), Ok(Step::Moved));
     assert_eq!(world.attempt(attempt).phase, Phase::Listening);
-    world.cancel_jobs(&lin(), &jobs);
+    (attempt, id, job)
+}
+
+/// [`listening_for_a_job`], and the job then cancelled before it starts: the attempt and its
+/// runner's id.
+fn cancelled_under_a_listening_runner(
+    store: &FleetStore,
+    world: &mut World<'_>,
+    github: &GitHub,
+    manager: &Manager<'_>,
+    pass: impl Fn() -> PassReport,
+) -> (AttemptId, RunnerId) {
+    let (attempt, id, job) = listening_for_a_job(store, world, github, manager, pass);
+    world.cancel_jobs(&lin(), &[job]);
     (attempt, id)
 }
 

@@ -11,7 +11,7 @@ use mayfly_control_domain::host::ReleaseEvidence;
 use mayfly_control_domain::pool::PoolMode;
 use mayfly_control_domain::reconcile::{
     HostReport, HostTerms, HostView, LeaseView, Pass, PassCommand, PassInputs, PassMemory,
-    PoolView, RunnerStage, ScaleSetView, Settings, exact, plan_pass, stopping_pass,
+    PoolView, RunnerStage, ScaleSetView, Settings, exact, not_asked, plan_pass, stopping_pass,
 };
 use mayfly_domain::{AttemptId, HostId, ImageDigest, Millis, PoolName, Resources, Sample};
 use proptest::prelude::*;
@@ -110,6 +110,7 @@ fn inputs(hosts: Vec<HostView>, pools: Vec<PoolView>) -> PassInputs {
         settings: Settings {
             hysteresis: Millis::new(5 * MINUTE),
             start_grace: Millis::new(2 * MINUTE),
+            busy_retry: Millis::new(5 * MINUTE),
         },
         safe_mode: false,
         hosts,
@@ -691,6 +692,101 @@ fn should_retire_only_prepared_attempts_when_the_run_stops() {
             (3, RetireReason::Drain)
         ]
     );
+}
+
+/// A draining host with one listening runner, at `minutes` past the first pass, after `memory`.
+fn draining_runner(minutes: u64, memory: PassMemory, retiring: bool) -> PassInputs {
+    let mut h = host("h1", &[("lin", 4)]);
+    h.draining = true;
+    h.admission_open = false;
+    h.leases = vec![LeaseView {
+        retiring,
+        ..lease(1, "lin", RunnerStage::Listening)
+    }];
+    let mut at = inputs(vec![h], vec![linux("lin", Some(0))]);
+    at.now = Millis::new(at.now.get() + minutes * MINUTE);
+    at.memory = memory;
+    at
+}
+
+#[test]
+fn should_ask_a_listening_runner_again_only_after_the_wait_when_its_retirement_was_withdrawn() {
+    // given: a listening runner of a draining host, asked; its retirement is pending for a
+    // minute, then withdrawn (GitHub answered busy)
+    let asked = plan_pass(&draining_runner(0, PassMemory::default(), false));
+    let pending = plan_pass(&draining_runner(1, asked.memory.clone(), true));
+
+    // when: passes right after the withdrawal, just short of 5 minutes after the last pass that
+    // saw the request, and then; one after a lost memory; and one once the lease is gone
+    let at_once = plan_pass(&draining_runner(1, pending.memory.clone(), false));
+    let early = plan_pass(&draining_runner(5, at_once.memory.clone(), false));
+    let late = plan_pass(&draining_runner(6, early.memory.clone(), false));
+    let restarted = plan_pass(&draining_runner(1, PassMemory::default(), false));
+    let mut gone = draining_runner(2, at_once.memory.clone(), false);
+    gone.hosts[0].leases.clear();
+    let gone = plan_pass(&gone);
+
+    // then
+    let drain = vec![(1, RetireReason::Drain)];
+    assert_eq!(retired(&asked.commands), drain);
+    assert!(retired(&pending.commands).is_empty());
+    assert!(retired(&at_once.commands).is_empty());
+    assert!(retired(&early.commands).is_empty());
+    assert_eq!(retired(&late.commands), drain);
+    assert_eq!(retired(&restarted.commands), drain);
+    assert!(gone.memory.asked.is_empty());
+}
+
+#[test]
+fn should_ask_again_when_the_clock_was_set_back_during_the_wait() {
+    // given: a runner asked and answered busy, then the wall clock set back by two hours
+    let asked = plan_pass(&draining_runner(121, PassMemory::default(), false));
+
+    // when: the next pass, one a minute later, and one five minutes later
+    let next = plan_pass(&draining_runner(1, asked.memory.clone(), false));
+    let within = plan_pass(&draining_runner(2, next.memory.clone(), false));
+    let after = plan_pass(&draining_runner(6, within.memory.clone(), false));
+
+    // then: asked at once, and once an interval again from there
+    let drain = vec![(1, RetireReason::Drain)];
+    assert_eq!(retired(&asked.commands), drain);
+    assert_eq!(retired(&next.commands), drain);
+    assert!(retired(&within.commands).is_empty());
+    assert_eq!(retired(&after.commands), drain);
+}
+
+#[test]
+fn should_wait_when_a_drain_begins_after_a_surplus_request_was_answered_busy() {
+    // given: a surplus runner asked, GitHub's busy answer withdrawn before any other pass, so no
+    // pass saw the request pending
+    let idle = runners(vec![lease(1, "lin", RunnerStage::Listening)], 0);
+    let asked = at(&idle, 5, &plan_pass(&idle));
+    let mut draining = idle;
+    draining.hosts[0].draining = true;
+    draining.hosts[0].admission_open = false;
+
+    // when: the host drains a minute later, and once the wait is over
+    let early = at(&draining, 6, &asked);
+    let late = at(&draining, 10, &asked);
+
+    // then
+    assert_eq!(retired(&asked.commands), vec![(1, RetireReason::Surplus)]);
+    assert!(retired(&early.commands).is_empty(), "{:?}", early.commands);
+    assert_eq!(retired(&late.commands), vec![(1, RetireReason::Drain)]);
+}
+
+#[test]
+fn should_ask_again_at_once_when_the_retirement_was_not_decided() {
+    // given: the drain's request was planned and its save failed
+    let first = draining_runner(0, PassMemory::default(), false);
+    let mut memory = plan_pass(&first).memory;
+    not_asked(&mut memory, &first.memory, AttemptId::from_u128(1));
+
+    // when
+    let next = plan_pass(&draining_runner(0, memory, false));
+
+    // then
+    assert_eq!(retired(&next.commands), vec![(1, RetireReason::Drain)]);
 }
 
 #[test]

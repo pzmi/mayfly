@@ -1032,7 +1032,7 @@ fn in_process(
     world: &World,
     cut: &SessionCut,
     shutdown: &Shutdown,
-    script: impl std::future::Future<Output = ()>,
+    script: impl std::future::Future<Output = ()> + Send,
     ready: tokio::sync::mpsc::UnboundedSender<Ready>,
 ) -> Result<(), DaemonError> {
     let seams = Seams {
@@ -1042,12 +1042,17 @@ fn in_process(
     in_process_with(world, &seams, shutdown, script, ready)
 }
 
-/// [`in_process`] with any of the run's test seams.
+/// The stack `mayflyd` runs on: its main thread's, 8 MiB by default on Linux and macOS.
+const DAEMON_STACK: usize = 8 * 1024 * 1024;
+
+/// [`in_process`] with any of the run's test seams. The daemon gets a thread with
+/// [`DAEMON_STACK`]: a test's own has 2 MiB, and an unoptimised build with coverage needs about
+/// that much for one poll of the whole run (1.95 MB overflowed when measured).
 fn in_process_with(
     world: &World,
     seams: &Seams,
     shutdown: &Shutdown,
-    script: impl std::future::Future<Output = ()>,
+    script: impl std::future::Future<Output = ()> + Send,
     ready: tokio::sync::mpsc::UnboundedSender<Ready>,
 ) -> Result<(), DaemonError> {
     let options = Options {
@@ -1068,15 +1073,26 @@ fn in_process_with(
         force: shutdown.clone(),
         graceful: Shutdown::new(),
     };
-    let run = async move { run_with(options, stops, &report, seams).await };
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("a runtime")
-        .block_on(async {
-            let (ran, ()) = tokio::join!(run, script);
-            ran
-        })
+    let daemon = move || {
+        let run = async move { run_with(options, stops, &report, seams).await };
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(async {
+                let (ran, ()) = tokio::join!(run, script);
+                ran
+            })
+    };
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("mayflyd".to_owned())
+            .stack_size(DAEMON_STACK)
+            .spawn_scoped(scope, daemon)
+            .expect("the daemon's thread")
+            .join()
+            .unwrap_or_else(|panicked| std::panic::resume_unwind(panicked))
+    })
 }
 
 /// The next ready report, or `None` once the daemon stopped without one.

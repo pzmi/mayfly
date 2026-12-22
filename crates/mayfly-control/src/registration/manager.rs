@@ -80,9 +80,9 @@ pub(super) struct Local {
     /// decides on a state another step is changing (a stale `Requested` would otherwise drop a
     /// freshly minted config).
     stepping: BTreeSet<AttemptId>,
-    /// After GitHub answered busy to the removal of a leaked runner, or of one whose job
-    /// completed and which exited: not asked again before `until`, unless the job's end shows up
-    /// in the journal meanwhile.
+    /// After GitHub answered busy to a runner's removal: the manager asks for none of its own (a
+    /// leaked runner's, or that of one whose job completed and which exited) for a while, unless an end of the job shows up in the journal meanwhile. The reconciler waits as long before
+    /// it asks for another retirement (CP-12, `reconcile::Settings::busy_retry`).
     busy: BTreeMap<AttemptId, BusyBackoff>,
     /// When the manager first saw each registration delivered (the online deadline runs from
     /// there).
@@ -108,16 +108,32 @@ pub(super) struct Local {
 /// A busy answer's backoff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BusyBackoff {
-    /// Not asked again before this instant.
-    until: Millis,
-    /// Whether the job's end was already in the journal when GitHub answered busy.
-    job_ended: bool,
+    /// When GitHub answered: not asked again within [`RegistrationConfig::busy_retry`] of it.
+    since: Millis,
+    /// The ends of the job already in the journal when GitHub answered busy ([`job_ends`]).
+    ends: u8,
 }
 
-/// Whether the journal shows the runner's job over: the runner exited, or its job completed.
-const fn job_ended(a: &AttemptState, r: &RegistrationState) -> bool {
-    a.runner_exited || matches!(r.phase, Phase::Completed)
+impl BusyBackoff {
+    /// Whether the manager still waits at `now`, the journal showing `ends` ends of the job. The
+    /// clock is the wall's: an answer later than `now` says it was set back, and holds nothing, so
+    /// the wait never lasts as long as the step (pinned by
+    /// `tests/store/registration.rs::should_ask_again_when_the_clock_was_set_back_after_a_busy_answer`).
+    const fn holds(self, now: Millis, busy_retry: Millis, ends: u8) -> bool {
+        ends <= self.ends
+            && now.get() >= self.since.get()
+            && !Deadline::after(self.since, busy_retry).is_expired(now)
+    }
 }
+
+/// How many of the two ends of the runner's job the journal shows: the runner's exit and the
+/// job's completion. A new one since a busy answer says the job is over, and lifts the backoff.
+const fn job_ends(a: &AttemptState, r: &RegistrationState) -> u8 {
+    a.runner_exited as u8 + matches!(r.phase, Phase::Completed) as u8
+}
+
+/// Both of them.
+const BOTH_ENDS: u8 = 2;
 
 /// Which end of the attempt's one job is missing (P12, GH-12): the runner's exit and the job's
 /// completion are two observations, and either may never come.
@@ -770,11 +786,12 @@ where
         self.tidy(attempt, &a, &r);
         let held = self.broker.holds(handle_of(attempt));
         let now = self.store.clock().now();
-        let ended = job_ended(&a, &r);
-        let backed_off =
-            self.local().busy.get(&attempt).is_some_and(|b| {
-                !Deadline::at(b.until).is_expired(now) && !(ended && !b.job_ended)
-            });
+        let ends = job_ends(&a, &r);
+        let backed_off = self
+            .local()
+            .busy
+            .get(&attempt)
+            .is_some_and(|b| b.holds(now, self.config.busy_retry, ends));
         let grace = self.grace(attempt, half_ended(&a, &r));
         let decided = next(&a, &r, history, held, backed_off, grace);
         match decided {
@@ -791,13 +808,7 @@ where
             Next::Idle | Next::WaitGrace => return Ok(Step::Idle),
             Next::WaitBusy => return Ok(Step::Waiting("runner_busy")),
             Next::Remove(id) => {
-                // a busy answer to a retirement's request is final for it (I21); any other is
-                // asked again only after a backoff
-                let backoff = r
-                    .deregistration
-                    .filter(|reason| reason.retirement().is_none())
-                    .map(|_| ended);
-                return self.remove(attempt, epoch, r_rev, id, backoff).await;
+                return self.remove(attempt, epoch, r_rev, id, ends).await;
             }
             Next::RecordHandle => return self.record_handle(attempt, epoch).await,
             Next::ConfirmOnline(id) => {
@@ -926,13 +937,13 @@ where
     fn busy_after_the_end(&self, attempt: AttemptId, complete: bool) {
         tracing::warn!(attempt = %attempt, "runner_busy_after_its_end");
         let since = self.grace_now();
-        let until = Deadline::after(self.store.clock().now(), self.config.busy_retry).instant();
+        let answered = self.store.clock().now();
         let mut local = self.local();
         local.job_end.insert(attempt, since);
         if complete {
             let backoff = BusyBackoff {
-                until,
-                job_ended: true,
+                since: answered,
+                ends: BOTH_ENDS,
             };
             local.busy.insert(attempt, backoff);
         }
@@ -1192,17 +1203,19 @@ where
     }
 
     /// Removes the runner by its journaled id and records GitHub's answer; an unanswered call
-    /// leaves the request pending (asked again by id, which is idempotent). A busy answer to a
-    /// request that serves no retirement (`backoff` says whether the job's end was in the
-    /// journal) holds the next request back for [`RegistrationConfig::busy_retry`] (pinned by
-    /// `tests/store/registration.rs::should_bound_the_removals_when_a_leaked_runner_stays_busy`).
+    /// leaves the request pending (asked again by id, which is idempotent). A busy answer is final
+    /// for the retirement that asked (I21), and holds the manager's own next request back for
+    /// [`RegistrationConfig::busy_retry`] whoever asked, until the journal shows more of
+    /// the job's `ends` than now (pinned by
+    /// `tests/store/registration.rs::should_bound_the_removals_when_a_leaked_runner_stays_busy` and
+    /// `tests/store/registration/job_end.rs::should_not_repeat_a_drains_busy_answer_when_the_runner_is_leaked`).
     async fn remove(
         &self,
         attempt: AttemptId,
         epoch: Epoch,
         revision: Option<u64>,
         id: RunnerId,
-        backoff: Option<bool>,
+        ends: u8,
     ) -> Result<Step, &'static str> {
         let answer = match self.registry.remove_runner(id).await {
             // 204 or not found: gone, which is not proof that mayfly removed it (spec §7); the
@@ -1222,13 +1235,10 @@ where
             .await;
         let appended = progress(saved)?;
         if answer == DeregistrationAnswer::Busy {
-            if let Some(job_ended) = backoff {
-                let until =
-                    Deadline::after(self.store.clock().now(), self.config.busy_retry).instant();
-                self.local()
-                    .busy
-                    .insert(attempt, BusyBackoff { until, job_ended });
-            }
+            let since = self.store.clock().now();
+            self.local()
+                .busy
+                .insert(attempt, BusyBackoff { since, ends });
             return Ok(Step::Waiting("runner_busy"));
         }
         Ok(moved(appended))

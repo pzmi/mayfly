@@ -109,8 +109,10 @@ module scheduling_machine {
   /// guards here are read at the commit. One host: a write on another host moves that host's
   /// stream, which the Rust saves read too (`tests/store/activation.rs::should_grant_no_second_attempt_when_a_racing_pass_on_another_host_read_before_the_first_grant`).
   /// A pool's `min_prepared` VMs, held ahead of any job, are 0 here.
-  /// `busy` and `retiring` are what the attempts' streams say of their runners (CP-11): those given
-  /// a job (`jobStarts`; for good, since a runner serves one job), and those whose retirement is
+  /// `busy` and `retiring` are what the streams say of the runners (CP-11): those given a job
+  /// (`jobStarts`; for good, since a runner serves one job), by the attempt's stream or, when the
+  /// attempt cannot bind it (a restart orphaned its JIT handle), by the registration's alone
+  /// (CP-12), and those whose retirement is
   /// requested and neither confirmed nor withdrawn, which serve no waiting job. Kept here, not in
   /// the leases: the host's stream does not know them, and the capacity plan, which folds the
   /// leases, does not depend on them (Apalache checks the plan at every step).
@@ -2102,6 +2104,24 @@ module scheduling {
       .expect(needsVm(leases, LINUX))
       .then(reserve(2, LINUX))
       .expect(not(needsVm(leases, LINUX)) and allInvariants)
+  }
+
+  /// CP-12's negative control, kept out of every step relation: the pass as it was, which read a
+  /// job only from the attempt's stream. The runner of an orphaned handle takes the job, the
+  /// registration alone records it, and the pass still counts the runner idle.
+  action jobStartsUncounted(a: int): bool = {
+    val pool = leases.get(a).pool
+    all {
+      host.jobs.get(pool) > 0,
+      jobsMove({ ...host, jobs: host.jobs.set(pool, host.jobs.get(pool) - 1) }),
+    }
+  }
+
+  // ...so the job that waits beside it gets no VM, for as long as the other runs.
+  run orphanedRunnersJobUncountedStarvesTest = {
+    listening
+      .then(jobStartsUncounted(1)).then(jobsMove({ ...host, jobs: ONE_LINUX_JOB }))
+      .expect(host.jobs.get(LINUX) == 1 and serves(leases, 1) and not(needsVm(leases, LINUX)))
   }
 
   // CP-11: a VM that is gone, or an attempt being retired before it had a runner, serves no job:

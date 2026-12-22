@@ -4,7 +4,9 @@
 //! (CP-10), and the seeded simulation that checks the invariants it must keep.
 
 use mayfly_control::delivery::Kicks;
-use mayfly_control::journal::{Appended, AppendedStream, Journal as _, StoredKind, StreamRevision};
+use mayfly_control::journal::{
+    Appended, AppendedStream, Journal as _, StoredKind, StreamId, StreamRevision,
+};
 use mayfly_control::projection::views::Attempts;
 use mayfly_control::queries;
 use mayfly_control::reconciler::{PassReport, Reconciler, ReconcilerConfig, kick_prepared};
@@ -15,6 +17,7 @@ use mayfly_control_domain::demand::WireMode;
 use mayfly_control_domain::host::{Host, ReleaseEvidence};
 use mayfly_control_domain::pool::{Pool, PoolCommand};
 use mayfly_control_domain::reconcile::{Pass, PassCommand, PassInputs, plan_pass};
+use mayfly_control_domain::registration::RunnerRegistration;
 use mayfly_domain::{AttemptId, CommandId, EventId, HostId, ImageDigest, Millis, PoolName, Sample};
 use mayfly_testkit::block_on;
 use mayfly_testkit::clock::FakeClock;
@@ -577,11 +580,13 @@ fn should_pass_at_once_when_a_runner_is_given_its_job_or_exits() {
     .with_prepared(prepared.clone());
     let attempt = stream_of::<Attempt>(&AttemptId::from_u128(10).to_string())
         .unwrap_or_else(|e| panic!("{e}"));
-    let commit = |kind: &str| Committed {
+    let registration = stream_of::<RunnerRegistration>(&AttemptId::from_u128(10).to_string())
+        .unwrap_or_else(|e| panic!("{e}"));
+    let commit_to = |stream: &StreamId, kind: &str| Committed {
         command_id: CommandId::from_u128(1),
         appended: Appended {
             streams: vec![AppendedStream {
-                stream: attempt.clone(),
+                stream: stream.clone(),
                 first: StreamRevision::FIRST,
                 last: StreamRevision::FIRST,
                 event_ids: vec![EventId::from_u128(1)],
@@ -592,6 +597,7 @@ fn should_pass_at_once_when_a_runner_is_given_its_job_or_exits() {
             schema_version: 1,
         }],
     };
+    let commit = |kind: &str| commit_to(&attempt, kind);
     let first = block_on(reconciler.tick()).unwrap_or_else(|e| panic!("{e}"));
 
     // when: an attempt records a directive, then is given its job, then its runner exits
@@ -606,14 +612,27 @@ fn should_pass_at_once_when_a_runner_is_given_its_job_or_exits() {
     let after = block_on(reconciler.tick()).unwrap_or_else(|e| panic!("{e}"));
     kick_prepared(&prepared, &commit("runner_exited"));
     let on_exit = block_on(reconciler.tick()).unwrap_or_else(|e| panic!("{e}"));
+    kick_prepared(
+        &prepared,
+        &commit_to(&registration, "deregistration_refused_busy"),
+    );
+    let on_answer = block_on(reconciler.tick()).unwrap_or_else(|e| panic!("{e}"));
+    kick_prepared(
+        &prepared,
+        &commit_to(&registration, "registration_consumed"),
+    );
+    let on_consumed = block_on(reconciler.tick()).unwrap_or_else(|e| panic!("{e}"));
 
-    // then: the binding makes a pass due before the interval, once, and so does an exit: the
-    // runner serves no waiting job any more
+    // then: the binding makes a pass due before the interval, once, and so do an exit and a job
+    // its registration consumed, bound or not (CP-12): the runner serves no waiting job any more;
+    // a registration's other events do not
     assert!(first.is_some());
     assert!(on_directive.is_none());
     assert!(on_job.is_some());
     assert!(after.is_none());
     assert!(on_exit.is_some());
+    assert!(on_answer.is_none());
+    assert!(on_consumed.is_some());
 }
 
 #[test]

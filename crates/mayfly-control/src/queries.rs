@@ -6,7 +6,7 @@
 //! Queries take the read port [`ProjectionStore`] only, never a write port, and page through a
 //! projection by key ([`ProjectionStore::rows`]), never by time or position (ES-I17).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::de::DeserializeOwned;
@@ -142,7 +142,8 @@ pub async fn pending_effects<P: ProjectionStore>(
     Ok((rows, unknown))
 }
 
-/// What the reconciler reads (CP-03): every host, its live leases, every attempt, every pool
+/// What the reconciler reads (CP-03): every host, its live leases, every attempt, which of them
+/// their registrations say were given a job (CP-12), every pool
 /// and every scale set, each by its stream (attempts by id); and, for the reconciler's placement
 /// check and the placement manager (CP-07), every image and every placement by its stream. Rows of different projections are
 /// read page by page, not as one snapshot ([`all_rows`]); the reconciler is level-triggered and
@@ -156,6 +157,9 @@ pub struct FleetView {
     pub leases: BTreeMap<String, Vec<SlotRow>>,
     /// Every started attempt, by id.
     pub attempts: BTreeMap<AttemptId, AttemptRow>,
+    /// The attempts whose registration consumed a job and is not settled (CP-12): their runners run
+    /// it, or did, whether the attempt bound it or not.
+    pub given_a_job: BTreeSet<AttemptId>,
     /// Every pool, by pool stream.
     pub pools: BTreeMap<String, PoolRow>,
     /// Every scale set, by scale-set stream.
@@ -182,6 +186,12 @@ pub async fn fleet<P: ProjectionStore>(store: &P) -> Result<FleetView, QueryErro
             .await?
             .into_iter()
             .map(|(_, row)| (row.attempt_id, row))
+            .collect(),
+        given_a_job: all_rows::<views::OpenRegistrations, P>(store)
+            .await?
+            .into_iter()
+            .filter(|(_, row)| row.given_a_job())
+            .map(|(_, row)| row.attempt_id)
             .collect(),
         pools: all_rows::<views::Pools, P>(store)
             .await?

@@ -23,6 +23,9 @@
 //!   (`tests/reconcile.rs::should_reserve_nothing_when_the_assigned_jobs_are_refused_or_pending`);
 //!   a busy runner's job has left the waiting ones, so it is not subtracted from them
 //!   (`tests/reconcile.rs::should_reserve_for_each_trusted_job_when_other_runners_are_busy`).
+//!   A runner is busy as soon as its registration consumed a job, bound by its attempt or not
+//!   (the driver's `stage_of`): one whose JIT handle a restart orphaned never binds it, and
+//!   counted idle it would hold back the VM of a job that waits beside it (CP-12).
 //!   A runner that exited with no job bound serves none either: when GitHub's `JobStarted` for a
 //!   short job is late, that job may be given a second VM, which then serves the next one or is
 //!   retired as surplus; a job never waits on a runner that is gone.
@@ -64,9 +67,16 @@
 //!   start is just being read never inherits another's wait. The time starts again whenever the
 //!   pool has no surplus runner, the scale set's session is not active (its jobs are not known
 //!   then), the runner's scope drains, the pass is in safe mode or the retirement was requested;
-//!   a retirement planned but not decided (a conflict) keeps it ([`keep_idle_since`]).
+//!   a retirement planned but not decided (a conflict) keeps it ([`not_asked`]).
 //!   P11 then removes the runner from GitHub before its VM stops, and a busy answer withdraws the
-//!   retirement (I21), after which the hysteresis runs again. A paused pool's runners are retired
+//!   retirement (I21), after which the hysteresis runs again.
+//!   A listening runner asked to retire that still listens with nothing pending was answered
+//!   busy, and is not asked again within [`Settings::busy_retry`] of it, **whatever asks**: a
+//!   drain waits it out here, a surplus runs its hysteresis again (CP-12; `formal/registration.qnt`'s
+//!   `busyAskedOnceAWait`;
+//!   `tests/reconcile.rs::should_ask_a_listening_runner_again_only_after_the_wait_when_its_retirement_was_withdrawn`).
+//!   Its job's end needs no request of the pass, so it never waits for this one: the registration
+//!   manager retires it. A paused pool's runners are retired
 //!   as well; an activating one is not counted as serving the job a listening one may take
 //!   (`tests/reconcile.rs::should_retire_a_listening_runner_only_after_the_hysteresis_when_no_trusted_job_waits`,
 //!   `should_restart_a_runners_hysteresis_when_it_stops_being_surplus`,
@@ -172,14 +182,20 @@ pub struct Settings {
     /// How long a reservation may wait for its `AttemptStarted` (P2's T_start) before the slot
     /// is released `attempt_never_started`.
     pub start_grace: Millis,
+    /// How long after a listening runner was asked to retire it may be asked again, its retirement
+    /// having been withdrawn because GitHub called it busy (CP-12): as long as the registration
+    /// manager waits after a busy answer (`RegistrationConfig::busy_retry`). Five minutes, a bound
+    /// the owner confirmed (2026-12-22): only the owner changes it.
+    pub busy_retry: Millis,
 }
 
 impl Default for Settings {
-    /// Five minutes of hysteresis, two of start grace.
+    /// Five minutes of hysteresis, two of start grace, five after a busy answer.
     fn default() -> Self {
         Self {
             hysteresis: Millis::new(300_000),
             start_grace: Millis::new(120_000),
+            busy_retry: Millis::new(300_000),
         }
     }
 }
@@ -201,7 +217,8 @@ pub enum RunnerStage {
     Activating,
     /// Listening.
     Listening,
-    /// Busy.
+    /// Busy: given a job, as its attempt or, when the attempt has not bound it, its registration
+    /// says (CP-12).
     Busy,
     /// Finished, retiring or deleting: no runner any more, the VM not gone yet.
     Ending,
@@ -320,6 +337,9 @@ pub struct PassMemory {
     /// When each listening runner of a pool with more of them than trusted jobs waiting was first
     /// seen so (CP-11).
     pub idle_since: BTreeMap<AttemptId, Millis>,
+    /// When each attempt was last asked to retire, or last seen with its retirement pending. Read
+    /// for listening ones: not asked again before [`Settings::busy_retry`] (CP-12).
+    pub asked: BTreeMap<AttemptId, Millis>,
     /// When each lease with no `AttemptStarted` was first seen.
     pub unstarted_since: BTreeMap<AttemptId, Millis>,
     /// The refusals already read, by attempt: the revision of each.
@@ -849,6 +869,7 @@ fn retirements(
     memory: &mut PassMemory,
 ) -> Vec<PassCommand> {
     let mut retired: BTreeMap<AttemptId, RetireReason> = BTreeMap::new();
+    note_pending(hosts, now, memory);
     let mut surplus_candidates: BTreeMap<&PoolName, Vec<(&HostId, AttemptId)>> = BTreeMap::new();
     let mut idle: BTreeMap<&PoolName, Vec<AttemptId>> = BTreeMap::new();
     for host in hosts {
@@ -860,12 +881,14 @@ fn retirements(
                 continue;
             }
             let in_drain = host.draining || drains(pool.mode);
+            let rests = rests(memory, lease.attempt_id, now, settings);
             let current = current_image(pool, lease.image.as_ref());
             let reason = match lease.stage {
                 RunnerStage::Prepared | RunnerStage::Granted if in_drain => {
                     Some(RetireReason::Drain)
                 }
                 RunnerStage::Prepared if !current => Some(RetireReason::ImageReplaced),
+                RunnerStage::Listening if in_drain && rests => None,
                 RunnerStage::Listening if in_drain => Some(RetireReason::Drain),
                 RunnerStage::Prepared => {
                     surplus_candidates
@@ -892,6 +915,9 @@ fn retirements(
             }
         }
     }
+    memory
+        .asked
+        .extend(retired.keys().map(|attempt| (*attempt, now)));
     let mut out: Vec<PassCommand> = retired
         .into_iter()
         .map(|(attempt_id, reason)| PassCommand::Retire { attempt_id, reason })
@@ -916,6 +942,7 @@ fn retirements(
         }
     }
     for attempt_id in surplus_runners(&idle, needs, now, settings, memory) {
+        memory.asked.insert(attempt_id, now);
         out.push(PassCommand::Retire {
             attempt_id,
             reason: RetireReason::Surplus,
@@ -924,21 +951,56 @@ fn retirements(
     out
 }
 
-/// Puts back into `memory`, a pass's, since when `attempt_id` was surplus in the memory `before`
-/// it: the pass planned its retirement (which drops the time) and the save did not decide it, so
-/// the runner has not begun to wait again. A no-op for an attempt that was not timed. Pinned by
-/// `crates/mayfly-control/tests/store/activation.rs::should_retire_the_surplus_runner_at_the_next_pass_when_its_retirement_met_a_conflict`.
-pub fn keep_idle_since(memory: &mut PassMemory, before: &PassMemory, attempt_id: AttemptId) {
+/// Notes every runner whose retirement is pending as asked now, so the wait runs from the last
+/// pass that saw the request rather than from the one that made it, and forgets the attempts that
+/// hold no lease any more.
+fn note_pending(hosts: &[HostView], now: Millis, memory: &mut PassMemory) {
+    let leases = || hosts.iter().flat_map(|h| &h.leases);
+    let live: BTreeSet<AttemptId> = leases().map(|l| l.attempt_id).collect();
+    memory.asked.retain(|attempt, _| live.contains(attempt));
+    for lease in leases().filter(|l| l.retiring) {
+        memory.asked.insert(lease.attempt_id, now);
+    }
+}
+
+/// Whether the runner of `attempt_id` was asked to retire less than [`Settings::busy_retry`] ago.
+/// One that still listens with nothing pending was answered busy (I21): asking it again before
+/// its job may be over only repeats the answer, and while a run stops the commit of each answer
+/// starts a pass, so the requests would follow each other in a loop (CP-12). Pinned by
+/// `tests/reconcile.rs::should_ask_a_listening_runner_again_only_after_the_wait_when_its_retirement_was_withdrawn`.
+/// The clock is the wall's: a time later than `now` says it was set back, and counts as over, so
+/// the wait never lasts as long as the step (pinned by
+/// `tests/reconcile.rs::should_ask_again_when_the_clock_was_set_back_during_the_wait`).
+fn rests(memory: &PassMemory, attempt_id: AttemptId, now: Millis, settings: Settings) -> bool {
+    memory
+        .asked
+        .get(&attempt_id)
+        .and_then(|at| now.get().checked_sub(at.get()))
+        .is_some_and(|waited| waited < settings.busy_retry.get())
+}
+
+/// Puts back into `memory`, a pass's, what the memory `before` it said of `attempt_id`: the pass
+/// planned its retirement and the save did not decide it, or the attempt refused it, so nobody was
+/// asked. A surplus runner has not begun to wait again (its time was dropped), and no wait after an answer began. Pinned
+/// by `crates/mayfly-control/tests/store/activation.rs::should_retire_the_surplus_runner_at_the_next_pass_when_its_retirement_met_a_conflict`
+/// and `tests/reconcile.rs::should_ask_again_at_once_when_the_retirement_was_not_decided`; a
+/// refusal by `mayfly-control`'s
+/// `tests/store/activation/busy.rs::should_ask_at_every_pass_when_the_attempt_refuses_the_retirement`.
+pub fn not_asked(memory: &mut PassMemory, before: &PassMemory, attempt_id: AttemptId) {
     if let Some(first) = before.idle_since.get(&attempt_id) {
         memory.idle_since.insert(attempt_id, *first);
     }
+    match before.asked.get(&attempt_id) {
+        Some(at) => memory.asked.insert(attempt_id, *at),
+        None => memory.asked.remove(&attempt_id),
+    };
 }
 
 /// The listening runners (`idle`, per pool) whose surplus lasted the hysteresis, at most the
 /// pool's `surplus_runners`, the longest first (CP-11, U6). Each is timed from the pass that first
 /// saw it listening in a pool with a surplus; the time is dropped once either ends, and once its
 /// retirement is planned, so a withdrawn one (a busy answer, I21) waits the hysteresis again; the
-/// driver puts it back when the retirement was not decided ([`keep_idle_since`]).
+/// driver puts it back when the retirement was not decided ([`not_asked`]).
 fn surplus_runners(
     idle: &BTreeMap<&PoolName, Vec<AttemptId>>,
     needs: &BTreeMap<PoolName, PoolNeed>,

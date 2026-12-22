@@ -113,6 +113,9 @@ module registration {
     // a restart orphaned the JIT handle while its launch was in flight (`JitHandleOrphaned`): the
     // attempt listens once the launch is answered, and refuses every `BindJob` (GH-12)
     orphaned: bool,
+    // GitHub answered busy to a retirement's removal and the wait before the next one runs (CP-12;
+    // the reconciler's memory, never journaled)
+    waits: bool,
   }
 
   /// One runner on GitHub's list; `listed` once GitHub's listings show it (they lag behind a mint
@@ -151,6 +154,8 @@ module registration {
     // a job's message read after such a retirement had settled the registration, which refuses
     // it: the job's result is lost (GH-12)
     lostToGrace: bool,
+    // a retirement asked again before the wait after a busy answer was over (CP-12)
+    askedWhileWaiting: bool,
   }
 
   var regs: int -> Reg
@@ -225,7 +230,7 @@ module registration {
     regs' = ATTEMPTS.mapBy(_ => { phase: UNREQUESTED, runnerId: NONE, leaked: false, dereg: NO_DEREG, deregFor: NONE,
       busyFor: NONE }),
     atts' = ATTEMPTS.mapBy(_ => { retire: NOT_RETIRING, vm: true, retirements: 0, launchUnknown: false,
-      exited: false, bound: false, orphaned: false }),
+      exited: false, bound: false, orphaned: false, waits: false }),
     gh' = RUNNER_IDS.mapBy(id =>
       if (id == FOREIGN) { present: true, listed: true, name: FOREIGN, online: true, busy: false, jobDone: false,
         startUnread: false, endUnread: false }
@@ -240,6 +245,7 @@ module registration {
       stoppedUnderJob: false,
       busyRetirements: Set(), confirmedRetirements: Set(), deliveries: ATTEMPTS.mapBy(_ => 0),
       deliveredWhileLeaked: false, seenOnline: Set(), graceRetired: Set(), lostToGrace: false,
+      askedWhileWaiting: false,
     },
   }
 
@@ -592,18 +598,38 @@ module registration {
 
   // ---- retirement and deregistration (P11, P13, P14) ----------------------------------------
 
+  /// The journal shows the runner's job over: it completed, or the runner exited.
+  pure def jobOver(r: Reg, at: Att): bool = r.phase == COMPLETED or at.exited
+
+  /// The ghost after a retirement request on `at`: whether a busy answer's wait still ran.
+  pure def askedAfterBusy(g0: Ghost, r: Reg, at: Att): Ghost =
+    { ...g0, askedWhileWaiting: g0.askedWhileWaiting or (at.waits and not(jobOver(r, at))) }
+
+  /// The wait after a busy answer passes (five minutes: `reconcile::Settings::busy_retry`). Also
+  /// taken by a restart, which loses the wait: one more request, never a loop.
+  action waitElapses(i: int): bool = all {
+    atts.get(i).waits,
+    commit("world", regs, atts.set(i, { ...atts.get(i), waits: false }), gh, vmRunner, g),
+  }
+
   /// `RequestRetirement` on the attempt (never while it is busy: one with an orphaned handle
-  /// never is, whatever its registration consumed): a drain's, an operator's or a completed job's. It waits for no grace, a runner that exited with its job's
-  /// messages unread included: whoever asked accepts that such a job's result is not recorded.
+  /// never is, whatever its registration consumed): a drain's, terminal mode's stop's, an operator's
+  /// or a completed job's. It waits for no grace, a runner that exited with its job's messages
+  /// unread included: whoever asked accepts that such a job's result is not recorded. A runner
+  /// GitHub answered busy for is asked again only once the wait is over (`waitElapses`) or the
+  /// journal shows its job over (CP-12). An operator's own request, one per command, is not held
+  /// back in the code; it is not told apart here. The ghost flags a request the wait should have
+  /// held, whatever the guard lets through: without the guard `busyAskedOnceAWait` fails.
   action requestRetirement(i: int): bool = {
     val at = atts.get(i)
     all {
       at.retire == NOT_RETIRING,
       at.vm,
       regs.get(i).phase != CONSUMED or at.orphaned,
+      not(at.waits) or jobOver(regs.get(i), at),
       commit("command", regs,
         atts.set(i, { ...at, retire: RETIRE_REQUESTED, retirements: at.retirements + 1 }),
-        gh, vmRunner, g),
+        gh, vmRunner, askedAfterBusy(g, regs.get(i), at)),
     }
   }
 
@@ -688,13 +714,15 @@ module registration {
     }
   }
 
-  /// P11: `WithdrawRetirement` after a busy answer (I21).
+  /// P11: `WithdrawRetirement` after a busy answer (I21); the wait before the next request begins
+  /// (CP-12).
   action withdrawRetirement(i: int): bool = {
     val at = atts.get(i)
     all {
       at.retire == RETIRE_REQUESTED,
       stepOf(regs.get(i), at) == WITHDRAW,
-      commit("command", regs, atts.set(i, { ...at, retire: NOT_RETIRING }), gh, vmRunner, g),
+      commit("command", regs, atts.set(i, { ...at, retire: NOT_RETIRING, waits: true }), gh,
+        vmRunner, g),
     }
   }
 
@@ -756,6 +784,7 @@ module registration {
       jobEndRead(i),
       runnerExits(i, flag),
       retireOnProbe(i),
+      waitElapses(i),
       requestRetirement(i),
       requestQuarantineStop(i),
       requestDeregistration(i),
@@ -792,6 +821,7 @@ module registration {
       jobEndRead(1),
       runnerExits(1, flag),
       retireOnProbe(1),
+      waitElapses(1),
       requestRetirement(1),
       requestQuarantineStop(1),
       requestDeregistration(1),
@@ -843,6 +873,11 @@ module registration {
   /// I21: a busy answer cancels that retirement: it is never confirmed.
   val i21BusyCancelsRetirement = g.busyRetirements.intersect(g.confirmedRetirements) == Set()
 
+  /// busyAskedOnceAWait (CP-12): a runner GitHub answered busy for is not asked to retire again
+  /// before the wait is over, unless its job is known to be. While a run stops, each answer's
+  /// commit starts a pass, so without the wait the requests would follow each other in a loop.
+  val busyAskedOnceAWait = not(g.askedWhileWaiting)
+
   /// I22 (registration half): a JIT config is minted and launched at most once per
   /// registration, never once it is presumed leaked, and the online confirmation names the
   /// issued runner id.
@@ -872,6 +907,7 @@ module registration {
     deregisteredRunsNoJob,
     graceLosesNoJob,
     i21BusyCancelsRetirement,
+    busyAskedOnceAWait,
     i22IssuedAndDeliveredOnce,
     issueUnknownLeavesOnlyOnObservation,
     absentOnlyWhenNoRunner,
@@ -1189,6 +1225,54 @@ module registration {
       .then(requestDeregistration(1)).then(deregisterCall(1, false))
       .then(confirmRetirement(1)).then(stopVm(1))
       .expect(not(atts.get(1).vm) and allInvariants)
+  }
+
+  /// A busy answer to the retirement of a runner whose job's start is not read yet: the stop's or
+  /// the drain's situation of CP-12.
+  action busyBeforeItsStartIsRead(i: int): bool =
+    toConnected(i).then(jobStartsUnread(i)).then(requestRetirement(i))
+      .then(requestDeregistration(i)).then(deregisterCall(i, false)).then(withdrawRetirement(i))
+
+  // CP-12: asked once, the runner is not asked again before the wait is over...
+  run busyRunnerIsNotAskedAgainAtOnceTest = {
+    init.then(busyBeforeItsStartIsRead(1)).then(requestRetirement(1).fail())
+  }
+
+  // ...then once more; its VM is never stopped under the job, whose late start is bound.
+  run busyRunnerIsAskedAgainAfterTheWaitTest = {
+    init.then(busyBeforeItsStartIsRead(1)).then(waitElapses(1)).then(requestRetirement(1))
+      .then(requestDeregistration(1)).then(deregisterCall(1, false)).then(withdrawRetirement(1))
+      .expect(atts.get(1).waits and atts.get(1).vm and vmRunner.get(1))
+      .then(jobStartRead(1))
+      .expect(regs.get(1).phase == CONSUMED and atts.get(1).bound and allInvariants)
+  }
+
+  // CP-12: a job that ends during the wait does not wait it out.
+  run jobEndDuringTheWaitRetiresAtOnceTest = {
+    init.then(busyBeforeItsStartIsRead(1)).then(jobStartRead(1)).then(jobCompletes(1))
+      .expect(atts.get(1).waits and jobOver(regs.get(1), atts.get(1)))
+      .then(requestRetirement(1)).then(requestDeregistration(1)).then(deregisterCall(1, false))
+      .then(confirmRetirement(1)).then(stopVm(1))
+      .expect(not(atts.get(1).vm) and allInvariants)
+  }
+
+  /// CP-12's negative control, kept out of every step relation: the rule before, a drain's
+  /// retirement asked again by the next pass, whatever GitHub just answered.
+  action requestRetirementAtOnce(i: int): bool = {
+    val at = atts.get(i)
+    all {
+      at.retire == NOT_RETIRING,
+      at.vm,
+      commit("command", regs,
+        atts.set(i, { ...at, retire: RETIRE_REQUESTED, retirements: at.retirements + 1 }),
+        gh, vmRunner, askedAfterBusy(g, regs.get(i), at)),
+    }
+  }
+
+  // ...which `busyAskedOnceAWait` flags.
+  run askingABusyRunnerAtOnceViolatesTest = {
+    init.then(busyBeforeItsStartIsRead(1)).then(requestRetirementAtOnce(1))
+      .expect(not(busyAskedOnceAWait) and i21BusyCancelsRetirement and noStopUnderAJob)
   }
 
   /// GH-12's negative control, kept out of every step relation: a removal recorded although

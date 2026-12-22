@@ -169,8 +169,8 @@ pub struct Notifier {
     /// The reconciler.
     pub reconciler: Kicks,
     /// The reconciler's wake for an attempt that became Prepared (CP-10), was given its job or
-    /// whose runner exited (CP-11): only the attempt streams a commit appended `attempt_prepared`,
-    /// `job_bound` or `runner_exited` to ([`kick_prepared`]).
+    /// whose runner exited (CP-11), or whose registration consumed its job (CP-12): only the
+    /// streams a commit appended such an event to ([`kick_prepared`]).
     pub prepared: Kicks,
     /// The image placement manager (CP-07).
     pub placement: Kicks,

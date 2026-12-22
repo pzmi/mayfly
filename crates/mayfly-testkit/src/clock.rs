@@ -31,6 +31,13 @@ impl FakeClock {
         shared.0 = shared.0.saturating_add(by.get());
     }
 
+    /// Sets the clock to `now`, earlier than it reads or later: a wall clock an operator or NTP
+    /// set.
+    pub fn set(&self, now: Millis) {
+        let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        shared.0 = now.get();
+    }
+
     /// Every duration slept so far, in order.
     #[must_use]
     pub fn sleeps(&self) -> Vec<Millis> {

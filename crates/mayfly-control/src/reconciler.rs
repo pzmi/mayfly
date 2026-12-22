@@ -8,8 +8,9 @@
 //! clock, and at once when a host, pool, scale-set or placement stream moved ([`Reconciler::tick`]
 //! reads the [`Kicks`] the store fills after each commit), or when an attempt became Prepared
 //! ([`kick_prepared`], [`Reconciler::with_prepared`]: it may be granted now, CP-10) or was given
-//! its job, or its runner exited (either way it serves no waiting job any more, CP-11). Any other
-//! commit of an attempt stream starts no pass. A lost kick costs at most the interval: the pass
+//! its job, or its runner exited (either way it serves no waiting job any more, CP-11), or when a
+//! registration consumed its job (CP-12). Any other
+//! commit of an attempt or a registration stream starts no pass. A lost kick costs at most the interval: the pass
 //! is level-triggered.
 //!
 //! **P2's driver (CP-10).** `PassCommand::Start` is decided by
@@ -41,6 +42,15 @@
 //! start must undo; the capacity inputs the passes record are re-planned by the next run's
 //! passes. Pinned by
 //! `tests/store/reconciler.rs::should_retire_and_admit_nothing_on_its_host_when_the_run_stops`.
+//!
+//! **A busy answer (CP-12).** A listening runner is asked to retire at most once in
+//! [`Settings::busy_retry`] (5 minutes): GitHub answers busy when it runs a job whose start is not
+//! read yet, the retirement is withdrawn (I21), and that commit wakes the next pass at once while
+//! the run stops. The wait is in the pass's memory; a restart loses it and asks once more. A
+//! request the save did not decide, or the attempt refused, starts no wait. Pinned by
+//! `tests/store/activation/busy.rs::should_ask_a_busy_runner_once_an_interval_when_the_run_stops_on_a_draining_host`,
+//! `should_ask_a_busy_runner_once_an_interval_when_its_host_drains_for_an_hour` and
+//! `should_ask_at_every_pass_when_the_attempt_refuses_the_retirement`.
 //!
 //! **Refusals.** An aggregate's refusal is the answer (P5: a `Host` refusal admits nothing, the
 //! reason goes to the report); nothing is retried within a pass, the next pass reads again.
@@ -74,7 +84,7 @@
 //! a prepared VM, is saved with a read of the pool's scale-set stream where the pass knows it: a
 //! job classified trusted since refuses it (`failed` with `conflict`), so the runner is there for
 //! the job. A conflict leaves the retirement to the next pass, which the write that caused it
-//! kicks, and the runner's 5 minutes stay counted ([`keep_idle_since`]). Pinned by
+//! kicks, and the runner's 5 minutes stay counted ([`not_asked`]). Pinned by
 //! `tests/store/activation.rs::should_keep_the_surplus_runner_when_a_job_is_trusted_after_the_read`,
 //! `should_retire_the_surplus_runner_at_the_next_pass_when_its_retirement_met_a_conflict` and
 //! `tests/store/reconciler.rs::should_keep_a_prepared_vm_when_a_job_is_trusted_after_the_read`
@@ -118,7 +128,7 @@ use mayfly_control_domain::host::{Host, HostCommand, ReleaseEvidence, ReserveSlo
 use mayfly_control_domain::pool::{Pool, PoolCommand, PoolMode};
 use mayfly_control_domain::reconcile::{
     HostReport, HostTerms, HostView, LeaseView, Pass, PassCommand, PassInputs, PassMemory,
-    PolicyOf, PoolView, RunnerStage, ScaleSetView, Settings, exact, keep_idle_since, plan_pass,
+    PolicyOf, PoolView, RunnerStage, ScaleSetView, Settings, exact, not_asked, plan_pass,
     stopping_pass,
 };
 use mayfly_control_domain::scaleset::{ScaleSet, ScaleSetCommand};
@@ -151,24 +161,32 @@ pub const JOB_BOUND: &str = "job_bound";
 /// (CP-11). An exit after a job wakes a pass that finds nothing new.
 pub const RUNNER_EXITED: &str = "runner_exited";
 
+/// And a registration that consumed its job: when a restart orphaned the attempt's JIT handle, no
+/// `job_bound` follows, and this is the only word that the runner serves a waiting job no more
+/// (CP-12).
+pub const REGISTRATION_CONSUMED: &str = "registration_consumed";
+
 /// The default stage retry budget of the attempts the reconciler starts: `formal/lifecycle.qnt`'s
 /// `BUDGET`, the depth its invariants are checked at.
 pub const RETRY_BUDGET: u32 = 2;
 
 /// Kicks `prepared` with every attempt stream `commit` appended an `attempt_prepared`, a
-/// `job_bound` or a `runner_exited` to, and nothing for any other commit: the reconciler's own
+/// `job_bound` or a `runner_exited` to, and every registration stream it appended a
+/// `registration_consumed` to, and nothing for any other commit: the reconciler's own
 /// wake for a VM that became Prepared or a runner that was given its job or exited
 /// ([`Reconciler::with_prepared`]), which the stream kicks do not give, since a pass on every
 /// attempt event would pass on every directive's reply. Pinned by
 /// `tests/store/reconciler.rs::should_pass_at_once_when_an_attempt_becomes_prepared_and_not_on_its_other_events`
 /// and `should_pass_at_once_when_a_runner_is_given_its_job_or_exits`.
 pub fn kick_prepared(prepared: &Kicks, commit: &Committed) {
-    let wakes = |kind: &str| [PREPARED, JOB_BOUND, RUNNER_EXITED].contains(&kind);
+    let wakes =
+        |kind: &str| [PREPARED, JOB_BOUND, RUNNER_EXITED, REGISTRATION_CONSUMED].contains(&kind);
     if !commit.kinds.iter().any(|k| wakes(&k.event_type)) {
         return;
     }
     for appended in &commit.appended.streams {
-        if appended.stream.as_str().starts_with("attempt-") {
+        let stream = appended.stream.as_str();
+        if stream.starts_with("attempt-") || stream.starts_with("registration-") {
             prepared.kick(&appended.stream);
         }
     }
@@ -406,13 +424,9 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier, P: ProjectionStore>
             }
         }
         let mut memory = pass.memory;
-        for (command, _) in &report.failed {
-            if let PassCommand::Retire {
-                attempt_id,
-                reason: RetireReason::Surplus,
-            } = command
-            {
-                keep_idle_since(&mut memory, &inputs.memory, *attempt_id);
+        for (command, _) in report.failed.iter().chain(&report.refused) {
+            if let PassCommand::Retire { attempt_id, .. } = command {
+                not_asked(&mut memory, &inputs.memory, *attempt_id);
             }
         }
         let mut timing = self.lock();
@@ -1007,13 +1021,20 @@ fn pool_mode(code: &str) -> PoolMode {
 /// as no runner, never retired, never released. A lease the host shows granted is a runner from
 /// the grant on (CP-09): its prepared attempt is `Granted` (its `BeginActivation` not recorded
 /// yet), and one backing off from its activation is `Activating`, never a VM on its way to
-/// Prepared, so the pass grants no other attempt for the job it serves.
-fn stage_of(attempt: Option<&AttemptRow>, slot: &SlotRow) -> RunnerStage {
+/// Prepared, so the pass grants no other attempt for the job it serves. A runner whose
+/// registration consumed a job (`has_job`) is busy although its attempt has not bound it: the
+/// launch is not journaled yet, or a restart orphaned the handle and the attempt never will
+/// (CP-12). Pinned by
+/// `tests/store/activation/busy.rs::should_start_a_runner_for_a_waiting_job_when_an_orphaned_runner_is_busy_with_another`
+/// and, phase by phase, `tests::should_count_a_runner_as_busy_when_its_registration_shows_its_job`.
+fn stage_of(attempt: Option<&AttemptRow>, slot: &SlotRow, has_job: bool) -> RunnerStage {
     let Some(row) = attempt else {
         return RunnerStage::NotStarted;
     };
     let granted = slot.phase == "activated";
     match row.phase.as_str() {
+        "activating" | "listening" if has_job => RunnerStage::Busy,
+        "backoff" if granted && has_job => RunnerStage::Busy,
         "reserved" | "cloning" | "booting" | "verifying" | "backoff" if granted => {
             RunnerStage::Activating
         }
@@ -1073,7 +1094,11 @@ pub fn inputs_of(
                                 pool: slot.pool.clone(),
                                 holds: holds_of(slot),
                                 quarantined: slot.phase == "quarantined",
-                                stage: stage_of(attempt, slot),
+                                stage: stage_of(
+                                    attempt,
+                                    slot,
+                                    view.given_a_job.contains(&slot.attempt_id),
+                                ),
                                 image: attempt.map(|a| a.image_digest.clone()),
                                 refusal: attempt.and_then(|a| a.capacity_refused_at),
                                 retiring: attempt.is_some_and(|a| a.retirement_requested.is_some()),
@@ -1154,5 +1179,82 @@ pub fn inputs_of(
         hosts,
         pools,
         memory,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mayfly_control_domain::attempt::GuestOs;
+    use mayfly_domain::{Generation, HostId, ImageDigest, OwnedVmName, Sample as _, Slot};
+
+    use super::*;
+
+    fn attempt_in(phase: &str) -> AttemptRow {
+        AttemptRow {
+            attempt_id: AttemptId::sample(),
+            pool: PoolName::sample(),
+            host_id: HostId::sample(),
+            slot: Slot::new(0),
+            generation: Generation::FIRST,
+            vm_name: OwnedVmName::sample(),
+            image_digest: ImageDigest::sample(),
+            phase: phase.to_owned(),
+            backoff_stage: None,
+            backoff: None,
+            quarantine: None,
+            pending: None,
+            pending_unknown: false,
+            job: None,
+            retire_reason: None,
+            desync: None,
+            refused: None,
+            vm_gone: None,
+            capacity_refused_at: None,
+            retirement_requested: None,
+            prepared_at: None,
+            revision: 0,
+            updated_at: Millis::new(0),
+        }
+    }
+
+    fn slot_in(phase: &str) -> SlotRow {
+        SlotRow {
+            attempt_id: AttemptId::sample(),
+            generation: Generation::FIRST,
+            pool: PoolName::sample(),
+            os: GuestOs::Linux,
+            resources: Resources::new(1, 1),
+            phase: phase.to_owned(),
+            holds: None,
+        }
+    }
+
+    #[test]
+    fn should_count_a_runner_as_busy_when_its_registration_shows_its_job() {
+        // given: (attempt's phase, lease's phase) and its stage without and with a job consumed
+        // by its registration
+        use RunnerStage as S;
+        let table = [
+            ("activating", "activated", S::Activating, S::Busy),
+            ("listening", "activated", S::Listening, S::Busy),
+            ("backoff", "activated", S::Activating, S::Busy),
+            ("backoff", "reserved", S::Preparing, S::Preparing),
+            ("prepared", "activated", S::Granted, S::Granted),
+            ("prepared", "reserved", S::Prepared, S::Prepared),
+            ("busy", "activated", S::Busy, S::Busy),
+            ("finished", "activated", S::Ending, S::Ending),
+            ("retiring", "activated", S::Ending, S::Ending),
+            ("quarantined", "quarantined", S::Quarantined, S::Quarantined),
+        ];
+
+        // when
+        let stages = table.map(|(phase, lease, ..)| {
+            let (row, slot) = (attempt_in(phase), slot_in(lease));
+            let stage = |has_job| stage_of(Some(&row), &slot, has_job);
+            (phase, lease, stage(false), stage(true))
+        });
+
+        // then
+        assert_eq!(stages, table);
     }
 }

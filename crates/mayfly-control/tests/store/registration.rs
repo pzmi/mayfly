@@ -918,6 +918,40 @@ fn should_hold_nothing_in_the_broker_when_the_attempt_left_activation_before_its
 }
 
 #[test]
+fn should_ask_again_when_the_clock_was_set_back_after_a_busy_answer() {
+    // given: a leaked runner GitHub calls busy, asked once; then the wall clock set back two hours
+    let w = fixture();
+    w.h.clock.advance(Millis::new(2 * 60 * 60 * 1_000));
+    w.activating(1);
+    block_on(w.manager().step(attempt(1))).unwrap_or_else(|e| panic!("{e}"));
+    w.busy(w.runner_id(1));
+    w.record(
+        1,
+        0x9600,
+        RegistrationCommand::PresumeLeaked {
+            reason: LeakReason::IdentityDoubt,
+        },
+    );
+    let m = w.manager();
+    let asked = || {
+        let step = block_on(m.step(attempt(1)));
+        assert_eq!(step, Ok(Step::Waiting("runner_busy")));
+        w.api.runner_removals()
+    };
+    let first = asked();
+    w.h.clock.set(NOW);
+
+    // when: at once, again at once, and once the wait counted from the new time is over
+    let set_back = asked();
+    let within = asked();
+    w.h.clock.advance(RegistrationConfig::default().busy_retry);
+    let after = asked();
+
+    // then: one removal at once, then one an interval
+    assert_eq!([set_back, within, after], [first + 1, first + 1, first + 2]);
+}
+
+#[test]
 fn should_bound_the_removals_when_a_leaked_runner_stays_busy() {
     // given: a restart orphaned the handle while the leaked config's runner runs a job
     let w = fixture();
