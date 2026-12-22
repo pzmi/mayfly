@@ -34,7 +34,7 @@
 //!   [`registration_delivery`]'s deadline, longer than a mint's whole call budget with its
 //!   `Retry-After` waits ([`DEFAULT_CALL_POLICY`]), so a mint is never cut mid-call and
 //!   recorded as an unknown issue for that alone (CP-05's note). A run that ends mid-`handle`
-//!   drops it without releasing its claim: the stream is taken again once that lease lapses
+//!   drops it without releasing its claim: the stream is taken again when that lease lapses
 //!   (about four minutes, [`registration_delivery`]), so after a link that flapped the manager's
 //!   consumer may lag that long; the pass and the sweep do not wait on it.
 //! - **The pass** (`RegistrationManager::pass`) once a minute, and **the sweep** (P14): at run
@@ -64,6 +64,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 
+use crate::consume::{Consuming, Wake};
 pub use crate::trust::TrustDesk;
 use crate::trust::{Gate, compare_permissions, fork_state, needed_permissions};
 use mayfly_adapter_github::{
@@ -951,23 +952,15 @@ impl<'r> GithubRun<'r> {
             return;
         }
         let kicks: &Kicks = &self.inputs.notifier.job_facts;
+        let mut facts = Consuming::new(&self.facts_worker, &self.facts, kicks).await;
+        let mut wake = Wake::Due;
         loop {
-            if self.facts_worker.catch_up(&self.facts).await.is_err() {
-                tracing::warn!(consumer = "job_facts", "consumer_catch_up_failed");
-            }
-            let coarse = tokio::time::Instant::now() + crate::daemon::COARSE;
-            loop {
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return,
-                    () = kicks.wait() => {
-                        if self.facts_worker.drain_kicked(&self.facts, kicks).await.is_err() {
-                            tracing::warn!(consumer = "job_facts", "consumer_drain_failed");
-                        }
-                    }
-                    () = tokio::time::sleep_until(coarse) => break,
-                }
-            }
+            facts.turn(wake).await;
+            wake = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                wake = facts.woken() => wake,
+            };
         }
     }
 
@@ -981,35 +974,21 @@ impl<'r> GithubRun<'r> {
             return;
         }
         let kicks: &Kicks = &self.inputs.notifier.registration;
+        let mut manager = Consuming::new(&self.manager_worker, &self.manager, kicks).await;
+        let mut wake = Wake::Due;
         loop {
-            let caught_up = self.manager_worker.catch_up(&self.manager);
-            match unless_cancelled(&mut cancel, caught_up).await {
-                None => return,
-                Some(Err(_)) => {
-                    tracing::warn!(
-                        consumer = "registration_manager",
-                        "consumer_catch_up_failed"
-                    );
-                }
-                Some(Ok(_)) => {}
+            // a mint may wait minutes on GitHub: the run's end cuts it
+            if unless_cancelled(&mut cancel, manager.turn(wake))
+                .await
+                .is_none()
+            {
+                return;
             }
-            let coarse = tokio::time::Instant::now() + crate::daemon::COARSE;
-            loop {
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return,
-                    () = kicks.wait() => {}
-                    () = tokio::time::sleep_until(coarse) => break,
-                }
-                let drained = self.manager_worker.drain_kicked(&self.manager, kicks);
-                match unless_cancelled(&mut cancel, drained).await {
-                    None => return,
-                    Some(Err(_)) => {
-                        tracing::warn!(consumer = "registration_manager", "consumer_drain_failed");
-                    }
-                    Some(Ok(_)) => {}
-                }
-            }
+            wake = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                wake = manager.woken() => wake,
+            };
         }
     }
 

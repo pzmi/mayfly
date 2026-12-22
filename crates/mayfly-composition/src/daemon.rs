@@ -46,7 +46,8 @@
 //!
 //! While the run lasts: every observation goes through the inbox (P8); every later inventory
 //! also goes to [`Startup::resume_held`] while an attempt's cleanup is held (CP-04); each
-//! consumer drains its kicks, and all catch up on a coarse timer ([`COARSE`]); a stored kind
+//! consumer drains its kicks, looks again when a stream a dead worker leases (or one backed off)
+//! can be claimed, and catches up on a coarse timer ([`COARSE`]; `crate::consume`); a stored kind
 //! this build cannot decode, met by a save, enters safe mode (§6.3 rule 4).
 //!
 //! # A session that ends is a run that ends
@@ -175,6 +176,7 @@ use tokio::sync::watch;
 
 use crate::clocks::{AnchoredStoreClock, DataClock, OsRng, RandomObservationIds, SystemClock};
 use crate::config::{Config, ConfigError, ConfigErrorKind, ConfigErrors, GuestOs, LoadError, Tier};
+use crate::consume::Consuming;
 use crate::details::{ConfigDetails, Placements};
 use crate::exit_code;
 use crate::github::{GithubRun, GithubSide, JobEndPace, RunInputs};
@@ -200,7 +202,7 @@ pub const RUNTIME_SHUTDOWN: Duration = Duration::from_secs(5);
 
 /// The least a timer loop waits between two turns, so a deadline already past is acted on
 /// once a turn, never in a busy loop.
-const TIMER_FLOOR: Duration = Duration::from_millis(100);
+pub(crate) const TIMER_FLOOR: Duration = Duration::from_millis(100);
 
 /// The least time between two passes of the terms policy (P4): a kick on a busy host stream
 /// waits this long rather than start a pass per commit.
@@ -1743,34 +1745,20 @@ impl Daemon<'_> {
                     mode,
                 });
                 let _ = readied_tx.send(true);
-                let mut coarse = tokio::time::Instant::now() + COARSE;
+                let notifier = &self.notifier;
+                let mut sagas = Consuming::new(saga_worker, saga, &notifier.saga).await;
+                let mut relays = Consuming::new(relay_worker, relay, &notifier.relay).await;
+                let mut placements =
+                    Consuming::new(placement_worker, placement_relay, &notifier.placement_relay)
+                        .await;
                 loop {
+                    // one consumer at a time, the saga first
                     tokio::select! {
                         biased;
                         () = cancel.cancelled() => return,
-                        () = self.notifier.saga.wait() => {
-                            if saga_worker.drain_kicked(saga, &self.notifier.saga).await.is_err() {
-                                tracing::warn!(consumer = "attempt_saga", "consumer_drain_failed");
-                            }
-                        }
-                        () = self.notifier.relay.wait() => {
-                            if relay_worker.drain_kicked(relay, &self.notifier.relay).await.is_err() {
-                                tracing::warn!(consumer = "directive_relay", "consumer_drain_failed");
-                            }
-                        }
-                        () = self.notifier.placement_relay.wait() => {
-                            if placement_worker
-                                .drain_kicked(placement_relay, &self.notifier.placement_relay)
-                                .await
-                                .is_err()
-                            {
-                                tracing::warn!(consumer = "placement_relay", "consumer_drain_failed");
-                            }
-                        }
-                        () = tokio::time::sleep_until(coarse) => {
-                            catch_up().await;
-                            coarse = tokio::time::Instant::now() + COARSE;
-                        }
+                        wake = sagas.woken() => sagas.turn(wake).await,
+                        wake = relays.woken() => relays.turn(wake).await,
+                        wake = placements.woken() => placements.turn(wake).await,
                     }
                 }
             }

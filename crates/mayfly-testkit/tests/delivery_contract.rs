@@ -41,6 +41,9 @@ enum Flaw {
     /// going on round-robin from the last stream claimed, so a low stream that keeps failing is
     /// handed back before any later one.
     Cursorless,
+    /// `AlwaysDueLedger`: `due_in` reads the marks and neither the leases nor the `retry_at`s, so
+    /// a stream nobody can claim yet is due now, and a loop that trusts it looks again and again.
+    AlwaysDue,
 }
 
 /// A memory ledger with `flaw`. Clones share the store and the skip counts.
@@ -124,7 +127,7 @@ impl DeliveryLedger for Flawed {
                     .map_or(to, |h| h.revision);
                 self.inner.advance(claim, head, ttl).await
             }
-            Flaw::Skipping | Flaw::GreedyClaim | Flaw::Cursorless => {
+            Flaw::Skipping | Flaw::GreedyClaim | Flaw::Cursorless | Flaw::AlwaysDue => {
                 self.inner.advance(claim, to, ttl).await
             }
         }
@@ -153,6 +156,15 @@ impl DeliveryLedger for Flawed {
             }
         }
         self.inner.release(claim, retry_after).await
+    }
+
+    async fn due_in(&self, consumer: &ConsumerName) -> Result<Option<Millis>, StorageError> {
+        let due = self.inner.due_in(consumer).await?;
+        Ok(if self.flaw == Flaw::AlwaysDue {
+            due.map(|_| Millis::new(0))
+        } else {
+            due
+        })
     }
 
     async fn retire(&self, consumer: &ConsumerName) -> Result<(), StorageError> {
@@ -338,6 +350,18 @@ fn should_fail_the_starvation_case_when_discovery_restarts_from_the_lowest_key()
 
     // then
     assert_eq!(failed, ["DC-28"]);
+}
+
+#[test]
+fn should_fail_the_due_case_when_the_ledger_calls_every_marked_stream_due() {
+    // given
+    let flaw = Flaw::AlwaysDue;
+
+    // when
+    let failed = failed_with(flaw);
+
+    // then
+    assert_eq!(failed, ["DC-29"]);
 }
 
 #[test]

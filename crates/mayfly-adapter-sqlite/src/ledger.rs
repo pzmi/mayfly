@@ -8,7 +8,8 @@
 //! takes a lease only through an upsert whose `WHERE` requires the old one to have run out, so
 //! two handles on one file cannot both hold a lease (DC-09) whatever thread or process they
 //! run on (§4.3 rule 2). Nothing is ordered by time or position: candidates are found by
-//! `(consumer, stream_id)` key, `retry_at` and `lease_until` are filters (ES-I17).
+//! `(consumer, stream_id)` key, `retry_at` and `lease_until` are filters (ES-I17); `due_in`
+//! reads the least of them as a hint of when to look again.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -170,6 +171,15 @@ const CANDIDATES_THROUGH: &str = "SELECT d.stream_id, d.marked, c.revision FROM 
      AND (l.lease_until IS NULL OR l.lease_until <= ?4) \
      AND (c.revision IS NULL OR c.revision < d.marked) \
      ORDER BY d.stream_id LIMIT ?5";
+
+/// When the first of a consumer's streams marked past their checkpoint can be claimed (the
+/// candidates' predicate): the later of its lease's end and its `retry_at`, the least over them.
+const EARLIEST_DUE: &str = "SELECT MIN(CASE \
+     WHEN COALESCE(l.lease_until, 0) > COALESCE(d.retry_at, 0) THEN COALESCE(l.lease_until, 0) \
+     ELSE COALESCE(d.retry_at, 0) END) FROM stream_dispatch d \
+     LEFT JOIN consumer_checkpoint c ON c.consumer = d.consumer AND c.stream_id = d.stream_id \
+     LEFT JOIN consumer_lease l ON l.consumer = d.consumer AND l.stream_id = d.stream_id \
+     WHERE d.consumer = ?1 AND (c.revision IS NULL OR c.revision < d.marked)";
 
 fn candidates(
     conn: &Connection,
@@ -514,6 +524,25 @@ impl<C: StoreClock + 'static, H: StoreHooks> DeliveryLedger for SqliteLedger<C, 
             Ok(())
         })
         .await
+    }
+
+    async fn due_in(&self, consumer: &ConsumerName) -> Result<Option<Millis>, StorageError> {
+        let (clock, consumer) = (Arc::clone(&self.clock), consumer.clone());
+        self.journal
+            .read(move |conn| {
+                let at: Option<i64> = conn
+                    .prepare_cached(EARLIEST_DUE)
+                    .and_then(|mut s| s.query_row(params![consumer.as_str()], |r| r.get(0)))
+                    .map_err(|e| classify(&e))?;
+                let now = sql_millis(clock.now())?;
+                at.map(|at| {
+                    u64::try_from(at.saturating_sub(now).max(0))
+                        .map(Millis::new)
+                        .map_err(|_| unreadable())
+                })
+                .transpose()
+            })
+            .await
     }
 
     async fn retire(&self, consumer: &ConsumerName) -> Result<(), StorageError> {

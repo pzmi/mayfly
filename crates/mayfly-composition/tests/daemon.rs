@@ -2455,6 +2455,159 @@ mod placement {
             .unwrap_or(false)
     }
 
+    /// The fault file that holds the attempt's clone once it has cloned (the base's clone of the
+    /// pulled image is the first clone and passes): the VM exists, the clone never answers.
+    const CLONE_HANGS_AFTER_EFFECT: &str = "[[rule]]\nid = \"attempt-clone-hangs\"\ncommand = \"clone\"\nskip = 1\ntimes = 1\naction = \"hang_after_effect\"\n";
+
+    /// The `tart clone` the `attempt-clone-hangs` fault holds, by the pid of the fault's own
+    /// invocation, SIGKILLed once when dropped: a killed `mayflyd` does not take its children
+    /// with it (each runs in its own process group), so the test support that keeps it stops it.
+    struct HeldClone(Option<rustix::process::Pid>);
+
+    impl HeldClone {
+        fn find(world: &World) -> Option<Self> {
+            let records = log_records(world);
+            let inv = records
+                .iter()
+                .find(|e| e["event"] == "fault" && e["rule"] == "attempt-clone-hangs")
+                .map(|e| e["inv"].clone())?;
+            let pid = records
+                .iter()
+                .find(|e| e["event"] == "invoke" && e["inv"] == inv)
+                .and_then(|e| e["pid"].as_u64())
+                .and_then(|p| i32::try_from(p).ok())
+                .and_then(rustix::process::Pid::from_raw)?;
+            Some(Self(Some(pid)))
+        }
+    }
+
+    impl Drop for HeldClone {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0.take() {
+                let _killed = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            }
+        }
+    }
+
+    /// Leaves in the stopped daemon's journal what a `mayflyd` killed while its attempt saga
+    /// handled an event of `stream` leaves: the saga's live lease on the stream, for `ttl` from
+    /// now, and nothing advanced under it. Taken through the ledger's own claim, by a saga that
+    /// starts over (registered and bootstrapped again, so the stream is marked whatever the
+    /// killed one had delivered: a repeated event is judged against where its attempt is now).
+    fn hold_the_sagas_lease(
+        world: &World,
+        stream: &mayfly_control::journal::StreamId,
+        ttl: Millis,
+    ) {
+        use mayfly_control::delivery::{ConsumerName, DeliveryLedger as _};
+        let ledger = open_journal(world)
+            .ledger(mayfly_composition::clocks::AnchoredStoreClock::now_anchored());
+        let saga = ConsumerName::new(mayfly_control::saga::SAGA).expect("the saga's name");
+        block_on(async {
+            ledger.retire(&saga).await.expect("retired");
+            ledger.register(&saga).await.expect("registered");
+            let mut after = None;
+            while let Some(last) = ledger
+                .bootstrap(&saga, after.as_ref(), 256)
+                .await
+                .expect("a bootstrap page")
+            {
+                after = Some(last);
+            }
+            let claims = ledger
+                .claim(&saga, ttl, 1, Some(stream))
+                .await
+                .expect("a claim");
+            assert_eq!(claims.len(), 1, "the saga's lease on {stream}");
+        });
+    }
+
+    /// LNK-01 (E2E-02's finding 5): a `mayflyd` SIGKILLed while its attempt saga holds its
+    /// delivery lease leaves the lease live. The next run's saga cannot claim the attempt's
+    /// stream until it ends, and the kick of the adoption that asked for it is used up; the
+    /// attempt goes on when the lease ends, not at the consumers' coarse catch-up a minute
+    /// after the ready line ([`mayfly_composition::daemon::COARSE`]).
+    #[test]
+    fn should_carry_the_adopted_attempt_on_when_the_killed_runs_saga_lease_ends() {
+        // given: the attempt's clone in flight, its send recorded, when mayflyd is killed with
+        // its saga's lease on the attempt's stream live
+        const LEASE: Duration = Duration::from_secs(20);
+        const AFTER_READY: Duration = Duration::from_secs(45);
+        const { assert!(AFTER_READY.as_secs() < mayfly_composition::daemon::COARSE.as_secs()) };
+        let (image, registry) = registry();
+        let world = serving(&registry, &image, true);
+        std::fs::write(
+            world.tart_home().join("faults.toml"),
+            CLONE_HANGS_AFTER_EFFECT,
+        )
+        .expect("the faults");
+        let _reaped = Reaped(&world);
+        let (first, host) = pinned_run(&world);
+        let mut held = None;
+        let mut attempt = None;
+        mayfly_testkit_shared::poll::wait_until(
+            BOUND,
+            "the attempt's clone held and its send recorded",
+            || {
+                held = held.take().or_else(|| HeldClone::find(&world));
+                // a reader of its own while the daemon runs: a busy store reads as not yet
+                let Ok(journal) = SqliteJournal::open(
+                    &world.state().join("journal.db"),
+                    SqliteOptions::new(Millis::new(1)),
+                ) else {
+                    return false;
+                };
+                attempt = reserved_attempts(&journal, &host).into_iter().find(|a| {
+                    attempt_events(&journal, *a)
+                        .iter()
+                        .any(|e| matches!(e, AttemptEvent::DirectiveSent(_)))
+                });
+                held.is_some() && attempt.is_some()
+            },
+        );
+        let attempt = attempt.expect("the attempt");
+        first.kill();
+        drop(held);
+        let stream = stream_of::<Attempt>(&attempt.to_string()).expect("the attempt's stream");
+        let killed = std::time::Instant::now();
+        hold_the_sagas_lease(
+            &world,
+            &stream,
+            Millis::new(u64::try_from(LEASE.as_millis()).unwrap_or(u64::MAX)),
+        );
+
+        // when
+        let second = world.start();
+        second.ready();
+        let ready_after = killed.elapsed();
+        let waited = mayfly_testkit_shared::poll::try_wait_until(
+            AFTER_READY,
+            "the adopted attempt prepared, in mayfly status",
+            || {
+                world.try_status()["attempts"]["by_phase"]["prepared"]
+                    .as_u64()
+                    .is_some_and(|n| n >= 1)
+            },
+        );
+        let prepared_after = killed.elapsed();
+        let exit = second.terminate();
+
+        // then: the run was ready while the lease lived, and the attempt went on once it ended
+        assert!(
+            ready_after < LEASE,
+            "the lease outlived the restart: ready after {ready_after:?}"
+        );
+        let journal = open_journal(&world);
+        let events = attempt_events(&journal, attempt);
+        assert!(waited.is_ok(), "{waited:?}: {events:?}");
+        assert!(
+            prepared_after >= LEASE,
+            "no second holder of the lease: prepared after {prepared_after:?}"
+        );
+        assert_eq!(exit, Some(0));
+        assert_eq!(prepared(&journal, &host), Some(attempt), "{events:?}");
+    }
+
     /// DP-08, decision B (2026-12-21): a pull the killed run sent is Unknown at the restart and
     /// settled from the restart's own listing at once, not at its deadline (an hour, far past
     /// [`BOUND`]). The data plane lists an image only once its pull returned and was verified

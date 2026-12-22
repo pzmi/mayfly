@@ -29,7 +29,7 @@
 //!
 //! Implementations of [`DeliveryLedger`]: `mayfly_testkit::delivery::MemoryLedger` (over
 //! `MemoryJournal`) and the SQLite adapter's `SqliteLedger`; both pass the delivery contract,
-//! `mayfly_testkit::contracts::delivery` (DC-01..DC-28), whose own tests show the broken
+//! `mayfly_testkit::contracts::delivery` (DC-01..DC-29), whose own tests show the broken
 //! ledgers of `doc/event-store.md` §7.6 failing named cases.
 
 mod kicks;
@@ -98,7 +98,7 @@ impl<C: Clock> DeliveryTimer for C {
 /// here reads the journal in a global order (ES-I17): marks are found by `(consumer, stream_id)`
 /// key, and `retry_at` is a filter, never an order.
 ///
-/// Pinned by `crates/mayfly-testkit/src/contracts/delivery.rs` (DC-01..DC-28), run on memory by
+/// Pinned by `crates/mayfly-testkit/src/contracts/delivery.rs` (DC-01..DC-29), run on memory by
 /// `crates/mayfly-testkit/tests/delivery_contract.rs` and on SQLite, in the journal contract's
 /// five modes, by `crates/mayfly-adapter-sqlite/tests/delivery_contract.rs`.
 pub trait DeliveryLedger: Send + Sync {
@@ -182,6 +182,19 @@ pub trait DeliveryLedger: Send + Sync {
         claim: &Claim,
         retry_after: Option<Millis>,
     ) -> impl Future<Output = Result<(), LeaseError>> + Send;
+
+    /// How long, by the store clock, until a stream of `consumer` marked past its checkpoint can
+    /// be claimed: over those streams the least of the time until both its lease ran out and its
+    /// `retry_at` passed, zero when one can be claimed now, `None` when none is marked. It takes
+    /// nothing and changes nothing: a hint for when to look again (a dead holder's lease ends
+    /// without a kick), never an order and never a claim, which judges again by itself (DC-29).
+    ///
+    /// # Errors
+    /// [`StorageError`] when the store fails.
+    fn due_in(
+        &self,
+        consumer: &ConsumerName,
+    ) -> impl Future<Output = Result<Option<Millis>, StorageError>> + Send;
 
     /// Retires `consumer`: its registration, marks and checkpoints are removed and its leases
     /// end, keeping only their fences, so a consumer registered again under the name is a new

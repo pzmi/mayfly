@@ -351,6 +351,17 @@ impl<J: Journal, L: DeliveryLedger, R: Rng, T: DeliveryTimer> DeliveryWorker<J, 
         self.drain(consumer, None).await
     }
 
+    /// How long until a stream of `C` can be claimed ([`DeliveryLedger::due_in`]): what the loop
+    /// that owns this worker sleeps for between kicks, so a stream a dead worker still leases, or
+    /// one backed off, is taken up when its lease or its backoff ends. Pinned by DC-29 and
+    /// `crates/mayfly-composition/src/consume.rs`'s tests.
+    ///
+    /// # Errors
+    /// [`DeliveryError`].
+    pub async fn due_in<C: Consumer>(&self) -> Result<Option<Millis>, DeliveryError> {
+        Ok(self.ledger.due_in(&name_of::<C>()?).await?)
+    }
+
     /// Drains the streams kicked since the last call, each claimed alone (DC-10). A kick that
     /// was lost (a full queue, a crash before the notification) costs only latency: its
     /// stream stays marked for the next `catch_up`.

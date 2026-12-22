@@ -77,6 +77,7 @@ Accepted. The owner's answers to `doc/domain-model.md` §10 (OD1–OD20) and `do
 | [ADR 0090](adr/0090-trust-on-github-com-every-assigned-job-s-run-looked-up-before-a-runner.md) | Trust on github.com, where jobs are assigned with no offer: any plan, public repositories allowed, no runner group required; every assigned job's repository must be configured and its workflow run is looked up ("Actions: Read"), and a runner starts only for a job classified trusted (the pool's `allowed_events`, a default list); the hard boundary is every image's in-guest job-started hook, which fails an untrusted job before any step; refusals are journaled and logged (`job_refused`); a refused job holds nothing and goes to a refusal sink (a disposable Linux VM whose hook fails it, `maxCapacity` pinned meanwhile) or, with `cancel_refused_runs`, is cancelled; `check_fork_pr_setting` is an option; GHES keeps 0027. Partly supersedes 0027. | Accepted (owner, 2026-11-11 and 2026-11-12) |
 | [ADR 0091](adr/0091-the-daemon-s-composition-one-run-per-session-its-configuration-and-identity.md) | The daemon's composition (RT-02): the host id generated once and never replaced, `[images]` required by `mayflyd`, a link that ends is a run that ends (a new run mints the new epoch), the start-up `ReportInventory` sent outside the journal (an exception to ADR 0034), the platform's standard places when the configuration names none (owner, 2026-11-12); and (OPS-02) the image manifest, a TOML file of schema 1, digest-pinned only, the guest agent required; `Verified` means the manifest passed `mayflyd`'s checks against its deployment (a mismatch refuses the start, never a permanent rejection; the content is verified at the pull); a manifest's runner pin joins the data plane's pin table; the journal's manifest stays `{os, runner_version, revision}`. | Proposed |
 | [ADR 0092](adr/0092-the-metrics-endpoint-opt-in-loopback-only-pulled.md) | The metrics endpoint (RT-04): opt-in `[metrics] listen`, loopback only, a loopback `Host` required, shown in `status` and noted "metrics off" by `doctor`; pulled, never pushed; a taken port refuses the start (73), a local squatter recorded as a limitation in `doc/security.md`; counters counted from journal rows where a projection holds them (fnd §5.5 amended); labels bounded, an attempt row's pool included; logs JSON on stderr only, INFO by default. | Accepted (owner, 2026-12-21) |
+| [ADR 0093](adr/0093-a-delivery-worker-wakes-when-a-marked-stream-falls-due.md) | A delivery worker wakes when a marked stream falls due (LNK-01): a dead run's lease or a failed stream's backoff ends the wait, not the once-a-minute catch-up; a stream that keeps failing is handled about 10 times in its first minute, then about 3 times a minute. | Accepted (owner, 2026-12-22) |
 
 Decided by the owner on 2026-11-09 after the rows above: **OD2** upgrade and rollback (ADR 0043),
 **P1/P3** Homebrew and `mayfly uninstall --purge` (ADR 0044), **P4** the published App permission
@@ -278,6 +279,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | GH-08 | Trust on github.com: the trust config, the start-up checks, refusals wired | GH-03, GH-10, KER-06G, RT-01 | opus | |
 | GH-09 | (Withdrawn by GH-00S) Operator release of a refusal and the release window | — | — | |
 | GH-13 | Pace run lookups for a burst of assigned jobs | CP-11 | sonnet | |
+| GH-14 | A GitHub rate limit's reset becomes the failing stream's `retry_at` | LNK-01 | sonnet | |
 | E2E-02 | Scale-set end to end, 100-job backlog on 2 slots | GH-04, GH-08, CP-05, CP-09, LNK-02, RT-07, E2E-01, DP-09 | sonnet | ⛳ |
 | E2E-03 | The full 100-job backlog as its own weekly stage | E2E-02 | sonnet | |
 | GH-07 | Several organisations: one scale set per pool per organisation, one App | E2E-02, GH-08, CP-11, VER-10 | opus | |
@@ -3527,6 +3529,18 @@ for 50 jobs). Look up the pending jobs without waiting for the poll, within GitH
 without delaying the ack.
 Accept: a component test that a burst's lookups do not wait for one poll per four jobs.
 
+#### GH-14 A rate limit's reset becomes the stream's `retry_at`
+Open. Cites: ADR 0093; `doc/event-store.md` §5; `mayfly_adapter_github::retry`. Found in LNK-01's
+review: a durable consumer whose GitHub call is rate limited fails its `handle`, and the worker
+retries it on its own jittered backoff (100 ms doubling to 60 s), about 10 times in the first minute
+and about 3 times a minute after, for every failing stream. A `Retry-After` or a rate limit's reset
+that fits the call budget is waited out inside the call; one beyond it is lost. Carry it out of the
+failed `handle`, so the claim is released with it as `retry_at` (never earlier than the backoff,
+bounded by a stated cap, so a wrong header cannot park a stream for ever).
+Accept: a component test over the fake GitHub in which a limit resetting after the call budget leaves
+the stream unasked until the reset, then asks it once; a failure that names no wait keeps the backoff;
+a wait above the cap is cut to it.
+
 #### GH-07 Several organisations
 Cites: ADR 0040 (amended 2026-11-11), `doc/github-scaleset.md` §1. One daemon serves pools in
 several organisations, one scale set per pool in its organisation, with the same GitHub App
@@ -3606,7 +3620,8 @@ catch-up** (5 of 33 runs of E2E-01's third test under load took 67 to 72 s). The
 the code, **not confirmed** by a test: a delivery lease (30 s) the killed run held on the attempt's
 stream survives it; `claim` skips a leased stream, and the kick that asked for it is used up;
 nothing wakes the worker when the lease runs out, so the next try is the `COARSE` `catch_up`. The
-same gap applies to a stream waiting for its `retry_at`. **LNK-01.**
+same gap applies to a stream waiting for its `retry_at`. **LNK-01**, which confirmed the cause and
+fixed it (its note).
 
 #### E2E-03 The full 100-job backlog as its own stage
 Cites: ver §2, §8.4 (F11); E2E-02's note. Owner, 2026-12-22: the whole backlog runs weekly and by
@@ -3640,6 +3655,19 @@ reads in the code; then fix it. Candidates: wake the worker at the earliest leas
 `retry_at`; or expire the dead run's leases at start under the state-dir lock, which is unsound for
 PostgreSQL, where that lock does not exclude another holder. Accept adds: that reproduction as a
 test, red before the fix and green after.
+Note (LNK-01a, as built: the stall). **The cause is confirmed.** Deterministically:
+`mayfly-composition`'s
+`tests/daemon.rs::placement::should_carry_the_adopted_attempt_on_when_the_killed_runs_saga_lease_ends`
+SIGKILLs `mayflyd` with a clone in flight and its saga's lease on the attempt's stream live, and
+restarts it; before the fix the attempt was still waiting 45 s after the ready line, now it goes on
+when the lease ends. In the wild: 48 runs of E2E-01's third test, eight at a time, with the leases
+read from outside: 11 stalled (66 to 94 s), exactly the 11 whose killed run left the saga's lease on
+the attempt's stream; with the fix, 9 of 48 left one and went on when it ended. The fix (ADR 0093):
+the ledger says when a marked stream falls due (`due_in`, DC-29), and every durable consumer's loop
+(`mayfly-composition::consume`) wakes then, for a lease's end and a `retry_at` alike. No model changes: when a worker looks is liveness, which `event_store.qnt` does not state.
+What remains: a restart still waits for the dead run's lease, up to 30 s, and a stream that keeps
+failing is handled about 10 times in its first minute, then about 3 times a minute (it was once):
+GH-14 makes GitHub's own reset the stream's `retry_at`.
 
 #### LNK-02 The JIT config on the link
 Cites: plan §3.1, §3.2 ("Secrets cross the link only as `SecretHandle`"); ADRs 0010, 0014,

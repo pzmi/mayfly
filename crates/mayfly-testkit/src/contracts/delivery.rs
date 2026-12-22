@@ -162,6 +162,7 @@ cases! {
     SlowHandleCut => "DC-26", "slow_handle_cut", "DC-26: a `handle` slower than the lease is cut at its deadline and released with a backoff, never redelivered round after round under a dead lease.";
     ClaimedWhenReached => "DC-27", "claimed_when_reached", "DC-27: a drain claims each stream when it reaches it: slow streams early in a round waste no later claim.";
     FailingStreamNoStarvation => "DC-28", "failing_stream_no_starvation", "DC-28: a stream that keeps failing is handled once per drain and never keeps a later stream waiting: discovery walks the stream space round-robin from the last claim.";
+    DueWhenClaimable => "DC-29", "due_when_claimable", "DC-29: `due_in` is the time until a marked stream can be claimed: its lease's end, its `retry_at`, the later when both hold it back, the least over the streams; zero when one can be claimed, none when nothing is marked.";
 }
 
 impl Display for DeliveryCase {
@@ -304,6 +305,7 @@ pub async fn check_case_with<F: DeliveryFactory>(
         DeliveryCase::SlowHandleCut => slow_handle_cut(factory, worker).await,
         DeliveryCase::ClaimedWhenReached => claimed_when_reached(factory).await,
         DeliveryCase::FailingStreamNoStarvation => failing_stream_no_starvation(factory).await,
+        DeliveryCase::DueWhenClaimable => due_when_claimable(factory).await,
     }
 }
 
@@ -1520,4 +1522,61 @@ async fn failing_stream_no_starvation<F: DeliveryFactory>(factory: &F) -> Check 
     eq("streams failed", &failed, &vec![s1])?;
     eq("streams lost", &report.lost, &Vec::new())?;
     eq("delivered", &report.delivered, &2)
+}
+
+/// DC-29. The dead worker of the LNK-01 stall is the first step: its lease is the only thing
+/// that says when its stream can be taken again.
+async fn due_when_claimable<F: DeliveryFactory>(factory: &F) -> Check {
+    let (store, name) = registered(factory).await?;
+    let ledger = &store.ledger;
+    let due = async |what: &str, want: Option<u64>| -> Check {
+        let got = io("due_in", ledger.due_in(&name).await)?;
+        eq(what, &got, &want.map(Millis::new))
+    };
+    due("nothing marked", None).await?;
+    let (a, b) = (stream("attempt-a"), stream("attempt-b"));
+    append(&store.journal, &a, None, &[1]).await?;
+    due("a marked stream nobody holds", Some(0)).await?;
+
+    // a holder that never comes back: due when its lease ends, and claimable exactly then
+    let _dead = claim_one(ledger, &name, &a).await?;
+    due("under a live lease", Some(TTL.get())).await?;
+    tick(factory, Millis::new(TTL.get() - 1));
+    due("one millisecond before the lease ends", Some(1)).await?;
+    eq(
+        "not claimable yet",
+        &claim(ledger, &name, None).await?.len(),
+        &0,
+    )?;
+    tick(factory, Millis::new(1));
+    due("once the lease ended", Some(0)).await?;
+    let held = claim_one(ledger, &name, &a).await?;
+
+    // backed off: due at `retry_at`; the other stream is held longer, so the least is a's
+    io(
+        "release",
+        ledger.release(&held, Some(Millis::new(300))).await,
+    )?;
+    due("backed off", Some(300)).await?;
+    append(&store.journal, &b, None, &[2]).await?;
+    due("another stream claimable now", Some(0)).await?;
+    let other = claim_one(ledger, &name, &b).await?;
+    due("the least over the streams", Some(300)).await?;
+    tick(factory, Millis::new(300));
+    let again = claim_one(ledger, &name, &a).await?;
+    // both streams leased, b's lease 300 ms older
+    due("the earlier of two leases", Some(TTL.get() - 300)).await?;
+
+    // delivered: nothing is marked, so nothing is due, whatever leases remain
+    io("advance", ledger.advance(&other, rev(0), TTL).await)?;
+    due("the one stream left", Some(TTL.get())).await?;
+    io("advance", ledger.advance(&again, rev(0), TTL).await)?;
+    due("nothing marked past its checkpoint", None).await?;
+
+    // a new event marked while the advance's lease still lives
+    append(&store.journal, &a, Some(0), &[3]).await?;
+    due("marked under a live lease", Some(TTL.get())).await?;
+    let foreign = consumer("dc_other");
+    let got = io("due_in", ledger.due_in(&foreign).await)?;
+    eq("another consumer's streams", &got, &None)
 }

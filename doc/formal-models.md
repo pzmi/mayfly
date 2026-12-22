@@ -1456,7 +1456,10 @@ stream that keeps failing (`failHandle` again and again) leaves the other stream
 the model has no fairness condition on `claim` (it picks any claimable stream, so it also admits
 the starving schedule). The code's discovery is round-robin from the last stream claimed, and a
 drain handles a stream it gave up on at most once; DC-28 pins that, with `CursorlessLedger` as its
-negative control. A temporal property (`claim` weakly fair per stream) would need Apalache's
+negative control. Nor is it modelled when a worker looks (LNK-01): a stream a dead worker leases is
+claimable once `expire` ran, and that a loop then claims it is liveness, so waking a worker when a
+stream falls due (`due_in`, DC-29) changes no action and no invariant; `consume.rs`'s tests in
+`mayfly-composition` pin it on a paused clock. A temporal property (`claim` weakly fair per stream) would need Apalache's
 liveness checking or a lasso search, which the bounded runs above do not do, so it is left out.
 
 Tests (`quint test`, all deterministic): one per scenario of event-store §7.3 that the model

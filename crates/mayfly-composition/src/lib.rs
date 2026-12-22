@@ -25,6 +25,7 @@
 
 pub mod clocks;
 pub mod config;
+mod consume;
 pub mod daemon;
 pub mod details;
 pub mod exit_code;

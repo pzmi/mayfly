@@ -317,6 +317,23 @@ impl<C: StoreClock> DeliveryLedger for MemoryLedger<C> {
         })
     }
 
+    async fn due_in(&self, consumer: &ConsumerName) -> Result<Option<Millis>, StorageError> {
+        Ok(self.with(|s, now| {
+            let rows = &s.delivery;
+            rows.marks
+                .iter()
+                .filter(|(key, mark)| {
+                    key.0 == *consumer && rows.checkpoints.get(key).is_none_or(|c| *c < mark.marked)
+                })
+                .map(|(key, mark)| {
+                    let lease = rows.leases.get(key).map_or(Millis::new(0), |l| l.until);
+                    let due = lease.max(mark.retry_at.unwrap_or(Millis::new(0)));
+                    Millis::new(due.get().saturating_sub(now.get()))
+                })
+                .min()
+        }))
+    }
+
     async fn retire(&self, consumer: &ConsumerName) -> Result<(), StorageError> {
         self.with(|s, _| {
             let rows = &mut s.delivery;

@@ -200,7 +200,7 @@ after each SW run, and JC-19 (store errors carry codes and ids only).
 the head and never moves back; every committed event is delivered at least once; within a claim a
 stream's events are delivered in revision order; a lease that expired or was taken over cannot move
 the checkpoint, clear a mark or start an effect; each takeover hands out a strictly higher fence.
-Pinned by DC-01..DC-28; model `ES_I14_durableDelivery` (`bootstrapAfterWrites`,
+Pinned by DC-01..DC-29; model `ES_I14_durableDelivery` (`bootstrapAfterWrites`,
 `markDuringProcessing`, `staleWorkerFenced`, `workerCrashRedelivers`, `retireThenRegister`); SW9;
 `UnfencedLedger`, `ClearAllMarksLedger`.
 
@@ -387,6 +387,8 @@ pub trait DeliveryLedger: Send + Sync {
     /// Ends the claim; `retry_after` keeps the mark unclaimable until store time passes it.
     fn release(&self, claim: &Claim, retry_after: Option<Millis>) -> impl Future<Output = Result<(), LeaseLost>> + Send;
     fn retire(&self, c: &ConsumerName) -> impl Future<Output = Result<(), StorageError>> + Send;
+    /// How long until a marked stream can be claimed; none marked: `None` (LNK-01, DC-29).
+    fn due_in(&self, c: &ConsumerName) -> impl Future<Output = Result<Option<Millis>, StorageError>> + Send;
 }
 pub struct Claim { pub consumer: ConsumerName, pub stream: StreamId, pub token: LeaseToken,
                    pub fence: LeaseFence, pub checkpoint: Option<Revision>, pub marked: Revision }
@@ -471,6 +473,13 @@ counts evicted the smallest key, so the low-key streams lost their backoff escal
 of the contract, a deadline that never fires) fails exactly DC-26; `GreedyClaimLedger` fails
 DC-23 as well as DC-27 (and DC-28) because its first claim hands DC-23's drain the second
 stream's lease too, which runs out while the slow stream is handled.
+
+**As built (LNK-01, ADR 0093).** `due_in` answers, by the store clock, how long until a
+stream of the consumer marked past its checkpoint can be claimed: the later of its lease's end and
+its `retry_at`, the least over the streams, zero when one can be claimed now, `None` when none is
+marked (DC-29, on every mode). It reads what `claim` judges and takes nothing; the claim judges
+again. The composition's loop asks it after each turn and sleeps until then (§5.1). A PostgreSQL
+ledger answers it with the same statement.
 
 **Raising the floor after the first release.** Until the first tagged release no store exists
 outside development, so ES-05 could raise the floor to 2 in one step. From the first release on,
@@ -757,7 +766,8 @@ classification relies on it, and says so. Projection rebuild is online (E9) and 
    claim with `retry_after` (full-jitter backoff from the `Rng` port, capped), leaves the
    checkpoint, and the event is delivered again. Nothing skips it.
 6. Discovery reads `stream_dispatch` by `(consumer, stream_id)` key, round-robin from the last key
-   claimed, never ordered by time; `retry_at` is a filter, not an order.
+   claimed, never ordered by time; `retry_at` is a filter, not an order. When to look again
+   (`due_in`) is a hint read from the same rows; it picks no stream.
 
 **The model, and where the code differs (ES-05).** The worker follows `formal/event_store.qnt`
 action by action: `claim` fixes the revision it reads through (the mark at the claim), `effect`
@@ -780,9 +790,20 @@ late repeat of an older revision. Every consumer therefore either is idempotent 
 highest fence seen per stream and refuses a lower one: Kleppmann's fencing token).
 
 **Waking without polling the store blindly.** `catch_up` runs at start-up (after the safe-mode
-check) and on a coarse timer of the supervision tree (default 30 s, config). Low latency comes from
-the **kick**: after a commit, `AggregateStore` notifies each running consumer's worker with the
-streams it wrote; a kick lost with its process loses nothing, the mark is durable.
+check) and on a coarse timer of the supervision tree (`mayfly_composition::daemon::COARSE`, 60 s).
+Low latency comes from the **kick**: after a commit, `AggregateStore` notifies each running
+consumer's worker with the streams it wrote; a kick lost with its process loses nothing, the mark is
+durable. No kick says that a lease ended or a backoff passed, so the loop also wakes when the ledger
+says that a marked stream **falls due** (`due_in`, ADR 0093). Before LNK-01 it did not:
+after a SIGKILL of a `mayflyd` whose saga held its lease on an attempt's stream, the next run's kick
+for that stream found it leased and was used up, and the attempt waited for the coarse catch-up, a
+minute after the run was ready, with the lease long over (30 s). The loop asks the ledger once after
+each turn and sleeps until the answer, at least 100 ms, doubling up to the coarse timer while the
+store fails, so nothing polls and nothing spins. A dead holder's stream still waits for its lease:
+expiring the leases a dead process left, instead of waiting, would be sound only where a lock
+excludes every other holder, which SQLite's state directory does and PostgreSQL does not. Pinned by
+`crates/mayfly-composition/src/consume.rs`'s tests and
+`crates/mayfly-composition/tests/daemon.rs::placement::should_carry_the_adopted_attempt_on_when_the_killed_runs_saga_lease_ends`.
 
 ### 5.2 Consumers of the control plane
 
@@ -1053,7 +1074,9 @@ lease is cut at its deadline and released with a backoff, never redelivered roun
 under a dead lease. DC-27 a drain claims each stream when it reaches it: slow streams early in a
 round waste no later claim (ES-05F). DC-28 a stream that keeps failing is handled once per drain
 and never keeps a later stream waiting: discovery walks the stream space round-robin from the last
-claim (ES-05G).
+claim (ES-05G). DC-29 `due_in` is the time until a marked stream can be claimed: its lease's end,
+its `retry_at`, the later of the two, the least over the streams; zero when one can be claimed, none
+when nothing is marked (LNK-01).
 
 **Snapshots (SC).** SC-01 a request on crossing the interval; SC-02 one request per stream, target
 only rising; SC-03 a refused unit leaves no request; SC-04 no snapshot: load whole; SC-05 snapshot
@@ -1256,6 +1279,7 @@ then a fix.
 | `SkippingLedger` (moves past a failing event after N tries) | contract | DC-18 |
 | `GreedyClaimLedger` (a claim takes every claimable stream whatever its limit) | contract | DC-23, DC-27, DC-28 |
 | `CursorlessLedger` (discovery restarts from the lowest key at every claim) | contract | DC-28 |
+| `AlwaysDueLedger` (`due_in` calls every marked stream due now) | contract | DC-29 |
 | A worker without its `handle` deadline (`SuiteWorker::WithoutHandleDeadline`) | contract | DC-26 |
 | `BlindSnapshotUpsert`, `ResealingSnapshots` | contract | SC-09, SC-08 |
 | `ClockReadingProjection`, `OrderDependentProjection` | contract | PC-01, PC-03, PC-10, PC-11, PC-12 |
