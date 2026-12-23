@@ -275,9 +275,16 @@ max_running = 2
         self.path("lin.toml")
     }
 
-    /// Writes the pool's manifest with the image `source`.
+    /// Writes the pool's manifest with the image `source`, `0644` whatever the umask.
     fn write_manifest(&self, source: &str) {
         std::fs::write(self.manifest(), manifest_text(source)).expect("the manifest");
+        self.manifest_mode(0o644);
+    }
+
+    fn manifest_mode(&self, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(self.manifest(), std::fs::Permissions::from_mode(mode))
+            .expect("the manifest's mode");
     }
 
     /// The fake run directly, as an operator's own `tart` with this home would.
@@ -1580,6 +1587,68 @@ fn should_refuse_to_start_when_a_pool_manifest_names_a_tag() {
         !world.state().join("journal.db").exists(),
         "nothing was started"
     );
+}
+
+/// Runs `mayflyd --role <role>` until it exits: its exit code and what it wrote to stderr.
+fn run_until_exit(world: &World, role: &str) -> (Option<i32>, String) {
+    let code = world.start_role(role).exit_code("the daemon's refusal");
+    let report = std::fs::read_to_string(world.path(&format!("{role}.stderr"))).expect("stderr");
+    (code, report)
+}
+
+/// Refused with the configuration's exit code, the manifest and its `chmod` named, before an
+/// identity or a journal was written.
+fn assert_refused_as_writable(world: &World, mode: u32, (code, report): (Option<i32>, String)) {
+    assert_eq!(code, Some(78), "{report}");
+    let path = world.manifest().display().to_string();
+    let expected = format!(
+        "pools[0].image_manifest: {path} is writable by group or others (mode 0{mode:o}): whoever \
+         can write it chooses the runner (fix: chmod go-w '{path}')"
+    );
+    assert!(report.contains(&expected), "{report}");
+    assert!(
+        !world.state().join("journal.db").exists() && !world.state().join("host-id").exists(),
+        "nothing was started"
+    );
+}
+
+#[test]
+fn should_refuse_to_start_when_a_manifest_is_writable_in_the_all_role() {
+    // given
+    let world = World::new(true);
+    world.manifest_mode(0o664);
+
+    // when
+    let ended = run_until_exit(&world, "all");
+
+    // then
+    assert_refused_as_writable(&world, 0o664, ended);
+}
+
+#[test]
+fn should_refuse_to_start_when_a_manifest_is_writable_in_the_control_role() {
+    // given: others may write it, the group may not
+    let world = World::new(true);
+    world.manifest_mode(0o646);
+
+    // when
+    let ended = run_until_exit(&world, "control");
+
+    // then
+    assert_refused_as_writable(&world, 0o646, ended);
+}
+
+#[test]
+fn should_refuse_to_start_when_a_manifest_is_writable_in_the_data_role() {
+    // given
+    let world = World::new(true);
+    world.manifest_mode(0o664);
+
+    // when
+    let ended = run_until_exit(&world, "data");
+
+    // then
+    assert_refused_as_writable(&world, 0o664, ended);
 }
 
 /// `mayflyd`'s GitHub side over `mayfly-fake-github` (RT-07): the pool's listener, the reaper and

@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- `mayflyd` refuses to start (exit 78), in every role, when a pool's image manifest is writable by
+  group or others, and `mayfly doctor` reports the same in its new `image_manifests` check. **If
+  your manifest is `0664`** (the usual result of creating it under umask `002`), run
+  `chmod go-w <manifest>`, which the refusal prints with the path, and start `mayflyd` again
+  (`doc/runbook.md`).
+
 ### Added
 
 - Cargo workspace with a stub for every crate of the plan, the pinned toolchain, dual licences and

@@ -6,6 +6,11 @@
       "detail": "valid"
     },
     {
+      "name": "image_manifests",
+      "verdict": "ok",
+      "detail": "no pool's manifest is writable by group or others"
+    },
+    {
       "name": "tart",
       "verdict": "ok",
       "detail": "found on PATH"

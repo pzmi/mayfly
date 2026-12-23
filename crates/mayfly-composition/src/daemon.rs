@@ -452,7 +452,13 @@ fn missing(field: &str, problem: &str, fix: &str) -> ConfigError {
 /// The daemon's configuration: the file valid, `[images]` present and every pool's image
 /// manifest valid and consistent with the deployment ([`manifest::resolve`], ADR 0091), each
 /// problem named (exit 78). Without `[images]` the manifests are not read, so that one problem
-/// is reported alone: their checks need the repository it names. `[host]`'s sizing keys are optional: absent, each is measured, read
+/// is reported alone: their checks need the repository it names. A manifest group or others may
+/// write is refused ([`Manifest::load_trusted`]); every role loads through here, so it holds in
+/// `--role all`, `control` and `data`, and it is judged once, at the process's start. Pinned by
+/// `tests/daemon.rs::should_refuse_to_start_when_a_manifest_is_writable_in_the_all_role`,
+/// `..._in_the_control_role` and `..._in_the_data_role`.
+///
+/// `[host]`'s sizing keys are optional: absent, each is measured, read
 /// from the image's OCI manifest or Apple's limit ([`crate::sizing`], ADR 0052's amendment of
 /// 2026-11-12). Pinned by
 /// `tests/daemon.rs::should_refuse_to_start_when_the_role_or_the_images_are_missing` and
@@ -483,7 +489,7 @@ pub fn load(path: &Path, env: &PlatformEnv) -> Result<Loaded, LoadError> {
         ));
     }
     let resolved = config.images.as_ref().and_then(|images| {
-        manifest::resolve(&config.pools, images, Manifest::load)
+        manifest::resolve(&config.pools, images, Manifest::load_trusted)
             .map_err(|found| errors.extend(found))
             .ok()
     });

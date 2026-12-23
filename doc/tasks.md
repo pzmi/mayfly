@@ -75,7 +75,7 @@ Accepted. The owner's answers to `doc/domain-model.md` §10 (OD1–OD20) and `do
 | [ADR 0076](adr/0076-quarantine-stops-deregister-first.md) | The automatic stop of a quarantined VM whose runner may be registered waits for P11's deregistration (I21): confirmed, it stops; busy, the VM runs until the runner exits; unanswered, it waits. Amends 0025. | Accepted (owner, 2026-11-10) |
 | [ADR 0087](adr/0087-service-owned-image-bases-a-durable-record-a-booted-base-and-pull-verification.md) | Service-owned image bases: mayfly's own private `TART_HOME`; a durable, fail-closed registry of the bases it made, kept on the data plane as host evidence; the Reserved → … → Ready → Retiring state machine with recovery by observation; clone only from a revalidated Ready base, never delete a quarantined one; full verification from a raw manifest fetched by digest; signature policy recorded. Amends 0039. | Accepted (owner, 2026-11-11) |
 | [ADR 0090](adr/0090-trust-on-github-com-every-assigned-job-s-run-looked-up-before-a-runner.md) | Trust on github.com, where jobs are assigned with no offer: any plan, public repositories allowed, no runner group required; every assigned job's repository must be configured and its workflow run is looked up ("Actions: Read"), and a runner starts only for a job classified trusted (the pool's `allowed_events`, a default list); the hard boundary is every image's in-guest job-started hook, which fails an untrusted job before any step; refusals are journaled and logged (`job_refused`); a refused job holds nothing and goes to a refusal sink (a disposable Linux VM whose hook fails it, `maxCapacity` pinned meanwhile) or, with `cancel_refused_runs`, is cancelled; `check_fork_pr_setting` is an option; GHES keeps 0027. Partly supersedes 0027. | Accepted (owner, 2026-11-11 and 2026-11-12) |
-| [ADR 0091](adr/0091-the-daemon-s-composition-one-run-per-session-its-configuration-and-identity.md) | The daemon's composition (RT-02): the host id generated once and never replaced, `[images]` required by `mayflyd`, a link that ends is a run that ends (a new run mints the new epoch), the start-up `ReportInventory` sent outside the journal (an exception to ADR 0034), the platform's standard places when the configuration names none (owner, 2026-11-12); and (OPS-02) the image manifest, a TOML file of schema 1, digest-pinned only, the guest agent required; `Verified` means the manifest passed `mayflyd`'s checks against its deployment (a mismatch refuses the start, never a permanent rejection; the content is verified at the pull); a manifest's runner pin joins the data plane's pin table; the journal's manifest stays `{os, runner_version, revision}`. | Accepted (owner, 2026-12-21), a start refused when a manifest is writable by group or others included (OPS-10, not built); decision 3 amended by ADR 0094 |
+| [ADR 0091](adr/0091-the-daemon-s-composition-one-run-per-session-its-configuration-and-identity.md) | The daemon's composition (RT-02): the host id generated once and never replaced, `[images]` required by `mayflyd`, a link that ends is a run that ends (a new run mints the new epoch), the start-up `ReportInventory` sent outside the journal (an exception to ADR 0034), the platform's standard places when the configuration names none (owner, 2026-11-12); and (OPS-02) the image manifest, a TOML file of schema 1, digest-pinned only, the guest agent required; `Verified` means the manifest passed `mayflyd`'s checks against its deployment (a mismatch refuses the start, never a permanent rejection; the content is verified at the pull); a manifest's runner pin joins the data plane's pin table; the journal's manifest stays `{os, runner_version, revision}`. | Accepted (owner, 2026-12-21), a start refused when a manifest is writable by group or others included (built by OPS-10); decision 3 amended by ADR 0094 |
 | [ADR 0092](adr/0092-the-metrics-endpoint-opt-in-loopback-only-pulled.md) | The metrics endpoint (RT-04): opt-in `[metrics] listen`, loopback only, a loopback `Host` required, shown in `status` and noted "metrics off" by `doctor`; pulled, never pushed; a taken port refuses the start (73), a local squatter recorded as a limitation in `doc/security.md`; counters counted from journal rows where a projection holds them (fnd §5.5 amended); labels bounded, an attempt row's pool included; logs JSON on stderr only, INFO by default. | Accepted (owner, 2026-12-21) |
 | [ADR 0093](adr/0093-a-delivery-worker-wakes-when-a-marked-stream-falls-due.md) | A delivery worker wakes when a marked stream falls due (LNK-01): a dead run's lease or a failed stream's backoff ends the wait, not the once-a-minute catch-up; a stream that keeps failing is handled about 10 times in its first minute, then about 3 times a minute. | Accepted (owner, 2026-12-22) |
 | [ADR 0094](adr/0094-split-roles-the-two-planes-as-two-processes-over-a-unix-socket.md) | Split roles (LNK-01), EXPERIMENTAL: `--role control` serves `link.sock`, `--role data` connects, each admitting only its own user (no privilege separation); a lost peer is waited for; one lock per plane; frames of at most 4 MiB, 10 s for a hello, 0.1 s to 5 s between tries. | Accepted (owner, 2026-12-22) |
@@ -303,6 +303,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | VER-08 | Conformance driver for the image store model | VER-01, DP-07 | opus | |
 | VER-09 | Local OCI registry for daemon tests | CP-08 | sonnet | |
 | VER-10 | Split the scheduling model, at its next growth or before GH-07 | CP-11 | opus | |
+| VER-11 | The test suite passes under umask 002 | — | sonnet | |
 | SEC-01 | Threat model and secret-handling audit | RT-04, DP-05 | opus | |
 | OPS-01 | launchd service and foreground mode, install/uninstall, real `doctor` checks | RT-03 | sonnet | |
 | OPS-02 | Image manifest, `mayfly image verify`, digest pinning | RT-01 | sonnet | |
@@ -316,6 +317,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | OPS-08 | `mayfly restore <backup>` and `mayfly uninstall --purge` | RT-03, OPS-01, CP-07 | opus | |
 | OPS-09 | Service install for the split roles | LNK-01, OPS-01 | sonnet | |
 | OPS-10 | Refuse an image manifest writable by group or others, at start and in `doctor` | OPS-02, LNK-01 | sonnet | |
+| OPS-11 | Escape control characters in paths shown to an operator | OPS-10 | sonnet | |
 | TART-01 | Tart 2.28.0 → 2.41.1: re-check the CLI, fake-tart parity | DP-07 | opus | |
 | DEP-01 | Dependency and tool refresh | — | sonnet | |
 | HW-01X | `cargo xtask hw01`: real-Tart checks from a terminal | DP-05, DP-07, SEC-02 | opus | |
@@ -4031,6 +4033,13 @@ takes over an hour since CP-11. Split it so that each part verifies in its own j
 removed or weakened. Trigger: the model's next growth, or before GH-07.
 Accept: every invariant of `allInvariants` is still checked by Apalache at today's depth or deeper.
 
+#### VER-11 The test suite under umask 002
+Open. Cites: ver §2; ADR 0087 (the directory layout rule). Under `umask 002` many daemon tests, the
+end-to-end tests, several CLI operator tests and `paths`' unit tests fail: `tempfile` makes `0775`
+roots, which the directory check refuses (`UnsafeAncestor`), rightly. Make the test worlds private
+whatever the umask; the check does not change.
+Accept: `cargo nextest run --workspace` is green under `umask 002` and under `umask 022`.
+
 #### SEC-01 Threat model and secret audit
 Cites: plan §13. `doc/security.md` (assets, actors, boundaries, mitigations with tests),
 audit of every secret path, fixes as needed.
@@ -4231,6 +4240,8 @@ evidence, `vm_vanished_externally` included (golden listing).
 Note (DEC-07, ADR 0066 amended): it also carries every attempt with a recorded desync (the
 `attempts` view's `desync`, its `VmVanished` event and the stream's events before it), since a
 vanish closes the attempt instead of opening a case (golden listing).
+Note (OPS-10): `doctor`'s `image_manifests` detail holds the manifest's full path, which may contain
+a user name, so the bundle redacts it.
 
 #### OPS-08 `mayfly restore` and `mayfly uninstall --purge`
 Cites: ADR 0043, ADR 0044, plan §8.4, §10, §11. `mayfly restore <backup>` restores the automatic
@@ -4255,12 +4266,28 @@ Accept: the plists as goldens; an install over the other shape is refused with w
 real Mac.
 
 #### OPS-10 Refuse a writable image manifest
-Open. Cites: ADR 0091 decision 8 (owner, 2026-12-21); `doc/security.md`. A manifest carries the runner's
+Built (the As built note below). Cites: ADR 0091 decision 8 (owner, 2026-12-21); `doc/security.md`. A manifest carries the runner's
 checksum, so whoever can write it chooses the runner. `mayflyd` refuses to start when an image manifest
 is writable by group or others, naming the file and the `chmod` that mends it, and `mayfly doctor`
 reports the same. It holds in every role: `--role data` reads the manifests too.
 Accept: a test per role and one for `doctor`, passing as a non-root user; the refusal's exit code is the
 configuration's; the runbook and the release notes say what an operator with a `0664` manifest does.
+As built (OPS-10): `manifest::open_trusted` opens the manifest once (following a symlink),
+refuses `mode & 0o022` from that descriptor, and the same file is read. `daemon::load`, which all three
+roles go through, reads with it (exit 78, `chmod go-w '<path>'`); `mayfly doctor` gained the
+`image_manifests` check (`fail` with the daemon's line; `warn`, nothing to check, without a
+configuration that loads, or for what is not a regular file), which opens each regular manifest and
+does not parse it. `mayfly image verify` is
+unchanged: it checks content, not the mode. Not judged, recorded in `doc/security.md`: owner,
+directories, ACLs, a change after the start, the configuration file. `doc/runbook.md` starts here with
+this one entry; OPS-04 writes the rest.
+
+#### OPS-11 Escape control characters in shown paths
+Open. Cites: fnd §5; OPS-10. A path from the configuration is printed as it is by `mayfly doctor`, by
+start-up refusals and by configuration errors, so a newline or a terminal escape sequence in it can
+forge or hide lines of what an operator reads. Show control characters escaped on all three.
+Accept: a test per surface with a path holding a newline and an escape byte; a path without control
+characters is shown as today, the `chmod` line of the manifest refusal included.
 
 #### TART-01 Tart 2.28.0 → 2.41.1
 Cites: plan §8.2, ADR 0039, ADR 0087. Tart moved to github.com/openai/tart (licence FSL-1.1,

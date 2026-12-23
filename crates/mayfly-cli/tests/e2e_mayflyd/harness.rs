@@ -84,6 +84,12 @@ pub fn sibling(name: &str) -> PathBuf {
     path
 }
 
+/// Sets `path`'s permission bits, so that a test's file is not what the umask made it.
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("the mode");
+}
+
 pub fn private_dir(path: &Path) {
     use std::os::unix::fs::DirBuilderExt as _;
     std::fs::DirBuilder::new()
@@ -323,6 +329,7 @@ impl World {
             ),
         )
         .expect("the manifest");
+        set_mode(&world.manifest(), 0o644);
         // The host's sizing is small enough that the data plane's resource gate (I33), which
         // measures the machine's real free disk and memory, admits the pull, the base and the
         // clones on a CI runner (ver §7.5).

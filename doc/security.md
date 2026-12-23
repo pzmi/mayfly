@@ -65,6 +65,38 @@ warn about it: it does not read a repository's visibility.
   fork's job assigned beside it. The in-guest hook that fails such a job before any step is IMG-02's,
   not built yet.
 
+### What the image manifest check does not cover (OPS-10; the rule is ADR 0091 decision 8, owner, 2026-12-21)
+
+A pool's image manifest carries the runner's checksum, so whoever can write it chooses the runner.
+`mayflyd` refuses to start (exit 78), in every role, when a manifest is writable by group or
+others, and `mayfly doctor` reports the same, judged on the opened file that is then read. Pinned
+by `crates/mayfly-composition/tests/daemon.rs::should_refuse_to_start_when_a_manifest_is_writable_in_the_all_role`
+(and `_control_role`, `_data_role`), `tests/manifest.rs::should_refuse_the_manifest_when_group_or_others_can_write_it`
+and `crates/mayfly-cli/tests/operator.rs::should_fail_doctor_when_a_pool_manifest_is_writable`.
+
+It judges the file's own permission bits and nothing else. **None of the following is refused:**
+
+- **A directory above the manifest that others may write.** Whoever can write it can put another
+  file, with any mode they like, in the manifest's place (in a sticky directory, only the file's
+  owner, the directory's or root can).
+- **A file owned by another user.** An owner who is neither root nor the service user can write
+  the manifest, or give themselves write access, whatever its mode says now.
+- **A symlinked manifest.** The link is followed and its target judged (pinned by
+  `tests/manifest.rs::should_judge_the_target_when_the_manifest_is_a_symlink`). Whoever can
+  replace the link, or a directory on either path, chooses the target.
+- **A FIFO at a manifest's path.** `mayflyd` opens it and waits at start for something to write
+  to it: no refusal and no ready line. `mayfly doctor` does not open what is not a regular file
+  and warns instead (pinned by
+  `crates/mayfly-cli/tests/operator.rs::should_warn_without_opening_it_when_a_manifest_is_not_a_regular_file`).
+- **Access the mode bits do not show**, such as a macOS ACL: mayfly reads no ACL.
+- **A change after the start.** The manifests are read once, when the process starts, and that
+  reading is used until it stops.
+- **The configuration file.** It names each manifest and may pin runner checksums
+  (`[images.runners]`), and it is read whatever its mode.
+
+Keep the configuration, the manifests and the directories above them writable only by root or the
+service user.
+
 ### The link between split roles trusts the daemon's user (LNK-01, ADR 0094; experimental)
 
 `mayflyd --role control` and `--role data` meet on `<state_dir>/link.sock`, which carries JIT

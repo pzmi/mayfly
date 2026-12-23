@@ -38,6 +38,11 @@ fn sibling(name: &str) -> PathBuf {
     path
 }
 
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("the mode");
+}
+
 fn private_dir(path: &Path) {
     use std::os::unix::fs::DirBuilderExt as _;
     std::fs::DirBuilder::new()
@@ -73,6 +78,7 @@ impl World {
             ),
         )
         .expect("the manifest");
+        world.manifest_mode(0o644);
         std::fs::write(
             world.config(),
             format!(
@@ -126,6 +132,36 @@ max_running = 2
 
     fn config(&self) -> PathBuf {
         self.path("config.toml")
+    }
+
+    /// The pool manifest's permission bits, whatever the umask made them.
+    fn manifest_mode(&self, mode: u32) {
+        set_mode(&self.path("lin.toml"), mode);
+    }
+
+    /// `mayfly doctor`'s stdout, the process killed if it has not ended within the bound: a
+    /// `doctor` that opened a FIFO would never end. Its report is far smaller than a pipe's
+    /// buffer, so it cannot block on a stdout nobody reads yet.
+    fn doctor_within_the_bound(&self) -> String {
+        let mut child = std::process::Command::new(sibling("mayfly"))
+            .env_clear()
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
+            .env("PATH", self.path("bin"))
+            .arg("--config")
+            .arg(self.config())
+            .arg("doctor")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("run mayfly");
+        let ended = mayfly_testkit_shared::poll::try_wait_until(BOUND, "doctor to end", || {
+            child.try_wait().expect("try_wait").is_some()
+        });
+        if ended.is_err() {
+            child.kill().expect("kill doctor");
+        }
+        let output = child.wait_with_output().expect("reaped");
+        assert_eq!(ended, Ok(()));
+        text(&output.stdout)
     }
 
     /// `mayfly --config <config> <args>`, with a cleared environment but `PATH` (for doctor).
@@ -349,9 +385,163 @@ fn should_report_every_check_when_doctor_runs_against_a_ready_daemon() {
     assert_eq!(json.status.code(), Some(0), "{}", text(&json.stderr));
     assert_eq!(world.normalised(&text(&json.stdout)), golden("doctor"));
     assert!(
-        text(&human.stdout).starts_with("ok   config: valid\nok   tart: found on PATH\n"),
+        text(&human.stdout).starts_with(
+            "ok   config: valid\nok   image_manifests: no pool's manifest is writable by group or \
+             others\nok   tart: found on PATH\n"
+        ),
         "{}",
         text(&human.stdout)
+    );
+}
+
+#[test]
+fn should_fail_doctor_when_a_pool_manifest_is_writable() {
+    // given: a group-writable manifest, then one others may write; no daemon runs, as after a
+    // start refused for it
+    let world = World::new();
+    let manifest = world.path("lin.toml").display().to_string();
+
+    for mode in [0o664, 0o646] {
+        world.manifest_mode(mode);
+
+        // when
+        let doctor = world.mayfly(&["doctor"]);
+
+        // then
+        assert_eq!(doctor.status.code(), Some(1));
+        let expected = format!(
+            "FAIL image_manifests: pools[0].image_manifest: {manifest} is writable by group or \
+             others (mode 0{mode:o}): whoever can write it chooses the runner (fix: chmod go-w \
+             '{manifest}')\n"
+        );
+        assert!(
+            text(&doctor.stdout).contains(&expected),
+            "{}",
+            text(&doctor.stdout)
+        );
+    }
+}
+
+#[test]
+fn should_name_the_second_pool_when_only_its_manifest_is_writable() {
+    // given: a second pool with a manifest of its own, group-writable
+    let world = World::new();
+    let second = world.path("second.toml");
+    std::fs::copy(world.path("lin.toml"), &second).expect("the second manifest");
+    set_mode(&second, 0o664);
+    let config = std::fs::read_to_string(world.config()).expect("the config");
+    let pool = &config[config.find("[[pools]]").expect("a pool")..];
+    let pool = pool
+        .replace(&format!("name = \"{POOL}\""), "name = \"other\"")
+        .replace("lin.toml", "second.toml");
+    std::fs::write(world.config(), format!("{config}\n{pool}")).expect("the config");
+
+    // when
+    let doctor = world.mayfly(&["doctor"]);
+
+    // then
+    let expected = format!(
+        "FAIL image_manifests: pools[1].image_manifest: {} is writable by group or others",
+        second.display()
+    );
+    assert!(
+        text(&doctor.stdout).contains(&expected),
+        "{}",
+        text(&doctor.stdout)
+    );
+}
+
+#[test]
+fn should_warn_without_opening_it_when_a_manifest_is_not_a_regular_file() {
+    // given: a FIFO nothing writes to, which an open would wait on for ever, then a directory
+    let world = World::new();
+    let manifest = world.path("lin.toml");
+    let expected = format!(
+        "warn image_manifests: pools[0].image_manifest: {}: not a regular file: not checked\n",
+        manifest.display()
+    );
+    std::fs::remove_file(&manifest).expect("remove the manifest");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&manifest)
+        .status()
+        .expect("mkfifo");
+    assert!(made.success(), "{made}");
+
+    // when
+    let over_fifo = world.doctor_within_the_bound();
+    std::fs::remove_file(&manifest).expect("remove the FIFO");
+    private_dir(&manifest);
+    let over_directory = world.doctor_within_the_bound();
+
+    // then
+    for stdout in [over_fifo, over_directory] {
+        assert!(stdout.contains(&expected), "{stdout}");
+    }
+}
+
+#[test]
+fn should_fail_doctor_when_a_pool_manifest_is_missing() {
+    // given: `mayflyd` would refuse to start over it
+    let world = World::new();
+    std::fs::remove_file(world.path("lin.toml")).expect("remove the manifest");
+
+    // when
+    let doctor = world.mayfly(&["doctor"]);
+
+    // then
+    assert_eq!(doctor.status.code(), Some(1));
+    assert!(
+        text(&doctor.stdout)
+            .contains("FAIL image_manifests: pools[0].image_manifest: cannot be read: "),
+        "{}",
+        text(&doctor.stdout)
+    );
+}
+
+#[test]
+fn should_say_there_was_nothing_to_check_when_the_config_does_not_load() {
+    // given
+    let world = World::new();
+    std::fs::write(world.config(), "schema_version = 7\n").expect("the config");
+
+    // when
+    let socket = world.path("no.sock").display().to_string();
+    let doctor = world.mayfly(&["--socket", &socket, "doctor"]);
+
+    // then
+    assert!(
+        text(&doctor.stdout).contains(
+            "warn image_manifests: the configuration did not load: there was no image manifest \
+             to check\n"
+        ),
+        "{}",
+        text(&doctor.stdout)
+    );
+}
+
+#[test]
+fn should_say_there_was_nothing_to_check_when_doctor_has_no_config() {
+    // given
+    let world = World::new();
+
+    // when
+    let doctor = Command::cargo_bin("mayfly")
+        .expect("the mayfly binary")
+        .env_clear()
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
+        .args(["--socket"])
+        .arg(world.path("no.sock"))
+        .arg("doctor")
+        .output()
+        .expect("run mayfly");
+
+    // then
+    assert!(
+        text(&doctor.stdout).contains(
+            "warn image_manifests: no --config given: there was no image manifest to check\n"
+        ),
+        "{}",
+        text(&doctor.stdout)
     );
 }
 

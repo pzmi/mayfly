@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use mayfly_composition::config::{Config, ConfigErrorKind, GuestOs};
@@ -350,4 +351,125 @@ fn should_name_the_manifest_field_under_its_pool_when_a_manifest_is_invalid() {
     assert_eq!(errors.len(), 1, "{errors:#?}");
     assert_eq!(errors[0].field, "pools[0].image_manifest (source)");
     assert!(errors[0].problem.contains("tag-only"), "{}", errors[0]);
+}
+
+/// A valid manifest in `dir`, its mode set whatever the umask.
+fn manifest_file(dir: &Path, name: &str, mode: u32) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, read("valid", "macos.toml")).unwrap_or_else(|e| panic!("{e}"));
+    chmod(&path, mode);
+    path
+}
+
+fn chmod(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn should_refuse_the_manifest_when_group_or_others_can_write_it() {
+    // given: each way group or others may write, the group's and others' bits alone and both
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let modes = [0o620, 0o602, 0o664, 0o646, 0o666];
+
+    for mode in modes {
+        let path = manifest_file(dir.path(), "mac.toml", mode);
+
+        // when
+        let refused = Manifest::load_trusted(&path);
+
+        // then: refused for the configuration's exit code, the file and the mending `chmod` named
+        let Err(error @ ManifestLoadError::Writable { .. }) = refused else {
+            panic!("{mode:o}: {refused:?}");
+        };
+        assert_eq!(error.exit_code(), 78);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "{path} is writable by group or others (mode 0{mode:o}): whoever can write it \
+                 chooses the runner; run `chmod go-w '{path}'`",
+                path = path.display()
+            )
+        );
+    }
+}
+
+#[test]
+fn should_read_the_manifest_when_only_its_owner_can_write_it() {
+    // given
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let modes = [0o644, 0o600, 0o400, 0o755];
+
+    for mode in modes {
+        let path = manifest_file(dir.path(), &format!("{mode:o}.toml"), mode);
+
+        // when
+        let loaded = Manifest::load_trusted(&path);
+
+        // then
+        assert_eq!(loaded.ok(), Some(macos()), "{mode:o}");
+    }
+}
+
+#[test]
+fn should_report_the_read_failure_when_the_manifest_cannot_be_read() {
+    // given: no file at all, and a directory no one else may write, which opens but does not
+    // read
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let missing = dir.path().join("missing.toml");
+    let directory = dir.path().join("directory.toml");
+    fs::create_dir(&directory).unwrap_or_else(|e| panic!("{e}"));
+    chmod(&directory, 0o755);
+
+    for path in [missing, directory] {
+        // when
+        let refused = Manifest::load_trusted(&path);
+
+        // then
+        assert!(
+            matches!(&refused, Err(ManifestLoadError::Read { path: named, .. }) if *named == path),
+            "{refused:?}"
+        );
+    }
+}
+
+#[test]
+fn should_judge_the_target_when_the_manifest_is_a_symlink() {
+    // given: a link to a private file and a link to a group-writable one
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let private = manifest_file(dir.path(), "private.toml", 0o600);
+    let shared = manifest_file(dir.path(), "shared.toml", 0o664);
+    let (to_private, to_shared) = (dir.path().join("a.toml"), dir.path().join("b.toml"));
+    std::os::unix::fs::symlink(&private, &to_private).unwrap_or_else(|e| panic!("{e}"));
+    std::os::unix::fs::symlink(&shared, &to_shared).unwrap_or_else(|e| panic!("{e}"));
+
+    // when
+    let (accepted, refused) = (
+        Manifest::load_trusted(&to_private),
+        Manifest::load_trusted(&to_shared),
+    );
+
+    // then
+    assert!(accepted.is_ok(), "{accepted:?}");
+    assert!(
+        matches!(&refused, Err(ManifestLoadError::Writable { path, mode: 0o664 }) if *path == to_shared),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn should_quote_the_path_in_the_chmod_when_it_holds_a_space_and_a_quote() {
+    // given: macOS keeps the default places under `Application Support`
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let path = manifest_file(dir.path(), "Bo's images.toml", 0o664);
+
+    // when
+    let refused = Manifest::load_trusted(&path).map(|_| ());
+
+    // then
+    let text = refused.map_or_else(|e| e.to_string(), |()| String::new());
+    let quoted = format!(
+        "run `chmod go-w '{}/Bo'\\''s images.toml'`",
+        dir.path().display()
+    );
+    assert!(text.ends_with(&quoted), "{text}");
 }

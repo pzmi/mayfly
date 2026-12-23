@@ -153,8 +153,13 @@ Numbered on from the decisions above.
    `[images.runners]` stays optional; a configured pin of the same package must agree.
    Manifests are operator-owned files with the configuration's trust, and their integrity now
    carries the runner checksum. **So `mayflyd` refuses to start when a manifest is writable by
-   group or others, and `mayfly doctor` shows the same** (owner, 2026-12-21). Not built yet
-   (OPS-10): today a manifest is read whatever its mode, as the configuration is.
+   group or others, and `mayfly doctor` shows the same** (owner, 2026-12-21). Built by OPS-10
+   (`manifest::open_trusted`): the mode is that of the opened file that is then read, so a symlink
+   is followed and its target judged. The decision covers the file's own mode. Its owner,
+   directories, ACLs and the configuration's mode were not put to the owner and are not judged;
+   `doc/security.md` records each as a limitation. Pinned by `tests/daemon.rs::should_refuse_to_start_when_a_manifest_is_writable_in_the_all_role`
+   (and `_control_role`, `_data_role`), `tests/manifest.rs::should_refuse_the_manifest_when_group_or_others_can_write_it`
+   and `mayfly-cli`'s `tests/operator.rs::should_fail_doctor_when_a_pool_manifest_is_writable`.
 9. **The journal records `{os, runner_version, revision}`** (`ImageRegistered` v1, unchanged):
    what the control plane decides with. The rest stays in the file: the runner's checksum joins
    the data plane's pin table, which checks the package at the materialisation (ADR 0087

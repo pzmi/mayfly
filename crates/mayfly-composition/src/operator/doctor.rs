@@ -6,7 +6,8 @@
 //! setting, each pool's public repositories its runner group does not admit, and the App's
 //! permissions against what the options need, ADR 0045). RT-04 added `metrics`: the endpoint's
 //! address from `status`, or "metrics off" when `[metrics] listen` is not set (ADR 0092, owner,
-//! 2026-12-21); off is the default, so it is `ok`, a note rather than a warning.
+//! 2026-12-21); off is the default, so it is `ok`, a note rather than a warning. OPS-10 added
+//! `image_manifests`: the mode of each pool's manifest, judged as `mayflyd` judges it at start.
 //!
 //! Each check is `ok`, `warn` or `fail`; any `fail` makes `mayfly doctor` exit 1. Pinned by
 //! `crates/mayfly-cli/tests/operator.rs::should_report_every_check_when_doctor_runs_against_a_ready_daemon`.
@@ -18,7 +19,8 @@ use serde::{Deserialize, Serialize};
 
 use super::client;
 use super::wire::{Reaper, Request, Status, Trust};
-use crate::config::Config;
+use crate::config::{Config, LoadError};
+use crate::manifest;
 
 /// One check's verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,8 +45,8 @@ pub struct Check {
     pub detail: String,
 }
 
-/// Every check, in a fixed order: `config`, `tart`, `daemon`, `ready`, `safe_mode`,
-/// `breakers`, `desync`, `metrics`, `reaper`, `github_trust`.
+/// Every check, in a fixed order: `config`, `image_manifests`, `tart`, `daemon`, `ready`,
+/// `safe_mode`, `breakers`, `desync`, `metrics`, `reaper`, `github_trust`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
     /// The checks.
@@ -98,7 +100,8 @@ pub enum SocketFrom {
 #[must_use]
 pub fn run(config: Option<&Path>, socket: &Path, from: SocketFrom, path: Option<&OsStr>) -> Report {
     let mut checks = Vec::new();
-    checks.push(match config.map(Config::load) {
+    let loaded = config.map(Config::load);
+    checks.push(match &loaded {
         None if from == SocketFrom::Named => check(
             "config",
             Verdict::Warn,
@@ -112,6 +115,7 @@ pub fn run(config: Option<&Path>, socket: &Path, from: SocketFrom, path: Option<
         Some(Ok(_)) => check("config", Verdict::Ok, "valid"),
         Some(Err(e)) => check("config", Verdict::Fail, e.to_string()),
     });
+    checks.push(manifests_check(loaded.as_ref()));
     checks.push(match path.and_then(|p| on_path("tart", p)) {
         Some(_) => check("tart", Verdict::Ok, "found on PATH"),
         None => check("tart", Verdict::Fail, "no executable `tart` on PATH"),
@@ -188,6 +192,66 @@ pub fn run(config: Option<&Path>, socket: &Path, from: SocketFrom, path: Option<
     checks.push(reaper_check(socket));
     checks.push(trust_check(socket));
     Report { checks }
+}
+
+/// The `image_manifests` check: each pool's manifest opened as `mayflyd` opens it
+/// ([`manifest::open_trusted`]), `fail` with the daemon's own line when group or others may write
+/// it or it cannot be opened. Its content is not judged here (`mayfly image verify`, and
+/// `mayflyd` at start). What is not a regular file (a FIFO, a directory) is a `warn` and is not
+/// opened, so `doctor` never waits on a FIFO. Without a configuration that loads there is no manifest to look at: a
+/// `warn` that says so, as the `config` check does. It reads the files as the user `doctor` runs
+/// as. Pinned by
+/// `crates/mayfly-cli/tests/operator.rs::should_fail_doctor_when_a_pool_manifest_is_writable`,
+/// `should_name_the_second_pool_when_only_its_manifest_is_writable`,
+/// `should_warn_without_opening_it_when_a_manifest_is_not_a_regular_file` and
+/// `should_say_there_was_nothing_to_check_when_doctor_has_no_config`.
+fn manifests_check(loaded: Option<&Result<Config, LoadError>>) -> Check {
+    let name = "image_manifests";
+    let config = match loaded {
+        None => {
+            return check(
+                name,
+                Verdict::Warn,
+                "no --config given: there was no image manifest to check",
+            );
+        }
+        Some(Err(_)) => {
+            return check(
+                name,
+                Verdict::Warn,
+                "the configuration did not load: there was no image manifest to check",
+            );
+        }
+        Some(Ok(config)) => config,
+    };
+    let mut fails = Vec::new();
+    let mut warns = Vec::new();
+    for (index, pool) in config.pools.iter().enumerate() {
+        let path = &pool.image_manifest;
+        // a missing one is left to the open, which says why
+        if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
+            warns.push(format!(
+                "pools[{index}].image_manifest: {}: not a regular file: not checked",
+                path.display()
+            ));
+        } else if let Err(error) = manifest::open_trusted(path) {
+            let problems = manifest::load_problems(index, error);
+            fails.extend(problems.iter().map(ToString::to_string));
+        }
+    }
+    let verdict = if !fails.is_empty() {
+        Verdict::Fail
+    } else if !warns.is_empty() {
+        Verdict::Warn
+    } else {
+        return check(
+            name,
+            Verdict::Ok,
+            "no pool's manifest is writable by group or others",
+        );
+    };
+    fails.append(&mut warns);
+    check(name, verdict, fails.join("; "))
 }
 
 /// The `metrics` check: `status`'s metrics address (RT-04, ADR 0092). Always `ok`: the endpoint
