@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>io.github.pzmi.mayfly</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/homebrew/bin/mayflyd</string>
+		<string>--config</string>
+		<string>/Users/ci/a&amp;b &lt;c&gt;/mayfly.toml</string>
+		<string>--launchd</string>
+		<string>--installed-state-dir</string>
+		<string>/Users/ci/Library/Application Support/mayfly</string>
+		<string>--installed-tart-home</string>
+		<string>/Volumes/a&amp;b/tart</string>
+		<string>--installed-socket</string>
+		<string>/Users/ci/Library/Application Support/mayfly/mayfly.sock</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>30</integer>
+	<key>ExitTimeOut</key>
+	<integer>45</integer>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>Umask</key>
+	<integer>63</integer>
+	<key>StandardErrorPath</key>
+	<string>/Users/ci/Library/Logs/mayfly/mayflyd.log</string>
+</dict>
+</plist>

@@ -1,10 +1,11 @@
 //! `mayfly` binary of `mayfly-cli` (shared plane): the operator CLI over `mayflyd`'s socket
 //! (RT-03: `status`, `pool`, `host`, `vm list`, `events`, `doctor`), `mayfly config validate`
-//! and `mayfly image verify` offline (OPS-02), and `mayfly vm-shim`, a VM's shim (ADR 0037).
+//! and `mayfly image verify` offline (OPS-02), `mayfly service
+//! install|uninstall` (ADR 0095), and `mayfly vm-shim`, a VM's shim (ADR 0037).
 
 use std::process::ExitCode;
 
-use mayfly_cli::MayflyCommand;
+use mayfly_cli::{MayflyCommand, service};
 use mayfly_composition::paths::PlatformEnv;
 
 fn checked(result: Result<String, (u8, String)>) -> ExitCode {
@@ -45,6 +46,26 @@ fn main() -> ExitCode {
             json,
             &PlatformEnv::from_process(),
             std::env::var_os("PATH").as_deref(),
+            &mut std::io::stdout().lock(),
+            &mut std::io::stderr().lock(),
+        )),
+        MayflyCommand::ServiceInstall {
+            config,
+            replace,
+            leave_vms,
+        } => ExitCode::from(service::install(
+            &service::Platform::from_process(),
+            config,
+            replace,
+            leave_vms,
+            &PlatformEnv::from_process(),
+            &mut std::io::stdout().lock(),
+            &mut std::io::stderr().lock(),
+        )),
+        MayflyCommand::ServiceUninstall { leave_vms } => ExitCode::from(service::uninstall(
+            &service::Platform::from_process(),
+            leave_vms,
+            &PlatformEnv::from_process(),
             &mut std::io::stdout().lock(),
             &mut std::io::stderr().lock(),
         )),

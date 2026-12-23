@@ -1,0 +1,2041 @@
+//! `mayfly service install|uninstall` (ADR 0095) over a tempdir home and a fake launchd, and
+//! the `launchctl` adapter over a script in its place: no test runs a real `launchctl`.
+
+use std::path::{Path, PathBuf};
+
+use mayfly_composition::paths;
+use mayfly_composition::paths::PlatformEnv;
+use mayfly_composition::service::launchctl::{Launchctl, LaunchctlError, Launchd};
+use mayfly_composition::service::plist::{EXIT_TIMEOUT, LABEL, Plist};
+use mayfly_composition::service::{
+    self, Done, Installed, Request, ServiceError, State, Uninstalled, log_path, plist_path,
+    record_path,
+};
+use mayfly_composition::state_dir::StateDirLock;
+
+fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
+    result.unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+    ok(std::fs::set_permissions(
+        path,
+        std::fs::Permissions::from_mode(mode),
+    ));
+}
+
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    ok(std::fs::metadata(path)).permissions().mode() & 0o7777
+}
+
+fn write(path: &Path, text: &str, bits: u32) {
+    ok(std::fs::write(path, text));
+    set_mode(path, bits);
+}
+
+/// Something done to the world in the middle of an install.
+type Hook = Box<dyn FnMut()>;
+
+/// A launchd in memory.
+#[derive(Default)]
+struct Fake {
+    loaded: bool,
+    calls: Vec<String>,
+    bootstrap_fails: bool,
+    /// `bootout` answers but the job stays.
+    stuck: bool,
+    /// `bootout` answers "Operation now in progress" and the job is gone this many looks later.
+    leaving: Option<u32>,
+    going: Option<u32>,
+    on_loaded: Option<Hook>,
+    on_bootstrap: Option<Hook>,
+    /// `print` fails once `bootout` was asked.
+    mute_after_bootout: bool,
+    on_bootout: Option<Hook>,
+    /// Where `bootstrap` makes a daemon answer.
+    daemon: Option<PathBuf>,
+    listener: Option<std::os::unix::net::UnixListener>,
+}
+
+impl Fake {
+    fn failed(subcommand: &'static str) -> LaunchctlError {
+        LaunchctlError {
+            subcommand,
+            why: "exited 5: a fake failure".to_owned(),
+        }
+    }
+}
+
+impl Launchd for Fake {
+    fn loaded(&mut self, label: &str) -> Result<bool, LaunchctlError> {
+        assert_eq!(label, "io.github.pzmi.mayfly");
+        if let Some(hook) = &mut self.on_loaded {
+            hook();
+        }
+        if self.mute_after_bootout && self.calls.iter().any(|call| call == "bootout") {
+            return Err(Self::failed("print"));
+        }
+        match self.going {
+            Some(0) => (self.going, self.loaded) = (None, false),
+            Some(looks) => self.going = Some(looks - 1),
+            None => {}
+        }
+        Ok(self.loaded)
+    }
+
+    fn bootstrap(&mut self, _plist: &Path) -> Result<(), LaunchctlError> {
+        self.calls.push("bootstrap".to_owned());
+        if let Some(hook) = &mut self.on_bootstrap {
+            hook();
+        }
+        if self.bootstrap_fails {
+            return Err(Self::failed("bootstrap"));
+        }
+        self.loaded = true;
+        if let Some(socket) = &self.daemon {
+            let _ = std::fs::remove_file(socket);
+            self.listener = Some(ok(std::os::unix::net::UnixListener::bind(socket)));
+        }
+        Ok(())
+    }
+
+    fn bootout(&mut self, _plist: &Path) -> Result<(), LaunchctlError> {
+        self.calls.push("bootout".to_owned());
+        if let Some(hook) = &mut self.on_bootout {
+            hook();
+        }
+        if !self.loaded {
+            return Err(Self::failed("bootout"));
+        }
+        if let Some(looks) = self.leaving {
+            self.going = Some(looks);
+            return Err(Self::failed("bootout"));
+        }
+        self.loaded = self.stuck;
+        Ok(())
+    }
+
+    fn pause(&mut self) {}
+}
+
+/// A user's home, a configuration `mayflyd` accepts and the three programs.
+struct World {
+    dir: tempfile::TempDir,
+    request: Request,
+    /// What the daemon answers when asked for its VMs.
+    vms: Result<usize, String>,
+}
+
+/// The user asked for: root's files are any user's to run, so a root test asks as another.
+fn uid() -> u32 {
+    match mayfly_composition::trusted_file::effective_uid() {
+        0 => 501,
+        own => own,
+    }
+}
+
+impl World {
+    fn new() -> Self {
+        let dir = ok(tempfile::tempdir());
+        set_mode(dir.path(), 0o700);
+        let at = |name: &str| dir.path().join(name);
+        for name in ["home", "bin", "state"] {
+            ok(std::fs::create_dir(at(name)));
+            set_mode(&at(name), 0o700);
+        }
+        for name in ["mayflyd", "mayfly", "tart"] {
+            write(&at("bin").join(name), "", 0o755);
+        }
+        let repository = "127.0.0.1/mayfly/runner";
+        write(
+            &at("lin.toml"),
+            &format!(
+                "schema = 1\nprovider = \"tart\"\nos = \"linux\"\narch = \"arm64\"\nsource = \"{repository}@sha256:{}\"\nrevision = 1\n\n[runner]\nversion = \"2.330.0\"\nsha256 = \"{}\"\n\n[launcher]\nsha256 = \"{}\"\n\n[capabilities]\nguest_agent = true\n",
+                "a".repeat(64),
+                "c".repeat(64),
+                "d".repeat(64)
+            ),
+            0o644,
+        );
+        write(
+            &at("config.toml"),
+            &format!(
+                r#"schema_version = 1
+state_dir = "{state}"
+
+[github]
+organisation = "example-org"
+app_client_id = "Iv1.0123456789abcdef"
+installation_id = 1
+private_key = "file:{state}/app.pem"
+
+[images]
+repository = "{repository}"
+
+[[pools]]
+allowed_repositories = ["example-org/app"]
+name = "lin"
+tier = "trusted"
+image_manifest = "{manifest}"
+guest_os = "linux"
+cpu = 2
+memory_mib = 4096
+max_running = 2
+"#,
+                state = at("state").display(),
+                manifest = at("lin.toml").display(),
+            ),
+            0o644,
+        );
+        let request = Request {
+            home: at("home"),
+            uid: uid(),
+            config: at("config.toml"),
+            mayflyd: at("bin").join("mayflyd"),
+            tart: at("bin").join("tart"),
+            replace: false,
+            start_looks: 3,
+            leave_vms: false,
+        };
+        Self {
+            dir,
+            request,
+            vms: Ok(0),
+        }
+    }
+
+    fn vms(&self, socket: &Path) -> Result<usize, String> {
+        assert!(socket.ends_with("mayfly.sock"), "{}", socket.display());
+        self.vms.clone()
+    }
+
+    fn edit_config(&self, from: &str, to: &str) {
+        let text = ok(std::fs::read_to_string(&self.request.config));
+        assert!(text.contains(from), "{from}");
+        write(&self.request.config, &text.replace(from, to), 0o644);
+    }
+
+    fn install(&self, launchd: &mut Fake) -> Result<Installed, ServiceError> {
+        self.done(launchd).map(|done| done.installed)
+    }
+
+    fn done(&self, launchd: &mut Fake) -> Result<Done, ServiceError> {
+        let env = PlatformEnv {
+            home: Some(self.request.home.clone()),
+            ..PlatformEnv::default()
+        };
+        service::install(&self.request, &env, launchd, &|socket| self.vms(socket))
+    }
+
+    fn uninstall(&self, launchd: &mut Fake) -> Result<Uninstalled, ServiceError> {
+        service::uninstall(
+            &self.request.home,
+            self.request.uid,
+            false,
+            launchd,
+            &|socket| self.vms(socket),
+        )
+    }
+
+    fn inspect(&self, launchd: &mut Fake) -> State {
+        ok(service::inspect(
+            &self.request.home,
+            self.request.uid,
+            launchd,
+        ))
+    }
+
+    fn plist(&self) -> PathBuf {
+        plist_path(&self.request.home)
+    }
+
+    fn state(&self) -> PathBuf {
+        self.dir.path().join("state")
+    }
+
+    /// The configuration asked for, now at another path: a replacement.
+    fn ask_for_another_config(&mut self) {
+        let other = self.dir.path().join("other.toml");
+        ok(std::fs::copy(&self.request.config, &other));
+        set_mode(&other, 0o644);
+        self.request.config = other;
+        self.request.replace = true;
+    }
+
+    /// Every file under the home, sorted, relative to it.
+    fn files(&self) -> Vec<String> {
+        fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) {
+            for entry in ok(std::fs::read_dir(dir)).map(ok) {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, root, out);
+                } else {
+                    out.push(ok(path.strip_prefix(root)).display().to_string());
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.request.home, &self.request.home, &mut out);
+        out.sort();
+        out
+    }
+}
+
+const PLIST: &str = "Library/LaunchAgents/io.github.pzmi.mayfly.plist";
+const RECORD: &str = "Library/Application Support/mayfly/service.json";
+
+#[test]
+fn should_write_the_golden_plist_when_the_paths_are_given() {
+    // given: a path with characters XML reserves
+    let plist = Plist {
+        mayflyd: "/opt/homebrew/bin/mayflyd".into(),
+        config: "/Users/ci/a&b <c>/mayfly.toml".into(),
+        tart: "/opt/homebrew/bin/tart".into(),
+        log: "/Users/ci/Library/Logs/mayfly/mayflyd.log".into(),
+        installed: paths::Whereabouts {
+            state_dir: "/Users/ci/Library/Application Support/mayfly".into(),
+            tart_home: "/Volumes/a&b/tart".into(),
+            socket: "/Users/ci/Library/Application Support/mayfly/mayfly.sock".into(),
+        },
+    };
+
+    // when
+    let text = ok(plist.render());
+
+    // then: and the wait before SIGKILL is past the daemon's own stop bounds
+    assert_eq!(
+        text,
+        include_str!("fixtures/service/io.github.pzmi.mayfly.plist")
+    );
+    assert_eq!(EXIT_TIMEOUT.as_secs(), 45);
+    let bounds = mayfly_composition::daemon::SHUTDOWN_DEADLINE
+        + mayfly_composition::daemon::RUNTIME_SHUTDOWN;
+    assert!(EXIT_TIMEOUT > bounds);
+}
+
+#[test]
+fn should_refuse_a_path_when_the_plist_cannot_carry_it() {
+    // given
+    let good = Plist {
+        mayflyd: "/b/mayflyd".into(),
+        config: "/c".into(),
+        tart: "/b/tart".into(),
+        log: "/l".into(),
+        installed: paths::Whereabouts::default(),
+    };
+    let newline = Plist {
+        config: "/c\nd".into(),
+        ..good.clone()
+    };
+    let colon = Plist {
+        tart: "/a:b/tart".into(),
+        ..good.clone()
+    };
+
+    // when
+    let rendered = [good, newline, colon].map(|p| p.render().is_ok());
+
+    // then
+    assert_eq!(rendered, [true, false, false]);
+}
+
+#[test]
+fn should_write_and_load_the_service_when_nothing_is_installed() {
+    // given
+    let world = World::new();
+    let mut launchd = Fake::default();
+
+    // when
+    let installed = ok(world.install(&mut launchd));
+
+    // then
+    assert_eq!(installed, Installed::New);
+    assert_eq!(launchd.calls, ["bootstrap"]);
+    assert_eq!(world.files(), [RECORD, PLIST]);
+    assert_eq!(mode(&world.plist()), 0o644);
+    assert_eq!(mode(&record_path(&world.request.home)), 0o600);
+    let log = log_path(&world.request.home);
+    assert_eq!(mode(log.parent().expect("the log's directory")), 0o700);
+    let plist = ok(std::fs::read_to_string(world.plist()));
+    for part in [
+        world.request.config.display().to_string(),
+        world.request.mayflyd.display().to_string(),
+        log.display().to_string(),
+        "<string>--launchd</string>".to_owned(),
+    ] {
+        assert!(plist.contains(&part), "{part}: {plist}");
+    }
+    assert!(!plist.contains("app.pem"), "{plist}");
+    assert_eq!(
+        world.inspect(&mut launchd),
+        State::Installed { loaded: true }
+    );
+}
+
+#[test]
+fn should_only_load_it_when_the_same_service_is_installed_again() {
+    // given: installed, then unloaded
+    let world = World::new();
+    let mut launchd = Fake::default();
+    ok(world.install(&mut launchd));
+    let before = ok(std::fs::read(world.plist()));
+
+    // when
+    let loaded = ok(world.install(&mut launchd));
+    launchd.loaded = false;
+    let unloaded = ok(world.install(&mut launchd));
+
+    // then
+    assert_eq!(
+        (loaded, unloaded),
+        (Installed::Unchanged, Installed::Unchanged)
+    );
+    assert_eq!(launchd.calls, ["bootstrap", "bootstrap"]);
+    assert_eq!(ok(std::fs::read(world.plist())), before);
+}
+
+#[test]
+fn should_replace_its_own_service_only_when_asked() {
+    // given: installed, then another configuration asked for
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    ok(world.install(&mut launchd));
+    let first = ok(std::fs::read(world.plist()));
+    let other = world.dir.path().join("other.toml");
+    ok(std::fs::copy(&world.request.config, &other));
+    set_mode(&other, 0o644);
+    world.request.config = other;
+
+    // when
+    let refused = world.install(&mut launchd);
+    let kept = ok(std::fs::read(world.plist()));
+    world.request.replace = true;
+    let replaced = ok(world.install(&mut launchd));
+
+    // then: the old job is unloaded before the new one is loaded
+    assert!(
+        matches!(refused, Err(ServiceError::Differs { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(kept, first);
+    assert_eq!(replaced, Installed::Replaced);
+    assert_eq!(launchd.calls, ["bootstrap", "bootout", "bootstrap"]);
+    assert_eq!(world.files(), [RECORD, PLIST]);
+    assert_eq!(
+        ok(world.uninstall(&mut launchd)),
+        Uninstalled::Removed { left: None }
+    );
+}
+
+#[test]
+fn should_leave_a_plist_when_install_did_not_write_it() {
+    // given: a file of somebody's at the plist's path, then a link there
+    let mut world = World::new();
+    world.request.replace = true;
+    let agents = world.plist();
+    let agents = agents.parent().expect("LaunchAgents");
+    ok(std::fs::create_dir_all(agents));
+    let mut launchd = Fake {
+        loaded: true,
+        ..Fake::default()
+    };
+
+    for make in [
+        |path: &Path| write(path, "theirs", 0o644),
+        |path: &Path| ok(std::os::unix::fs::symlink("/nowhere", path)),
+    ] {
+        make(&world.plist());
+
+        // when
+        let installed = world.install(&mut launchd);
+        let uninstalled = world.uninstall(&mut launchd);
+
+        // then
+        assert!(
+            matches!(installed, Err(ServiceError::Foreign(_))),
+            "{installed:?}"
+        );
+        assert!(
+            matches!(uninstalled, Err(ServiceError::Foreign(_))),
+            "{uninstalled:?}"
+        );
+        assert!(ok(std::fs::symlink_metadata(world.plist())).len() > 0);
+        assert!(launchd.calls.is_empty(), "{:?}", launchd.calls);
+        assert!(!record_path(&world.request.home).exists());
+        assert!(matches!(world.inspect(&mut launchd), State::NotOurs(_)));
+        ok(std::fs::remove_file(world.plist()));
+    }
+}
+
+#[test]
+fn should_leave_a_plist_when_it_was_changed_after_the_install() {
+    // given
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    ok(world.install(&mut launchd));
+    let mut changed = ok(std::fs::read_to_string(world.plist()));
+    changed.push_str("<!-- mine -->\n");
+    ok(std::fs::write(world.plist(), &changed));
+    world.request.replace = true;
+
+    // when
+    let installed = world.install(&mut launchd);
+    let uninstalled = world.uninstall(&mut launchd);
+
+    // then
+    assert!(
+        matches!(installed, Err(ServiceError::Modified(_))),
+        "{installed:?}"
+    );
+    assert!(
+        matches!(uninstalled, Err(ServiceError::Modified(_))),
+        "{uninstalled:?}"
+    );
+    assert_eq!(ok(std::fs::read_to_string(world.plist())), changed);
+    assert_eq!(launchd.calls, ["bootstrap"]);
+    assert!(record_path(&world.request.home).exists());
+}
+
+#[test]
+fn should_refuse_to_install_when_a_job_of_the_name_is_loaded_without_its_plist() {
+    // given
+    let world = World::new();
+    let mut launchd = Fake {
+        loaded: true,
+        ..Fake::default()
+    };
+
+    // when
+    let installed = world.install(&mut launchd);
+
+    // then
+    assert!(
+        matches!(installed, Err(ServiceError::LoadedElsewhere(_))),
+        "{installed:?}"
+    );
+    assert!(world.files().is_empty());
+    assert!(launchd.calls.is_empty());
+}
+
+#[test]
+fn should_write_nothing_when_the_daemon_would_refuse_what_is_asked() {
+    // given: each thing in turn that would leave a service that cannot run
+    type Spoil = fn(&mut World);
+    let spoils: [(Spoil, &str, u8); 6] = [
+        (
+            |w| set_mode(&w.request.config, 0o664),
+            "writable by group or others",
+            78,
+        ),
+        (
+            |w| set_mode(&w.dir.path().join("lin.toml"), 0o664),
+            "writable by group or others",
+            78,
+        ),
+        (
+            |w| {
+                let file = format!("file:{}/app.pem", w.dir.path().join("state").display());
+                w.edit_config(&file, "env:APP_KEY");
+            },
+            "`env:` reference cannot be used",
+            78,
+        ),
+        (
+            |w| set_mode(&w.dir.path().join("state"), 0o750),
+            "mayflyd could not use this directory",
+            1,
+        ),
+        (
+            |w| {
+                let home = w.dir.path().join("state").join("tart");
+                ok(std::fs::create_dir(&home));
+                set_mode(&home, 0o777);
+            },
+            "mayflyd could not use this directory",
+            1,
+        ),
+        (
+            |w| set_mode(&w.request.tart, 0o644),
+            "not an executable file",
+            1,
+        ),
+    ];
+
+    for (spoil, says, code) in spoils {
+        let mut world = World::new();
+        spoil(&mut world);
+        let mut launchd = Fake::default();
+
+        // when
+        let refused = world.install(&mut launchd);
+
+        // then
+        let error = refused.expect_err(says);
+        assert!(error.to_string().contains(says), "{error}");
+        assert_eq!(error.exit_code(), code, "{error}");
+        assert!(world.files().is_empty(), "{says}");
+        assert!(launchd.calls.is_empty(), "{says}");
+    }
+}
+
+#[test]
+fn should_refuse_root_when_asked_to_install_or_uninstall() {
+    // given
+    let mut world = World::new();
+    world.request.uid = 0;
+    let mut launchd = Fake::default();
+
+    // when
+    let (installed, uninstalled) = (world.install(&mut launchd), world.uninstall(&mut launchd));
+
+    // then
+    assert!(
+        matches!(installed, Err(ServiceError::Root)),
+        "{installed:?}"
+    );
+    assert!(
+        matches!(uninstalled, Err(ServiceError::Root)),
+        "{uninstalled:?}"
+    );
+    assert!(world.files().is_empty());
+}
+
+#[test]
+fn should_remove_only_what_install_made_when_uninstalled() {
+    // given: another agent beside ours, a log, and state
+    let world = World::new();
+    let mut launchd = Fake::default();
+    let agents = world.request.home.join("Library/LaunchAgents");
+    ok(std::fs::create_dir_all(&agents));
+    write(&agents.join("other.plist"), "theirs", 0o644);
+    ok(world.install(&mut launchd));
+    write(&log_path(&world.request.home), "a line", 0o600);
+    let state = world.dir.path().join("state");
+    write(&state.join("journal.db"), "journal", 0o600);
+
+    // when
+    let removed = ok(world.uninstall(&mut launchd));
+    let again = ok(world.uninstall(&mut launchd));
+
+    // then: the record's directory, made empty, goes; the log's, with a log, stays
+    assert_eq!(
+        (removed, again),
+        (Uninstalled::Removed { left: None }, Uninstalled::Nothing)
+    );
+    assert!(!launchd.loaded);
+    assert_eq!(
+        world.files(),
+        [
+            "Library/LaunchAgents/other.plist",
+            "Library/Logs/mayfly/mayflyd.log"
+        ]
+    );
+    assert!(
+        !world
+            .request
+            .home
+            .join("Library/Application Support/mayfly")
+            .exists()
+    );
+    assert!(state.join("journal.db").exists());
+    assert!(world.request.config.exists());
+}
+
+#[test]
+fn should_keep_the_directories_when_they_were_there_before_the_install() {
+    // given
+    let world = World::new();
+    let mut launchd = Fake::default();
+    let record = record_path(&world.request.home);
+    let log = log_path(&world.request.home);
+    let dirs = [record.parent(), log.parent()].map(|d| d.expect("a directory"));
+    for dir in dirs {
+        ok(std::fs::create_dir_all(dir));
+    }
+    ok(world.install(&mut launchd));
+
+    // when
+    ok(world.uninstall(&mut launchd));
+
+    // then
+    assert!(dirs.iter().all(|d| d.is_dir()));
+}
+
+#[test]
+fn should_remove_nothing_when_the_job_does_not_unload() {
+    // given: installed, then a launchd that keeps the job
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    ok(world.install(&mut launchd));
+    launchd.stuck = true;
+    world.edit_config("cpu = 2", "cpu = 1");
+    let other = world.dir.path().join("other.toml");
+    ok(std::fs::copy(&world.request.config, &other));
+    set_mode(&other, 0o644);
+    let first = world.request.config.clone();
+    world.request.config = other;
+    world.request.replace = true;
+
+    // when: a replacement and then an uninstall meet it
+    let replaced = world.install(&mut launchd);
+    let removed = world.uninstall(&mut launchd);
+
+    // then
+    assert!(
+        matches!(replaced, Err(ServiceError::StillLoaded { .. })),
+        "{replaced:?}"
+    );
+    assert!(
+        matches!(removed, Err(ServiceError::StillLoaded { .. })),
+        "{removed:?}"
+    );
+    assert_eq!(world.files(), [RECORD, PLIST]);
+    let plist = ok(std::fs::read_to_string(world.plist()));
+    assert!(plist.contains(&first.display().to_string()), "{plist}");
+
+    // then: the cut-short replacement left the old plist provably ours
+    launchd.stuck = false;
+    assert_eq!(
+        ok(world.uninstall(&mut launchd)),
+        Uninstalled::Removed { left: None }
+    );
+}
+
+#[test]
+fn should_keep_the_proof_when_launchd_does_not_load_the_service() {
+    // given
+    let world = World::new();
+    let mut launchd = Fake {
+        bootstrap_fails: true,
+        ..Fake::default()
+    };
+
+    // when
+    let installed = world.install(&mut launchd);
+
+    // then
+    assert!(
+        matches!(installed, Err(ServiceError::NotStarted(_))),
+        "{installed:?}"
+    );
+    assert_eq!(
+        world.inspect(&mut launchd),
+        State::Installed { loaded: false }
+    );
+    assert_eq!(
+        ok(world.uninstall(&mut launchd)),
+        Uninstalled::Removed { left: None }
+    );
+    assert!(world.files().is_empty());
+}
+
+#[test]
+fn should_leave_a_loaded_job_when_its_plist_is_already_gone() {
+    // given
+    let world = World::new();
+    let mut launchd = Fake::default();
+    ok(world.install(&mut launchd));
+    ok(std::fs::remove_file(world.plist()));
+    let seen = world.inspect(&mut launchd);
+
+    // when
+    let removed = ok(world.uninstall(&mut launchd));
+
+    // then
+    assert!(matches!(seen, State::PlistGone { .. }), "{seen:?}");
+    assert_eq!(
+        removed,
+        Uninstalled::RecordOnly {
+            loaded: true,
+            label: "io.github.pzmi.mayfly".to_owned(),
+            left: None
+        }
+    );
+    assert_eq!(launchd.calls, ["bootstrap"]);
+    assert!(world.files().is_empty());
+}
+
+#[test]
+fn should_change_nothing_when_the_record_cannot_be_trusted() {
+    // given: a record others may write, then one of a newer mayfly
+    let world = World::new();
+    let mut launchd = Fake::default();
+    ok(world.install(&mut launchd));
+    let record = record_path(&world.request.home);
+    let text = ok(std::fs::read_to_string(&record));
+    for (content, bits) in [
+        (text.clone(), 0o620),
+        (text.replace("\"v\": 1", "\"v\": 2"), 0o600),
+    ] {
+        write(&record, &content, bits);
+
+        // when
+        let removed = world.uninstall(&mut launchd);
+
+        // then
+        assert!(
+            matches!(removed, Err(ServiceError::BadRecord(_))),
+            "{removed:?}"
+        );
+        assert_eq!(world.files(), [RECORD, PLIST]);
+    }
+    assert_eq!(launchd.calls, ["bootstrap"]);
+}
+
+#[test]
+fn should_say_the_program_is_gone_when_the_plist_names_a_missing_one() {
+    // given
+    let world = World::new();
+    let mut launchd = Fake::default();
+    let nothing = world.inspect(&mut launchd);
+    ok(world.install(&mut launchd));
+
+    // when
+    ok(std::fs::remove_file(&world.request.mayflyd));
+    let gone = world.inspect(&mut launchd);
+
+    // then
+    assert_eq!(nothing, State::NotInstalled);
+    assert_eq!(
+        gone,
+        State::ProgramGone {
+            program: world.request.mayflyd.clone(),
+            config: world.request.config.clone()
+        }
+    );
+}
+
+#[test]
+fn should_call_launchctl_by_argv_with_no_environment_when_asked() {
+    // given: a script in launchctl's place, which fails `print`
+    let dir = ok(tempfile::tempdir());
+    let script = dir.path().join("launchctl");
+    let log = dir.path().join("calls");
+    write(
+        &script,
+        &format!(
+            "#!/bin/sh\nprintf '%s|' \"$@\" >> '{log}'\nprintf '[%s]\\n' \"${{HOME:-}}\" >> '{log}'\n[ \"$1\" != print ] || exit 113\n[ \"$1\" != bootout ] || {{ echo nope >&2; exit 5; }}\n",
+            log = log.display()
+        ),
+        0o755,
+    );
+    let mut launchctl = Launchctl::new(script, 501);
+    let plist = Path::new("/h/a b.plist");
+
+    // when
+    let loaded = ok(launchctl.loaded(LABEL));
+    ok(launchctl.bootstrap(plist));
+    let refused = launchctl.bootout(plist);
+
+    // then
+    assert!(!loaded);
+    assert_eq!(
+        refused.expect_err("bootout fails").to_string(),
+        "`launchctl bootout` exited 5: nope"
+    );
+    assert_eq!(
+        ok(std::fs::read_to_string(&log)),
+        "print|gui/501/io.github.pzmi.mayfly|[]\n\
+         bootstrap|gui/501|/h/a b.plist|[]\n\
+         bootout|gui/501|/h/a b.plist|[]\n"
+    );
+}
+
+#[test]
+fn should_hold_the_proof_before_the_plist_when_writing_the_plist_fails() {
+    // given: installed, then a replacement that dies before the new plist takes its place
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    ok(world.install(&mut launchd));
+    world.ask_for_another_config();
+    launchd.on_bootout = Some(Box::new(|| panic!("the process dies here")));
+
+    // when
+    let died =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| world.install(&mut launchd)));
+
+    // then: the record already vouches for both contents, so uninstall clears what is left
+    assert!(died.is_err());
+    let record = ok(std::fs::read_to_string(record_path(&world.request.home)));
+    let record: serde_json::Value = ok(serde_json::from_str(&record));
+    assert_eq!(record["plist_sha256"].as_array().map(Vec::len), Some(2));
+    launchd.on_bootout = None;
+    assert_eq!(
+        ok(world.uninstall(&mut launchd)),
+        Uninstalled::Removed { left: None }
+    );
+}
+
+#[test]
+fn should_name_the_way_out_when_each_refusal_is_printed() {
+    // given
+    let path = || PathBuf::from("/p");
+    let failed = || Fake::failed("bootstrap");
+    let at = || {
+        Box::new(paths::Whereabouts {
+            state_dir: "/s x".into(),
+            tart_home: "/s x/tart".into(),
+            socket: "/s x/mayfly.sock".into(),
+        })
+    };
+    let cases = [
+        (ServiceError::Root, "not as root"),
+        (ServiceError::Foreign(path()), "did not write"),
+        (
+            ServiceError::Modified(path()),
+            "not as `mayfly service install` wrote it",
+        ),
+        (
+            ServiceError::Differs {
+                plist: path(),
+                config: "/a b/c.toml".into(),
+            },
+            "mayfly --config '/a b/c.toml' service install --replace",
+        ),
+        (ServiceError::AlreadyRuns(path()), "stop it"),
+        (
+            ServiceError::VmsRunning { count: 3, at: at() },
+            "`mayfly --socket '/s x/mayfly.sock' host drain`",
+        ),
+        (
+            ServiceError::VmsRunning { count: 1, at: at() },
+            "`mayfly --socket '/s x/mayfly.sock' quarantine resolve <attempt> --delete|--release`; one resolved with --keep stays listed",
+        ),
+        (ServiceError::OtherRecord(path()), "another label or plist"),
+        (
+            ServiceError::RecordNotSettled {
+                error: Box::new(ServiceError::Root),
+                loaded: true,
+            },
+            "in place and loaded",
+        ),
+        (
+            ServiceError::RecordNotSettled {
+                error: Box::new(ServiceError::Root),
+                loaded: false,
+            },
+            "NOT loaded",
+        ),
+        (
+            ServiceError::VmsUnknown {
+                why: "no answer".to_owned(),
+                at: at(),
+                config: path(),
+            },
+            "put state_dir /s x and tart_home /s x/tart back in /p, run `mayfly --config '/p' service install`",
+        ),
+        (
+            ServiceError::RecordOwner {
+                path: path(),
+                owner: 7,
+            },
+            "belongs to uid 7",
+        ),
+        (
+            ServiceError::Unloaded {
+                error: Box::new(ServiceError::Root),
+                restored: true,
+            },
+            "loaded it again",
+        ),
+        (
+            ServiceError::Unloaded {
+                error: Box::new(ServiceError::Root),
+                restored: false,
+            },
+            "NOT loaded now",
+        ),
+        (ServiceError::LoadedElsewhere(501), "bootout gui/501/"),
+        (ServiceError::BadRecord(path()), "nothing was changed"),
+        (
+            ServiceError::StillLoaded {
+                why: "why".to_owned(),
+                plist: path(),
+            },
+            "may be stopped, or still stopping: why. Nothing was removed",
+        ),
+        (ServiceError::NotStarted(failed()), "launchctl enable"),
+        (
+            ServiceError::Launchctl(failed()),
+            "`launchctl bootstrap` exited 5",
+        ),
+        (
+            ServiceError::Unwritable(mayfly_composition::service::plist::Unwritable(path())),
+            "cannot carry",
+        ),
+        (
+            ServiceError::Io {
+                path: path(),
+                error: std::io::Error::other("broken"),
+            },
+            "/p: broken",
+        ),
+    ];
+
+    for (error, says) in cases {
+        // when
+        let line = error.to_string();
+
+        // then
+        assert!(line.contains(says), "{line}");
+        assert_eq!(error.exit_code(), 1, "{line}");
+    }
+}
+
+#[test]
+fn should_install_when_the_state_directory_is_missing_but_can_be_made() {
+    // given
+    let world = World::new();
+    ok(std::fs::remove_dir(world.dir.path().join("state")));
+
+    // when
+    let installed = ok(world.install(&mut Fake::default()));
+
+    // then: and nothing made it
+    assert_eq!(installed, Installed::New);
+    assert!(!world.dir.path().join("state").exists());
+}
+
+#[test]
+fn should_say_how_launchctl_failed_when_it_cannot_run_or_is_killed() {
+    // given: no program there, then a script that kills itself
+    let dir = ok(tempfile::tempdir());
+    let script = dir.path().join("launchctl");
+    let absent = Launchctl::new(dir.path().join("none"), 501).loaded(LABEL);
+    write(&script, "#!/bin/sh\nkill -9 $$\n", 0o755);
+
+    // when
+    let killed = Launchctl::new(script, 501).loaded(LABEL);
+
+    // then
+    assert_eq!(
+        absent.expect_err("no program").to_string(),
+        "`launchctl print` could not be started"
+    );
+    assert_eq!(
+        killed.expect_err("killed").to_string(),
+        "`launchctl print` was killed by a signal"
+    );
+}
+
+#[test]
+fn should_load_the_old_service_again_when_the_replacement_fails_after_the_unload() {
+    // given: installed, then the staged plist lost while the old job is unloaded
+    for restores in [true, false] {
+        let mut world = World::new();
+        let mut launchd = Fake::default();
+        ok(world.install(&mut launchd));
+        let old = ok(std::fs::read(world.plist()));
+        world.ask_for_another_config();
+        let staged = world.plist().with_extension("mayfly-new");
+        launchd.on_bootout = Some(Box::new(move || ok(std::fs::remove_file(&staged))));
+        launchd.bootstrap_fails = !restores;
+
+        // when
+        let replaced = world.install(&mut launchd);
+
+        // then
+        let Err(ServiceError::Unloaded { restored, .. }) = replaced else {
+            panic!("{replaced:?}");
+        };
+        assert_eq!(restored, restores);
+        assert_eq!(launchd.loaded, restores);
+        assert_eq!(ok(std::fs::read(world.plist())), old);
+    }
+}
+
+#[test]
+fn should_wait_out_the_bound_when_bootout_fails_while_the_job_is_going() {
+    // given: launchd answers "in progress" and lets the job go later
+    let world = World::new();
+    let mut launchd = Fake::default();
+    ok(world.install(&mut launchd));
+    launchd.leaving = Some(50);
+
+    // when
+    let removed = world.uninstall(&mut launchd);
+
+    // then
+    assert_eq!(ok(removed), Uninstalled::Removed { left: None });
+    assert!(!launchd.loaded);
+}
+
+#[test]
+fn should_keep_the_other_file_when_one_appears_at_the_plists_path() {
+    // given: somebody's file appears after install has looked
+    let world = World::new();
+    let plist = world.plist();
+    let appears = plist.clone();
+    let mut launchd = Fake {
+        on_loaded: Some(Box::new(move || write(&appears, "theirs", 0o644))),
+        ..Fake::default()
+    };
+    ok(std::fs::create_dir_all(
+        plist.parent().expect("LaunchAgents"),
+    ));
+
+    // when
+    let installed = world.install(&mut launchd);
+
+    // then: placed by a link, which writes over nothing
+    assert!(
+        matches!(installed, Err(ServiceError::Io { .. })),
+        "{installed:?}"
+    );
+    assert_eq!(ok(std::fs::read_to_string(&plist)), "theirs");
+}
+
+#[test]
+fn should_refuse_to_install_when_a_mayflyd_holds_the_state_directory() {
+    // given: a mayflyd running by hand
+    let world = World::new();
+    let _running = ok(StateDirLock::acquire(&world.state()));
+    let mut launchd = Fake::default();
+
+    // when
+    let installed = world.install(&mut launchd);
+
+    // then
+    assert!(
+        matches!(installed, Err(ServiceError::AlreadyRuns(_))),
+        "{installed:?}"
+    );
+    assert!(world.files().is_empty());
+}
+
+#[test]
+fn should_refuse_to_install_when_the_socket_path_is_too_long() {
+    // given
+    let world = World::new();
+    let long = world.dir.path().join("s".repeat(100));
+    world.edit_config(
+        &format!("state_dir = \"{}\"", world.state().display()),
+        &format!("state_dir = \"{}\"", long.display()),
+    );
+
+    // when
+    let installed = world.install(&mut Fake::default());
+
+    // then
+    let error = installed.expect_err("too long");
+    assert!(matches!(error, ServiceError::SocketTooLong(_)), "{error:?}");
+    assert_eq!(error.exit_code(), 78);
+    assert!(world.files().is_empty());
+}
+
+#[test]
+fn should_say_whether_the_daemon_answered_when_the_job_is_loaded() {
+    // given
+    let silent = World::new();
+    let answering = World::new();
+    let socket = answering.state().join("mayfly.sock");
+    let mut launchd = Fake {
+        daemon: Some(socket.clone()),
+        ..Fake::default()
+    };
+
+    // when
+    let quiet = ok(silent.done(&mut Fake::default()));
+    let heard = ok(answering.done(&mut launchd));
+
+    // then
+    assert!(!quiet.answered);
+    assert!(heard.answered);
+    assert_eq!(heard.socket, socket);
+}
+
+#[test]
+fn should_remove_a_staged_plist_only_when_the_record_proves_it() {
+    // given: after an install, a staged file that is the plist, then one that is not
+    let world = World::new();
+    let mut launchd = Fake::default();
+    let staged = world.plist().with_extension("mayfly-new");
+    for (content, left) in [(None, false), (Some("half"), true)] {
+        ok(world.install(&mut launchd));
+        match content {
+            None => {
+                ok(std::fs::copy(world.plist(), &staged));
+            }
+            Some(text) => write(&staged, text, 0o644),
+        }
+
+        // when
+        let removed = ok(world.uninstall(&mut launchd));
+
+        // then
+        let expected = left.then(|| staged.clone());
+        assert_eq!(removed, Uninstalled::Removed { left: expected });
+        assert_eq!(staged.exists(), left);
+    }
+
+    // then: and install writes over neither
+    let installed = world.install(&mut launchd);
+    assert!(
+        matches!(installed, Err(ServiceError::Foreign(_))),
+        "{installed:?}"
+    );
+}
+
+#[test]
+fn should_remove_the_agents_directory_when_install_made_it() {
+    // given
+    let made = World::new();
+    let found = World::new();
+    let agents = found.request.home.join("Library/LaunchAgents");
+    ok(std::fs::create_dir_all(&agents));
+    let mut launchd = Fake::default();
+    ok(made.install(&mut launchd));
+    let mut other = Fake::default();
+    ok(found.install(&mut other));
+
+    // when
+    ok(made.uninstall(&mut launchd));
+    ok(found.uninstall(&mut other));
+
+    // then
+    assert!(!made.request.home.join("Library/LaunchAgents").exists());
+    assert!(agents.is_dir());
+}
+
+#[test]
+fn should_change_nothing_when_the_record_names_another_label_or_plist() {
+    // given: a record pointing at another agent, whose plist and hash it vouches for
+    for (from, to) in [
+        ("\"io.github.pzmi.mayfly\"", "\"example.other\""),
+        (
+            "LaunchAgents/io.github.pzmi.mayfly.plist",
+            "LaunchAgents/example.other.plist",
+        ),
+    ] {
+        let world = World::new();
+        let mut launchd = Fake::default();
+        ok(world.install(&mut launchd));
+        let other = world.plist().with_file_name("example.other.plist");
+        ok(std::fs::copy(world.plist(), &other));
+        let record = record_path(&world.request.home);
+        let text = ok(std::fs::read_to_string(&record)).replace(from, to);
+        write(&record, &text, 0o600);
+
+        // when
+        let removed = world.uninstall(&mut launchd);
+        let installed = world.install(&mut launchd);
+        let seen = service::inspect(&world.request.home, world.request.uid, &mut launchd);
+
+        // then
+        assert!(
+            matches!(removed, Err(ServiceError::OtherRecord(_))),
+            "{removed:?}"
+        );
+        assert!(
+            matches!(installed, Err(ServiceError::OtherRecord(_))),
+            "{installed:?}"
+        );
+        assert!(
+            matches!(seen, Err(ServiceError::OtherRecord(_))),
+            "{seen:?}"
+        );
+        assert_eq!(launchd.calls, ["bootstrap"]);
+        assert!(other.exists() && world.plist().exists());
+    }
+}
+
+#[test]
+fn should_name_the_owner_when_another_user_owns_the_record() {
+    // given: a record that is not the asking user's, nor root's
+    let world = World::new();
+    ok(world.install(&mut Fake::default()));
+    let record = record_path(&world.request.home);
+    let mut owner = mayfly_composition::trusted_file::effective_uid();
+    if owner == 0 {
+        owner = 501;
+        ok(std::os::unix::fs::chown(&record, Some(owner), None));
+    }
+
+    // when
+    let asked = service::inspect(&world.request.home, owner + 1, &mut Fake::default());
+
+    // then
+    assert!(
+        matches!(asked, Err(ServiceError::RecordOwner { owner: found, .. }) if found == owner),
+        "{asked:?}"
+    );
+}
+
+#[test]
+fn should_fail_rather_than_say_not_loaded_when_print_fails_another_way() {
+    // given: `print` that exits as for no domain, then one that does not end
+    let dir = ok(tempfile::tempdir());
+    let script = dir.path().join("launchctl");
+    write(&script, "#!/bin/sh\nexit 125\n", 0o755);
+    let other = Launchctl::new(script.clone(), 501).loaded(LABEL);
+    write(&script, "#!/bin/sh\nsleep 30\n", 0o755);
+
+    // when
+    let hung = Launchctl::new(script, 501)
+        .within(std::time::Duration::from_millis(200))
+        .loaded(LABEL);
+
+    // then
+    assert!(other.is_err_and(|e| e.why.contains("exited 125")));
+    assert!(hung.is_err_and(|e| e.why.contains("did not end in time")));
+}
+
+#[test]
+fn should_use_the_per_user_state_directory_when_the_configuration_names_none() {
+    // given: the place a run from a terminal would use
+    let world = World::new();
+    world.edit_config("state_dir =", "# state_dir =");
+    let key = format!("file:{}/app.pem", world.state().display());
+    world.edit_config(&key, "file:/keys/app.pem");
+    let env = PlatformEnv {
+        home: Some(world.request.home.clone()),
+        ..PlatformEnv::default()
+    };
+    let expected = paths::defaults(&env).map(|places| places.state_dir);
+
+    // when
+    let done = ok(world.done(&mut Fake::default()));
+
+    // then
+    assert_eq!(Some(done.state_dir), expected);
+}
+
+#[test]
+fn should_refuse_to_uninstall_when_vms_may_be_running_or_nothing_answers() {
+    // given: installed
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    ok(world.install(&mut launchd));
+
+    for (answer, loaded) in [
+        (Ok(2), true),
+        (Err("no answer".to_owned()), true),
+        (Err("no answer".to_owned()), false),
+    ] {
+        world.vms = answer.clone();
+        launchd.loaded = loaded;
+
+        // when
+        let removed = world.uninstall(&mut launchd);
+
+        // then: nothing is unloaded or removed
+        assert!(
+            matches!(
+                (&answer, &removed),
+                (Ok(2), Err(ServiceError::VmsRunning { count: 2, .. }))
+                    | (Err(_), Err(ServiceError::VmsUnknown { .. }))
+            ),
+            "{removed:?}"
+        );
+        assert_eq!(launchd.loaded, loaded);
+        assert!(world.plist().exists());
+        assert_eq!(launchd.calls, ["bootstrap"]);
+    }
+}
+
+#[test]
+fn should_uninstall_when_told_to_leave_the_vms() {
+    // given
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    ok(world.install(&mut launchd));
+    world.vms = Ok(2);
+
+    // when
+    let removed = service::uninstall(
+        &world.request.home,
+        world.request.uid,
+        true,
+        &mut launchd,
+        &|_| panic!("asked although told to leave them"),
+    );
+
+    // then
+    assert_eq!(ok(removed), Uninstalled::Removed { left: None });
+}
+
+#[test]
+fn should_replace_while_vms_run_only_when_the_new_daemon_would_take_them_over() {
+    // given: installed, with a VM running
+    let mut same = World::new();
+    let mut moved = World::new();
+    let mut launchd = [Fake::default(), Fake::default()];
+    ok(same.install(&mut launchd[0]));
+    ok(moved.install(&mut launchd[1]));
+    same.ask_for_another_config();
+    moved.ask_for_another_config();
+    let other = moved.dir.path().join("state2");
+    moved.edit_config(
+        &format!("state_dir = \"{}\"", moved.state().display()),
+        &format!("state_dir = \"{}\"", other.display()),
+    );
+    (same.vms, moved.vms) = (Ok(1), Ok(1));
+
+    // when
+    let adopted = same.install(&mut launchd[0]);
+    let refused = moved.install(&mut launchd[1]);
+    moved.request.leave_vms = true;
+    let forced = moved.install(&mut launchd[1]);
+
+    // then
+    assert_eq!(ok(adopted), Installed::Replaced);
+    assert!(
+        matches!(refused, Err(ServiceError::VmsRunning { count: 1, .. })),
+        "{refused:?}"
+    );
+    assert_eq!(ok(forced), Installed::Replaced);
+}
+
+#[test]
+fn should_count_the_vms_that_may_exist_when_the_daemon_lists_them() {
+    // given: a socket that answers `vm list` with one VM there and one vanished
+    let dir = ok(tempfile::tempdir());
+    let socket = dir.path().join("mayfly.sock");
+    let listener = ok(std::os::unix::net::UnixListener::bind(&socket));
+    let vm = |desync: &str| {
+        format!(
+            r#"{{"attempt":"a","pool":"p","host":"h","vm":"v","phase":"busy","pending":null,"pending_unknown":false,"job":null,"desync":{desync},"note":null}}"#
+        )
+    };
+    let line = format!(
+        "{{\"api\":1,\"ok\":true,\"result\":{{\"vms\":[{},{}]}}}}\n",
+        vm("null"),
+        vm("\"inventory\"")
+    );
+    let server = std::thread::spawn(move || {
+        use std::io::{BufRead as _, Write as _};
+        let (stream, _) = ok(listener.accept());
+        let mut asked = String::new();
+        let mut reader = std::io::BufReader::new(stream);
+        ok(reader.read_line(&mut asked));
+        ok(reader.into_inner().write_all(line.as_bytes()));
+        asked
+    });
+
+    // when
+    let count = service::ask_vms(&socket);
+    let asked = ok(server.join().map_err(|_| "panicked"));
+    let nobody = service::ask_vms(&dir.path().join("none.sock"));
+
+    // then
+    assert_eq!(count, Ok(1), "asked {asked}");
+    assert!(nobody.is_err());
+}
+
+/// An installed service whose configuration then moved its state directory, and a replacement
+/// asked for. The old daemon answers with no VM until `vms` says otherwise.
+struct Move {
+    world: World,
+    launchd: Fake,
+    old: String,
+}
+
+impl Move {
+    fn new() -> Self {
+        let mut world = World::new();
+        let mut launchd = Fake::default();
+        ok(world.install(&mut launchd));
+        let old = ok(std::fs::read_to_string(record_path(&world.request.home)));
+        let moved = world.dir.path().join("state2");
+        world.edit_config(
+            &format!("state_dir = \"{}\"", world.state().display()),
+            &format!("state_dir = \"{}\"", moved.display()),
+        );
+        world.request.replace = true;
+        Self {
+            world,
+            launchd,
+            old,
+        }
+    }
+
+    fn record(&self) -> String {
+        ok(std::fs::read_to_string(record_path(
+            &self.world.request.home,
+        )))
+    }
+
+    /// The state directories the record still holds.
+    fn places(&self) -> Vec<PathBuf> {
+        let record: serde_json::Value = ok(serde_json::from_str(&self.record()));
+        record["daemons"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| d["state_dir"].as_str().map(PathBuf::from))
+            .collect()
+    }
+
+    fn staged_record(&self) -> PathBuf {
+        record_path(&self.world.request.home).with_extension("mayfly-new")
+    }
+
+    fn staged_plist(&self) -> PathBuf {
+        self.world.plist().with_extension("mayfly-new")
+    }
+
+    /// Five VMs turn up in the old places: every later command must notice.
+    fn then_refuses_to_abandon_them(&mut self) {
+        self.launchd.on_bootout = None;
+        self.launchd.on_loaded = None;
+        (self.launchd.stuck, self.launchd.bootstrap_fails) = (false, false);
+        self.world.vms = Ok(5);
+        let again = self.world.install(&mut self.launchd);
+        let removed = self.world.uninstall(&mut self.launchd);
+        assert!(
+            matches!(again, Err(ServiceError::VmsRunning { count: 5, .. })),
+            "{again:?}"
+        );
+        assert!(
+            matches!(removed, Err(ServiceError::VmsRunning { count: 5, .. })),
+            "{removed:?}"
+        );
+    }
+}
+
+#[test]
+fn should_change_nothing_when_the_record_cannot_be_written() {
+    // given: row 1
+    let mut case = Move::new();
+    let staged = case.staged_record();
+    case.launchd.on_loaded = Some(Box::new(move || {
+        ok(std::fs::create_dir_all(&staged));
+    }));
+
+    // when
+    let installed = case.world.install(&mut case.launchd);
+
+    // then
+    assert!(
+        matches!(installed, Err(ServiceError::Io { .. })),
+        "{installed:?}"
+    );
+    assert_eq!(case.record(), case.old);
+    assert_eq!(case.launchd.calls, ["bootstrap"]);
+    ok(std::fs::remove_dir(case.staged_record()));
+    case.then_refuses_to_abandon_them();
+}
+
+#[test]
+fn should_keep_the_old_places_when_the_old_job_does_not_unload() {
+    // given: rows 2 and 3
+    let mut case = Move::new();
+    case.launchd.stuck = true;
+
+    // when
+    let installed = case.world.install(&mut case.launchd);
+
+    // then
+    assert!(
+        matches!(installed, Err(ServiceError::StillLoaded { .. })),
+        "{installed:?}"
+    );
+    assert_eq!(case.record(), case.old);
+    assert!(!case.staged_plist().exists());
+    case.then_refuses_to_abandon_them();
+}
+
+#[test]
+fn should_keep_the_old_places_when_the_new_plist_cannot_be_put_in_place() {
+    // given: row 4
+    let mut case = Move::new();
+    let staged = case.staged_plist();
+    case.launchd.on_bootout = Some(Box::new(move || ok(std::fs::remove_file(&staged))));
+
+    // when
+    let installed = case.world.install(&mut case.launchd);
+
+    // then
+    assert!(
+        matches!(
+            installed,
+            Err(ServiceError::Unloaded { restored: true, .. })
+        ),
+        "{installed:?}"
+    );
+    assert_eq!(case.record(), case.old);
+    assert!(case.launchd.loaded);
+    // and what was loaded again names the old places alone: the edited configuration gives
+    // others, so it starts nothing (`daemon.rs`), and the old record is the true one
+    assert_eq!(installed_in(&case.world.plist())[0], case.world.state());
+    case.then_refuses_to_abandon_them();
+}
+
+#[test]
+fn should_say_the_record_is_unsettled_when_only_its_second_write_fails() {
+    // given: row 5
+    let mut case = Move::new();
+    let staged = case.staged_record();
+    case.launchd.on_bootout = Some(Box::new(move || {
+        ok(std::fs::create_dir_all(&staged));
+    }));
+
+    // when
+    let installed = case.world.install(&mut case.launchd);
+
+    // then: the new job runs, both places stay on record
+    assert!(
+        matches!(
+            installed,
+            Err(ServiceError::RecordNotSettled { loaded: true, .. })
+        ),
+        "{installed:?}"
+    );
+    assert!(case.launchd.loaded);
+    assert_eq!(case.places().len(), 2);
+    ok(std::fs::remove_dir(case.staged_record()));
+    case.then_refuses_to_abandon_them();
+}
+
+#[test]
+fn should_hold_only_the_new_places_when_the_new_job_does_not_load() {
+    // given: row 6, the old daemon having said it had no VM
+    let mut case = Move::new();
+    case.launchd.bootstrap_fails = true;
+
+    // when
+    let installed = case.world.install(&mut case.launchd);
+
+    // then
+    assert!(
+        matches!(installed, Err(ServiceError::NotStarted(_))),
+        "{installed:?}"
+    );
+    assert_eq!(case.places(), [case.world.dir.path().join("state2")]);
+}
+
+#[test]
+fn should_still_ask_the_old_places_when_an_install_dies_part_way() {
+    // given: the process dies at the unload, before and after the job is gone, the new plist
+    // staged
+    for gone in [false, true] {
+        let mut case = Move::new();
+        case.launchd.on_bootout = Some(Box::new(|| panic!("the process dies here")));
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            case.world.install(&mut case.launchd)
+        }));
+        assert!(died.is_err());
+        case.launchd.loaded = !gone;
+
+        // when the operator goes on
+
+        // then
+        assert_eq!(case.places().len(), 2);
+        assert!(case.staged_plist().exists());
+        case.then_refuses_to_abandon_them();
+    }
+}
+
+#[test]
+fn should_ask_the_old_places_when_an_install_died_after_the_new_plist_was_placed() {
+    // given: the disk as a death between rows 4 and 5 leaves it
+    let mut case = Move::new();
+    let staged = case.staged_record();
+    case.launchd.on_bootout = Some(Box::new(move || {
+        ok(std::fs::create_dir_all(&staged));
+    }));
+    assert!(case.world.install(&mut case.launchd).is_err());
+    ok(std::fs::remove_dir(case.staged_record()));
+    case.launchd.loaded = false;
+
+    // when the operator goes on
+
+    // then
+    case.then_refuses_to_abandon_them();
+}
+
+#[test]
+fn should_treat_an_edited_state_directory_as_a_replacement_when_the_path_stays() {
+    // given: the same configuration path
+    let mut case = Move::new();
+    case.world.vms = Ok(5);
+
+    // when
+    case.world.request.replace = false;
+    let unasked = case.world.install(&mut case.launchd);
+    case.world.request.replace = true;
+    let refused = case.world.install(&mut case.launchd);
+    case.world.request.leave_vms = true;
+    let forced = case.world.install(&mut case.launchd);
+
+    // then
+    assert!(
+        matches!(unasked, Err(ServiceError::Differs { .. })),
+        "{unasked:?}"
+    );
+    assert!(
+        matches!(refused, Err(ServiceError::VmsRunning { count: 5, .. })),
+        "{refused:?}"
+    );
+    assert_eq!(ok(forced), Installed::Replaced);
+    assert_eq!(case.launchd.calls, ["bootstrap", "bootout", "bootstrap"]);
+    assert_eq!(case.places(), [case.world.dir.path().join("state2")]);
+}
+
+#[test]
+fn should_treat_an_edited_tart_home_as_a_replacement_when_the_state_directory_stays() {
+    // given
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    ok(world.install(&mut launchd));
+    let home = world.dir.path().join("elsewhere");
+    world.edit_config(
+        "[github]",
+        &format!("[provider]\ntart_home = \"{}\"\n\n[github]", home.display()),
+    );
+    world.request.replace = true;
+    world.vms = Ok(1);
+
+    // when
+    let refused = world.install(&mut launchd);
+
+    // then
+    assert!(
+        matches!(refused, Err(ServiceError::VmsRunning { count: 1, .. })),
+        "{refused:?}"
+    );
+    assert_eq!(launchd.calls, ["bootstrap"]);
+}
+
+#[test]
+fn should_refuse_uninstall_when_only_an_older_place_still_has_vms() {
+    // given: a replacement whose record could not be settled, so both places are on it, and
+    // only the daemon of the old one has a VM
+    let mut case = Move::new();
+    let staged = case.staged_record();
+    case.launchd.on_bootout = Some(Box::new(move || {
+        ok(std::fs::create_dir_all(&staged));
+    }));
+    assert!(case.world.install(&mut case.launchd).is_err());
+    ok(std::fs::remove_dir(case.staged_record()));
+    case.launchd.on_bootout = None;
+    let old = case.world.state().join("mayfly.sock");
+    let record: serde_json::Value = ok(serde_json::from_str(&case.record()));
+    assert_eq!(record["daemons"][0]["socket"].as_str(), old.to_str());
+
+    // when
+    let removed = service::uninstall(
+        &case.world.request.home,
+        case.world.request.uid,
+        false,
+        &mut case.launchd,
+        &|socket| Ok(usize::from(socket == old)),
+    );
+
+    // then
+    assert!(
+        matches!(removed, Err(ServiceError::VmsRunning { count: 1, .. })),
+        "{removed:?}"
+    );
+}
+
+/// The values of the plist's `--installed-*` arguments: state_dir, `TART_HOME`, socket.
+fn installed_in(plist: &Path) -> Vec<PathBuf> {
+    let text = ok(std::fs::read_to_string(plist));
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let value = |line: &str| {
+        PathBuf::from(
+            line.trim_start_matches("<string>")
+                .trim_end_matches("</string>"),
+        )
+    };
+    lines
+        .windows(2)
+        .filter(|pair| pair[0].starts_with("<string>--installed-"))
+        .map(|pair| value(pair[1]))
+        .collect()
+}
+
+#[test]
+fn should_name_the_places_in_the_plist_when_it_is_written_and_replaced() {
+    // given
+    let mut case = Move::new();
+    let before = installed_in(&case.world.plist());
+
+    // when
+    let replaced = ok(case.world.install(&mut case.launchd));
+
+    // then: the places are part of the plist, so a place that moves changes its bytes
+    let old = case.world.state();
+    let new = case.world.dir.path().join("state2");
+    assert_eq!(
+        before,
+        [old.clone(), old.join("tart"), old.join("mayfly.sock")]
+    );
+    assert_eq!(replaced, Installed::Replaced);
+    assert_eq!(
+        installed_in(&case.world.plist()),
+        [new.clone(), new.join("tart"), new.join("mayfly.sock")]
+    );
+}
+
+#[test]
+fn should_refuse_uninstall_when_the_plist_is_gone_and_vms_may_be_running() {
+    // given: installed, the plist removed by hand
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    ok(world.install(&mut launchd));
+    ok(std::fs::remove_file(world.plist()));
+    for answer in [Ok(5), Err("no answer".to_owned())] {
+        world.vms = answer;
+
+        // when
+        let removed = world.uninstall(&mut launchd);
+
+        // then: the record, which names the places, stays
+        assert!(
+            matches!(
+                removed,
+                Err(ServiceError::VmsRunning { .. } | ServiceError::VmsUnknown { .. })
+            ),
+            "{removed:?}"
+        );
+        assert!(record_path(&world.request.home).exists());
+    }
+}
+
+#[test]
+fn should_uninstall_nothing_when_the_configuration_moved_and_the_old_daemon_is_silent() {
+    // given: the reviewer's case: state_dir edited, the service restarted. The plist still
+    // names the old places, so no daemon of the service can have started in the new ones
+    // (`daemon.rs` refuses them); five VMs there would not be its own
+    let case = Move::new();
+    let Move {
+        world, mut launchd, ..
+    } = case;
+    let old = world.state();
+    assert_eq!(installed_in(&world.plist())[0], old);
+    let asked = old.join("mayfly.sock");
+
+    // when
+    let removed = service::uninstall(
+        &world.request.home,
+        world.request.uid,
+        false,
+        &mut launchd,
+        &|socket| {
+            if socket == asked {
+                Err("nobody".to_owned())
+            } else {
+                Ok(5)
+            }
+        },
+    );
+
+    // then: the way out names the old socket and the old state_dir
+    let line = removed.map(drop).expect_err("refused").to_string();
+    assert!(
+        line.contains(&format!("put state_dir {}", old.display())),
+        "{line}"
+    );
+    assert!(
+        line.contains(&format!("--socket '{}' host drain", asked.display())),
+        "{line}"
+    );
+    assert!(world.plist().exists() && launchd.loaded);
+}
+
+#[test]
+fn should_ask_every_recorded_place_when_the_first_has_no_vm() {
+    // given: a replacement whose record could not be settled, so both places are on it
+    let mut case = Move::new();
+    let staged = case.staged_record();
+    case.launchd.on_bootout = Some(Box::new(move || {
+        ok(std::fs::create_dir_all(&staged));
+    }));
+    assert!(case.world.install(&mut case.launchd).is_err());
+    ok(std::fs::remove_dir(case.staged_record()));
+    case.launchd.on_bootout = None;
+    let first = case.world.state().join("mayfly.sock");
+    let only_second = |socket: &Path| Ok(usize::from(socket != first) * 2);
+    let env = PlatformEnv {
+        home: Some(case.world.request.home.clone()),
+        ..PlatformEnv::default()
+    };
+    case.world.ask_for_another_config();
+
+    // when
+    let removed = service::uninstall(
+        &case.world.request.home,
+        case.world.request.uid,
+        false,
+        &mut case.launchd,
+        &only_second,
+    );
+    case.world.edit_config("state2", "state3");
+    let installed = service::install(&case.world.request, &env, &mut case.launchd, &only_second);
+
+    // then
+    assert!(
+        matches!(removed, Err(ServiceError::VmsRunning { count: 2, .. })),
+        "{removed:?}"
+    );
+    assert!(
+        matches!(installed, Err(ServiceError::VmsRunning { count: 2, .. })),
+        "{installed:?}"
+    );
+}
+
+#[test]
+fn should_ask_the_places_on_record_when_an_install_dies_between_any_two_steps() {
+    // given: the process dies after step 1 (the record written, nothing staged), after step 2
+    // (staged), after step 3 (unloaded), after step 5 (settled, not loaded)
+    for after in [1, 2, 3, 5] {
+        let mut case = Move::new();
+        let die = || -> Hook { Box::new(|| panic!("the process dies here")) };
+        if after == 5 {
+            case.launchd.on_bootstrap = Some(die());
+        } else {
+            case.launchd.on_bootout = Some(die());
+        }
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            case.world.install(&mut case.launchd)
+        }));
+        assert!(died.is_err(), "after {after}");
+        case.launchd.on_bootstrap = None;
+        case.launchd.loaded = after < 3;
+        if after == 1 {
+            ok(std::fs::remove_file(case.staged_plist()));
+        }
+
+        // when the operator goes on
+        let expected = if after == 5 { 1 } else { 2 };
+
+        // then: the plist can start a daemon only in a place on record
+        assert_eq!(case.places().len(), expected, "after {after}");
+        assert!(
+            case.places()
+                .contains(&installed_in(&case.world.plist())[0]),
+            "after {after}"
+        );
+        if after == 5 {
+            // the new places are the only ones left: installing them again abandons nothing
+            case.world.vms = Ok(5);
+            let removed = case.world.uninstall(&mut case.launchd);
+            assert!(
+                matches!(removed, Err(ServiceError::VmsRunning { count: 5, .. })),
+                "{removed:?}"
+            );
+        } else {
+            case.then_refuses_to_abandon_them();
+        }
+    }
+}
+
+#[test]
+fn should_leave_nothing_behind_when_a_first_install_fails_before_its_plist() {
+    // given: rows 1 and 4 of a first install: the record cannot be written; the plist cannot
+    // be placed
+    let unwritable = World::new();
+    let staged = record_path(&unwritable.request.home).with_extension("mayfly-new");
+    let occupied = World::new();
+    let plist = occupied.plist();
+    let cases = [
+        (
+            unwritable,
+            Box::new(move || ok(std::fs::create_dir_all(&staged))) as Hook,
+        ),
+        (occupied, {
+            ok(std::fs::create_dir_all(
+                plist.parent().expect("LaunchAgents"),
+            ));
+            Box::new(move || write(&plist, "theirs", 0o644)) as Hook
+        }),
+    ];
+
+    for (world, hook) in cases {
+        let mut launchd = Fake {
+            on_loaded: Some(hook),
+            ..Fake::default()
+        };
+
+        // when
+        let installed = world.install(&mut launchd);
+
+        // then
+        assert!(installed.is_err(), "{installed:?}");
+        assert!(!record_path(&world.request.home).exists());
+        assert!(!world.plist().with_extension("mayfly-new").exists());
+    }
+}
+
+#[test]
+fn should_say_the_service_may_be_stopped_when_launchd_cannot_be_asked_after_bootout() {
+    // given
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    ok(world.install(&mut launchd));
+    world.ask_for_another_config();
+    launchd.mute_after_bootout = true;
+
+    // when
+    let replaced = world.install(&mut launchd);
+    let removed = world.uninstall(&mut launchd);
+
+    // then: both say what to run next
+    for result in [replaced.map(drop), removed.map(drop)] {
+        let line = result.expect_err("refused").to_string();
+        assert!(line.contains("may be stopped"), "{line}");
+        assert!(
+            line.contains("launchctl bootstrap gui/$(id -u) '"),
+            "{line}"
+        );
+    }
+    assert!(world.plist().exists());
+}
+
+#[test]
+fn should_keep_a_plist_when_it_changes_while_the_job_is_unloaded() {
+    // given: someone writes the plist between the first look and the change
+    for replacing in [true, false] {
+        let mut world = World::new();
+        let mut launchd = Fake::default();
+        ok(world.install(&mut launchd));
+        world.ask_for_another_config();
+        let plist = world.plist();
+        launchd.on_bootout = Some(Box::new(move || write(&plist, "theirs", 0o644)));
+
+        // when
+        let done = if replacing {
+            world.install(&mut launchd).map(drop)
+        } else {
+            world.uninstall(&mut launchd).map(drop)
+        };
+
+        // then: neither written over nor removed, and not loaded again
+        assert!(
+            matches!(
+                &done,
+                Err(ServiceError::Unloaded { error, restored: false })
+                    if matches!(**error, ServiceError::Modified(_))
+            ),
+            "{done:?}"
+        );
+        assert_eq!(ok(std::fs::read_to_string(world.plist())), "theirs");
+        assert!(!world.plist().with_extension("mayfly-new").exists());
+        assert!(!launchd.loaded);
+    }
+}
+
+#[test]
+fn should_refuse_both_commands_when_another_is_at_work() {
+    // given: the lock another `service` command of this user holds
+    let world = World::new();
+    let other = ok(std::fs::File::open(&world.request.home));
+    ok(other.lock());
+    let mut launchd = Fake::default();
+
+    // when
+    let installed = world.install(&mut launchd);
+    let removed = world.uninstall(&mut launchd);
+
+    // then
+    assert!(
+        matches!(installed, Err(ServiceError::Busy)),
+        "{installed:?}"
+    );
+    assert!(matches!(removed, Err(ServiceError::Busy)), "{removed:?}");
+    assert!(world.files().is_empty());
+}

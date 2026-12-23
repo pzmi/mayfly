@@ -3,6 +3,92 @@
 What an operator does when mayfly refuses or reports something. OPS-04 writes the rest (see its
 card); until then this file holds the entries of the tasks that needed one.
 
+## Running `mayflyd`: in a terminal, or as a service
+
+**In a terminal** (to try mayfly, or to debug): `mayflyd --config <config>`, with `tart` on `PATH`
+and the `mayfly` binary beside `mayflyd`. The log is stderr. Ctrl-C stops gracefully: it waits
+up to `[shutdown] busy_wait` for running jobs; a second Ctrl-C warns, a third stops at once. Closing the
+terminal or logging out ends it.
+
+**As a service** (macOS only; ADR 0031, ADR 0095): a LaunchAgent of one user, who must be logged
+in at the screen (auto-login for an unattended host).
+
+<!-- Pinned by crates/mayfly-composition/tests/service.rs (each claim about install and
+     uninstall), crates/mayfly-cli/src/lib.rs
+     tests::should_exit_0_under_launchd_when_a_restart_cannot_mend_the_refusal and the golden
+     plist. What launchd itself does is not tested: there is no Mac in CI. -->
+
+1. Use a `keychain:`, `file:` or `exec:` reference for the App key: the service has no `env:`.
+2. As that user, not through `sudo`: `mayfly --config <config> service install`. It prints the
+   state directory, by default the one a terminal run uses
+   (`~/Library/Application Support/mayfly`), and whether a `mayflyd` was seen running. It refuses
+   what it can tell `mayflyd` would refuse, and writes over nothing it did not write. Stop a
+   `mayflyd` started by hand first.
+3. `mayfly --config <config> doctor`.
+
+**Stop** with `launchctl bootout gui/$(id -u)/io.github.pzmi.mayfly` (until the next login), or
+`launchctl kill SIGTERM` on the same target. launchd's stop never waits for a job: a running
+job's VM keeps running, unmanaged, until `mayflyd` runs again, which adopts it. To let jobs
+finish first, run `mayfly host drain` and wait for `mayfly vm list` to be empty (after an edit of
+`state_dir`, add `--socket '<the old state_dir>/mayfly.sock'` to both; a quarantined VM stays
+listed until `mayfly quarantine resolve <attempt> --delete|--release`, see `mayfly quarantine
+list`; one resolved with `--keep` stays listed, and so can one that vanished); **afterwards run
+`mayfly host resume`**, or the host takes no new job. Logging out or shutting the Mac down ends
+the VMs with their jobs.
+
+**Start again**, or apply a changed configuration: after a `bootout`, run `service install`
+again. A job that is loaded and not running is started by
+`launchctl kickstart gui/$(id -u)/io.github.pzmi.mayfly`.
+
+**The service is installed and `mayflyd` is not running.** Nothing alerts you. Read the end of
+`~/Library/Logs/mayfly/mayflyd.log`. A line
+`mayflyd: a restart would not mend this` follows a proven refusal (bad content, a wrong owner or
+permissions, another `mayflyd` running, data of a newer version): fix it and kickstart. Any
+other end, such as a taken port, a disk not mounted or a file that may not be read (a macOS
+privacy grant can heal that), is retried every 30 s. That is how this release reads ADR 0095.
+
+**A `state_dir` on its own volume:** use a folder below the mount point. The mount point itself
+can look like a root-owned folder until the volume is mounted, and that stays stopped.
+
+**`mayflyd` started by hand** can be refused the state directory's lock if `service install`
+looks at it in the same instant: start it again.
+
+**Another configuration or program** (after moving either): `service install --replace`. The
+new `mayflyd` adopts the running VMs. If `state_dir`, `tart_home` or the socket change, also by
+an edit of the same file, it could not, so the command is refused while the old daemon has VMs
+or cannot be asked: drain it first with the command the refusal prints,
+`mayfly --socket '<its socket>' host drain`, or pass `--leave-vms`.
+
+**After editing `state_dir` or `tart_home`** run that command before anything restarts
+`mayflyd`. The plist names the places it was installed for, and a `mayflyd` started by the
+service with others starts nothing and stays stopped (the log says
+`the service was installed for state_dir ...`). Its VMs are then unmanaged until you put the old
+values back and `launchctl kickstart gui/$(id -u)/io.github.pzmi.mayfly`, or run install. To
+move with a drain: old values back, kickstart, drain, edit again, `service install --replace`.
+A link pointed elsewhere above either directory is not seen.
+
+**With Homebrew** (from OPS-03): run `mayfly service uninstall` *before* `brew uninstall`, and
+`launchctl kickstart -k gui/$(id -u)/io.github.pzmi.mayfly` after `brew upgrade`. If `mayfly` is
+already gone: `launchctl bootout gui/$(id -u)/io.github.pzmi.mayfly`, then remove
+`~/Library/LaunchAgents/io.github.pzmi.mayfly.plist` and
+`~/Library/Application Support/mayfly/service.json`.
+
+**The log** is not rotated. `: > ~/Library/Logs/mayfly/mayflyd.log` empties it; launchd appends
+to the file (not verified on a Mac).
+
+**Remove** with `mayfly service uninstall`: it unloads the service and removes the plist and the
+install record it wrote. It keeps the configuration, state, logs, VMs and images. A plist that
+was edited is left where it is, and named. It refuses while `mayflyd` answers that VMs may run, or
+cannot be asked: run the `mayfly --socket '<its socket>' host drain` the refusal prints, wait for
+`vm list` there to be empty, try again. It asks also when the plist is already gone. A
+quarantined VM stays listed until resolved: `mayfly quarantine list`, then `mayfly quarantine
+resolve <attempt> --delete|--release`. One resolved with `--keep` stays listed, and so can one
+that vanished; `--leave-vms` is then the way out. A later
+reinstall starts drained until `mayfly host resume`. `--leave-vms` uninstalls anyway and leaves
+behind whatever VMs run (and their runner registrations), which nothing manages until a
+`mayflyd` runs again with the same state directory. Without a drain, a job may take a VM between
+the check and the unload.
+
 ## `mayflyd` refuses its configuration or an image manifest
 
 <!-- Pinned by:

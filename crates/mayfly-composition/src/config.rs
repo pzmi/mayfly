@@ -530,6 +530,8 @@ pub enum ConfigErrorKind {
     Invalid,
     /// A value that repeats another's.
     Duplicate,
+    /// A file a value names could not be read: missing, or an I/O error.
+    Unreadable,
 }
 
 /// One problem: where, what, and how to fix it.
@@ -611,7 +613,29 @@ fn unreadable(path: &Path, source: std::io::Error) -> LoadError {
     }
 }
 
+/// Whether an I/O error says something about the file's content or kind rather than that it
+/// could not be had.
+pub(crate) fn about_the_file(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{InvalidData, InvalidInput, IsADirectory};
+    matches!(error.kind(), InvalidData | InvalidInput | IsADirectory)
+}
+
 impl LoadError {
+    /// Whether loading again, with nothing changed by anyone, may succeed: the file, or every
+    /// problem in it, is a file that could not be read. A refused owner or mode and anything
+    /// wrong in what was read wait for an operator.
+    #[must_use]
+    pub fn may_pass(&self) -> bool {
+        match self {
+            Self::Read { source, .. } => !about_the_file(source),
+            Self::Invalid(found) => found
+                .0
+                .iter()
+                .all(|e| e.kind == ConfigErrorKind::Unreadable),
+            Self::Refused { .. } => false,
+        }
+    }
+
     /// The exit code a daemon or `mayfly config validate` ends with (ADR 0031).
     #[must_use]
     pub const fn exit_code(&self) -> u8 {

@@ -8,13 +8,14 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::PathBuf;
 
-use mayfly_composition::daemon::Options;
+use mayfly_composition::daemon::{DaemonError, Options};
 use mayfly_composition::operator::doctor::{SocketFrom, Verdict};
 use mayfly_composition::operator::wire::{Failure, QuarantineResolution, Request};
 use mayfly_composition::operator::{self, client, client::ClientError};
 use mayfly_composition::paths::PlatformEnv;
 
 pub mod render;
+pub mod service;
 
 #[cfg(test)]
 mod operate_tests;
@@ -23,16 +24,22 @@ mod operate_tests;
 pub const USAGE: u8 = 64;
 
 pub use mayfly_composition::daemon::Role;
+use mayfly_composition::paths::Whereabouts;
 
 /// What `mayflyd` was asked to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonArgs {
-    /// `mayflyd --config <path> [--role all|control|data]`.
+    /// `mayflyd --config <path> [--role all|control|data] [--launchd]`.
     Run {
         /// The configuration file.
         config: PathBuf,
         /// The role.
         role: Role,
+        /// `--launchd`: run by the installed service, whose exit status [`ended`] chooses.
+        launchd: bool,
+        /// `--installed-state-dir`, `--installed-tart-home` and `--installed-socket`: the
+        /// places the plist says the service is installed for.
+        installed: Option<Whereabouts>,
     },
     /// `mayflyd --version`.
     Version,
@@ -48,10 +55,28 @@ impl DaemonArgs {
     pub fn parse(args: Vec<OsString>) -> Result<Self, String> {
         let mut config = None;
         let mut role = Role::All;
+        let mut launchd = false;
+        // state_dir, TART_HOME, socket: given together or not at all
+        let mut installed: [Option<PathBuf>; 3] = [None, None, None];
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
             match arg.to_str() {
                 Some("--version") => return Ok(Self::Version),
+                Some("--launchd") => launchd = true,
+                Some(
+                    flag @ ("--installed-state-dir"
+                    | "--installed-tart-home"
+                    | "--installed-socket"),
+                ) => {
+                    let at = match flag {
+                        "--installed-state-dir" => 0,
+                        "--installed-tart-home" => 1,
+                        _ => 2,
+                    };
+                    installed[at] = Some(PathBuf::from(
+                        args.next().ok_or_else(|| format!("{flag} needs a path"))?,
+                    ));
+                }
                 Some("--config") => {
                     config = Some(PathBuf::from(args.next().ok_or("--config needs a path")?));
                 }
@@ -72,8 +97,45 @@ impl DaemonArgs {
             }
         }
         let config = config.ok_or("--config <path> is required")?;
-        Ok(Self::Run { config, role })
+        let installed = match installed {
+            [None, None, None] => None,
+            [Some(state_dir), Some(tart_home), Some(socket)] => Some(Whereabouts {
+                state_dir,
+                tart_home,
+                socket,
+            }),
+            _ => {
+                return Err("--installed-state-dir, --installed-tart-home and --installed-socket go together".to_owned());
+            }
+        };
+        Ok(Self::Run {
+            config,
+            role,
+            launchd,
+            installed,
+        })
     }
+}
+
+/// How `mayflyd` ends on `error`: its exit status, and under `--launchd` a second line for the
+/// log. launchd's `KeepAlive` can tell only success from failure, so the service restarts on
+/// failure and, under `--launchd`, a refusal no restart can mend exits 0 (ADR 0095). Without
+/// the flag every code is the daemon's own (ADR 0046). Pinned by
+/// `tests::should_exit_0_under_launchd_when_a_restart_cannot_mend_the_refusal` and
+/// `crates/mayfly-cli/tests/service.rs::should_exit_0_under_launchd_when_the_configuration_is_refused`.
+#[must_use]
+pub fn ended(error: &DaemonError, launchd: bool, uid: u32) -> (u8, Option<String>) {
+    if !launchd || error.restart_can_mend() {
+        return (error.exit_code(), None);
+    }
+    let label = mayfly_composition::service::plist::LABEL;
+    (
+        0,
+        Some(format!(
+            "mayflyd: a restart would not mend this (exit {} without --launchd), so launchd will not start mayflyd again: fix it, then run `launchctl kickstart gui/{uid}/{label}`",
+            error.exit_code()
+        )),
+    )
 }
 
 /// The first executable `name` in the absolute directories of `path` (a `PATH` value):
@@ -93,6 +155,7 @@ pub fn daemon_options(
     config: PathBuf,
     version: &str,
     env: mayfly_composition::paths::PlatformEnv,
+    installed: Option<Whereabouts>,
 ) -> Result<Options, String> {
     let tart = std::env::var_os("PATH")
         .and_then(|path| find_on_path("tart", &path))
@@ -117,6 +180,7 @@ pub fn daemon_options(
         environment: mayfly_composition::daemon::child_environment(std::env::vars_os()),
         version: version.to_owned(),
         env,
+        installed,
     })
 }
 
@@ -171,6 +235,20 @@ pub enum MayflyCommand {
         /// `--json`.
         json: bool,
     },
+    /// `mayfly service install --config <path> [--replace [--leave-vms]]` (ADR 0095).
+    ServiceInstall {
+        /// The configuration the service runs.
+        config: PathBuf,
+        /// `--replace`.
+        replace: bool,
+        /// `--leave-vms`.
+        leave_vms: bool,
+    },
+    /// `mayfly service uninstall [--leave-vms]`.
+    ServiceUninstall {
+        /// `--leave-vms`.
+        leave_vms: bool,
+    },
     /// A command line that does not parse: the usage message, for exit [`USAGE`].
     Usage(String),
     /// No command, `--version` or `version`: print the version.
@@ -192,7 +270,42 @@ pub const MAYFLY_USAGE: &str = "usage: mayfly [--socket <path>] [--config <path>
   doctor [--json]
   config validate <path>
   image verify <manifest>
+  --config <path> service install [--replace [--leave-vms]] | service uninstall [--leave-vms]   (macOS)
 durations: a whole number and s, m, h or d (30m, 6h)";
+
+/// The usage of `mayfly service`.
+const SERVICE_USAGE: &str = "usage: mayfly --config <path> service install [--replace [--leave-vms]] | mayfly service uninstall [--leave-vms]";
+
+/// The `service` command `words` name; it takes `--config` for `install` and no other option.
+fn service_command(words: &[&str], target: Target, json: bool) -> MayflyCommand {
+    let parsed = match (words, target.config) {
+        (["install"], Some(config)) => Some(MayflyCommand::ServiceInstall {
+            config,
+            replace: false,
+            leave_vms: false,
+        }),
+        (["install", "--replace"], Some(config)) => Some(MayflyCommand::ServiceInstall {
+            config,
+            replace: true,
+            leave_vms: false,
+        }),
+        (["install", "--replace", "--leave-vms"], Some(config)) => {
+            Some(MayflyCommand::ServiceInstall {
+                config,
+                replace: true,
+                leave_vms: true,
+            })
+        }
+        (["uninstall"], None) => Some(MayflyCommand::ServiceUninstall { leave_vms: false }),
+        (["uninstall", "--leave-vms"], None) => {
+            Some(MayflyCommand::ServiceUninstall { leave_vms: true })
+        }
+        _ => None,
+    };
+    parsed
+        .filter(|_| !json && target.socket.is_none())
+        .unwrap_or_else(|| MayflyCommand::Usage(SERVICE_USAGE.to_owned()))
+}
 
 /// The arguments after the command, with `--json` and the global options taken out.
 struct Rest {
@@ -332,6 +445,7 @@ impl MayflyCommand {
             .collect::<Vec<_>>()
             .as_slice()
         {
+            ["service", rest @ ..] => return service_command(rest, target, json),
             ["config", "validate", path] => return Self::ConfigValidate(PathBuf::from(path)),
             ["doctor"] => return Self::Doctor { target, json },
             _ => {}
@@ -505,6 +619,59 @@ mod tests {
         DaemonArgs, IMAGE_USAGE, MAYFLY_USAGE, MayflyCommand, Role, Target, find_on_path,
         version_line,
     };
+
+    #[test]
+    fn should_leave_vms_only_when_the_flag_names_it() {
+        // given
+        let parse = |line: &str| MayflyCommand::parse(words(line));
+
+        // when
+        let kept = parse("service uninstall");
+        let left = parse("service uninstall --leave-vms");
+        let replaced = parse("--config /c service install --replace --leave-vms");
+        let installed = parse("--config /c service install --leave-vms");
+
+        // then: leaving them is asked for, and only of a command that would
+        assert_eq!(kept, MayflyCommand::ServiceUninstall { leave_vms: false });
+        assert_eq!(left, MayflyCommand::ServiceUninstall { leave_vms: true });
+        assert_eq!(
+            replaced,
+            MayflyCommand::ServiceInstall {
+                config: "/c".into(),
+                replace: true,
+                leave_vms: true
+            }
+        );
+        assert!(
+            matches!(installed, MayflyCommand::Usage(_)),
+            "{installed:?}"
+        );
+    }
+
+    #[test]
+    fn should_exit_0_under_launchd_when_a_restart_cannot_mend_the_refusal() {
+        // given
+        use mayfly_composition::daemon::DaemonError;
+        use mayfly_composition::state_dir::StateDirError;
+        let refusal = DaemonError::StateDir(StateDirError::NotADirectory { path: "/s".into() });
+        let passing = DaemonError::Start("a probe of the host");
+
+        // when
+        let by_hand = super::ended(&refusal, false, 501);
+        let (code, note) = super::ended(&refusal, true, 501);
+        let retried = super::ended(&passing, true, 501);
+
+        // then
+        assert_eq!(by_hand, (73, None));
+        assert_eq!(retried, (1, None));
+        assert_eq!(code, 0);
+        let note = note.unwrap_or_default();
+        assert!(note.contains("exit 73"), "{note}");
+        assert!(
+            note.contains("launchctl kickstart gui/501/io.github.pzmi.mayfly"),
+            "{note}"
+        );
+    }
 
     #[test]
     fn should_exit_75_and_print_the_failure_when_the_daemon_is_busy() {
@@ -714,6 +881,34 @@ mod tests {
     }
 
     #[test]
+    fn should_read_the_installed_places_when_all_three_are_given() {
+        // given
+        let parse =
+            |line: &str| DaemonArgs::parse(line.split(' ').map(std::ffi::OsString::from).collect());
+
+        // when
+        let all = parse(
+            "--config /c --installed-state-dir /s --installed-tart-home /t --installed-socket /k",
+        );
+        let some = parse("--config /c --installed-state-dir /s");
+        let empty = parse("--config /c --installed-socket");
+
+        // then
+        assert!(
+            matches!(
+                &all,
+                Ok(DaemonArgs::Run { installed: Some(at), .. })
+                    if at.state_dir == std::path::Path::new("/s")
+                        && at.tart_home == std::path::Path::new("/t")
+                        && at.socket == std::path::Path::new("/k")
+            ),
+            "{all:?}"
+        );
+        assert!(some.is_err_and(|why| why.contains("go together")));
+        assert!(empty.is_err_and(|why| why.contains("needs a path")));
+    }
+
+    #[test]
     fn should_read_the_config_and_role_when_both_are_given() {
         // given
         let args = vec![
@@ -731,7 +926,9 @@ mod tests {
             parsed,
             Ok(DaemonArgs::Run {
                 config: "/etc/mayfly.toml".into(),
-                role: Role::All
+                role: Role::All,
+                launchd: false,
+                installed: None,
             })
         );
         assert!(DaemonArgs::parse(Vec::new()).is_err());

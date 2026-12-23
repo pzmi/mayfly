@@ -270,18 +270,18 @@ fn should_name_each_mismatch_when_a_manifest_disagrees_with_the_deployment() {
         .unwrap_or_else(|| panic!("accepted"));
 
     // then
-    let found: Vec<(&str, bool)> = errors
-        .iter()
-        .map(|e| (e.field.as_str(), e.kind == ConfigErrorKind::Invalid))
-        .collect();
+    let found: Vec<(&str, ConfigErrorKind)> =
+        errors.iter().map(|e| (e.field.as_str(), e.kind)).collect();
+    let invalid = ConfigErrorKind::Invalid;
     assert_eq!(
         found,
         [
-            ("pools[0].image_manifest", true),
-            ("pools[1].image_manifest", true),
-            ("pools[1].image_manifest", true),
-            ("pools[2].image_manifest", true),
-            ("pools[4].image_manifest", true),
+            ("pools[0].image_manifest", invalid),
+            ("pools[1].image_manifest", invalid),
+            ("pools[1].image_manifest", invalid),
+            ("pools[2].image_manifest", invalid),
+            // a manifest that is not there may appear: a restart can mend it (ADR 0095)
+            ("pools[4].image_manifest", ConfigErrorKind::Unreadable),
         ],
         "{errors:#?}"
     );

@@ -46,6 +46,9 @@ struct Stored {
 pub struct FloorUnreadable {
     /// The file.
     pub path: PathBuf,
+    /// Whether the system could not read it, which may pass, rather than its content being no
+    /// floor.
+    pub unread: bool,
 }
 
 impl std::fmt::Display for FloorUnreadable {
@@ -69,20 +72,21 @@ pub struct FloorFile {
 }
 
 fn stored_at(path: &Path) -> Result<Option<Epoch>, FloorUnreadable> {
-    let unreadable = || FloorUnreadable {
+    let refused = |unread| FloorUnreadable {
         path: path.to_path_buf(),
+        unread,
     };
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(unreadable()),
+        Err(_) => return Err(refused(true)),
     };
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > LIMIT {
-        return Err(unreadable());
+        return Err(refused(false));
     }
     match serde_json::from_slice::<Stored>(&bytes) {
         Ok(stored) if stored.v == VERSION => Ok(Some(Epoch::new(stored.epoch))),
-        Ok(_) | Err(_) => Err(unreadable()),
+        Ok(_) | Err(_) => Err(refused(false)),
     }
 }
 
@@ -223,7 +227,8 @@ mod tests {
         assert_eq!(
             read,
             Err(FloorUnreadable {
-                path: floor.path().to_path_buf()
+                path: floor.path().to_path_buf(),
+                unread: false
             })
         );
         assert_eq!(raised, Err(FloorFailed));

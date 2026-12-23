@@ -80,7 +80,7 @@ when it lands renumbers its record and every citation of it in the same commit.
 | [0028](0028-scale-sets-only-with-prepared-unregistered-vms.md) | Scale sets only with prepared unregistered VMs | Accepted. Amended by 0048. Amended 2026-12-22 |
 | [0029](0029-registration-reaper-and-the-wire-behaviour-of-pause-drain-and-safe-mode.md) | Registration reaper and the wire behaviour of pause, drain and safe mode | Accepted |
 | [0030](0030-runner-baked-into-the-image-with-refresh-tooling.md) | Runner baked into the image with refresh tooling | Accepted |
-| [0031](0031-service-modes-and-the-internal-watchdog.md) | Service modes and the internal watchdog | Accepted. Amended 2026-11-12. Amended 2026-12-22 |
+| [0031](0031-service-modes-and-the-internal-watchdog.md) | Service modes and the internal watchdog | Accepted. Amended 2026-11-12. Amended 2026-12-22. Amended 2026-12-23 |
 | [0032](0032-support-softnet-with-the-daemon-kept-non-root.md) | Support Softnet with the daemon kept non-root | Accepted |
 | [0033](0033-secret-providers-selected-by-uri.md) | Secret providers selected by URI | Accepted |
 | [0034](0034-event-store-choices-for-directives-receipts-epochs-snapshots-and-rebuild.md) | Event store choices for directives, receipts, epochs, snapshots and rebuild | Accepted |
@@ -111,3 +111,4 @@ when it lands renumbers its record and every citation of it in the same commit.
 | [0092](0092-the-metrics-endpoint-opt-in-loopback-only-pulled.md) | The metrics endpoint: opt-in, loopback only, pulled | Accepted |
 | [0093](0093-a-delivery-worker-wakes-when-a-marked-stream-falls-due.md) | A delivery worker wakes when a marked stream falls due | Accepted |
 | [0094](0094-split-roles-the-two-planes-as-two-processes-over-a-unix-socket.md) | Split roles: the two planes as two processes over a Unix socket | Accepted |
+| [0095](0095-the-launchd-service-a-launchagent-exit-0-for-what-a-restart-cannot-mend-a-proven-uninstall.md) | The launchd service: a LaunchAgent, exit 0 for what a restart cannot mend, a proven uninstall | Accepted |

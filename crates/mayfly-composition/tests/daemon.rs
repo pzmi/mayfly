@@ -1076,6 +1076,7 @@ fn in_process_with(
         tart: world.path("bin").join("tart"),
         shim_program: sibling("mayfly"),
         environment: child_environment(std::env::vars_os()),
+        installed: None,
         version: "0.1.0".to_owned(),
         env: world.env.clone(),
     };
@@ -2312,6 +2313,7 @@ mod roles {
             tart: world.path("bin").join("tart"),
             shim_program: sibling("mayfly"),
             environment: child_environment(std::env::vars_os()),
+            installed: None,
             version: "0.1.0".to_owned(),
             env: world.env.clone(),
         }
@@ -2720,8 +2722,26 @@ mod placement {
         TartImage::synthetic(b"ver09-runner-image", mayfly_fake_registry::GuestOs::Linux)
     }
 
+    /// What the temporary directory's volume needs free for a placement to fit [`HOST`]; under
+    /// about this much the data plane refuses it and a test would only say `failed`.
+    const FREE_NEEDED: u64 = 4 << 30;
+
+    fn need_free_space() {
+        let dir = std::env::temp_dir();
+        let volume = rustix::fs::statvfs(&dir).expect("statvfs");
+        let free = volume.f_bavail * volume.f_frsize;
+        assert!(
+            free >= FREE_NEEDED,
+            "not enough free disk for a placement test: {} MiB free at {}, {} MiB needed",
+            free >> 20,
+            dir.display(),
+            FREE_NEEDED >> 20
+        );
+    }
+
     /// A Linux Tart image published at [`IMAGE_NAME`] and the registry serving it.
     fn registry() -> (TartImage, FakeRegistry) {
+        need_free_space();
         let image = image();
         let registry =
             FakeRegistry::start(Images::new().publish(IMAGE_NAME, &image)).expect("a registry");

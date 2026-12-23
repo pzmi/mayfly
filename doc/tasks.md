@@ -4228,6 +4228,20 @@ Note (RT-02): a P24 stop takes up to 25 s for the loops and 5 s for the runtime
 (`daemon::SHUTDOWN_DEADLINE`, `RUNTIME_SHUTDOWN`), so the plist's `ExitTimeOut` is at least 30 s;
 the plist passes `--config`, which `mayflyd` requires.
 
+**As built** (ADR 0095, accepted by the owner 2026-12-23): `mayfly service install|uninstall`
+(with `--leave-vms`), `mayflyd --launchd` with `--installed-state-dir|-tart-home|-socket` (the
+orchestrator's choice, ADR 0095 decision 10, not put to the owner), the plist golden
+(`crates/mayfly-composition/tests/fixtures/service/`), the log not rotated (a documented
+limitation), `ExitTimeOut` 45 s. Owner, 2026-12-23: the label `io.github.pzmi.mayfly`, the
+per-user state directory, staying stopped only for proven refusals, uninstall refused while VMs
+run. (owner) still open: install on the Mac, and there check that `bootstrap`, `bootout` and
+`kickstart` behave as their manual pages say; what `bootout` answers while a job is still going;
+that `launchctl print` exits 113 for a job it does not hold; that a VM and its shim outlive
+`bootout`; that `current_exe()` under Homebrew gives the versioned Cellar path (which an upgrade
+removes) or the linked one; what the Login Items background controls show and do to the job; that
+`tart` and the Keychain key are reached from the LaunchAgent; that the log is appended to after
+truncation.
+
 #### IMG-02 In-guest job-started hook: the hard trust boundary
 Cites: ADR 0090 (amended 2026-11-12, owner: accepted and required), ADRs 0030, 0082,
 `doc/github-scaleset.md` §6.2. Bake a fixed job-started hook into every image beside the runner,
@@ -4336,6 +4350,9 @@ that a public repository requires `cancel_refused_runs = true`, why and at what 
 (`doc/security.md`).
 ADR 0044: Homebrew is the distribution and update channel (a formula or tap, with a caveat that
 points to `mayfly uninstall --purge`); no self-update or update check exists anywhere.
+Note (OPS-01): the formula has no `service` block (`mayfly service install` owns the
+LaunchAgent); its caveats say `mayfly service uninstall` before `brew uninstall`, a
+`launchctl kickstart -k` after `brew upgrade`, and the manual removal (`doc/runbook.md`).
 
 #### OPS-04 Runbooks
 Cites: plan §10. `doc/runbook.md`: stale runner, disk full, GitHub outage, lost guest, orphan
@@ -4349,6 +4366,8 @@ Cites: dm P25, ADR 0031. Heartbeats per supervised loop, stall > T_wd exits with
 crash-loop detection starts into safe mode, `mayfly_heartbeat_timestamp_seconds`, distinct codes
 for lock refused, watchdog and invalid config.
 Accept: F40 at integration level; the codes are distinct and documented.
+Note (OPS-01, ADR 0095): the proven refusals under `--launchd` exit 0 and are not crashes; crash-loop
+detection must not count them.
 Note (KER-10F/G): the crash-loop finding is the input `HostRun`'s `MintEpoch.crash_loop` takes
 (K starts within W before `RecoveryCompleted`, from the watchdog's own start record outside the
 journal, so it holds when the journal is what crashes). Accept adds: a component test in which
@@ -4374,6 +4393,8 @@ Cites: ADR 0036, philosophy §5.1. A local, redacted archive (version, config wi
 `doctor --json`, `status --json`, recent logs, event kinds and counts, projection summaries,
 provider and OS versions) and its listing; nothing sent anywhere.
 Accept: a canary-secret test over every bundle file; golden listing.
+Note (OPS-01): `doctor` runs an `exec:` secret command and sends a request to `api_url`; the
+bundle must not do either without an opt-out.
 Note (DEC-05, ADR 0066): the bundle carries every open quarantine case with its reason and
 evidence, `vm_vanished_externally` included (golden listing).
 Note (DEC-07, ADR 0066 amended): it also carries every attempt with a recorded desync (the

@@ -1,0 +1,1138 @@
+//! `mayfly service install|uninstall` (plan §11, ADR 0031, ADR 0095): the `LaunchAgent` of
+//! `--role all` in the user's auto-login session, and its removal.
+//!
+//! **What install makes**: the plist in `~/Library/LaunchAgents`, its record
+//! ([`record_path`]), and the directories of the plist, the record and the log when they were
+//! missing. An install cut short between making a directory and writing the record leaves that
+//! directory, empty, for no uninstall to claim (the record lives in one of them). It
+//! writes no configuration, no state and nothing outside the user's home, and no log rotation
+//! rule (ADR 0095: a limitation).
+//!
+//! **Where the service's daemon can run**: only in the places the plist names, which are on
+//! record; `mayflyd` refuses a configuration that gives others (ADR 0095 decision 10).
+//!
+//! **What uninstall removes**: only what the record proves. The plist is removed when its bytes
+//! hash to what the record holds, never for its name; a modified or foreign plist is left and
+//! said so. The record also names the label and the plist, and is followed only when both are
+//! mayfly's own: a renamed label or path brings its own migration. A directory is removed only when the record says install made it and it is empty.
+//! State, VMs, images and logs are never touched (the purge is OPS-08's). Pinned by
+//! `tests/service.rs`.
+
+pub mod launchctl;
+pub mod plist;
+
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, Write as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+
+use mayfly_adapter_tart::verify::{check_path, check_private};
+use mayfly_domain::SecretRef;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+use crate::config::LoadError;
+use crate::daemon;
+use crate::operator::{client, wire};
+pub use crate::paths::Whereabouts;
+use crate::paths::{self, PlatformEnv};
+use crate::state_dir::StateDirLock;
+use crate::trusted_file;
+use launchctl::{LaunchctlError, Launchd, PAUSE};
+use plist::{EXIT_TIMEOUT, LABEL, Plist, Unwritable};
+
+/// The record's version.
+const RECORD_VERSION: u32 = 1;
+
+/// How many times a booted-out job is looked at before it is taken to be stuck: past its
+/// `ExitTimeOut` and as long again.
+const UNLOAD_LOOKS: u128 = 2 * EXIT_TIMEOUT.as_millis() / PAUSE.as_millis();
+
+/// Whether this platform has launchd.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub const fn supported() -> bool {
+    true
+}
+
+/// Whether this platform has launchd.
+#[cfg(not(target_os = "macos"))]
+#[must_use]
+pub const fn supported() -> bool {
+    false
+}
+
+fn agents_dir(home: &Path) -> PathBuf {
+    home.join("Library").join("LaunchAgents")
+}
+
+/// The `LaunchAgent`'s plist under `home`.
+#[must_use]
+pub fn plist_path(home: &Path) -> PathBuf {
+    agents_dir(home).join(format!("{LABEL}.plist"))
+}
+
+/// The install record under `home`.
+#[must_use]
+pub fn record_path(home: &Path) -> PathBuf {
+    home.join("Library")
+        .join("Application Support")
+        .join("mayfly")
+        .join("service.json")
+}
+
+/// The service's log under `home` (ADR 0091 decision 5's place).
+#[must_use]
+pub fn log_path(home: &Path) -> PathBuf {
+    home.join("Library")
+        .join("Logs")
+        .join("mayfly")
+        .join("mayflyd.log")
+}
+
+/// What install wrote, kept so uninstall can prove it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    /// The format's version.
+    pub v: u32,
+    /// The job's label: always [`LABEL`], else the record is refused.
+    pub label: String,
+    /// The plist: always [`plist_path`], else the record is refused.
+    pub plist: PathBuf,
+    /// The configuration the job is given.
+    pub config: PathBuf,
+    /// Every place where a daemon of this service may still have VMs: one, but for while a
+    /// replacement is under way or after one was cut short (the table at [`install`]).
+    pub daemons: Vec<Whereabouts>,
+    /// The SHA-256 (hex) of every plist content install may have left: one, or two while a
+    /// replacement is under way.
+    pub plist_sha256: Vec<String>,
+    /// The programs the plist names.
+    pub programs: Vec<PathBuf>,
+    /// Whether install made the log's directory.
+    pub made_log_dir: bool,
+    /// Whether install made the record's directory.
+    pub made_record_dir: bool,
+    /// Whether install made `LaunchAgents`.
+    pub made_agents_dir: bool,
+}
+
+/// Who installs, and where.
+#[derive(Debug, Clone)]
+pub struct Request {
+    /// The user's home.
+    pub home: PathBuf,
+    /// The user's id.
+    pub uid: u32,
+    /// The configuration, absolute.
+    pub config: PathBuf,
+    /// The `mayflyd` executable; `mayfly`, the VM shim, must be beside it.
+    pub mayflyd: PathBuf,
+    /// The `tart` executable.
+    pub tart: PathBuf,
+    /// Replace an installed, unmodified service that says something else.
+    pub replace: bool,
+    /// How many times, [`PAUSE`] apart, to look for the daemon after the job is loaded.
+    pub start_looks: u32,
+    /// Replace although the new daemon would not take over the old one's VMs.
+    pub leave_vms: bool,
+}
+
+/// Asks the `mayflyd` at a socket how many VMs it may have ([`ask_vms`]), or says why it
+/// cannot be asked.
+pub type Vms<'a> = &'a dyn Fn(&Path) -> Result<usize, String>;
+
+/// How many attempts of the daemon at `socket` have a VM that may exist: `vm list`, without
+/// those whose VM vanished.
+///
+/// # Errors
+/// Why the daemon could not be asked.
+pub fn ask_vms(socket: &Path) -> Result<usize, String> {
+    let answer = client::request(socket, &wire::Request::VmList).map_err(|e| e.to_string())?;
+    if !answer.ok {
+        return Err(answer
+            .error
+            .map_or_else(|| "mayflyd refused".to_owned(), |e| e.message));
+    }
+    answer
+        .result
+        .and_then(|v| serde_json::from_value::<wire::VmList>(v).ok())
+        .map(|list| list.vms.iter().filter(|vm| vm.desync.is_none()).count())
+        .ok_or_else(|| "mayflyd answered a list this mayfly cannot read".to_owned())
+}
+
+/// Refuses to leave VMs that no `mayflyd` would take over. What is guaranteed is only what the
+/// daemon answered: a job may take a VM between the answer and the unload, unless the host was
+/// drained first.
+fn nothing_left_behind(at: &Whereabouts, config: &Path, vms: Vms) -> Result<(), ServiceError> {
+    match vms(&at.socket) {
+        Ok(0) => Ok(()),
+        Ok(count) => Err(ServiceError::VmsRunning {
+            count,
+            at: Box::new(at.clone()),
+        }),
+        Err(why) => Err(ServiceError::VmsUnknown {
+            why,
+            at: Box::new(at.clone()),
+            config: config.to_path_buf(),
+        }),
+    }
+}
+
+/// What install did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Installed {
+    /// Written and loaded.
+    New,
+    /// Replaced and loaded again.
+    Replaced,
+    /// The same service was installed: nothing written, loaded if it was not.
+    Unchanged,
+}
+
+/// What install did, and what it saw afterwards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Done {
+    /// What was written.
+    pub installed: Installed,
+    /// Whether a `mayflyd` answered on the socket before the looks ran out.
+    pub answered: bool,
+    /// The state directory the service uses.
+    pub state_dir: PathBuf,
+    /// The operator socket looked at.
+    pub socket: PathBuf,
+}
+
+/// What uninstall did. `left` is a half-written plist of an install that was cut short, which
+/// cannot be proven to be mayfly's and so stays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Uninstalled {
+    /// No record and no plist: nothing to remove.
+    Nothing,
+    /// The service was unloaded and its files removed.
+    Removed {
+        /// The file left, if any.
+        left: Option<PathBuf>,
+    },
+    /// The plist was already gone; the record was removed. `loaded` says whether a job of the
+    /// label is still loaded, which mayfly leaves: it cannot prove the job is its own.
+    RecordOnly {
+        /// Whether launchd still holds a job of the label.
+        loaded: bool,
+        /// The label.
+        label: String,
+        /// The file left, if any.
+        left: Option<PathBuf>,
+    },
+}
+
+/// Why `service` refused or failed.
+#[derive(Debug)]
+pub enum ServiceError {
+    /// Run as root: the service is one user's agent, and mayflyd runs as no root (plan §13).
+    Root,
+    /// The configuration is one `mayflyd` would refuse.
+    Config(LoadError),
+    /// A daemon has VMs, which would be left with nothing managing them.
+    VmsRunning {
+        /// How many.
+        count: usize,
+        /// The daemon's places.
+        at: Box<Whereabouts>,
+    },
+    /// A daemon could not be asked about its VMs.
+    VmsUnknown {
+        /// Why.
+        why: String,
+        /// The daemon's places.
+        at: Box<Whereabouts>,
+        /// The configuration it was installed with.
+        config: PathBuf,
+    },
+    /// Another `service` command is at work for this user.
+    Busy,
+    /// An `env:` secret reference: the service's environment holds no secret.
+    EnvironmentSecret,
+    /// A directory the daemon could not use.
+    Directory {
+        /// The directory.
+        path: PathBuf,
+        /// What is wrong.
+        why: String,
+    },
+    /// A program the plist would name is not an executable file.
+    NotAProgram(PathBuf),
+    /// A path the plist cannot carry.
+    Unwritable(Unwritable),
+    /// A plist mayfly did not write is in the way.
+    Foreign(PathBuf),
+    /// The plist is not as install wrote it.
+    Modified(PathBuf),
+    /// The installed service says something else; `--replace` writes over it.
+    Differs {
+        /// The plist.
+        plist: PathBuf,
+        /// The configuration asked for.
+        config: PathBuf,
+    },
+    /// A `mayflyd` that is not this service holds the state directory.
+    AlreadyRuns(PathBuf),
+    /// The operator socket's path does not fit a socket address.
+    SocketTooLong(PathBuf),
+    /// The record names a label or a plist that is not this mayfly's.
+    OtherRecord(PathBuf),
+    /// The new service is in place, but its record still names the old places too.
+    RecordNotSettled {
+        /// What failed.
+        error: Box<ServiceError>,
+        /// Whether launchd loaded the new plist.
+        loaded: bool,
+    },
+    /// The record belongs to another user.
+    RecordOwner {
+        /// The record.
+        path: PathBuf,
+        /// Its owner.
+        owner: u32,
+    },
+    /// A replacement failed after the old service was unloaded.
+    Unloaded {
+        /// What failed.
+        error: Box<ServiceError>,
+        /// Whether launchd loaded the plist again.
+        restored: bool,
+    },
+    /// A job of the label is loaded and its plist is not there.
+    LoadedElsewhere(u32),
+    /// The record does not read, or is from a newer build.
+    BadRecord(PathBuf),
+    /// `bootout` was asked and the job was not seen gone; nothing was removed.
+    StillLoaded {
+        /// Why.
+        why: String,
+        /// The plist.
+        plist: PathBuf,
+    },
+    /// Written, but launchd did not load it.
+    NotStarted(LaunchctlError),
+    /// launchd could not be asked.
+    Launchctl(LaunchctlError),
+    /// A file operation failed.
+    Io {
+        /// The path.
+        path: PathBuf,
+        /// Why.
+        error: io::Error,
+    },
+}
+
+impl ServiceError {
+    /// The exit code: the configuration's for a configuration refusal, else 1.
+    #[must_use]
+    pub const fn exit_code(&self) -> u8 {
+        match self {
+            Self::Config(e) => e.exit_code(),
+            Self::EnvironmentSecret | Self::SocketTooLong(_) => crate::exit_code::CONFIG_INVALID,
+            _ => crate::exit_code::FAILED,
+        }
+    }
+}
+
+impl std::fmt::Display for ServiceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Root => f.write_str(
+                "run as the user mayflyd runs as, not as root or through sudo: the service is that user's LaunchAgent",
+            ),
+            Self::Config(e) => e.fmt(f),
+            Self::VmsRunning { count, at } => {
+                let socket = trusted_file::shell_quoted(&at.socket);
+                write!(
+                    f,
+                    "{count} VM(s) may be running under the mayflyd of state_dir {}, and nothing would manage or remove them: run `mayfly --socket {socket} host drain`, wait until `mayfly --socket {socket} vm list` is empty, then try again. A quarantined VM stays listed until you resolve it: `mayfly --socket {socket} quarantine list`, then `mayfly --socket {socket} quarantine resolve <attempt> --delete|--release`; one resolved with --keep stays listed, and so can one that vanished. For what stays listed, pass --leave-vms to go on and leave it",
+                    at.state_dir.display()
+                )
+            }
+            Self::VmsUnknown { why, at, config } => write!(
+                f,
+                "the mayflyd of state_dir {state} could not be asked about its VMs ({why}), so some may be running. If it is not running: put state_dir {state} and tart_home {} back in {}, run `mayfly --config {} service install`, then `launchctl kickstart gui/$(id -u)/{LABEL}`, then `mayfly --socket {} host drain`. Or pass --leave-vms to go on and leave whatever runs",
+                at.tart_home.display(),
+                config.display(),
+                trusted_file::shell_quoted(config),
+                trusted_file::shell_quoted(&at.socket),
+                state = at.state_dir.display(),
+            ),
+            Self::Busy => f.write_str(
+                "another `mayfly service` command is at work for this user: wait for it to end",
+            ),
+            Self::EnvironmentSecret => f.write_str(
+                "github.private_key: an `env:` reference cannot be used by the service, whose environment holds no secret: use `keychain:`, `file:` or `exec:`",
+            ),
+            Self::Directory { path, why } => {
+                write!(f, "{}: mayflyd could not use this directory: {why}", path.display())
+            }
+            Self::NotAProgram(path) => {
+                write!(f, "{}: not an executable file", path.display())
+            }
+            Self::Unwritable(Unwritable(path)) => write!(
+                f,
+                "{path:?}: a launchd property list, or its PATH, cannot carry this path"
+            ),
+            Self::Foreign(path) => write!(
+                f,
+                "{}: there is a file here that `mayfly service install` did not write; it is left as it is: move it away yourself",
+                path.display()
+            ),
+            Self::Modified(path) => write!(
+                f,
+                "{}: not as `mayfly service install` wrote it; it is left as it is: move it away yourself",
+                path.display()
+            ),
+            Self::Differs { plist, config } => write!(
+                f,
+                "{}: another service is installed (another configuration, program, state directory, TART_HOME or socket): to write over it, which restarts mayflyd: {}",
+                plist.display(),
+                replace_command(config)
+            ),
+            Self::AlreadyRuns(state) => write!(
+                f,
+                "{}: a mayflyd already runs on this state directory and is not this service: stop it, then install",
+                state.display()
+            ),
+            Self::SocketTooLong(path) => write!(
+                f,
+                "state_dir: the operator socket {} is longer than {} bytes, the most a socket address holds: name a shorter state_dir",
+                path.display(),
+                paths::SOCKET_PATH_MAX
+            ),
+            Self::OtherRecord(path) => write!(
+                f,
+                "{}: the install record names another label or plist than this mayfly's ({LABEL}): nothing was changed; unload and remove that service yourself, then this record",
+                path.display()
+            ),
+            Self::RecordNotSettled { error, loaded } => write!(
+                f,
+                "the new service is in place and {}, but its record could not be settled and still names the old state directory too, so a later command may ask for --leave-vms: {error}",
+                if *loaded { "loaded" } else { "NOT loaded" }
+            ),
+            Self::RecordOwner { path, owner } => write!(
+                f,
+                "{}: the install record belongs to uid {owner}: run this as that user, without sudo",
+                path.display()
+            ),
+            Self::Unloaded { error, restored: true } => write!(
+                f,
+                "{error}; the service had been unloaded and launchd has loaded it again (it starts only if its configuration still gives the places it was installed for)"
+            ),
+            Self::Unloaded { error, restored: false } => write!(
+                f,
+                "{error}; the service had been unloaded and is NOT loaded now: run the command again"
+            ),
+            Self::LoadedElsewhere(uid) => write!(
+                f,
+                "launchd already holds a job named {LABEL} whose plist is not in place: unload it with `launchctl bootout gui/{uid}/{LABEL}`"
+            ),
+            Self::BadRecord(path) => write!(
+                f,
+                "{}: the install record does not read (or a newer mayfly wrote it): nothing was changed",
+                path.display()
+            ),
+            Self::StillLoaded { why, plist } => write!(
+                f,
+                "launchd was asked to unload the service and it was not seen gone, so it may be stopped, or still stopping: {why}. Nothing was removed. `launchctl print gui/$(id -u)/{LABEL}` says whether launchd still holds it: if it does, `launchctl kickstart gui/$(id -u)/{LABEL}` starts it; if not, `launchctl bootstrap gui/$(id -u) {}` does. Or run this command again",
+                trusted_file::shell_quoted(plist)
+            ),
+            Self::NotStarted(e) => write!(
+                f,
+                "the service is written but launchd did not load it, so it is not running: {e}; it needs this user logged in at the screen, and not disabled (`launchctl enable`); run install again, or uninstall"
+            ),
+            Self::Launchctl(e) => e.fmt(f),
+            Self::Io { path, error } => write!(f, "{}: {error}", path.display()),
+        }
+    }
+}
+
+impl std::error::Error for ServiceError {}
+
+/// The command that writes the service anew for `config`, ready to paste.
+#[must_use]
+pub fn replace_command(config: &Path) -> String {
+    format!(
+        "mayfly --config {} service install --replace",
+        trusted_file::shell_quoted(config)
+    )
+}
+
+fn io_error(path: &Path) -> impl FnOnce(io::Error) -> ServiceError + '_ {
+    |error| ServiceError::Io {
+        path: path.to_path_buf(),
+        error,
+    }
+}
+
+fn hex_sha256(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    Sha256::digest(bytes)
+        .iter()
+        .fold(String::new(), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+}
+
+/// What is at the plist's path.
+enum Found {
+    Nothing,
+    /// A regular file, by its hash.
+    File(String),
+    Other,
+}
+
+fn found(path: &Path) -> Result<Found, ServiceError> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Found::Nothing),
+        Err(e) => Err(io_error(path)(e)),
+        Ok(meta) if !meta.is_file() => Ok(Found::Other),
+        Ok(_) => fs::read(path)
+            .map(|bytes| Found::File(hex_sha256(&bytes)))
+            .map_err(io_error(path)),
+    }
+}
+
+/// The record under `home`; `None` when there is none. A record someone else may have written
+/// proves nothing and is refused.
+fn read_record(home: &Path, uid: u32) -> Result<Option<Record>, ServiceError> {
+    let path = record_path(home);
+    let bad = || ServiceError::BadRecord(path.clone());
+    let (mut file, fault) = match trusted_file::open(&path, uid) {
+        Ok(opened) => opened,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_error(&path)(e)),
+    };
+    match fault {
+        Some(trusted_file::Fault::OwnedByOther { owner, .. }) => {
+            return Err(ServiceError::RecordOwner { path, owner });
+        }
+        Some(_) => return Err(bad()),
+        None => {}
+    }
+    let mut text = String::new();
+    io::Read::read_to_string(&mut file, &mut text).map_err(io_error(&path))?;
+    let record = serde_json::from_str::<Record>(&text)
+        .ok()
+        .filter(|r| r.v == RECORD_VERSION)
+        .ok_or_else(bad)?;
+    // a record is never followed to another job or file than mayfly's own; a later rename of
+    // either brings its own migration
+    if record.label != LABEL || record.plist != plist_path(home) {
+        return Err(ServiceError::OtherRecord(path));
+    }
+    Ok(Some(record))
+}
+
+/// Where a file is staged before it takes `path`: never a name launchd would load.
+fn staging(path: &Path) -> PathBuf {
+    path.with_extension("mayfly-new")
+}
+
+/// Writes `bytes` to a new file at `path`'s staging place and returns it. It writes over
+/// nothing.
+fn staged(path: &Path, bytes: &[u8], mode: u32) -> Result<PathBuf, ServiceError> {
+    let temp = staging(path);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&temp)
+        .map_err(io_error(&temp))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(io_error(&temp))?;
+    Ok(temp)
+}
+
+fn remove_if_there(path: &Path) -> Result<(), ServiceError> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io_error(path)(e)),
+        _ => Ok(()),
+    }
+}
+
+/// Removes a plist left staged by an install cut short, when the record proves its content;
+/// returns it when it is there and unproven. Pinned by
+/// `tests/service.rs::should_remove_a_staged_plist_only_when_the_record_proves_it`.
+fn clear_staged(plist: &Path, record: Option<&Record>) -> Result<Option<PathBuf>, ServiceError> {
+    let temp = staging(plist);
+    Ok(match found(&temp)? {
+        Found::Nothing => None,
+        Found::File(hash) if record.is_some_and(|r| r.plist_sha256.contains(&hash)) => {
+            remove_if_there(&temp)?;
+            None
+        }
+        Found::File(_) | Found::Other => Some(temp),
+    })
+}
+
+fn write_record(home: &Path, record: &Record) -> Result<(), ServiceError> {
+    let path = record_path(home);
+    let bytes =
+        serde_json::to_vec_pretty(record).map_err(|e| io_error(&path)(io::Error::other(e)))?;
+    // in mayfly's own directory, under mayfly's own name
+    remove_if_there(&staging(&path))?;
+    let temp = staged(&path, &bytes, 0o600)?;
+    fs::rename(&temp, &path).map_err(io_error(&path))
+}
+
+/// Makes `dir` and its missing parents, `dir` with `mode`; `true` when `dir` was missing.
+fn make_dir(dir: &Path, mode: u32) -> Result<bool, ServiceError> {
+    if fs::symlink_metadata(dir).is_ok() {
+        return Ok(false);
+    }
+    DirBuilder::new()
+        .recursive(true)
+        .mode(mode)
+        .create(dir)
+        .map_err(io_error(dir))?;
+    Ok(true)
+}
+
+/// Whether `mayflyd`, run by this user, could use `dir` as one of its private directories: it
+/// is private already, or missing and below a directory this user may write. Nothing is made.
+fn usable(dir: &Path) -> Result<(), ServiceError> {
+    let refused = |why: String| ServiceError::Directory {
+        path: dir.to_path_buf(),
+        why,
+    };
+    if fs::symlink_metadata(dir).is_ok() {
+        return check_private(dir).map_err(|e| refused(format!("{e:?}")));
+    }
+    check_path(dir).map_err(|e| refused(format!("{e:?}")))?;
+    let above = dir
+        .ancestors()
+        .find(|a| a.exists())
+        .unwrap_or_else(|| Path::new("/"));
+    rustix::fs::access(above, rustix::fs::Access::WRITE_OK).map_err(|_| {
+        refused(format!(
+            "it is missing and this user cannot create it: `sudo install -d -m 0700 -o \"$USER\" {}`",
+            trusted_file::shell_quoted(dir)
+        ))
+    })
+}
+
+fn program(path: &Path) -> Result<(), ServiceError> {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::metadata(path)
+        .ok()
+        .filter(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .map(drop)
+        .ok_or_else(|| ServiceError::NotAProgram(path.to_path_buf()))
+}
+
+/// What `request` would install, and where its daemon would be.
+struct Plan {
+    text: String,
+    programs: Vec<PathBuf>,
+    places: Whereabouts,
+}
+
+/// What `request` would install, once what can be told without starting the daemon is in
+/// order: the configuration as `mayflyd` loads it for this user, a `state_dir` and
+/// `TART_HOME` it can use, a socket path that fits, no `env:` secret, and the programs there.
+/// The App key, GitHub, the journal and the metrics port are only a start's to judge.
+fn preflight(request: &Request, env: &PlatformEnv) -> Result<Plan, ServiceError> {
+    if request.uid == 0 {
+        return Err(ServiceError::Root);
+    }
+    let loaded =
+        daemon::load_as(&request.config, env, request.uid).map_err(ServiceError::Config)?;
+    if matches!(loaded.config.github.private_key, SecretRef::Env { .. }) {
+        return Err(ServiceError::EnvironmentSecret);
+    }
+    usable(&loaded.places.state_dir)?;
+    let places = paths::whereabouts(loaded.config.state_dir.as_deref(), &loaded.places, env);
+    if !paths::fits(&places.socket) {
+        return Err(ServiceError::SocketTooLong(places.socket));
+    }
+    // a missing TART_HOME below a usable state directory is mayflyd's to make
+    let home = &loaded.places.tart_home;
+    if fs::symlink_metadata(home).is_ok() || !home.starts_with(&loaded.places.state_dir) {
+        usable(home)?;
+    }
+    let shim = request.mayflyd.with_file_name("mayfly");
+    let programs = vec![request.mayflyd.clone(), shim, request.tart.clone()];
+    programs.iter().try_for_each(|p| program(p))?;
+    let text = Plist {
+        mayflyd: request.mayflyd.clone(),
+        config: request.config.clone(),
+        tart: request.tart.clone(),
+        log: log_path(&request.home),
+        installed: places.clone(),
+    }
+    .render()
+    .map_err(ServiceError::Unwritable)?;
+    Ok(Plan {
+        text,
+        programs,
+        places,
+    })
+}
+
+/// Unloads the job of the proven `plist` and waits until launchd no longer holds it, looking
+/// for the whole bound whatever `bootout` answered: a job that is still going may make it fail
+/// with "Operation now in progress". Its error is reported only if the job stays.
+fn unload(launchd: &mut dyn Launchd, plist: &Path) -> Result<(), ServiceError> {
+    // a job that was not loaded fails here, which the first look settles
+    let asked = launchd.bootout(plist);
+    let unsure = |why: String| ServiceError::StillLoaded {
+        why,
+        plist: plist.to_path_buf(),
+    };
+    for _ in 0..UNLOAD_LOOKS {
+        match launchd.loaded(LABEL) {
+            Ok(false) => return Ok(()),
+            Ok(true) => launchd.pause(),
+            Err(e) => return Err(unsure(e.to_string())),
+        }
+    }
+    Err(unsure(asked.err().map_or_else(
+        || {
+            format!(
+                "it was still loaded {}s after `bootout`",
+                2 * EXIT_TIMEOUT.as_secs()
+            )
+        },
+        |e| e.to_string(),
+    )))
+}
+
+/// Loads the job and looks for a daemon answering on the plan's socket.
+fn start(
+    launchd: &mut dyn Launchd,
+    plist: &Path,
+    socket: &Path,
+    looks: u32,
+) -> Result<bool, ServiceError> {
+    launchd.bootstrap(plist).map_err(ServiceError::NotStarted)?;
+    Ok(answers(launchd, socket, looks))
+}
+
+fn answers(launchd: &mut dyn Launchd, socket: &Path, looks: u32) -> bool {
+    (0..looks).any(|look| {
+        if look > 0 {
+            launchd.pause();
+        }
+        UnixStream::connect(socket).is_ok()
+    })
+}
+
+/// Refuses when any of `daemons` other than `kept` has VMs, or cannot be asked.
+fn none_abandoned(
+    daemons: &[Whereabouts],
+    kept: Option<&Whereabouts>,
+    config: &Path,
+    vms: Vms,
+) -> Result<(), ServiceError> {
+    daemons
+        .iter()
+        .filter(|daemon| Some(*daemon) != kept)
+        .try_for_each(|daemon| nothing_left_behind(daemon, config, vms))
+}
+
+/// Holds off every other `service` command of this user until it is dropped, so that two at
+/// once cannot take each other's staged files or records. The lock is on the home directory
+/// itself: it is there before anything else is, and nothing is left behind. Pinned by
+/// `tests/service.rs::should_refuse_both_commands_when_another_is_at_work`.
+struct Alone(fs::File);
+
+impl Alone {
+    fn lock(home: &Path) -> Result<Self, ServiceError> {
+        let dir = fs::File::open(home).map_err(io_error(home))?;
+        match dir.try_lock() {
+            Ok(()) => Ok(Self(dir)),
+            Err(fs::TryLockError::WouldBlock) => Err(ServiceError::Busy),
+            Err(fs::TryLockError::Error(e)) => Err(io_error(home)(e)),
+        }
+    }
+}
+
+impl Drop for Alone {
+    /// Unlocked by name: a child being started at this moment holds the file open until its
+    /// `exec`, which closing alone would leave locked.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Refuses a plist whose bytes are no longer `expected`: it was looked at before the unload,
+/// which can take long.
+fn still(plist: &Path, expected: &str) -> Result<(), ServiceError> {
+    match found(plist)? {
+        Found::File(hash) if hash == expected => Ok(()),
+        _ => Err(ServiceError::Modified(plist.to_path_buf())),
+    }
+}
+
+/// Puts the new plist at `plist`. A replacement renames over the old one; a first install links,
+/// which unlike a rename never writes over a file that appeared meanwhile.
+fn place(temp: &Path, plist: &Path, replacing: bool) -> Result<(), ServiceError> {
+    let placed = if replacing {
+        fs::rename(temp, plist)
+    } else {
+        fs::hard_link(temp, plist).and_then(|()| fs::remove_file(temp))
+    };
+    placed.map_err(io_error(plist))
+}
+
+/// Steps 3 and 4 of [`install`]: the old job unloaded and `temp` put at `plist`, whose bytes
+/// hashed to `existing`; `None` for a first install.
+fn swap(
+    temp: &Path,
+    plist: &Path,
+    existing: Option<&str>,
+    loaded: bool,
+    launchd: &mut dyn Launchd,
+) -> Result<(), ServiceError> {
+    if loaded {
+        unload(launchd, plist)?;
+    }
+    existing
+        .map_or(Ok(()), |hash| still(plist, hash))
+        .and_then(|()| place(temp, plist, existing.is_some()))
+        .map_err(|error| {
+            if !loaded {
+                return error;
+            }
+            // a plist someone changed is not loaded again: it is no longer ours
+            let ours = !matches!(error, ServiceError::Modified(_));
+            ServiceError::Unloaded {
+                restored: ours && launchd.bootstrap(plist).is_ok(),
+                error: Box::new(error),
+            }
+        })
+}
+
+/// `mayfly service install`. Nothing is written when the configuration, a program, a
+/// directory or the socket path is one `mayflyd` would refuse, or a `mayflyd` that is not this
+/// service holds the state directory; and nothing that is there is written over unless it is
+/// this command's own, unmodified, and `replace` was asked.
+///
+/// It is a replacement when the plist would change, or when the state directory, `TART_HOME`
+/// or socket are not the ones the record holds, which an edit of the configuration alone
+/// does. A replacement restarts the daemon. The next one adopts the VMs of the places it
+/// keeps; a daemon of any other recorded place is asked first, and its VMs or its silence
+/// refuse the command, unless `leave_vms`.
+///
+/// The plist gives `mayflyd` the places it was installed for, and `mayflyd` starts nothing when
+/// its configuration gives others (`daemon::DaemonError::Moved`). So a daemon of this service
+/// runs only in places the record holds, whatever is edited and however it is restarted.
+///
+/// The order, what a restart of the job would do, and what the record holds, so that a failure
+/// or a crash after any step leaves every place that may have VMs on record:
+///
+/// | step | plist on disk: where its daemon can run | record's places | if it fails |
+/// |:--|:--|:--|:--|
+/// | 1 write the record | old: old places or nowhere | old and new | nothing changed |
+/// | 2 stage the new plist | old | old and new | old record written back |
+/// | 3 unload the old job | old | old and new | old record written back; says the job may be stopped |
+/// | 4 put the new plist in place | old | old and new | old job loaded, old record written back |
+/// | 5 settle the record | new: new places or nowhere | new | goes on to 6, then says so |
+/// | 6 load the new job | new | new | says it is not loaded |
+///
+/// A first install has no old plist or record: a failure at 1, 2 or 4 leaves nothing behind.
+/// Pinned by `tests/service.rs`, a test for each row and crash point, but for row 2's own
+/// failure, which nothing can force for root and which takes rows 3 and 4's way out.
+///
+/// # Errors
+/// [`ServiceError`].
+pub fn install(
+    request: &Request,
+    env: &PlatformEnv,
+    launchd: &mut dyn Launchd,
+    vms: Vms,
+) -> Result<Done, ServiceError> {
+    let plan = preflight(request, env)?;
+    let home = &request.home;
+    let _alone = Alone::lock(home)?;
+    let plist = plist_path(home);
+    let wanted = hex_sha256(plan.text.as_bytes());
+    let new = plan.places.clone();
+    let old = read_record(home, request.uid)?;
+    let existing = match found(&plist)? {
+        Found::Nothing => None,
+        Found::Other => return Err(ServiceError::Foreign(plist)),
+        Found::File(hash) => match &old {
+            None => return Err(ServiceError::Foreign(plist)),
+            Some(record) if !record.plist_sha256.contains(&hash) => {
+                return Err(ServiceError::Modified(plist));
+            }
+            Some(_) => Some(hash),
+        },
+    };
+    let loaded = launchd.loaded(LABEL).map_err(ServiceError::Launchctl)?;
+    if existing.is_none() && loaded {
+        return Err(ServiceError::LoadedElsewhere(request.uid));
+    }
+    let done = |installed, answered| Done {
+        installed,
+        answered,
+        state_dir: new.state_dir.clone(),
+        socket: new.socket.clone(),
+    };
+    let moved = old
+        .as_ref()
+        .is_some_and(|record| record.daemons.iter().any(|daemon| *daemon != new));
+    if existing.as_ref() == Some(&wanted) && !moved {
+        let answered = if loaded {
+            answers(launchd, &new.socket, request.start_looks)
+        } else {
+            if StateDirLock::held(&new.state_dir) {
+                return Err(ServiceError::AlreadyRuns(new.state_dir));
+            }
+            start(launchd, &plist, &new.socket, request.start_looks)?
+        };
+        return Ok(done(Installed::Unchanged, answered));
+    }
+    if (existing.is_some() || moved) && !request.replace {
+        return Err(ServiceError::Differs {
+            plist,
+            config: request.config.clone(),
+        });
+    }
+    if !loaded && StateDirLock::held(&new.state_dir) {
+        return Err(ServiceError::AlreadyRuns(new.state_dir));
+    }
+    if let Some(record) = &old
+        && !request.leave_vms
+    {
+        none_abandoned(&record.daemons, Some(&new), &record.config, vms)?;
+    }
+    if let Some(temp) = clear_staged(&plist, old.as_ref())? {
+        return Err(ServiceError::Foreign(temp));
+    }
+    let record_file = record_path(home);
+    let record_dir = record_file.parent().unwrap_or(home);
+    let log = log_path(home);
+    let made_record_dir = make_dir(record_dir, 0o700)?;
+    let made_log_dir = make_dir(log.parent().unwrap_or(home), 0o700)?;
+    let made_agents_dir = make_dir(&agents_dir(home), 0o755)?;
+    let before = |made: fn(&Record) -> bool| old.as_ref().is_some_and(made);
+    let mut daemons = old
+        .as_ref()
+        .map_or_else(Vec::new, |record| record.daemons.clone());
+    if !daemons.contains(&new) {
+        daemons.push(new.clone());
+    }
+    let mut record = Record {
+        v: RECORD_VERSION,
+        label: LABEL.to_owned(),
+        plist: plist.clone(),
+        config: request.config.clone(),
+        daemons,
+        plist_sha256: existing.iter().cloned().chain([wanted.clone()]).collect(),
+        programs: plan.programs.clone(),
+        made_log_dir: made_log_dir || before(|r| r.made_log_dir),
+        made_record_dir: made_record_dir || before(|r| r.made_record_dir),
+        made_agents_dir: made_agents_dir || before(|r| r.made_agents_dir),
+    };
+    // a failure before the new plist is in place: say what was true before. Either write
+    // failing leaves more on record than there is, which only refuses more
+    let undo = |record: &Record| match &old {
+        Some(old) => drop(write_record(home, old)),
+        None => drop(forget(home, record)),
+    };
+    // 1: the record first: whatever is left of an interrupted install is provably ours
+    if let Err(error) = write_record(home, &record) {
+        undo(&record);
+        return Err(error);
+    }
+    // 2 to 4
+    let swapped = staged(&plist, plan.text.as_bytes(), 0o644).and_then(|temp| {
+        let placed = swap(&temp, &plist, existing.as_deref(), loaded, launchd);
+        if placed.is_err() {
+            // ours, as this call made it
+            let _ = fs::remove_file(&temp);
+        }
+        placed
+    });
+    if let Err(error) = swapped {
+        undo(&record);
+        return Err(error);
+    }
+    // 5: the places left behind were asked, or given up, before the unload
+    record.daemons = vec![new.clone()];
+    record.plist_sha256 = vec![wanted];
+    let settled = write_record(home, &record);
+    // 6
+    let started = start(launchd, &plist, &new.socket, request.start_looks);
+    if let Err(error) = settled {
+        return Err(ServiceError::RecordNotSettled {
+            error: Box::new(error),
+            loaded: started.is_ok(),
+        });
+    }
+    let installed = if existing.is_some() {
+        Installed::Replaced
+    } else {
+        Installed::New
+    };
+    Ok(done(installed, started?))
+}
+
+fn remove_if_empty(dir: &Path) -> Result<(), ServiceError> {
+    match fs::remove_dir(dir) {
+        Ok(()) => Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::NotFound
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(io_error(dir)(e)),
+    }
+}
+
+fn forget(home: &Path, record: &Record) -> Result<(), ServiceError> {
+    let path = record_path(home);
+    remove_if_there(&staging(&path))?;
+    remove_if_there(&path)?;
+    let log = log_path(home);
+    for (made, dir) in [
+        (record.made_agents_dir, record.plist.parent()),
+        (record.made_log_dir, log.parent()),
+        (record.made_record_dir, path.parent()),
+    ] {
+        if made && let Some(dir) = dir {
+            remove_if_empty(dir)?;
+        }
+    }
+    Ok(())
+}
+
+/// `mayfly service uninstall`: unloads and removes what [`install`] made and nothing else (see
+/// the module's doc). The daemon gets launchd's `SIGTERM`, which leaves its VMs running and
+/// nothing to manage them, so before it unloads, it refuses when the daemon answers that it has
+/// VMs, or cannot be asked, unless `leave_vms`. A job may take a VM between that answer and the
+/// unload, unless the host was drained first. Pinned by `tests/service.rs`.
+///
+/// # Errors
+/// [`ServiceError`].
+pub fn uninstall(
+    home: &Path,
+    uid: u32,
+    leave_vms: bool,
+    launchd: &mut dyn Launchd,
+    vms: Vms,
+) -> Result<Uninstalled, ServiceError> {
+    if uid == 0 {
+        return Err(ServiceError::Root);
+    }
+    let _alone = Alone::lock(home)?;
+    let Some(record) = read_record(home, uid)? else {
+        let plist = plist_path(home);
+        return match found(&plist)? {
+            Found::Nothing => Ok(Uninstalled::Nothing),
+            Found::File(_) | Found::Other => Err(ServiceError::Foreign(plist)),
+        };
+    };
+    let plist = &record.plist;
+    match found(plist)? {
+        Found::Nothing => {
+            if !leave_vms {
+                none_abandoned(&record.daemons, None, &record.config, vms)?;
+            }
+            let loaded = launchd.loaded(LABEL).map_err(ServiceError::Launchctl)?;
+            let left = clear_staged(plist, Some(&record))?;
+            forget(home, &record)?;
+            Ok(Uninstalled::RecordOnly {
+                loaded,
+                label: record.label,
+                left,
+            })
+        }
+        Found::File(hash) if record.plist_sha256.contains(&hash) => {
+            if !leave_vms {
+                none_abandoned(&record.daemons, None, &record.config, vms)?;
+            }
+            unload(launchd, plist)?;
+            match found(plist)? {
+                Found::Nothing => {}
+                Found::File(hash) if record.plist_sha256.contains(&hash) => {
+                    remove_if_there(plist)?;
+                }
+                Found::File(_) | Found::Other => {
+                    return Err(ServiceError::Unloaded {
+                        error: Box::new(ServiceError::Modified(plist.clone())),
+                        restored: false,
+                    });
+                }
+            }
+            let left = clear_staged(plist, Some(&record))?;
+            forget(home, &record)?;
+            Ok(Uninstalled::Removed { left })
+        }
+        Found::File(_) | Found::Other => Err(ServiceError::Modified(plist.clone())),
+    }
+}
+
+/// What `doctor` can say of the installed service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum State {
+    /// Neither a record nor a plist.
+    NotInstalled,
+    /// A plist there that install did not write, or changed since.
+    NotOurs(PathBuf),
+    /// A record without its plist.
+    PlistGone {
+        /// Where it was.
+        plist: PathBuf,
+        /// The configuration it named.
+        config: PathBuf,
+    },
+    /// The plist is as written and names a program that is not there.
+    ProgramGone {
+        /// The program.
+        program: PathBuf,
+        /// The configuration it is given.
+        config: PathBuf,
+    },
+    /// As written; `loaded` is `launchctl print`'s answer.
+    Installed {
+        /// Whether launchd holds the job.
+        loaded: bool,
+    },
+}
+
+/// The installed service under `home`, read only.
+///
+/// # Errors
+/// [`ServiceError`] when it cannot be told.
+pub fn inspect(home: &Path, uid: u32, launchd: &mut dyn Launchd) -> Result<State, ServiceError> {
+    let Some(record) = read_record(home, uid)? else {
+        let plist = plist_path(home);
+        return Ok(match found(&plist)? {
+            Found::Nothing => State::NotInstalled,
+            Found::File(_) | Found::Other => State::NotOurs(plist),
+        });
+    };
+    Ok(match found(&record.plist)? {
+        Found::Nothing => State::PlistGone {
+            plist: record.plist,
+            config: record.config,
+        },
+        Found::File(hash) if record.plist_sha256.contains(&hash) => {
+            match record.programs.iter().find(|p| program(p).is_err()) {
+                Some(gone) => State::ProgramGone {
+                    program: gone.clone(),
+                    config: record.config.clone(),
+                },
+                None => State::Installed {
+                    loaded: launchd.loaded(LABEL).map_err(ServiceError::Launchctl)?,
+                },
+            }
+        }
+        Found::File(_) | Found::Other => State::NotOurs(record.plist),
+    })
+}

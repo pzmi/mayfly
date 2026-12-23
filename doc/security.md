@@ -15,9 +15,9 @@ local user can bind a loopback port, so:
   to start (exit 73), naming the setting, before the journal, the host id or the epoch floor
   exist. Pinned by
   `crates/mayfly-composition/tests/daemon.rs::should_refuse_to_start_and_write_nothing_when_the_metrics_port_is_taken`.
-- **Under launchd `KeepAlive` that is a crash loop**, and ADR 0031's crash-loop detection
-  (OPS-05, planned) can then start the host in safe mode: an unprivileged local user can stop
-  the runner service on a host with metrics configured.
+- **The installed service retries every 30 s** (ADR 0095): a taken port may free itself, so it
+  is not one of the refusals the service stays stopped for. Pinned by
+  `crates/mayfly-composition/src/daemon.rs` `tests::should_say_whether_a_restart_can_mend_each_error_when_asked`.
 - **The operator recovers by freeing the port or changing `[metrics] listen`** (another port, or
   removing the key, which turns the endpoint off).
 - **Considered and rejected:** starting without metrics, raising an ERROR and showing the
@@ -64,6 +64,30 @@ warn about it: it does not read a repository's visibility.
 - **What it is not.** A trust boundary: GitHub may still hand a runner started for a trusted job a
   fork's job assigned beside it. The in-guest hook that fails such a job before any step is IMG-02's,
   not built yet.
+
+### The launchd service (OPS-01, ADR 0095)
+
+- **Automatic login means the disk is not encrypted by FileVault** on a Mac that holds the App
+  key: the service is a LaunchAgent and runs only in a logged-in session, and macOS offers no
+  automatic login with FileVault on. Keep such a Mac physically secure.
+- **The log is not rotated.** The service's stderr goes to
+  `~/Library/Logs/mayfly/mayflyd.log` and grows until someone truncates it (the runbook says how).
+- **The job holds no secret**: the plist names paths and a `PATH`, and `service install` refuses an
+  `env:` App key reference. Pinned by
+  `crates/mayfly-composition/tests/service.rs::should_write_and_load_the_service_when_nothing_is_installed`
+  and `should_write_nothing_when_the_daemon_would_refuse_what_is_asked`.
+- **The plist's programs are not verified.** It names `mayflyd` beside the `mayfly` that installed
+  it and the first `tart` on the installer's `PATH`; whoever can write those files runs as the
+  service's user.
+- **Uninstall trusts the record** in the user's own home: whoever runs as that user can write
+  both, and can do anything the installer can anyway. It is followed only for mayfly's own label
+  and plist path, so it cannot point uninstall at another agent; the places it names to be asked
+  for VMs are believed.
+- **The service's daemon starts only in the places it was installed for**, which the plist names
+  (ADR 0095 decision 10); a link above them pointed elsewhere is not seen. Pinned by
+  `crates/mayfly-cli/tests/service.rs::should_start_nothing_when_the_configuration_has_left_the_installed_places`.
+- **`--leave-vms` leaves VMs that nothing manages**, running whatever job they hold, until a
+  `mayflyd` runs again with the same state directory.
 
 ### Who may have written the configuration and the image manifests (OPS-10, OPS-12; ADR 0091 decision 8, owner, 2026-12-21 and 2026-12-23)
 

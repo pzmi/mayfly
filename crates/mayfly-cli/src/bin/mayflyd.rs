@@ -14,17 +14,23 @@ fn main() -> ExitCode {
             );
             return ExitCode::SUCCESS;
         }
-        Ok(DaemonArgs::Run { config, role }) => (config, role),
+        Ok(DaemonArgs::Run {
+            config,
+            role,
+            launchd,
+            installed,
+        }) => (config, role, launchd, installed),
         Err(usage) => {
             eprintln!("mayflyd: {usage}");
             return ExitCode::from(mayfly_cli::USAGE);
         }
     };
-    let (config, role) = args;
+    let (config, role, launchd, installed) = args;
     let options = match mayfly_cli::daemon_options(
         config,
         env!("CARGO_PKG_VERSION"),
         mayfly_composition::paths::PlatformEnv::from_process(),
+        installed,
     ) {
         Ok(options) => options,
         Err(why) => {
@@ -36,7 +42,12 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("mayflyd: {error}");
-            ExitCode::from(error.exit_code())
+            let uid = mayfly_composition::trusted_file::effective_uid();
+            let (code, note) = mayfly_cli::ended(&error, launchd, uid);
+            if let Some(note) = note {
+                eprintln!("{note}");
+            }
+            ExitCode::from(code)
         }
     }
 }

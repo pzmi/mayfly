@@ -62,16 +62,24 @@ impl Fault {
     /// judged. Pinned by `tests::should_give_the_quoted_command_when_a_file_is_at_fault`.
     #[must_use]
     pub fn fix(&self, path: &Path) -> String {
-        let mut path = path.display().to_string().replace('\'', r"'\''");
-        if path.starts_with('-') {
-            path.insert_str(0, "./");
-        }
+        let path = shell_quoted(path);
         match self {
-            Self::OwnedByOther { euid, .. } => format!("sudo chown {euid} '{path}'"),
-            Self::Writable { sudo: false, .. } => format!("chmod go-w '{path}'"),
-            Self::Writable { sudo: true, .. } => format!("sudo chmod go-w '{path}'"),
+            Self::OwnedByOther { euid, .. } => format!("sudo chown {euid} {path}"),
+            Self::Writable { sudo: false, .. } => format!("chmod go-w {path}"),
+            Self::Writable { sudo: true, .. } => format!("sudo chmod go-w {path}"),
         }
     }
+}
+
+/// `path` as one word of a POSIX shell, so that a command naming it can be pasted. Pinned by
+/// `tests::should_give_the_quoted_command_when_a_file_is_at_fault`.
+#[must_use]
+pub fn shell_quoted(path: &Path) -> String {
+    let mut path = path.display().to_string().replace('\'', r"'\''");
+    if path.starts_with('-') {
+        path.insert_str(0, "./");
+    }
+    format!("'{path}'")
 }
 
 /// The rule, on a file's owner and mode and the user mayfly runs as. The owner is judged first:

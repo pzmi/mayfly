@@ -319,7 +319,7 @@ fn check_layout(tart: &TartConfig, bases: &BaseRecords) -> Result<(), ConfigErro
         .mode(0o700)
         .create(bases.dir());
     if created.is_err() {
-        return Err(ConfigError::UnsafeLayout(UnsafeLayout::NotADirectory(
+        return Err(ConfigError::UnsafeLayout(UnsafeLayout::Unreadable(
             bases.dir().to_path_buf(),
         )));
     }

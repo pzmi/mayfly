@@ -747,7 +747,9 @@ the next forces the stop; the third is P24, as SIGTERM always is. `[shutdown] bu
 ## 11. Operator interface
 
 `mayflyd [--config path] [--role all|control|data]` runs in the foreground by hand or under launchd
-(ADR 0031). `mayfly vm-shim` is internal (started by the daemon only). `mayfly` talks to the daemon
+(ADR 0031). As built (OPS-01, ADR 0095): `mayfly service install|uninstall` manages one
+LaunchAgent, which passes `mayflyd --launchd` so that a proven refusal exits 0 and is not
+restarted; uninstall refuses while VMs may run unless `--leave-vms`; its log is not rotated. `mayfly vm-shim` is internal (started by the daemon only). `mayfly` talks to the daemon
 over a `0600` Unix socket (peer-uid allowlist, default the service uid); every mutating command
 carries an actor and is journaled before it acts:
 
@@ -804,8 +806,8 @@ Support/mayfly` with `TART_HOME` at `<state>/tart`; on Linux `$XDG_STATE_HOME/ma
 (`~/.local/state/mayfly`) with `TART_HOME` at `$XDG_DATA_HOME/mayfly/tart`
 (`~/.local/share/mayfly/tart`). A configured `state_dir` alone puts `TART_HOME` at
 `<state_dir>/tart`; the configuration overrides every path. Nothing goes in a purgeable cache
-directory. Service mode configures `/Library/Application Support/mayfly` (macOS) or
-`/var/lib/mayfly` (Linux) explicitly (OPS-01). `mayflyd` also requires `[images]` (repository,
+directory. The macOS service uses the same per-user place as a terminal run (ADR 0095, owner,
+2026-12-23); a Linux service configures `/var/lib/mayfly` explicitly. `mayflyd` also requires `[images]` (repository,
 pinned runners, realm hosts) and `[host]`'s `vm_slots`, `macos_guests` (at most 2),
 `image_disk_gib` and `clone_disk_gib` (ADR 0052: no default for a fact of the host); each is
 optional for `config validate`.
@@ -888,7 +890,7 @@ As built (RT-04, ADR 0092, accepted 2026-12-21): the endpoint is opt-in (`[metri
 loopback only (a request must name a loopback `Host`), shown in `status`, and `mayfly doctor`
 notes "metrics off" without it. Logs go to stderr only, as JSON lines scrubbed of secret shapes,
 mayfly's own events at INFO by default (`[log] level`); OPS-01 rotates them or documents that
-it does not. Planned families (owner, 2026-12-21), each with the card that adds its producer:
+it does not (OPS-01: it does not rotate them, ADR 0095). Planned families (owner, 2026-12-21), each with the card that adds its producer:
 
 | Family | Card |
 |:--|:--|

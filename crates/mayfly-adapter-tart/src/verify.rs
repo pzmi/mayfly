@@ -419,8 +419,11 @@ pub fn identity(dir: &Path) -> Option<Identity> {
 /// user are trusted, nobody else may write there).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnsafeLayout {
-    /// It is missing, not a directory, or not an absolute path without `.` or `..`.
+    /// It is not a directory, or not an absolute path without `.` or `..`.
     NotADirectory(PathBuf),
+    /// It is missing, or the system could not look at or make it (a volume not mounted yet, an
+    /// I/O error, a permission): unlike every other variant, this may pass by itself.
+    Unreadable(PathBuf),
     /// A symlink that is not trusted: the directory itself is one, or a link on the way to it is
     /// owned by neither root nor the daemon's user, names `.` or `..` in its target, or is one
     /// more than [`MAX_LINKS`] followed (a loop).
@@ -504,7 +507,7 @@ pub fn check_private(dir: &Path) -> Result<(), UnsafeLayout> {
     let euid = rustix::process::geteuid().as_raw();
     check_path(dir)?;
     let own = facts(dir);
-    let own = own.ok_or_else(|| UnsafeLayout::NotADirectory(dir.to_path_buf()))?;
+    let own = own.ok_or_else(|| UnsafeLayout::Unreadable(dir.to_path_buf()))?;
     if !own.directory {
         return Err(UnsafeLayout::NotADirectory(dir.to_path_buf()));
     }
@@ -568,7 +571,7 @@ pub fn check_path(dir: &Path) -> Result<(), UnsafeLayout> {
     if pending.is_empty() {
         return Ok(());
     }
-    let root_facts = facts(&root).ok_or_else(|| UnsafeLayout::NotADirectory(root.clone()))?;
+    let root_facts = facts(&root).ok_or_else(|| UnsafeLayout::Unreadable(root.clone()))?;
     if !judge(root_facts, euid, true) {
         return Err(UnsafeLayout::UnsafeAncestor(root));
     }
@@ -582,7 +585,7 @@ pub fn check_path(dir: &Path) -> Result<(), UnsafeLayout> {
         let meta = match fs::symlink_metadata(&next) {
             Ok(meta) => meta,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(_) => return Err(UnsafeLayout::NotADirectory(shown)),
+            Err(_) => return Err(UnsafeLayout::Unreadable(shown)),
         };
         if meta.file_type().is_symlink() {
             links += 1;

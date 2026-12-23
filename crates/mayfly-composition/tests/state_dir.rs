@@ -192,8 +192,19 @@ fn should_refuse_the_lock_file_when_it_is_a_symlink() {
     // when
     let error = StateDirLock::acquire(root.path()).unwrap_err();
     // then
-    assert!(matches!(error, StateDirError::Io { action: "open", .. }));
-    assert!(error.to_string().starts_with("cannot open"), "{error}");
+    assert!(matches!(error, StateDirError::LockFileNotRegular { .. }));
+    assert_eq!(fs::read_to_string(&target).unwrap(), "");
+}
+
+#[test]
+fn should_refuse_the_lock_file_when_it_is_a_directory() {
+    // given
+    let root = private_dir();
+    fs::create_dir(root.path().join(LOCK_FILE_NAME)).unwrap();
+    // when
+    let error = StateDirLock::acquire(root.path()).unwrap_err();
+    // then
+    assert!(matches!(error, StateDirError::LockFileNotRegular { .. }));
 }
 
 // `mknodat` is not offered on macOS targets; the branch it reaches is platform-neutral.

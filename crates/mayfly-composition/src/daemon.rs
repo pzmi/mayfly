@@ -214,8 +214,9 @@ use crate::identity::{IdentityError, host_id, random_bytes};
 use crate::link_socket::{Greeted, LinkListener};
 use crate::manifest::{self, Manifest};
 use crate::operator;
-use crate::operator::server::{Listener, Operators, Service};
-use crate::paths::{self, Places, PlatformEnv};
+use crate::operator::server::{BindError, Listener, Operators, Service};
+use crate::paths::{self, Places, PlatformEnv, Whereabouts};
+use crate::service::plist::LABEL;
 use crate::state_dir::{StateDirError, StateDirLock};
 use crate::supervise::{Cuttable, Notifier, Seams, SessionCut, Shutdown, ShutdownSignal, Stops};
 use crate::trusted_file;
@@ -225,8 +226,8 @@ use crate::trusted_file;
 pub const COARSE: Duration = Duration::from_secs(60);
 
 /// The longest a P24 stop takes before the daemon stops waiting for its loops; the runtime is
-/// then given [`RUNTIME_SHUTDOWN`] more, so the process exits within 30 s (OPS-01's launchd
-/// `ExitTimeOut` must be at least that).
+/// then given [`RUNTIME_SHUTDOWN`] more, so the process exits within 30 s. The service's
+/// `ExitTimeOut` is computed from both (`service::plist::EXIT_TIMEOUT`).
 pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(25);
 
 /// How long the runtime's remaining tasks (blocking file work) get once the daemon stopped.
@@ -285,6 +286,9 @@ pub struct Options {
     /// The variables the default places are read from ([`PlatformEnv::from_process`] in the
     /// binary; a test passes its own).
     pub env: PlatformEnv,
+    /// The places `service install` wrote into the plist, when this run is the service's: a
+    /// configuration that resolves to any other starts nothing ([`DaemonError::Moved`]).
+    pub installed: Option<Whereabouts>,
 }
 
 /// The ready report of a run: recovery completed (or safe mode reported), the host side's
@@ -333,6 +337,15 @@ impl std::fmt::Display for Ready {
 pub enum DaemonError {
     /// The configuration did not load or lacks what the daemon needs.
     Config(LoadError),
+    /// The configuration no longer gives the places the service was installed for.
+    Moved {
+        /// The configuration.
+        config: PathBuf,
+        /// What the plist says.
+        installed: Box<Whereabouts>,
+        /// What the configuration gives now.
+        configured: Box<Whereabouts>,
+    },
     /// The state directory could not be locked or used.
     StateDir(StateDirError),
     /// The state directory or `TART_HOME`, or an ancestor of either, lets someone else swap it
@@ -360,9 +373,9 @@ pub enum DaemonError {
     /// The data plane did not enter the session the control plane opened.
     Session(String),
     /// The operator socket could not be opened.
-    Socket(crate::operator::server::BindError),
+    Socket(BindError),
     /// The link socket of `--role control` could not be opened (LNK-01).
-    LinkSocket(crate::operator::server::BindError),
+    LinkSocket(BindError),
     /// The link ended before the run's recovery completed.
     SessionLost,
     /// The metrics endpoint `[metrics] listen` names could not be bound (RT-04).
@@ -377,6 +390,7 @@ impl DaemonError {
     pub const fn exit_code(&self) -> u8 {
         match self {
             Self::Config(e) => e.exit_code(),
+            Self::Moved { .. } => exit_code::CONFIG_INVALID,
             Self::StateDir(e) => e.exit_code(),
             Self::Places(_) | Self::Socket(_) | Self::LinkSocket(_) | Self::Metrics(_) => {
                 exit_code::STATE_DIR_UNUSABLE
@@ -392,12 +406,64 @@ impl DaemonError {
             | Self::SessionLost => exit_code::FAILED,
         }
     }
+
+    /// Whether starting again, with nothing changed by anyone, may succeed: what a service
+    /// manager that restarts on failure needs to know (`mayflyd --launchd`, ADR 0095). `false`
+    /// only for a proven refusal: content that was read and is invalid, a wrong owner, mode or
+    /// kind of file, a lock another `mayflyd` holds, a journal of a newer build, a corrupt
+    /// floor. Everything that could not be had (an I/O error, a file or volume not there, a
+    /// port in use) is `true`, as is a failed probe or session. Pinned by
+    /// `tests::should_say_whether_a_restart_can_mend_each_error_when_asked`.
+    #[must_use]
+    pub fn restart_can_mend(&self) -> bool {
+        use mayfly_adapter_tart::ConfigError as Images;
+        use mayfly_adapter_tart::verify::UnsafeLayout;
+        let layout = |e: &UnsafeLayout| matches!(e, UnsafeLayout::Unreadable(_));
+        match self {
+            Self::Config(e) => e.may_pass(),
+            // the plist and the file were both read: only someone's change ends the difference
+            Self::Moved { .. } => false,
+            Self::StateDir(e) => matches!(e, StateDirError::Io { .. }),
+            Self::Places(e) => layout(e),
+            Self::Identity(e) => !matches!(e, IdentityError::Invalid(_)),
+            Self::Journal(e) => !matches!(e, OpenError::SchemaAboveBuild { .. }),
+            Self::Floor(e) => e.unread,
+            Self::Images(e) => matches!(e, Images::UnsafeLayout(l) if layout(l)),
+            Self::Socket(e) | Self::LinkSocket(e) => match e {
+                BindError::Directory(l) | BindError::FallbackDirectory(l) => layout(l),
+                BindError::Io(_) => true,
+                BindError::Occupied(_) | BindError::TooLong(_) => false,
+            },
+            Self::FloorMissing { .. }
+            | Self::Start(_)
+            | Self::Startup(_)
+            | Self::Session(_)
+            | Self::SessionLost
+            | Self::Metrics(_) => true,
+        }
+    }
 }
 
 impl std::fmt::Display for DaemonError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Config(e) => e.fmt(f),
+            Self::Moved {
+                config,
+                installed,
+                configured,
+            } => write!(
+                f,
+                "the service was installed for state_dir {}, TART_HOME {} and socket {}, and {} now gives state_dir {}, TART_HOME {} and socket {}: nothing was started. Either put the installed values back, then `launchctl kickstart gui/$(id -u)/{LABEL}`; or install the service for the new ones: `{}`, which first asks a mayflyd at the installed socket for its VMs (to drain them, start it with the installed values)",
+                installed.state_dir.display(),
+                installed.tart_home.display(),
+                installed.socket.display(),
+                config.display(),
+                configured.state_dir.display(),
+                configured.tart_home.display(),
+                configured.socket.display(),
+                crate::service::replace_command(config),
+            ),
             Self::StateDir(e) => e.fmt(f),
             Self::Places(e) => write!(
                 f,
@@ -1159,6 +1225,21 @@ pub async fn run_control(
 /// checked, ancestors included, before anything is written in either.
 pub(crate) fn prepared(options: &Options) -> Result<Loaded, DaemonError> {
     let loaded = load(&options.config, &options.env).map_err(DaemonError::Config)?;
+    // before anything is written, in the new places above all (ADR 0095)
+    if let Some(installed) = &options.installed {
+        let configured = paths::whereabouts(
+            loaded.config.state_dir.as_deref(),
+            &loaded.places,
+            &options.env,
+        );
+        if configured != *installed {
+            return Err(DaemonError::Moved {
+                config: options.config.clone(),
+                installed: Box::new(installed.clone()),
+                configured: Box::new(configured),
+            });
+        }
+    }
     let Places {
         state_dir,
         tart_home,
@@ -2698,5 +2779,188 @@ mod tests {
         // then
         assert!(!caught_up);
         assert_eq!(attempts.get(), 1);
+    }
+
+    #[test]
+    fn should_say_whether_a_restart_can_mend_each_error_when_asked() {
+        // given: every variant, and every inner case that is judged differently
+        use crate::config::{ConfigError, ConfigErrorKind, ConfigErrors};
+        use crate::operator::server::BindError;
+        use mayfly_adapter_tart::ConfigError as Images;
+        use mayfly_adapter_tart::verify::UnsafeLayout;
+        use std::io::{Error, ErrorKind};
+        let at = || std::path::PathBuf::from("/p");
+        let io = |kind| Error::new(kind, "x");
+        let read = |kind| {
+            DaemonError::Config(LoadError::Read {
+                path: at(),
+                source: io(kind),
+            })
+        };
+        let problem = |kind| ConfigError {
+            field: "f".to_owned(),
+            kind,
+            problem: "p".to_owned(),
+            fix: "f".to_owned(),
+        };
+        let invalid = |kinds: &[ConfigErrorKind]| {
+            DaemonError::Config(LoadError::Invalid(ConfigErrors(
+                kinds.iter().map(|k| problem(*k)).collect(),
+            )))
+        };
+        let floor = |unread| DaemonError::Floor(FloorUnreadable { path: at(), unread });
+        let cases = [
+            (
+                DaemonError::Moved {
+                    config: at(),
+                    installed: Box::default(),
+                    configured: Box::default(),
+                },
+                false,
+            ),
+            (read(ErrorKind::NotFound), true),
+            (read(ErrorKind::PermissionDenied), true),
+            (read(ErrorKind::InvalidData), false),
+            (read(ErrorKind::InvalidInput), false),
+            (invalid(&[ConfigErrorKind::Unreadable]), true),
+            (invalid(&[ConfigErrorKind::Invalid]), false),
+            (
+                invalid(&[ConfigErrorKind::Unreadable, ConfigErrorKind::Missing]),
+                false,
+            ),
+            (
+                DaemonError::Config(LoadError::Refused {
+                    path: at(),
+                    fault: crate::trusted_file::Fault::Writable {
+                        mode: 0o666,
+                        sudo: false,
+                    },
+                }),
+                false,
+            ),
+            (
+                DaemonError::StateDir(StateDirError::Io {
+                    action: "open",
+                    path: at(),
+                    source: io(ErrorKind::Other),
+                }),
+                true,
+            ),
+            (
+                DaemonError::StateDir(StateDirError::Locked {
+                    lock_file: at(),
+                    holder: None,
+                }),
+                false,
+            ),
+            (
+                DaemonError::StateDir(StateDirError::NotADirectory { path: at() }),
+                false,
+            ),
+            (
+                DaemonError::StateDir(StateDirError::NotOwned {
+                    path: at(),
+                    owner: 1,
+                    daemon: 2,
+                }),
+                false,
+            ),
+            (
+                DaemonError::StateDir(StateDirError::BadMode {
+                    path: at(),
+                    mode: 0o777,
+                    required: 0o700,
+                }),
+                false,
+            ),
+            (
+                DaemonError::StateDir(StateDirError::LockFileNotRegular { path: at() }),
+                false,
+            ),
+            (DaemonError::Places(UnsafeLayout::Unreadable(at())), true),
+            (
+                DaemonError::Places(UnsafeLayout::NotADirectory(at())),
+                false,
+            ),
+            (DaemonError::Places(UnsafeLayout::Symlink(at())), false),
+            (DaemonError::Places(UnsafeLayout::OwnedByOther(at())), false),
+            (DaemonError::Places(UnsafeLayout::OpenToOthers(at())), false),
+            (
+                DaemonError::Places(UnsafeLayout::UnsafeAncestor(at())),
+                false,
+            ),
+            (DaemonError::Identity(IdentityError::Invalid(at())), false),
+            (
+                DaemonError::Identity(IdentityError::MissingWithJournal(at())),
+                true,
+            ),
+            (
+                DaemonError::Identity(IdentityError::Io(at(), io(ErrorKind::Other))),
+                true,
+            ),
+            (
+                DaemonError::Journal(OpenError::SchemaAboveBuild {
+                    store: 9,
+                    compat_floor: 9,
+                    build: 1,
+                }),
+                false,
+            ),
+            (
+                DaemonError::Journal(OpenError::Durability {
+                    setting: "s",
+                    found: "f".to_owned(),
+                }),
+                true,
+            ),
+            (floor(true), true),
+            (floor(false), false),
+            (
+                DaemonError::FloorMissing {
+                    path: at(),
+                    evidence: "VMs".to_owned(),
+                },
+                true,
+            ),
+            (DaemonError::Images(Images::Repository), false),
+            (DaemonError::Images(Images::Runner("x".to_owned())), false),
+            (DaemonError::Images(Images::Deployment), false),
+            (DaemonError::Images(Images::SignaturesUnsupported), false),
+            (
+                DaemonError::Images(Images::UnsafeLayout(UnsafeLayout::Unreadable(at()))),
+                true,
+            ),
+            (
+                DaemonError::Images(Images::UnsafeLayout(UnsafeLayout::OpenToOthers(at()))),
+                false,
+            ),
+            (DaemonError::Start("x"), true),
+            (DaemonError::Session("x".to_owned()), true),
+            (DaemonError::SessionLost, true),
+            (DaemonError::Metrics(io(ErrorKind::AddrInUse)), true),
+            (
+                DaemonError::Socket(BindError::Directory(UnsafeLayout::Unreadable(at()))),
+                true,
+            ),
+            (
+                DaemonError::Socket(BindError::FallbackDirectory(UnsafeLayout::Symlink(at()))),
+                false,
+            ),
+            (DaemonError::Socket(BindError::Occupied(at())), false),
+            (DaemonError::Socket(BindError::TooLong(at())), false),
+            (
+                DaemonError::LinkSocket(BindError::Io(io(ErrorKind::AddrInUse))),
+                true,
+            ),
+            (DaemonError::LinkSocket(BindError::TooLong(at())), false),
+        ];
+
+        for (error, mends) in cases {
+            // when
+            let found = error.restart_can_mend();
+
+            // then
+            assert_eq!(found, mends, "{error:?}");
+        }
     }
 }

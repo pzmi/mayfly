@@ -18,8 +18,8 @@
 //! `<state>/mayfly.sock` on macOS (ADR 0091 decision 5). A default place whose path would
 //! not fit a socket address ([`SOCKET_PATH_MAX`]; a long `HOME` puts the macOS one past it)
 //! falls back on macOS to `$TMPDIR/mayfly-<uid>.sock`, the per-user private temporary directory
-//! (RT-03F). Service mode under launchd or systemd configures `/Library/Application
-//! Support/mayfly` or `/var/lib/mayfly` explicitly (OPS-01).
+//! (RT-03F). The macOS service uses these places as a terminal run does (ADR 0095); a Linux
+//! service configures `/var/lib/mayfly` explicitly.
 //!
 //! An XDG variable is used only when absolute (the XDG specification: a relative one is
 //! invalid and ignored); `HOME` likewise. With no usable `HOME` there is no default and the
@@ -157,6 +157,33 @@ pub fn resolve(
     })
 }
 
+/// Where a `mayflyd` keeps what it holds, and where it answers: what `service install` writes
+/// into the plist, what `mayflyd` compares its configuration with, and what the install record
+/// keeps.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Whereabouts {
+    /// Its state directory, as the configuration resolved it.
+    pub state_dir: PathBuf,
+    /// Its `TART_HOME`.
+    pub tart_home: PathBuf,
+    /// Its operator socket.
+    pub socket: PathBuf,
+}
+
+/// The places and the operator socket ([`socket`]) of a configuration: the one reading install
+/// and `mayflyd` share, so the two compare alike. The paths are the configuration's as written
+/// (absolute, or it is refused): nothing is looked up on disk, so a volume not mounted yet gives
+/// the same answer as a mounted one, and a link that is pointed elsewhere is not seen. Pinned by
+/// `crates/mayfly-cli/tests/service.rs::should_start_nothing_when_the_configuration_has_left_the_installed_places`.
+#[must_use]
+pub fn whereabouts(configured: Option<&Path>, places: &Places, env: &PlatformEnv) -> Whereabouts {
+    Whereabouts {
+        state_dir: places.state_dir.clone(),
+        tart_home: places.tart_home.clone(),
+        socket: socket(configured, places, env),
+    }
+}
+
 /// The operator socket's file name.
 pub const SOCKET: &str = "mayfly.sock";
 
@@ -283,12 +310,12 @@ pub fn prepare_private(dir: &Path) -> Result<(), UnsafeLayout> {
                 std::fs::DirBuilder::new()
                     .mode(0o700)
                     .create(&path)
-                    .map_err(|_| UnsafeLayout::NotADirectory(path.clone()))?;
+                    .map_err(|_| UnsafeLayout::Unreadable(path.clone()))?;
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
-                    .map_err(|_| UnsafeLayout::NotADirectory(path.clone()))?;
+                    .map_err(|_| UnsafeLayout::Unreadable(path.clone()))?;
                 check_private(&path)?;
             }
-            Err(_) => return Err(UnsafeLayout::NotADirectory(path)),
+            Err(_) => return Err(UnsafeLayout::Unreadable(path)),
         }
     }
     check_private(dir)

@@ -1,0 +1,128 @@
+# 0095. The launchd service: a LaunchAgent, exit 0 for what a restart cannot mend, a proven uninstall
+
+Date: 2026-12-23
+
+## Status
+
+Accepted (owner, 2026-12-23): decisions 1 to 4. The owner was asked about the label, the state
+directory, staying stopped after a proven refusal and uninstalling while jobs run. Decisions 5 to
+9 are the implementation's, and decision 10 is the choice of the orchestrator that ran OPS-01;
+none of those was put to the owner.
+
+Amends ADR 0031 decision 1 ("No flag changes the daemon's semantics between the two"):
+`--launchd` changes what one end of the process reports.
+Amends ADR 0091 decision 5 (see its amendment of 2026-12-23).
+
+## Context
+
+ADR 0031 fixes a LaunchAgent in an auto-login session, installed by `mayfly service install`, with
+`KeepAlive`, `ThrottleInterval` and `ExitTimeOut`, and asks that a refused second instance is not
+restarted forever. It leaves open how. launchd's `KeepAlive` cannot select on an exit code:
+`SuccessfulExit` only tells an exit with status 0 from any other end (`launchd.plist(5)`). The
+daemon's codes (78, 69, 73) are a documented contract (ADR 0046) and stay. launchd sends `SIGTERM`,
+waits `ExitTimeOut`, then sends `SIGKILL`; when a job ends it kills what is left of the job's
+process group. A VM's `tart run` runs under its shim in the shim's own session (ADR 0037).
+
+## Decision
+
+1. **The label is `io.github.pzmi.mayfly`.**
+2. **The service uses the per-user default state directory**, the one a run from a terminal uses
+   (`~/Library/Application Support/mayfly`), so there is one state and one lock and no `sudo`.
+   The configuration may name another. Install prints the one in use.
+3. **Stay stopped only for a proven refusal.** The plist sets `KeepAlive` to
+   `{SuccessfulExit: false}` and passes `mayflyd --launchd`. Under that flag, after logging the
+   real error, `mayflyd` exits 0 for: bad content, a wrong owner or permissions, another
+   `mayflyd` already running, and data from a newer version. Anything that may heal, such as a
+   disk not mounted yet or a taken port, ends with its own code and is retried every 30 s.
+   Nothing alerts the operator of a stopped service; `mayfly doctor` shows the log and the
+   command that starts it again.
+
+   The implementation's reading of the owner's list (`DaemonError::restart_can_mend`): a corrupt
+   epoch floor and a socket path too long are bad content; a symlink, or a file of the wrong
+   kind, where a private directory or a regular lock file must be counts with wrong owner or
+   permissions; an input/output error, a missing file or directory and everything not listed
+   here is retried. So a configuration or other file that cannot be read (permission denied) is
+   retried, though an ownership or mode that was read and is wrong is not: a macOS privacy grant
+   can heal it with no file changed. A `state_dir` that is itself a mount point can show, before
+   the volume is mounted, as a root-owned folder, which counts as a wrong owner and stays
+   stopped: use a folder below the mount point.
+4. **Uninstall refuses while VMs may run.** `mayfly service uninstall` asks `mayflyd` for its
+   VMs and, if it has any or cannot be asked, changes nothing, says so and names
+   `mayfly host drain`. `--leave-vms` uninstalls anyway: the VMs that run are left, and nothing
+   manages or removes them until a `mayflyd` runs again with that state directory. The answer is
+   of the moment it was asked: a job may take a VM between it and the unload. A host whose drain
+   has finished admits no new VM, so a drain first closes that window.
+5. **`install --replace` (the implementation's choice).** A replacement restarts the daemon, and
+   the next one adopts the VMs from the journal and `tart`, so it goes on while VMs run. A
+   replacement that changes the state directory, `TART_HOME` or the socket, by another
+   configuration or by an edit of the same one, is refused like an uninstall unless the daemon
+   there answers that it has no VM, or `--leave-vms`. Until the new service is in place the
+   record holds the old places and the new (the table at `service::install`). Uninstall asks
+   every place on record, also when the plist is already gone.
+6. **What the plist says.** `ProgramArguments` with absolute paths; `PATH` headed by `tart`'s
+   directory and no other variable; stderr to `~/Library/Logs/mayfly/mayflyd.log`, `Umask`
+   0o077; `LimitLoadToSessionType` `Aqua`; `ProcessType` `Interactive`; `ThrottleInterval` 30 s;
+   `ExitTimeOut` 45 s, the stop's two bounds (25 s for the loops, 5 s for the runtime) and a
+   margin. `SIGTERM` is P24 at once (ADR 0031): no job is waited for, and a running job's VM
+   keeps running under its shim. A daemon that is still starting does not hear `SIGTERM`
+   (ADR 0094) and may be killed at 45 s, which the next start recovers from as from a crash.
+7. **Install refuses what it can tell the daemon would refuse** without starting it: the
+   configuration as `mayflyd` loads it, the directories, a socket path too long, an `env:` App
+   key reference (the job's environment holds no secret), the programs, a `mayflyd` already
+   holding the state directory, and root. It never edits the configuration and never uses
+   `sudo`. After loading the job it looks for the daemon for ten seconds and says whether one
+   answered. The App key, GitHub, the journal and the metrics port are judged only by a start.
+8. **Proof and programs.** Install records the label, the plist's path and SHA-256, and each
+   state directory, `TART_HOME` and socket a daemon of the service may have VMs in, in `~/Library/Application Support/mayfly/service.json`
+   before it writes the plist. A plist is replaced or removed only when its bytes match the
+   record; directories are removed only when install made them and they are empty. A record
+   naming another label or plist path than mayfly's own is refused and nothing is touched: a
+   later rename brings its own migration. One `service` command runs at a time (a lock on the
+   home directory), and the plist is read again just before it is replaced or removed. `launchctl`
+   is run through the process runner of the Tart adapter from `mayfly-composition`: argv only, a
+   cleared environment, its own process group, a deadline; only its exit status is read, and
+   only the status for "no such service" means not loaded.
+9. **The log is not rotated**: a `newsyslog.d` entry needs root, and launchd opens
+   `StandardErrorPath` when it starts the job.
+10. **The plist names the places (the orchestrator's choice, not the owner's).** Install writes
+    the state directory, `TART_HOME` and operator socket it resolved into the job's arguments:
+    `--installed-state-dir`, `--installed-tart-home`, `--installed-socket`. A `mayflyd` given
+    them starts nothing and writes nothing when its configuration resolves to any other, a
+    proven refusal (exit 78, or 0 under `--launchd`) that names the commands to run. So a login,
+    a crash or a `kickstart` after an edit cannot start the service's daemon in a place the
+    record does not hold, and a moved place changes the plist's bytes. Both sides read the
+    places with one function (`paths::whereabouts`) and compare the paths as the configuration
+    writes them (it refuses relative ones): nothing is looked up on disk, so a volume not
+    mounted yet is not a mismatch and stays retried. **Not seen:** a link above the state
+    directory or `TART_HOME` that is pointed elsewhere. **One case depends on the
+    environment:** when the default socket path is too long (a long `HOME`), it is below
+    `TMPDIR`; an install run with another `TMPDIR` than launchd gives the job writes a socket
+    the daemon does not resolve, and it stays stopped. Naming `state_dir` avoids it.
+
+## Consequences
+
+- **After an edit of a place and a restart, the service stays down and its VMs are unmanaged**
+  until someone puts the old values back and starts it, or runs install. `install --replace`
+  then cannot ask the old daemon, so it needs the old values back first, or `--leave-vms`.
+  Nothing alerts anyone (decision 3).
+
+- Under launchd the exit status no longer names the refusal; the log does. A refused service
+  stays loaded and not running until someone kickstarts it or logs in again.
+- A `SIGTERM` from anyone ends the service until the next login or a kickstart, since a clean stop
+  is status 0.
+- A `mayflyd` older than `--launchd` and the `--installed-*` arguments would exit 64 on the installed plist and be restarted every
+  30 s: install the service again after a rollback. No release with a service has shipped.
+- Implemented by OPS-01. Pinned by `crates/mayfly-composition/tests/service.rs`, the golden plist,
+  `crates/mayfly-cli/tests/service.rs` and
+  `daemon::tests::should_say_whether_a_restart_can_mend_each_error_when_asked`.
+- What only a Mac can show (that launchd behaves as its manual pages say) is the owner's check.
+
+## Alternatives considered
+
+- `KeepAlive: true`: restarts a refused daemon every `ThrottleInterval` for ever.
+- `KeepAlive: {Crashed: true}`: a session that ends with an error would not be restarted.
+- A wrapper script that maps codes: a shell between launchd and the daemon, and the signal to
+  forward.
+- A marker file watched by `PathState`: `launchd.plist(5)` advises against it as race-prone.
+- A state directory under `/Library` for the service: needs `sudo`, and a run from a terminal
+  would have its own state and lock beside the service's on one Mac.

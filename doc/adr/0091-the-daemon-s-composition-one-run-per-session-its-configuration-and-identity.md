@@ -9,6 +9,7 @@ Accepted (owner, 2026-12-21), with its two extensions: "Image manifests and pinn
 Amended 2026-12-22 (owner, ADR 0094): decision 3, for the split roles: under
 `--role control` a link that ends, at any point, is followed by the wait for the next data plane.
 Amended 2026-12-23 (owner): decision 8, the configuration file, a file's owner and the folders.
+Amended 2026-12-23 (owner, OPS-01, ADR 0095): decision 5, the macOS service's state directory.
 
 ## Context
 
@@ -66,7 +67,9 @@ by the plan and the ADRs it builds on:
    overrides every path. Nothing goes in a cache directory, which the system may purge. With no
    absolute `HOME` there is no default, and `mayflyd` asks for `state_dir` (exit 78). Service mode
    (launchd or systemd) sets `/Library/Application Support/mayfly` or `/var/lib/mayfly` in its
-   configuration (OPS-01). The operator socket (RT-03, as built 2026-11-13) is
+   configuration (OPS-01). *(Amended 2026-12-23, owner, ADR 0095: the macOS LaunchAgent uses the
+   per-user default above, as a terminal run does, so there is one state and one lock and no
+   `sudo`; the configuration may still name another.)* The operator socket (RT-03, as built 2026-11-13) is
    `<state_dir>/mayfly.sock` when the configuration names `state_dir`, so one setting moves it
    with everything else and two daemons with their own state directories never share one; with
    no `state_dir`, it is `$XDG_RUNTIME_DIR/mayfly.sock` on Linux when that variable is absolute,

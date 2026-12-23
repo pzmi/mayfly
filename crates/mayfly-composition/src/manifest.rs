@@ -588,11 +588,19 @@ fn mismatch(index: usize, problem: String, fix: String) -> ConfigError {
 #[must_use]
 pub fn load_problems(index: usize, error: ManifestLoadError) -> Vec<ConfigError> {
     match error {
-        ManifestLoadError::Read { source, .. } => vec![mismatch(
-            index,
-            format!("cannot be read: {source}"),
-            "write the image's manifest there; `mayfly image verify <path>` checks one".to_owned(),
-        )],
+        ManifestLoadError::Read { source, .. } => vec![ConfigError {
+            kind: if crate::config::about_the_file(&source) {
+                ConfigErrorKind::Invalid
+            } else {
+                ConfigErrorKind::Unreadable
+            },
+            ..mismatch(
+                index,
+                format!("cannot be read: {source}"),
+                "write the image's manifest there; `mayfly image verify <path>` checks one"
+                    .to_owned(),
+            )
+        }],
         ManifestLoadError::Refused { path, fault } => vec![mismatch(
             index,
             fault.problem(&path, STAKE),

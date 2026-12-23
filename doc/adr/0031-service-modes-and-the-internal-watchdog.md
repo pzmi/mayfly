@@ -12,6 +12,8 @@ Amended 2026-12-22 (owner, ADR 0094) for the experimental split roles only: Ctrl
 graceful stop ends at once and idle VMs stay until the next start. `--role all` is unchanged.
 Amended 2026-12-22 (owner, RT-05b): the graceful stop removes listening runners at GitHub and
 follows real jobs to their end (see the last section).
+Amended 2026-12-23 (owner, ADR 0095): decision 1's "no flag changes the daemon's semantics"
+no longer holds for `--launchd`, which changes what one end of the process reports.
 
 ## Context
 

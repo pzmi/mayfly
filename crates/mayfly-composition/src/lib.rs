@@ -42,6 +42,7 @@ pub mod manifest;
 pub mod metrics;
 pub mod operator;
 pub mod paths;
+pub mod service;
 pub mod sizing;
 pub mod state_dir;
 pub mod supervise;

@@ -251,7 +251,19 @@ impl StateDirLock {
             .mode(FILE_MODE)
             .custom_flags(OFlags::NOFOLLOW.bits().cast_signed())
             .open(&lock_path)
-            .map_err(io("open", &lock_path))?;
+            .map_err(|error| {
+                // a symlink or a directory in the lock file's place is what it is until an
+                // operator moves it, unlike an input or output error (ADR 0095)
+                let in_the_way = error.raw_os_error() == Some(Errno::LOOP.raw_os_error())
+                    || error.kind() == std::io::ErrorKind::IsADirectory;
+                if in_the_way {
+                    StateDirError::LockFileNotRegular {
+                        path: lock_path.clone(),
+                    }
+                } else {
+                    io("open", &lock_path)(error)
+                }
+            })?;
         let meta = file.metadata().map_err(io("inspect", &lock_path))?;
         if !meta.is_file() {
             return Err(StateDirError::LockFileNotRegular { path: lock_path });
@@ -276,6 +288,25 @@ impl StateDirLock {
         Ok(Self {
             state_dir: state_dir.to_path_buf(),
             _file: file,
+        })
+    }
+
+    /// Whether a `mayflyd` holds a lock on `state_dir` now: asks for a shared lock on each
+    /// lock file that is there, and writes and creates nothing. A directory or file it cannot
+    /// open answers `false`. While it asks, it holds the shared lock for an instant, and a
+    /// `mayflyd` started in that instant is refused the lock as if another held it
+    /// (`doc/runbook.md`). Pinned by
+    /// `tests/service.rs::should_refuse_to_install_when_a_mayflyd_holds_the_state_directory`.
+    #[must_use]
+    pub fn held(state_dir: &Path) -> bool {
+        [LOCK_FILE_NAME, DATA_LOCK_FILE_NAME].iter().any(|name| {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed())
+                .open(state_dir.join(name))
+                .is_ok_and(|file| {
+                    flock(&file, FlockOperation::NonBlockingLockShared) == Err(Errno::WOULDBLOCK)
+                })
         })
     }
 
