@@ -46,6 +46,16 @@
       "detail": "no VM vanished outside mayfly"
     },
     {
+      "name": "quarantine",
+      "verdict": "ok",
+      "detail": "no quarantined VM waits for you"
+    },
+    {
+      "name": "provider",
+      "verdict": "ok",
+      "detail": "no effect the provider cannot answer"
+    },
+    {
       "name": "metrics",
       "verdict": "ok",
       "detail": "metrics off: `[metrics] listen` is not set, so nothing listens"

@@ -84,6 +84,34 @@ pub enum Request {
     /// `mayfly doctor`'s ask of the trust checks (GH-08): [`Trust`]. An older daemon answers
     /// `unknown_command`.
     Trust,
+    /// `mayfly quarantine list` (CP-06): [`QuarantineList`]. An older daemon answers this and
+    /// the two below `unknown_command`.
+    QuarantineList,
+    /// `mayfly quarantine inspect <attempt>`: [`QuarantinedVm`]. An open case records who
+    /// looked.
+    QuarantineInspect {
+        /// The attempt, which names its case.
+        attempt: String,
+    },
+    /// `mayfly quarantine resolve <attempt> --delete|--release|--keep`.
+    QuarantineResolve {
+        /// The attempt, which names its case.
+        attempt: String,
+        /// What becomes of the VM.
+        resolution: QuarantineResolution,
+    },
+}
+
+/// How an operator resolves a quarantine case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuarantineResolution {
+    /// Stop and delete the VM, with its ownership proof.
+    Delete,
+    /// Close the case of a VM that is gone: refused until a listing taken since shows it absent.
+    Release,
+    /// Close the case and keep the VM, its disk and its slot as they are.
+    Keep,
 }
 
 /// The longest history `events --since` reads: seven days. Reading history enumerates every
@@ -120,6 +148,9 @@ pub const COMMANDS: &[&str] = &[
     "events",
     "reaper",
     "trust",
+    "quarantine_list",
+    "quarantine_inspect",
+    "quarantine_resolve",
 ];
 
 /// Why a request was not served.
@@ -344,6 +375,11 @@ pub struct OpenCase {
     pub opened_at: u64,
     /// The level its age reached (`ticket`, `page`), or `null` before the first.
     pub level: Option<String>,
+    /// `delete_with_proof` for a case resolved so whose VM is still held, because the delete was
+    /// cut off before the VM left quarantine: the operator asks for it again. Absent for an open
+    /// case; an older client ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
 }
 
 /// An effect whose outcome the provider cannot tell.
@@ -413,6 +449,61 @@ pub struct Vm {
     /// The desync, when its VM vanished outside mayfly (`inventory`, `stop_vm`, `start_vm`).
     pub desync: Option<String>,
     /// The desync in plain words.
+    pub note: Option<String>,
+}
+
+/// `quarantine list`: every case that waits for an operator, and every kept VM still in
+/// quarantine, by attempt id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantineList {
+    /// The cases.
+    pub cases: Vec<QuarantinedVm>,
+}
+
+/// One quarantine case and the VM it is about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantinedVm {
+    /// The attempt, which names the case.
+    pub attempt: String,
+    /// Its pool.
+    pub pool: String,
+    /// Its host.
+    pub host: String,
+    /// Its VM's name.
+    pub vm: String,
+    /// Why it was quarantined when the case opened.
+    pub reason: String,
+    /// Why it is quarantined now, which may have changed since; `null` once it left quarantine.
+    pub current_reason: Option<String>,
+    /// Whether the case waits for an operator.
+    pub open: bool,
+    /// Whether an operator inspected it since it opened.
+    pub inspected: bool,
+    /// When it opened, Unix-epoch milliseconds.
+    pub opened_at: u64,
+    /// The level its age reached (`ticket`, `page`), or `null` before the first.
+    pub level: Option<String>,
+    /// How it was resolved (`delete_with_proof`, `released_observed_absent`, `keep`), or
+    /// `null` while it is open.
+    pub resolution: Option<String>,
+    /// The attempt's phase: `quarantined` while the VM is kept; another once it was seen gone
+    /// or an operator had it deleted.
+    pub phase: String,
+    /// The directive the attempt waits on.
+    pub pending: Option<String>,
+    /// Whether that directive's outcome is unknown.
+    pub pending_unknown: bool,
+    /// The disk it held when the case opened.
+    pub disk_bytes: u64,
+    /// The memory it held then, while its VM ran.
+    pub memory_bytes: Option<u64>,
+    /// Whether it holds one of the host's macOS guest slots.
+    pub macos_guest: bool,
+    /// The VM's recorded instance id, the proof a delete needs; `null` when none was.
+    pub instance_id: Option<String>,
+    /// The journaled events the case rests on.
+    pub evidence: Vec<String>,
+    /// What to know before resolving it, in plain words.
     pub note: Option<String>,
 }
 

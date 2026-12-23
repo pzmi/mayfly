@@ -1,0 +1,51 @@
+{
+  "cases": [
+    {
+      "attempt": "a1",
+      "current_reason": "ownership_doubt",
+      "disk_bytes": 64424509440,
+      "evidence": [
+        "e1",
+        "e2"
+      ],
+      "host": "h1",
+      "inspected": true,
+      "instance_id": "02:00:00:00:00:01",
+      "level": "page",
+      "macos_guest": true,
+      "memory_bytes": 4294967296,
+      "note": null,
+      "open": true,
+      "opened_at": 5,
+      "pending": "stop_vm",
+      "pending_unknown": true,
+      "phase": "quarantined",
+      "pool": "mac",
+      "reason": "ownership_doubt",
+      "resolution": null,
+      "vm": "mf-1"
+    },
+    {
+      "attempt": "a2",
+      "current_reason": "delete_refused_repeatedly",
+      "disk_bytes": 64424509440,
+      "evidence": [],
+      "host": "h1",
+      "inspected": true,
+      "instance_id": null,
+      "level": null,
+      "macos_guest": false,
+      "memory_bytes": null,
+      "note": "no proof",
+      "open": false,
+      "opened_at": 5,
+      "pending": null,
+      "pending_unknown": false,
+      "phase": "quarantined",
+      "pool": "mac",
+      "reason": "ownership_doubt",
+      "resolution": "keep",
+      "vm": "mf-1"
+    }
+  ]
+}

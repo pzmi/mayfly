@@ -5,19 +5,20 @@
 
 use std::collections::BTreeMap;
 
-use mayfly_control::projection::views::{PendingEffectRow, QuarantineCaseRow};
+use mayfly_control::projection::views::{AttemptRow, PendingEffectRow, QuarantineCaseRow};
 use mayfly_control::queries::FleetView;
 use mayfly_control::unknown::limited;
 use mayfly_control_domain::Aggregate;
 use mayfly_control_domain::attempt::Reobserve;
 use mayfly_control_domain::host::Host;
 use mayfly_control_domain::operations::hostrun::{HostRunState, RunPhase, SafeModeReason};
+use mayfly_control_domain::operations::quarantine::Disposition;
 use mayfly_control_domain::pool::Pool;
 use mayfly_domain::{AttemptId, Millis};
 
 use super::wire::{
     AttemptStatus, Desync, HostStatus, OpenCase, PoolOnHost, PoolStatus, ProviderLimited,
-    RunStatus, SizingValue, Tripped, Vm, desync_note,
+    QuarantinedVm, RunStatus, SizingValue, Tripped, Vm, desync_note,
 };
 use crate::sizing::SizingReport;
 
@@ -164,9 +165,11 @@ pub fn hosts(view: &FleetView) -> Vec<HostStatus> {
 }
 
 /// The attempts' counts and desyncs, the effects of unknown outcome, and what waits for a
-/// person: the open cases and the effects the provider cannot answer, as `now` has them. Pinned
-/// by `tests::should_name_a_desync_in_plain_words_when_a_vm_vanished` and
-/// `should_show_the_open_cases_and_what_the_provider_cannot_answer_when_attempts_are_mapped`.
+/// person: the open cases, the ones whose delete was cut off, and the effects the provider cannot
+/// answer, as `now` has them. Pinned by
+/// `tests::should_name_a_desync_in_plain_words_when_a_vm_vanished`,
+/// `should_show_the_open_cases_and_what_the_provider_cannot_answer_when_attempts_are_mapped` and
+/// `should_ask_for_the_delete_again_when_it_was_cut_off`.
 #[must_use]
 pub fn attempts(
     view: &FleetView,
@@ -196,12 +199,19 @@ pub fn attempts(
         desync,
         quarantine_cases: cases
             .values()
-            .filter(|case| case.open)
+            .filter(|case| {
+                case.open
+                    || view
+                        .attempts
+                        .get(&case.attempt_id)
+                        .is_some_and(|attempt| cut_off(case, attempt))
+            })
             .map(|case| OpenCase {
                 attempt: case.attempt_id.to_string(),
                 reason: code(&case.reason),
                 opened_at: case.opened_at.get(),
                 level: case.escalation.map(|level| code(&level)),
+                resolution: case.resolution.map(|resolution| code(&resolution)),
             })
             .collect(),
         provider_limited: limited(effects, Reobserve::default(), now)
@@ -216,6 +226,99 @@ pub fn attempts(
             .collect(),
     }
 }
+
+/// `quarantine list`: every open case, and every resolved one whose VM is still quarantined.
+/// Pinned by `tests::should_list_the_open_cases_and_the_kept_vms_when_cases_are_mapped`.
+#[must_use]
+pub fn quarantined(
+    view: &FleetView,
+    cases: &BTreeMap<AttemptId, QuarantineCaseRow>,
+) -> Vec<QuarantinedVm> {
+    cases
+        .values()
+        .filter_map(|case| {
+            let attempt = view.attempts.get(&case.attempt_id)?;
+            (case.open || attempt.phase == QUARANTINED).then(|| case_of(case, attempt))
+        })
+        .collect()
+}
+
+const QUARANTINED: &str = "quarantined";
+
+/// Whether an operator's delete was recorded on the case and never reached the attempt, as a
+/// crash between the two saves leaves it: only the same delete again goes on.
+fn cut_off(case: &QuarantineCaseRow, attempt: &AttemptRow) -> bool {
+    case.resolution == Some(Disposition::DeleteWithProof) && attempt.phase == QUARANTINED
+}
+
+/// How a resolved case was resolved, and what is left to do; `None` for an open one. Pinned by
+/// `crates/mayfly-composition/tests/operator.rs::should_name_the_recorded_resolution_when_a_resolved_case_is_resolved_again`.
+#[must_use]
+pub fn already_resolved(case: &QuarantineCaseRow, attempt: &AttemptRow) -> Option<String> {
+    let resolution = case.resolution?;
+    let left = if cut_off(case, attempt) {
+        CUT_OFF_NOTE
+    } else if attempt.phase == QUARANTINED {
+        "its VM is kept; --delete or --release resolves it anew"
+    } else {
+        "its VM is no longer in quarantine, and nothing is left to resolve"
+    };
+    Some(format!(
+        "the case is already resolved, as {}: {left}",
+        code(&resolution)
+    ))
+}
+
+/// A case and its attempt, as `quarantine list` and `quarantine inspect` answer them.
+#[must_use]
+pub fn case_of(case: &QuarantineCaseRow, attempt: &AttemptRow) -> QuarantinedVm {
+    let note = if let Some(found) = &attempt.desync {
+        Some(format!("{}; {GONE_NOTE}", desync_note(&code(found))))
+    } else if case.open && attempt.phase != QUARANTINED {
+        Some(GONE_NOTE.to_owned())
+    } else if cut_off(case, attempt) {
+        Some(CUT_OFF_NOTE.to_owned())
+    } else if case.instance_id.is_none() {
+        Some(NO_PROOF_NOTE.to_owned())
+    } else {
+        None
+    };
+    QuarantinedVm {
+        attempt: case.attempt_id.to_string(),
+        pool: attempt.pool.as_str().to_owned(),
+        host: attempt.host_id.as_str().to_owned(),
+        vm: attempt.vm_name.to_string(),
+        reason: code(&case.reason),
+        current_reason: attempt.quarantine.map(|reason| code(&reason)),
+        open: case.open,
+        inspected: case.inspected,
+        opened_at: case.opened_at.get(),
+        level: case.escalation.map(|level| code(&level)),
+        resolution: case.resolution.map(|resolution| code(&resolution)),
+        phase: attempt.phase.clone(),
+        pending: attempt.pending.clone(),
+        pending_unknown: attempt.pending_unknown,
+        disk_bytes: case.holds.disk_bytes,
+        memory_bytes: case.holds.memory_bytes,
+        macos_guest: case.holds.macos_guest,
+        instance_id: case.instance_id.as_ref().map(ToString::to_string),
+        evidence: case.evidence.iter().map(ToString::to_string).collect(),
+        note,
+    }
+}
+
+/// An open case whose VM an observation already took out of quarantine.
+const GONE_NOTE: &str = "the VM is no longer in quarantine: `mayfly quarantine resolve <attempt> \
+     --release` closes the case";
+
+/// A case resolved as a delete whose VM is still held.
+const CUT_OFF_NOTE: &str = "the delete was cut off before the VM left quarantine: `mayfly \
+     quarantine resolve <attempt> --delete` again finishes it";
+
+/// A case without a recorded instance id.
+const NO_PROOF_NOTE: &str = "no instance id was recorded, so nothing proves this VM is mayfly's \
+     and mayfly never deletes it: remove it by hand if it is yours, then resolve the case with \
+     --release";
 
 /// What [`ProviderLimited`] says in plain words.
 const LIMITED_NOTE: &str = "the VM provider cannot say whether this took effect: mayfly keeps \
@@ -255,10 +358,10 @@ mod tests {
     };
     use mayfly_control_domain::attempt::{GuestOs, QuarantineReason, VanishDiscovery};
     use mayfly_control_domain::operations::hostrun::SafeMode;
-    use mayfly_control_domain::operations::quarantine::{EscalationLevel, Holds};
+    use mayfly_control_domain::operations::quarantine::{Disposition, EscalationLevel, Holds};
     use mayfly_domain::{
         AttemptId, Deadline, DirectiveId, Epoch, Generation, HostId, ImageDigest, Millis,
-        OwnedVmName, PoolName, Resources, Sample as _, Slot,
+        OwnedVmName, PoolName, ProviderInstanceId, Resources, Sample as _, Slot,
     };
 
     use super::*;
@@ -292,6 +395,54 @@ mod tests {
                 max_running: 2,
             }],
             revision: 4,
+        }
+    }
+
+    fn attempt_row(n: u128, phase: &str) -> AttemptRow {
+        AttemptRow {
+            attempt_id: AttemptId::from_u128(n),
+            pool: PoolName::sample(),
+            host_id: HostId::sample(),
+            slot: Slot::new(0),
+            generation: Generation::FIRST,
+            vm_name: OwnedVmName::sample(),
+            image_digest: ImageDigest::sample(),
+            phase: phase.to_owned(),
+            backoff_stage: None,
+            backoff: None,
+            quarantine: None,
+            pending: None,
+            pending_unknown: false,
+            job: None,
+            retire_reason: None,
+            desync: None,
+            refused: None,
+            vm_gone: None,
+            capacity_refused_at: None,
+            retirement_requested: None,
+            prepared_at: None,
+            revision: 5,
+            updated_at: Millis::new(1),
+        }
+    }
+
+    fn case_row(n: u128, open: bool) -> QuarantineCaseRow {
+        QuarantineCaseRow {
+            attempt_id: AttemptId::from_u128(n),
+            open,
+            inspected: false,
+            reason: QuarantineReason::OwnershipDoubt,
+            instance_id: None,
+            holds: Holds {
+                disk_bytes: 1,
+                memory_bytes: None,
+                macos_guest: false,
+            },
+            evidence: Vec::new(),
+            opened_at: Millis::new(9),
+            escalation: Some(EscalationLevel::Ticket),
+            resolution: None,
+            revision: 1,
         }
     }
 
@@ -393,32 +544,9 @@ mod tests {
     #[test]
     fn should_name_a_desync_in_plain_words_when_a_vm_vanished() {
         // given
-        let id = AttemptId::from_u128(7);
-        let row = AttemptRow {
-            attempt_id: id,
-            pool: PoolName::sample(),
-            host_id: HostId::sample(),
-            slot: Slot::new(0),
-            generation: Generation::FIRST,
-            vm_name: OwnedVmName::sample(),
-            image_digest: ImageDigest::sample(),
-            phase: "lost".to_owned(),
-            backoff_stage: None,
-            backoff: None,
-            quarantine: None,
-            pending: None,
-            pending_unknown: false,
-            job: None,
-            retire_reason: None,
-            desync: Some(VanishDiscovery::StopVm),
-            refused: None,
-            vm_gone: None,
-            capacity_refused_at: None,
-            retirement_requested: None,
-            prepared_at: None,
-            revision: 5,
-            updated_at: Millis::new(1),
-        };
+        let mut row = attempt_row(7, "lost");
+        let id = row.attempt_id;
+        row.desync = Some(VanishDiscovery::StopVm);
         let fleet = FleetView {
             attempts: [(id, row)].into_iter().collect(),
             ..FleetView::default()
@@ -449,23 +577,7 @@ mod tests {
     fn should_show_the_open_cases_and_what_the_provider_cannot_answer_when_attempts_are_mapped() {
         // given: an open case, a resolved one, and effects unknown for 15 minutes and for less
         let case = |n, open| {
-            let row = QuarantineCaseRow {
-                attempt_id: AttemptId::from_u128(n),
-                open,
-                inspected: false,
-                reason: QuarantineReason::OwnershipDoubt,
-                instance_id: None,
-                holds: Holds {
-                    disk_bytes: 1,
-                    memory_bytes: None,
-                    macos_guest: false,
-                },
-                evidence: Vec::new(),
-                opened_at: Millis::new(9),
-                escalation: Some(EscalationLevel::Ticket),
-                resolution: None,
-                revision: 1,
-            };
+            let row = case_row(n, open);
             (row.attempt_id, row)
         };
         let cases = [case(1, true), case(2, false)].into_iter().collect();
@@ -498,6 +610,7 @@ mod tests {
                 reason: "ownership_doubt".to_owned(),
                 opened_at: 9,
                 level: Some("ticket".to_owned()),
+                resolution: None,
             }]
         );
         let limited: Vec<_> = status
@@ -509,6 +622,110 @@ mod tests {
             limited,
             [(AttemptId::from_u128(3).to_string(), "stop_vm", 1)]
         );
+    }
+
+    #[test]
+    fn should_ask_for_the_delete_again_when_it_was_cut_off() {
+        // given: deletes recorded on the case, one never heard of by its attempt, and a kept VM
+        let given = [
+            (1, "quarantined", Disposition::DeleteWithProof),
+            (2, "retiring", Disposition::DeleteWithProof),
+            (3, "quarantined", Disposition::Keep),
+        ];
+        let mut view = FleetView::default();
+        let mut cases = BTreeMap::new();
+        for (n, phase, resolution) in given {
+            let attempt = attempt_row(n, phase);
+            let mut case = case_row(n, false);
+            case.resolution = Some(resolution);
+            view.attempts.insert(attempt.attempt_id, attempt);
+            cases.insert(case.attempt_id, case);
+        }
+
+        // when
+        let status = attempts(&view, &[], &cases, Millis::new(0));
+        let listed = quarantined(&view, &cases);
+
+        // then
+        let waiting: Vec<_> = status
+            .quarantine_cases
+            .iter()
+            .map(|c| (c.attempt.clone(), c.resolution.as_deref()))
+            .collect();
+        let id = AttemptId::from_u128(1).to_string();
+        assert_eq!(waiting, [(id, Some("delete_with_proof"))]);
+        assert_eq!(listed[0].note.as_deref(), Some(CUT_OFF_NOTE));
+    }
+
+    #[test]
+    fn should_show_both_reasons_when_the_attempts_changed_since_the_case_opened() {
+        // given
+        let mut attempt = attempt_row(1, "quarantined");
+        attempt.quarantine = Some(QuarantineReason::DeleteRefusedRepeatedly);
+
+        // when
+        let shown = case_of(&case_row(1, true), &attempt);
+
+        // then
+        assert_eq!(shown.reason, "ownership_doubt");
+        assert_eq!(
+            shown.current_reason.as_deref(),
+            Some("delete_refused_repeatedly")
+        );
+    }
+
+    #[test]
+    fn should_list_the_open_cases_and_the_kept_vms_when_cases_are_mapped() {
+        // given: cases of a held VM, one seen gone, one kept, one deleted, and one without proof
+        let kept = Some(Disposition::Keep);
+        let given = [
+            (1, "quarantined", None, true),
+            (2, "closed", None, true),
+            (3, "quarantined", kept, true),
+            (4, "deleted", Some(Disposition::DeleteWithProof), true),
+            (5, "quarantined", None, false),
+        ];
+        let mut view = FleetView::default();
+        let mut cases = BTreeMap::new();
+        for (n, phase, resolution, proof) in given {
+            let mut attempt = attempt_row(n, phase);
+            attempt.desync = (n == 2).then_some(VanishDiscovery::Inventory);
+            let mut case = case_row(n, resolution.is_none());
+            case.resolution = resolution;
+            case.instance_id = proof.then(ProviderInstanceId::sample);
+            view.attempts.insert(attempt.attempt_id, attempt);
+            cases.insert(case.attempt_id, case);
+        }
+
+        // when
+        let listed = quarantined(&view, &cases);
+
+        // then
+        let brief: Vec<_> = listed
+            .iter()
+            .map(|c| {
+                let n = c.attempt.parse::<AttemptId>().map(AttemptId::as_u128);
+                (n.ok(), c.open, c.phase.as_str(), c.resolution.as_deref())
+            })
+            .collect();
+        assert_eq!(
+            brief,
+            [
+                (Some(1), true, "quarantined", None),
+                (Some(2), true, "closed", None),
+                (Some(3), false, "quarantined", Some("keep")),
+                (Some(5), true, "quarantined", None),
+            ]
+        );
+        let notes: Vec<_> = listed.iter().map(|c| c.note.as_deref()).collect();
+        assert_eq!((notes[0], notes[2]), (None, None));
+        let gone = notes[1].unwrap_or_default();
+        assert!(
+            gone.starts_with("the VM vanished outside mayfly (found by inventory): a desync")
+                && gone.ends_with("--release` closes the case"),
+            "{gone}"
+        );
+        assert_eq!(notes[3], Some(NO_PROOF_NOTE));
     }
 
     #[test]

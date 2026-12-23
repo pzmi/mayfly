@@ -6,7 +6,8 @@
 use std::io::Write;
 
 use mayfly_composition::operator::wire::{
-    self, EventLine, Following, Lagged, PoolList, PoolStatus, Request, Reset, Status, Value, VmList,
+    self, EventLine, Following, Lagged, PoolList, PoolStatus, QuarantineList, QuarantineResolution,
+    QuarantinedVm, Request, Reset, Status, Value, VmList,
 };
 
 fn json(result: Option<&Value>, out: &mut dyn Write) {
@@ -38,6 +39,37 @@ pub fn served(request: &Request, result: Option<&Value>, as_json: bool, out: &mu
         Request::PoolDrain { pool } => done(out, &format!("pool {pool} draining")),
         Request::HostDrain { .. } => done(out, "host draining"),
         Request::HostResume => done(out, "host resumed"),
+        Request::QuarantineList => result.and_then(wire::read::<QuarantineList>).map(|l| {
+            if l.cases.is_empty() {
+                let _ = writeln!(out, "no quarantined VMs");
+            }
+            for case in &l.cases {
+                case_line(case, out);
+            }
+        }),
+        Request::QuarantineInspect { .. } => {
+            result.and_then(wire::read::<QuarantinedVm>).map(|case| {
+                case_line(&case, out);
+                case_details(&case, out);
+            })
+        }
+        Request::QuarantineResolve {
+            attempt,
+            resolution,
+        } => done(
+            out,
+            &match resolution {
+                QuarantineResolution::Delete => {
+                    format!("attempt {attempt}: its VM will be stopped and deleted")
+                }
+                QuarantineResolution::Release => {
+                    format!("attempt {attempt}: case closed, its VM is gone")
+                }
+                QuarantineResolution::Keep => {
+                    format!("attempt {attempt}: case closed, its VM and its slot are kept")
+                }
+            },
+        ),
         // `doctor` reads it; no command of the CLI's prints it alone
         Request::Events { .. } | Request::Reaper | Request::Trust => None,
     };
@@ -114,9 +146,14 @@ fn status(s: &Status, out: &mut dyn Write) {
             .level
             .as_ref()
             .map_or_else(String::new, |level| format!(", {level}"));
+        let waits = if case.resolution.is_some() {
+            "its delete was cut off and its VM is still kept: resolve it with --delete again"
+        } else {
+            "its VM is kept until an operator resolves the case"
+        };
         let _ = writeln!(
             out,
-            "quarantine: attempt {} ({}{level}): its VM is kept until an operator resolves the case",
+            "quarantine: attempt {} ({}{level}): {waits}",
             case.attempt, case.reason
         );
     }
@@ -200,6 +237,62 @@ fn vms(list: &VmList, out: &mut dyn Write) {
             }
         }
     }
+}
+
+fn case_line(case: &QuarantinedVm, out: &mut dyn Write) {
+    let state = match (&case.resolution, &case.level) {
+        (Some(resolution), _) => resolution.as_str(),
+        (None, Some(level)) => level.as_str(),
+        (None, None) if case.inspected => "inspected",
+        (None, None) => "open",
+    };
+    let _ = write!(
+        out,
+        "{} {} {} {} {} {state} since {}",
+        case.attempt, case.pool, case.host, case.vm, case.reason, case.opened_at
+    );
+    match &case.note {
+        Some(note) => {
+            let _ = writeln!(out, ": {note}");
+        }
+        None => {
+            let _ = writeln!(out);
+        }
+    }
+}
+
+fn case_details(case: &QuarantinedVm, out: &mut dyn Write) {
+    let unknown = if case.pending_unknown {
+        " (outcome unknown)"
+    } else {
+        ""
+    };
+    let memory = case
+        .memory_bytes
+        .map_or_else(String::new, |bytes| format!(", {} MiB memory", bytes >> 20));
+    let macos = if case.macos_guest {
+        ", a macOS guest slot"
+    } else {
+        ""
+    };
+    if let Some(now) = case.current_reason.as_ref().filter(|r| **r != case.reason) {
+        let _ = writeln!(out, "  reason now {now}");
+    }
+    let _ = writeln!(
+        out,
+        "  phase {}{}\n  held {} GiB disk{memory}{macos}\n  instance {}\n  evidence {}",
+        case.phase,
+        case.pending
+            .as_ref()
+            .map_or_else(String::new, |p| format!(", waiting on {p}{unknown}")),
+        case.disk_bytes >> 30,
+        case.instance_id.as_deref().unwrap_or("not recorded"),
+        if case.evidence.is_empty() {
+            "none".to_owned()
+        } else {
+            case.evidence.join(", ")
+        }
+    );
 }
 
 /// Prints one streamed `events` answer; `false` once the output cannot be written.

@@ -11,24 +11,33 @@ use mayfly_composition::operator::server::{
     SOCKET_PATH_MAX, Service, serve,
 };
 use mayfly_composition::operator::wire::{
-    Answer, EventLine, PoolList, Request, Reset, Status, VmList,
+    Answer, EventLine, PoolList, QuarantineList, QuarantinedVm, Request, Reset, Status, VmList,
 };
 use mayfly_composition::sizing::SizingReport;
 use mayfly_composition::supervise::{Notifier, Shutdown};
+use mayfly_control::inventories::Inventories;
 use mayfly_control::journal::Journal as _;
 use mayfly_control::projection::control;
 use mayfly_control::store::{AggregateStore, Outcome, SaveRequest, decode_event, stream_of};
-use mayfly_control_domain::attempt::GuestOs;
+use mayfly_control_domain::attempt::{GuestOs, QuarantineReason};
 use mayfly_control_domain::operations::hostrun::{HostRun, HostRunCommand, Verification};
+use mayfly_control_domain::operations::quarantine::{
+    Disposition, QuarantineCase, QuarantineCaseCommand,
+};
 use mayfly_control_domain::pool::{
     ConfigurePool, Pool, PoolCommand, PoolEvent, TripReason, TrustTier,
 };
 use mayfly_control_domain::{Actor, Aggregate, Command, ControlAggregates};
-use mayfly_domain::{CommandId, Epoch, HostId, ImageDigest, Millis, Resources, Sample as _};
+use mayfly_domain::{
+    AttemptId, CommandId, Epoch, HostId, ImageDigest, Millis, Resources, Sample as _,
+};
 use mayfly_testkit::clock::{FakeClock, SeededRng};
+use mayfly_testkit::fleet::EPOCH;
+use mayfly_testkit::held::{HeldAttempts, OPERATOR};
 use mayfly_testkit::journal::MemoryJournal;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
+use tokio::sync::Notify;
 
 type Store = AggregateStore<MemoryJournal, FakeClock, SeededRng, Notifier>;
 
@@ -44,6 +53,8 @@ struct Kit {
     ready: tokio::sync::watch::Sender<bool>,
     reaper: ReaperDesk,
     trust: TrustDesk,
+    inventories: Inventories,
+    listing_wanted: Notify,
     dir: tempfile::TempDir,
     next: std::cell::Cell<u128>,
 }
@@ -57,10 +68,15 @@ impl Kit {
 
     /// The kit's store and socket with nothing written.
     fn without_run() -> Self {
+        Self::over(MemoryJournal::new(), FakeClock::at(T0))
+    }
+
+    /// The kit over what another kit wrote.
+    fn over(journal: MemoryJournal, clock: FakeClock) -> Self {
         let notifier = Notifier::new();
         let store = AggregateStore::new::<ControlAggregates>(
-            MemoryJournal::new(),
-            FakeClock::at(T0),
+            journal,
+            clock,
             SeededRng::new(3),
             notifier.clone(),
         )
@@ -80,6 +96,8 @@ impl Kit {
             ready: tokio::sync::watch::channel(true).0,
             reaper: ReaperDesk::default(),
             trust: TrustDesk::default(),
+            inventories: Inventories::new(HostId::sample()),
+            listing_wanted: Notify::new(),
             dir,
             next: std::cell::Cell::new(1),
         }
@@ -184,6 +202,8 @@ impl Kit {
                 operators,
                 reaper: &self.reaper,
                 trust: &self.trust,
+                inventories: &self.inventories,
+                listing_wanted: &self.listing_wanted,
                 metrics: None,
             };
             let stop = Shutdown::new();
@@ -743,4 +763,183 @@ fn should_answer_not_running_when_no_run_minted_an_epoch() {
     // then: the status reads, the command is refused
     assert!(status.ok, "{status:?}");
     assert_eq!(code(&pause), Some("not_running"));
+}
+
+/// Attempts 1 and 2 quarantined with their cases, and the socket's kit over their journal.
+fn quarantined() -> (HeldAttempts, Kit) {
+    let mut held = HeldAttempts::new();
+    for n in [1, 2] {
+        held.appear(n);
+        held.quarantine(n, QuarantineReason::ForensicRetention);
+        assert_eq!(held.deliver(n), Ok(()));
+    }
+    let kit = Kit::over(held.world.journal.clone(), held.world.clock.clone());
+    kit.start_run();
+    (held, kit)
+}
+
+fn on_attempt(command: &str, n: u128, rest: &str) -> String {
+    let attempt = AttemptId::from_u128(n);
+    format!(r#"{{"api":1,"command":"{command}","attempt":"{attempt}"{rest}}}"#)
+}
+
+#[test]
+fn should_list_inspect_and_resolve_a_case_when_the_operator_asks() {
+    // given
+    let (held, kit) = quarantined();
+    let lines = [
+        r#"{"api":1,"command":"quarantine_list"}"#.to_owned(),
+        on_attempt("quarantine_inspect", 1, ""),
+        on_attempt("quarantine_resolve", 1, r#","resolution":"delete""#),
+        on_attempt("quarantine_resolve", 2, r#","resolution":"keep""#),
+        on_attempt("quarantine_resolve", 2, r#","resolution":"keep""#),
+        on_attempt("quarantine_inspect", 2, ""),
+        on_attempt("quarantine_inspect", 9, ""),
+        on_attempt("quarantine_resolve", 1, r#","resolution":"assert_deleted""#),
+        r#"{"api":1,"command":"quarantine_inspect","attempt":"mf-1"}"#.to_owned(),
+        r#"{"api":1,"command":"quarantine_list"}"#.to_owned(),
+    ];
+
+    // when
+    let answers = kit.with_server(Operators::this_user(), |socket| async move {
+        let mut answers = Vec::new();
+        for line in &lines {
+            answers.push(ask(&socket, line).await);
+        }
+        answers
+    });
+
+    // then
+    let codes: Vec<Option<&str>> = answers.iter().map(code).collect();
+    assert_eq!(
+        codes,
+        [
+            None,
+            None,
+            None,
+            None,
+            Some("resolved"),
+            None,
+            Some("not_open"),
+            Some("bad_request"),
+            Some("bad_request"),
+            None
+        ]
+    );
+    let read = |n: usize| answers[n].result.clone().unwrap_or_default();
+    let listed = |n| {
+        let list: QuarantineList =
+            serde_json::from_value(read(n)).unwrap_or_else(|e| panic!("{e}"));
+        list.cases
+            .into_iter()
+            .map(|c| (c.attempt, c.open, c.resolution))
+            .collect::<Vec<_>>()
+    };
+    let id = |n| AttemptId::from_u128(n).to_string();
+    assert_eq!(listed(0), [(id(1), true, None), (id(2), true, None)]);
+    let inspected: QuarantinedVm =
+        serde_json::from_value(read(1)).unwrap_or_else(|e| panic!("{e}"));
+    assert!(inspected.inspected && inspected.instance_id.is_some());
+    // the deleted one left quarantine for its deletion; the kept one stays listed
+    assert_eq!(listed(9), [(id(2), false, Some("keep".to_owned()))]);
+    assert!(!held.is_held(1) && held.is_held(2));
+}
+
+#[test]
+fn should_name_the_recorded_resolution_when_a_resolved_case_is_resolved_again() {
+    // given: attempt 1, whose delete a crash cut off after its case was saved, and attempt 2
+    let (mut held, kit) = quarantined();
+    held.world.save::<QuarantineCase>(
+        &AttemptId::from_u128(1).to_string(),
+        OPERATOR,
+        QuarantineCaseCommand::ResolveCase {
+            disposition: Disposition::DeleteWithProof,
+            absence: None,
+        },
+    );
+    let resolve = |n, how: &str| {
+        let rest = format!(r#","resolution":"{how}""#);
+        on_attempt("quarantine_resolve", n, &rest)
+    };
+    let status = || r#"{"api":1,"command":"status"}"#.to_owned();
+    let lines = [
+        resolve(2, "keep"),
+        resolve(2, "keep"),
+        status(),
+        resolve(1, "keep"),
+        resolve(1, "release"),
+        resolve(1, "delete"),
+        resolve(1, "delete"),
+        resolve(1, "keep"),
+        status(),
+    ];
+
+    // when
+    let answers = kit.with_server(Operators::this_user(), |socket| async move {
+        let mut answers = Vec::new();
+        for line in &lines {
+            answers.push(ask(&socket, line).await);
+        }
+        answers
+    });
+
+    // then: a refusal names what is recorded, whatever was asked, and what is left to do
+    let said = |n: usize| {
+        let error = answers[n].error.clone();
+        error.map_or_else(String::new, |failure| failure.message)
+    };
+    let begins = |n: usize, with: &str| {
+        let with = format!("the case is already resolved, as {with}");
+        assert!(said(n).starts_with(&with), "{n}: {}", said(n));
+    };
+    begins(1, "keep: its VM is kept");
+    begins(3, "delete_with_proof: the delete was cut off");
+    begins(4, "delete_with_proof: the delete was cut off");
+    begins(6, "delete_with_proof: its VM is no longer in quarantine");
+    begins(7, "delete_with_proof: its VM is no longer in quarantine");
+    // the cut-off delete waits for the operator in `status` until it is asked for again
+    assert!(answers[5].ok, "{:?}", answers[5]);
+    let waiting = |n: usize| {
+        let result = answers[n].result.clone().unwrap_or_default();
+        let status: Status = serde_json::from_value(result).unwrap_or_else(|e| panic!("{e}"));
+        let cases = status.attempts.quarantine_cases.into_iter();
+        cases.map(|c| (c.attempt, c.resolution)).collect::<Vec<_>>()
+    };
+    let cut_off = Some("delete_with_proof".to_owned());
+    assert_eq!(waiting(2), [(AttemptId::from_u128(1).to_string(), cut_off)]);
+    assert_eq!(waiting(8), []);
+}
+
+#[test]
+fn should_release_only_when_an_asked_for_listing_proves_the_vm_absent() {
+    // given: a VM gone since its case opened, and no listing yet
+    let (mut held, kit) = quarantined();
+    held.vanish(1);
+    let release = on_attempt("quarantine_resolve", 1, r#","resolution":"release""#);
+    let ask_for = |line: String| {
+        kit.with_server(Operators::this_user(), |socket| async move {
+            ask(&socket, &line).await
+        })
+    };
+    let wanted = || {
+        use std::future::Future as _;
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let notified = std::pin::pin!(kit.listing_wanted.notified());
+        notified.poll(&mut context).is_ready()
+    };
+
+    // when
+    let before = ask_for(release.clone());
+    let asked = wanted();
+    held.pass_time(Millis::new(1));
+    let directive = kit.inventories.ask(held.now(), EPOCH);
+    kit.inventories
+        .observed(&held.listing(Some(&directive), true));
+    let after = ask_for(release);
+
+    // then: refused with an ask for one, then released on it
+    assert_eq!(code(&before), Some("no_listing"));
+    assert!(asked);
+    assert!(after.ok, "{after:?}");
+    assert!(!wanted());
 }

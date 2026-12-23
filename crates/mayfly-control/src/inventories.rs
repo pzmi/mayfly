@@ -46,6 +46,14 @@ pub enum NotProven {
 }
 
 impl NotProven {
+    /// Every code.
+    pub const CODES: [&str; 4] = [
+        Self::NoListing.code(),
+        Self::Incomplete.code(),
+        Self::OlderThanCase.code(),
+        Self::Listed.code(),
+    ];
+
     /// Its fixed `snake_case` code, an operator command's refusal.
     #[must_use]
     pub const fn code(self) -> &'static str {

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use mayfly_composition::daemon::Options;
 use mayfly_composition::operator::doctor::{SocketFrom, Verdict};
-use mayfly_composition::operator::wire::{Failure, Request};
+use mayfly_composition::operator::wire::{Failure, QuarantineResolution, Request};
 use mayfly_composition::operator::{self, client, client::ClientError};
 use mayfly_composition::paths::PlatformEnv;
 
@@ -155,7 +155,7 @@ pub enum MayflyCommand {
     /// `mayfly config validate <path>`: check a configuration offline (plan §11).
     ConfigValidate(PathBuf),
     /// A request to the daemon over its socket (RT-03): `status`, `pool ...`, `host ...`,
-    /// `vm list`, `events`.
+    /// `vm list`, `quarantine ...`, `events`.
     Operator {
         /// Where the daemon is.
         target: Target,
@@ -186,6 +186,8 @@ pub const MAYFLY_USAGE: &str = "usage: mayfly [--socket <path>] [--config <path>
   pool list [--json] | pool pause|resume|drain <pool> | pool reset-breaker <pool> [--digest <sha256:...>]
   host drain [--deadline <duration>] | host resume
   vm list [--json]
+  quarantine list [--json] | quarantine inspect <attempt> [--json]
+  quarantine resolve <attempt> --delete|--release|--keep
   events [--follow] [--since <duration>] [--json]
   doctor [--json]
   config validate <path>
@@ -259,6 +261,21 @@ fn request(words: &[String]) -> Result<Request, String> {
         },
         ["host", "resume"] => Request::HostResume,
         ["vm", "list"] => Request::VmList,
+        ["quarantine", "list"] => Request::QuarantineList,
+        ["quarantine", "inspect", attempt] => Request::QuarantineInspect {
+            attempt: owned(attempt),
+        },
+        ["quarantine", "resolve", attempt, how] => Request::QuarantineResolve {
+            attempt: owned(attempt),
+            resolution: match *how {
+                "--delete" => QuarantineResolution::Delete,
+                "--release" => QuarantineResolution::Release,
+                "--keep" => QuarantineResolution::Keep,
+                _ => {
+                    return Err("quarantine resolve takes --delete, --release or --keep".to_owned());
+                }
+            },
+        },
         ["events", flags @ ..] => {
             let (mut follow, mut since_secs) = (false, None);
             let mut flags = flags.iter();
@@ -482,7 +499,7 @@ pub fn image_verify(path: &std::path::Path) -> Result<String, (u8, String)> {
 
 #[cfg(test)]
 mod tests {
-    use mayfly_composition::operator::wire::Request;
+    use mayfly_composition::operator::wire::{QuarantineResolution, Request};
 
     use super::{
         DaemonArgs, IMAGE_USAGE, MAYFLY_USAGE, MayflyCommand, Role, Target, find_on_path,
@@ -544,6 +561,11 @@ mod tests {
             operator("pool reset-breaker mac --digest sha256:ab --config /etc/m.toml"),
             operator("host drain --deadline 30m"),
             operator("events --since 1h --follow"),
+            operator("quarantine list"),
+            operator("quarantine inspect a1 --json"),
+            operator("quarantine resolve a1 --release"),
+            operator("quarantine resolve a1 --force"),
+            operator("quarantine resolve a1"),
         ];
 
         // then
@@ -584,6 +606,25 @@ mod tests {
                 follow: true,
                 since_secs: Some(3600)
             })
+        );
+        let quarantine: Vec<_> = parsed[5..]
+            .iter()
+            .map(|p| p.as_ref().map(|p| &p.1))
+            .collect();
+        assert_eq!(
+            quarantine,
+            [
+                Some(&Request::QuarantineList),
+                Some(&Request::QuarantineInspect {
+                    attempt: "a1".to_owned()
+                }),
+                Some(&Request::QuarantineResolve {
+                    attempt: "a1".to_owned(),
+                    resolution: QuarantineResolution::Release
+                }),
+                None,
+                None
+            ]
         );
         assert_eq!(
             MayflyCommand::parse(words("config validate /etc/m.toml")),

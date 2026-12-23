@@ -754,7 +754,7 @@ carries an actor and is journaled before it acts:
 ```text
 mayfly status [--json]            mayfly pool list|drain|resume|pause|reset-breaker <name>
 mayfly host drain|resume          mayfly vm list [--owned-only]   mayfly vm inspect <attempt>
-mayfly vm logs <attempt>          mayfly quarantine list|inspect|resolve <case>
+mayfly vm logs <attempt>          mayfly quarantine list|inspect|resolve <attempt>
 mayfly events --follow [--since]  mayfly doctor [--json]          mayfly config validate <path>
 mayfly recover --dry-run | --apply <plan-id>                      mayfly safe-mode enter
 mayfly image verify <manifest>    mayfly image refresh <pool>     mayfly image withdraw <digest>
@@ -840,9 +840,10 @@ back to `$TMPDIR/mayfly-<uid>.sock`, RT-03F); `--socket <path>` or `--config <pa
 The socket is `0600` in a directory private to the daemon's user, its peers limited to the
 daemon's own uid, its wire NDJSON at API 1 (unknown fields ignored, unknown commands answered
 `unknown_command`). Served now: `status`, `pool list|pause|resume|drain|reset-breaker`, `host
-drain|resume`, `vm list`, `events [--follow] [--since]`, a basic `doctor` and, offline, `config
-validate`; exit codes 0, 1 (refused), 64, 69 (no daemon answers), 78. `quarantine` arrives with
-CP-06, `recover` and `safe-mode enter` with RT-08, `image withdraw` once its withdrawal is two-step
+drain|resume`, `vm list`, `quarantine list|inspect|resolve` (CP-06c; `resolve <attempt>
+--delete|--release|--keep`), `events [--follow] [--since]`, a basic `doctor` and, offline, `config
+validate`; exit codes 0, 1 (refused), 64, 69 (no daemon answers), 78. `recover` and
+`safe-mode enter` arrive with RT-08, `image withdraw` once its withdrawal is two-step
 (OPS-02's note); the rest of the list above with their tasks.
 As built (RT-05a): `[shutdown]` takes `busy_wait` (a duration from `1s` to `7d`, default `30m`),
 how long terminal mode's graceful stop waits from the first Ctrl-C before P24 (§10, ADR 0031's

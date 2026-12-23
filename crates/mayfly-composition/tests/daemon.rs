@@ -331,21 +331,22 @@ max_running = 2
             .collect()
     }
 
+    /// `mayfly --config <config> <args>` against the running daemon.
+    fn mayfly(&self, args: &[&str]) -> std::process::Output {
+        Command::new(sibling("mayfly"))
+            .env_clear()
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
+            .args(["--config", &self.config().display().to_string()])
+            .args(args)
+            .output()
+            .expect("run mayfly")
+    }
+
     /// `mayfly --config <config> status --json` against the running daemon (RT-03): the
     /// documented status, parsed; `Null` when the CLI did not answer one (exit not 0, output
     /// not JSON), so a poll can try again.
     fn try_status(&self) -> Value {
-        let output = Command::new(sibling("mayfly"))
-            .env_clear()
-            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
-            .args([
-                "--config",
-                &self.config().display().to_string(),
-                "status",
-                "--json",
-            ])
-            .output()
-            .expect("run mayfly");
+        let output = self.mayfly(&["status", "--json"]);
         if output.status.code() != Some(0) {
             return Value::Null;
         }
@@ -3044,7 +3045,7 @@ mod placement {
     }
 
     #[test]
-    fn should_open_a_case_and_keep_the_stopped_vm_when_an_attempt_was_quarantined() {
+    fn should_keep_the_stopped_vm_until_an_operator_resolves_when_an_attempt_was_quarantined() {
         // given: an attempt quarantined between two runs, its VM still running
         let (image, registry) = registry();
         let world = serving(&registry, &image, true);
@@ -3071,16 +3072,35 @@ mod placement {
                         .any(|e| matches!(e, AttemptEvent::VmStopped(_)))
             },
         );
-        let exit = daemon.terminate();
 
         // then: the VM is kept and holds its slot
         let events = attempt_events(&open_journal(&world), attempt);
         assert!(waited.is_ok(), "{waited:?}; status: {last}; {events:?}");
-        assert_eq!(exit, Some(0));
         let case = &last["attempts"]["quarantine_cases"][0];
         assert_eq!(case["reason"], "forensic_retention");
         assert!(world.names().contains(&vm), "{:?}", world.names());
         assert!(!released(&open_journal(&world), &host, attempt));
+
+        // when: the operator resolves it (a bounded poll of the journal for the slot's release)
+        let id = attempt.to_string();
+        let resolved = world.mayfly(&["quarantine", "resolve", &id, "--delete"]);
+        let waited =
+            mayfly_testkit_shared::poll::try_wait_until(BOUND, "its slot released", || {
+                released(&open_journal(&world), &host, attempt)
+            });
+        let listed = world.mayfly(&["quarantine", "list"]);
+        let exit = daemon.terminate();
+
+        // then: the VM was deleted with the proof the case recorded, and its slot is free
+        let events = attempt_events(&open_journal(&world), attempt);
+        assert_eq!(resolved.status.code(), Some(0), "{resolved:?}");
+        assert!(waited.is_ok(), "{waited:?}; {events:?}");
+        assert!(!world.names().contains(&vm), "{:?}", world.names());
+        assert_eq!(
+            String::from_utf8_lossy(&listed.stdout),
+            "no quarantined VMs\n"
+        );
+        assert_eq!(exit, Some(0));
     }
 
     /// The fault file that holds the first `tart pull` once its effect is done (a fake-tart

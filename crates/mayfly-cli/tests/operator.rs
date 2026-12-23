@@ -373,6 +373,31 @@ fn should_drain_and_resume_the_host_when_host_commands_run() {
 }
 
 #[test]
+fn should_answer_the_quarantine_commands_when_nothing_is_quarantined() {
+    // given
+    let world = World::new();
+    let _daemon = world.start();
+    let attempt = "00000000000000000000000000000001";
+
+    // when
+    let listed = world.mayfly(&["quarantine", "list"]);
+    let inspected = world.mayfly(&["quarantine", "inspect", attempt]);
+    let resolved = world.mayfly(&["quarantine", "resolve", attempt, "--delete"]);
+
+    // then
+    assert_eq!(listed.status.code(), Some(0), "{}", text(&listed.stderr));
+    assert_eq!(text(&listed.stdout), "no quarantined VMs\n");
+    for refused in [inspected, resolved] {
+        assert_eq!(refused.status.code(), Some(1));
+        assert!(
+            text(&refused.stderr).starts_with("mayfly: not_open: "),
+            "{}",
+            text(&refused.stderr)
+        );
+    }
+}
+
+#[test]
 fn should_report_every_check_when_doctor_runs_against_a_ready_daemon() {
     // given
     let world = World::new();

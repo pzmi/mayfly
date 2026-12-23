@@ -1293,6 +1293,8 @@ async fn run_control_plane(
         operators: Operators::this_user(),
         reaper: &daemon.github.reaper,
         trust: &daemon.github.trust,
+        inventories: &daemon.inventories,
+        listing_wanted: &daemon.listing_wanted,
         metrics: endpoint.as_ref().map(crate::metrics::Endpoint::address),
     };
     // the socket stops with the root (its post-stop wait is bounded like the runs', in

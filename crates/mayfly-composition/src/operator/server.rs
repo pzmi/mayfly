@@ -39,23 +39,26 @@ use std::time::Duration;
 use mayfly_control::commands::{
     CommandError, HostAction, PoolAction, host_action, pool_action, reset_breakers,
 };
+use mayfly_control::inventories::{Inventories, NotProven};
 use mayfly_control::journal::{Journal, StreamId, StreamRevision};
 use mayfly_control::projection::ProjectionStore;
-use mayfly_control::queries;
+use mayfly_control::projection::views::{AttemptRow, QuarantineCaseRow};
+use mayfly_control::quarantine::{self, Resolution};
+use mayfly_control::queries::{self, QueryError};
 use mayfly_control::store::{AggregateStore, Clock, Committed, Rng, StoreNotifier};
 use mayfly_control_domain::Actor;
 use mayfly_control_domain::operations::hostrun::{HostRun, HostRunState, RunPhase};
-use mayfly_domain::{Epoch, HostId, ImageDigest, Millis, PoolName};
+use mayfly_domain::{AttemptId, Epoch, HostId, ImageDigest, Millis, PoolName};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{Notify, broadcast, watch};
 
 use super::status;
 use super::wire::{
     API, Answer, COMMANDS, DEFAULT_DRAIN_SECS, EventLine, Following, Lagged, MAX_SINCE_SECS,
-    PoolList, Request, Reset, Status, VmList,
+    PoolList, QuarantineList, QuarantineResolution, Request, Reset, Status, VmList,
 };
 use crate::github::{DOCTOR_WAIT, ReaperDesk, TrustDesk};
 use crate::sizing::SizingReport;
@@ -314,6 +317,10 @@ pub struct Service<'a, J, C, R, N> {
     pub reaper: &'a ReaperDesk,
     /// The trust checks' desk (GH-08): `trust` answers what they found.
     pub trust: &'a TrustDesk,
+    /// The run's listings: what proves a quarantined VM absent (CP-06).
+    pub inventories: &'a Inventories,
+    /// Asks the run for a new listing (CP-06).
+    pub listing_wanted: &'a Notify,
     /// The metrics endpoint's bound address, when one serves (RT-04): `status` shows it.
     pub metrics: Option<std::net::SocketAddr>,
 }
@@ -546,6 +553,18 @@ where
             Request::Events { .. } => Answer::failed("bad_request", "events streams"),
             Request::Reaper => Answer::served(&self.reaper.ask(DOCTOR_WAIT).await),
             Request::Trust => Answer::served(&self.trust.report()),
+            Request::QuarantineList => {
+                let journal = self.store.journal();
+                match (
+                    queries::fleet(journal).await,
+                    queries::quarantine_cases(journal).await,
+                ) {
+                    (Ok(view), Ok(cases)) => Answer::served(&QuarantineList {
+                        cases: status::quarantined(&view, &cases),
+                    }),
+                    (Err(e), _) | (_, Err(e)) => Answer::failed("query_failed", e.to_string()),
+                }
+            }
             mutating => self.command(mutating, peer).await,
         }
     }
@@ -654,13 +673,135 @@ where
                 self.host_action(HostAction::Resume, actor, epoch, done)
                     .await
             }
+            Request::QuarantineInspect { attempt } => match attempt.parse() {
+                Ok(attempt) => self.inspect(attempt, actor, epoch).await,
+                Err(_) => Answer::failed("bad_request", "not an attempt id"),
+            },
+            Request::QuarantineResolve {
+                attempt,
+                resolution,
+            } => match attempt.parse() {
+                Ok(attempt) => match self.resolve(attempt, resolution, actor, epoch).await {
+                    Ok(()) => done,
+                    Err(e) => self.unresolved(attempt, &e).await,
+                },
+                Err(_) => Answer::failed("bad_request", "not an attempt id"),
+            },
             Request::Status
+            | Request::QuarantineList
             | Request::VmList
             | Request::PoolList
             | Request::Events { .. }
             | Request::Reaper
             | Request::Trust => Answer::failed("bad_request", "not a command"),
         }
+    }
+
+    /// `quarantine inspect`: the case, once the look at an open one is recorded.
+    async fn inspect(&self, attempt: AttemptId, actor: Actor, epoch: Epoch) -> Answer {
+        match quarantine::inspect(self.store, attempt, actor, epoch).await {
+            // a resolved case is read without a trace
+            Ok(()) | Err(CommandError::Refused("resolved")) => {}
+            Err(e) => return self.unresolved(attempt, &e).await,
+        }
+        match self.case_row(attempt).await {
+            Ok(Some((case, row))) => Answer::served(&status::case_of(&case, &row)),
+            Ok(None) => Answer::failed("query_failed", "the case does not read yet; try again"),
+            Err(e) => Answer::failed("query_failed", e.to_string()),
+        }
+    }
+
+    /// The case of `attempt` and the attempt, as the projections have them.
+    async fn case_row(
+        &self,
+        attempt: AttemptId,
+    ) -> Result<Option<(QuarantineCaseRow, AttemptRow)>, QueryError> {
+        let journal = self.store.journal();
+        let mut view = queries::fleet(journal).await?;
+        let mut cases = queries::quarantine_cases(journal).await?;
+        Ok(cases.remove(&attempt).zip(view.attempts.remove(&attempt)))
+    }
+
+    async fn resolve(
+        &self,
+        attempt: AttemptId,
+        resolution: QuarantineResolution,
+        actor: Actor,
+        epoch: Epoch,
+    ) -> Result<(), CommandError> {
+        let resolution = match resolution {
+            QuarantineResolution::Delete => Resolution::Delete,
+            QuarantineResolution::Release => Resolution::Release,
+            QuarantineResolution::Keep => Resolution::Keep,
+        };
+        quarantine::resolve(
+            self.store,
+            self.inventories,
+            attempt,
+            resolution,
+            actor,
+            epoch,
+        )
+        .await
+    }
+
+    /// The refusal of a quarantine command, with what to do about it; one for want of a listing
+    /// that proves the VM absent asks for a new one. Pinned by
+    /// `tests/operator.rs::should_release_only_when_an_asked_for_listing_proves_the_vm_absent`.
+    /// One of a case already resolved says how it was ([`status::already_resolved`]).
+    async fn unresolved(&self, attempt: AttemptId, error: &CommandError) -> Answer {
+        let CommandError::Refused(code) = error else {
+            return refused(error);
+        };
+        let unproven = NotProven::CODES.contains(code);
+        if (unproven || matches!(*code, "resolved" | "not_quarantined" | "closed"))
+            && let Ok(Some((case, row))) = self.case_row(attempt).await
+            && let Some(how) = status::already_resolved(&case, &row)
+        {
+            return Answer::failed(code, how);
+        }
+        if unproven {
+            self.listing_wanted.notify_one();
+        }
+        Answer::failed(
+            code,
+            match *code {
+                "not_open" => {
+                    "that attempt has no quarantine case; see `mayfly quarantine list`".to_owned()
+                }
+                "resolved" => {
+                    "the case is already resolved; see `mayfly quarantine inspect`".to_owned()
+                }
+                "no_proof" | "instance_mismatch" => {
+                    "the VM's instance id is not recorded, or not the case's, so nothing proves \
+                     it is mayfly's and it is not deleted; remove it by hand if it is yours, \
+                     then use --release"
+                        .to_owned()
+                }
+                "directive_pending" => {
+                    "mayfly is still working on the VM (its stop); try again in a moment".to_owned()
+                }
+                "outcome_unknown" => {
+                    "the outcome of the last directive on the VM is unknown, and nobody may \
+                     assume it; mayfly keeps asking the provider"
+                        .to_owned()
+                }
+                "not_quarantined" | "closed" => {
+                    "the VM is no longer in quarantine; close the case with --release".to_owned()
+                }
+                "vm_listed" => {
+                    "the last listing still has the VM; if it is gone since, a new listing was \
+                     asked for: try again in a moment"
+                        .to_owned()
+                }
+                code if NotProven::CODES.contains(&code) => {
+                    "no complete listing taken since the case opened shows the VM absent; one \
+                     was asked for: try again in a moment"
+                        .to_owned()
+                }
+                code => format!("refused: {code}"),
+            },
+        )
     }
 
     async fn pool(

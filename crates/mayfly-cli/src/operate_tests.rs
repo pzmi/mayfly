@@ -9,9 +9,10 @@ use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 
 use mayfly_composition::operator::wire::{
-    self, Answer, AttemptStatus, Desync, EventLine, Following, HostStatus, Lagged, PoolList,
-    PoolOnHost, PoolStatus, Reaper, Request, Reset, RunStatus, SizingValue, Status, Sweep, Tripped,
-    Trust, UnrecognisedRunner, Value, Vm, VmList,
+    self, Answer, AttemptStatus, Desync, EventLine, Following, HostStatus, Lagged, OpenCase,
+    PoolList, PoolOnHost, PoolStatus, ProviderLimited, QuarantineList, QuarantineResolution,
+    QuarantinedVm, Reaper, Request, Reset, RunStatus, SizingValue, Status, Sweep, Tripped, Trust,
+    UnrecognisedRunner, Value, Vm, VmList,
 };
 use mayfly_composition::paths::PlatformEnv;
 
@@ -146,8 +147,20 @@ fn status() -> Status {
                 discovered_by: "inventory".to_owned(),
                 note: "vanished".to_owned(),
             }],
-            quarantine_cases: Vec::new(),
-            provider_limited: Vec::new(),
+            quarantine_cases: vec![OpenCase {
+                attempt: "a2".to_owned(),
+                reason: "ownership_doubt".to_owned(),
+                opened_at: 6,
+                level: Some("ticket".to_owned()),
+                resolution: None,
+            }],
+            provider_limited: vec![ProviderLimited {
+                attempt: "a3".to_owned(),
+                pool: "mac".to_owned(),
+                directive: "stop_vm".to_owned(),
+                since: 7,
+                note: "no answer".to_owned(),
+            }],
         },
         metrics: Some("127.0.0.1:9464".to_owned()),
     }
@@ -452,6 +465,10 @@ fn should_report_each_check_when_doctor_meets_a_daemon_in_trouble() {
          FAIL safe_mode: in safe mode (epoch_below_floor): nothing is created or destroyed\n\
          warn breakers: tripped in mac: `mayfly pool reset-breaker <pool>` once fixed\n\
          warn desync: 1 VM(s) vanished outside mayfly: a desync; send the diagnostics bundle\n\
+         warn quarantine: 1 quarantined VM(s) kept until you resolve them: `mayfly quarantine \
+         list`\n\
+         warn provider: 1 effect(s) whose outcome the provider cannot tell: each keeps its slot; \
+         see `mayfly status`\n\
          ok   metrics: served at http://127.0.0.1:9464/metrics (loopback only)\n\
          warn reaper: 1 runner(s) of mayfly's name shape that no registration recorded: \
          mf-h0123456789abcde-lin-1 (id 41); mayfly never removes them: check each and remove it \
@@ -480,4 +497,184 @@ fn should_report_each_check_when_doctor_meets_a_daemon_in_trouble() {
     // an unloadable configuration and no HOME: nowhere to look for the socket
     assert_eq!(homeless.0, USAGE);
     drop(canned.requests());
+}
+
+#[test]
+fn should_say_to_ask_for_the_delete_again_when_it_was_cut_off() {
+    // given: an open case, and one whose delete was cut off
+    let cut_off = || {
+        let mut status = status();
+        let mut case = status.attempts.quarantine_cases[0].clone();
+        case.attempt = "a4".to_owned();
+        case.resolution = Some("delete_with_proof".to_owned());
+        status.attempts.quarantine_cases.push(case);
+        status
+    };
+    let canned = Canned::new(vec![
+        vec![served!(cut_off())],
+        vec![served!(cut_off())],
+        vec![failed("unknown_command")],
+        vec![failed("unknown_command")],
+    ]);
+    let target = canned.target();
+
+    // when
+    let (_, shown, _) = run(&target, &Request::Status, false);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let env = PlatformEnv::default();
+    doctor(&target, false, &env, None, &mut out, &mut err);
+
+    // then
+    assert!(
+        shown.contains(
+            "quarantine: attempt a4 (ownership_doubt, ticket): its delete was cut off and its VM \
+             is still kept: resolve it with --delete again\n"
+        ),
+        "{shown}"
+    );
+    let checks = String::from_utf8_lossy(&out);
+    assert!(
+        checks.contains(
+            "warn quarantine: 2 quarantined VM(s) kept until you resolve them: `mayfly quarantine \
+             list`; 1 with a delete that was cut off: ask for it again\n"
+        ),
+        "{checks}"
+    );
+    drop(canned.requests());
+}
+
+/// A paged case of a macOS VM whose stop never answered.
+fn held_case() -> QuarantinedVm {
+    QuarantinedVm {
+        attempt: "a1".to_owned(),
+        pool: "mac".to_owned(),
+        host: "h1".to_owned(),
+        vm: "mf-1".to_owned(),
+        reason: "ownership_doubt".to_owned(),
+        current_reason: Some("ownership_doubt".to_owned()),
+        open: true,
+        inspected: true,
+        opened_at: 5,
+        level: Some("page".to_owned()),
+        resolution: None,
+        phase: "quarantined".to_owned(),
+        pending: Some("stop_vm".to_owned()),
+        pending_unknown: true,
+        disk_bytes: 60 << 30,
+        memory_bytes: Some(4 << 30),
+        macos_guest: true,
+        instance_id: Some("02:00:00:00:00:01".to_owned()),
+        evidence: vec!["e1".to_owned(), "e2".to_owned()],
+        note: None,
+    }
+}
+
+/// A kept case with nothing more than its disk recorded.
+fn kept_case() -> QuarantinedVm {
+    QuarantinedVm {
+        attempt: "a2".to_owned(),
+        current_reason: Some("delete_refused_repeatedly".to_owned()),
+        open: false,
+        level: None,
+        resolution: Some("keep".to_owned()),
+        pending: None,
+        pending_unknown: false,
+        memory_bytes: None,
+        macos_guest: false,
+        instance_id: None,
+        evidence: Vec::new(),
+        note: Some("no proof".to_owned()),
+        ..held_case()
+    }
+}
+
+#[test]
+fn should_print_the_quarantined_vms_when_the_operator_asks() {
+    // given
+    let list = || QuarantineList {
+        cases: vec![held_case(), kept_case()],
+    };
+    let canned = Canned::new(vec![
+        vec![served!(list())],
+        vec![served!(list())],
+        vec![served!(QuarantineList { cases: Vec::new() })],
+        vec![served!(held_case())],
+        vec![served!(held_case())],
+        vec![served!(kept_case())],
+        vec![served!(value("{}"))],
+        vec![served!(value("{}"))],
+        vec![served!(value("{}"))],
+        vec![failed("no_listing")],
+    ]);
+    let target = canned.target();
+    let inspect = Request::QuarantineInspect {
+        attempt: "a1".to_owned(),
+    };
+    let resolve = |resolution| Request::QuarantineResolve {
+        attempt: "a1".to_owned(),
+        resolution,
+    };
+
+    // when
+    let printed: Vec<(u8, String, String)> = [
+        (Request::QuarantineList, true),
+        (Request::QuarantineList, false),
+        (Request::QuarantineList, false),
+        (inspect.clone(), true),
+        (inspect.clone(), false),
+        (inspect, false),
+        (resolve(QuarantineResolution::Delete), false),
+        (resolve(QuarantineResolution::Release), false),
+        (resolve(QuarantineResolution::Keep), false),
+        (resolve(QuarantineResolution::Release), false),
+    ]
+    .iter()
+    .map(|(request, json)| run(&target, request, *json))
+    .collect();
+
+    // then: the JSON is golden (ver golden table, "CLI JSON")
+    let out: Vec<&str> = printed.iter().map(|(_, out, _)| out.as_str()).collect();
+    assert_eq!(
+        out[0],
+        include_str!("../tests/fixtures/json/quarantine-list.json")
+    );
+    assert_eq!(
+        out[3],
+        include_str!("../tests/fixtures/json/quarantine-inspect.json")
+    );
+    let held = "a1 mac h1 mf-1 ownership_doubt page since 5\n";
+    let kept = "a2 mac h1 mf-1 ownership_doubt keep since 5: no proof\n";
+    assert_eq!(out[1], format!("{held}{kept}"));
+    assert_eq!(out[2], "no quarantined VMs\n");
+    assert_eq!(
+        out[4],
+        format!(
+            "{held}  phase quarantined, waiting on stop_vm (outcome unknown)\n  \
+             held 60 GiB disk, 4096 MiB memory, a macOS guest slot\n  \
+             instance 02:00:00:00:00:01\n  evidence e1, e2\n"
+        )
+    );
+    assert_eq!(
+        out[5],
+        format!(
+            "{kept}  reason now delete_refused_repeatedly\n  phase quarantined\n  held 60 GiB disk\n  instance not recorded\n  \
+             evidence none\n"
+        )
+    );
+    assert_eq!(
+        &out[6..],
+        [
+            "attempt a1: its VM will be stopped and deleted\n",
+            "attempt a1: case closed, its VM is gone\n",
+            "attempt a1: case closed, its VM and its slot are kept\n",
+            ""
+        ]
+    );
+    assert_eq!(printed[9].0, REFUSED);
+    let requests = canned.requests();
+    let resolved: Value = value(&requests[6]);
+    assert_eq!(
+        resolved,
+        value(r#"{"api":1,"command":"quarantine_resolve","attempt":"a1","resolution":"delete"}"#)
+    );
 }

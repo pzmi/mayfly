@@ -203,6 +203,45 @@ pub fn run(config: Option<&Path>, socket: &Path, from: SocketFrom, path: Option<
             ),
         )
     });
+    checks.push(match status.attempts.quarantine_cases.len() {
+        0 => check("quarantine", Verdict::Ok, "no quarantined VM waits for you"),
+        n => {
+            let cut_off = status
+                .attempts
+                .quarantine_cases
+                .iter()
+                .filter(|case| case.resolution.is_some())
+                .count();
+            let again = if cut_off == 0 {
+                String::new()
+            } else {
+                format!("; {cut_off} with a delete that was cut off: ask for it again")
+            };
+            check(
+                "quarantine",
+                Verdict::Warn,
+                format!(
+                    "{n} quarantined VM(s) kept until you resolve them: \
+                     `mayfly quarantine list`{again}"
+                ),
+            )
+        }
+    });
+    checks.push(match status.attempts.provider_limited.len() {
+        0 => check(
+            "provider",
+            Verdict::Ok,
+            "no effect the provider cannot answer",
+        ),
+        n => check(
+            "provider",
+            Verdict::Warn,
+            format!(
+                "{n} effect(s) whose outcome the provider cannot tell: each keeps its slot; \
+                 see `mayfly status`"
+            ),
+        ),
+    });
     checks.push(metrics_check(status.metrics.as_deref()));
     checks.push(reaper_check(socket));
     checks.push(trust_check(socket));

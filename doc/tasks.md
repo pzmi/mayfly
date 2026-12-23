@@ -1488,6 +1488,17 @@ plane older than this answers an ask with the listing it is already running, whi
 ask, and this control plane cannot tell; a case whose VM an observation ended stops escalating and stays open until an operator
 releases it; a wall clock set back between an ask and an opening can make the age check wrong, and
 the VM must still be missing from the listing.
+As built (CP-06c): `mayfly quarantine list [--json]`, `inspect <attempt> [--json]` (which records who
+looked at an open case) and `resolve <attempt> --delete|--release|--keep`, named by the attempt, as
+the case is. A release that no listing proves yet asks for one and says to try again
+(`mayfly-composition`'s `tests/operator.rs::should_release_only_when_an_asked_for_listing_proves_the_vm_absent`);
+a kept VM stays listed and may be resolved again. A refusal of a resolved case names the recorded
+disposition, and a delete that a crash cut off between the case and the attempt waits for the operator in
+`status` and `doctor` until it is asked for again (`tests/operator.rs::should_name_the_recorded_resolution_when_a_resolved_case_is_resolved_again`);
+`inspect` shows the attempt's present reason next to the one its case opened with. No option asserts that a VM is gone. `doctor`
+gains the checks `quarantine` and `provider`. `tests/daemon.rs`
+(`should_keep_the_stopped_vm_until_an_operator_resolves_when_an_attempt_was_quarantined`) drives a
+quarantine and its delete through the built daemon.
 
 #### CP-07 Image placement manager
 Cites: dm P17, P18; ADRs 0030, 0039. Pin → placement on every host serving the pool; the pool is
