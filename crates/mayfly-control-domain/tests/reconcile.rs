@@ -639,9 +639,9 @@ fn should_release_an_unstarted_lease_at_once_when_its_host_drains() {
 }
 
 #[test]
-fn should_retire_only_prepared_attempts_when_the_run_stops() {
+fn should_retire_every_attempt_without_a_job_when_the_run_stops() {
     // given: a host whose stream does not drain, holding a prepared, a granted, a listening, a
-    // busy and an unstarted lease, a pool that wants more; and the same host draining by an
+    // busy, an unstarted, an activating and a finished lease, a pool that wants more; and the same host draining by an
     // operator's `host drain`
     let mut h = host("h1", &[("lin", 8)]);
     h.leases = vec![
@@ -650,6 +650,8 @@ fn should_retire_only_prepared_attempts_when_the_run_stops() {
         lease(3, "lin", RunnerStage::Listening),
         lease(4, "lin", RunnerStage::Busy),
         lease(5, "lin", RunnerStage::NotStarted),
+        lease(6, "lin", RunnerStage::Activating),
+        lease(7, "lin", RunnerStage::Ending),
     ];
     let mut wanting = linux("lin", Some(6));
     wanting.min_prepared = 2;
@@ -663,11 +665,12 @@ fn should_retire_only_prepared_attempts_when_the_run_stops() {
     let pass = stopping_pass(plan_pass, &stopping, &host_id("h1"));
     let p23 = stopping_pass(plan_pass, &drained, &host_id("h1"));
 
-    // then: only the prepared VM is retired; the granted and listening runners wait (their
-    // deregistration is RT-05b's), as the busy one does; the unstarted lease is released;
-    // nothing is reserved, started or granted, and no drain completion is planned. An
-    // operator's drain is P23 as before, its granted and listening runners retired too.
-    assert_eq!(retired(&pass.commands), vec![(1, RetireReason::Drain)]);
+    // then: the prepared, granted and listening attempts are retired (a listening one through
+    // GitHub, P11); the busy one is waited for, as the activating and the finished ones are; the
+    // unstarted lease is released; nothing is reserved, started or granted, and no drain
+    // completion is planned. An operator's drain is P23 as before.
+    let without_a_job = [1, 2, 3].map(|n| (n, RetireReason::Drain)).to_vec();
+    assert_eq!(retired(&pass.commands), without_a_job);
     assert!(pass.commands.contains(&PassCommand::ReleaseSlot {
         host_id: host_id("h1"),
         attempt_id: AttemptId::from_u128(5),
@@ -684,14 +687,7 @@ fn should_retire_only_prepared_attempts_when_the_run_stops() {
         pass.commands
     );
     assert_eq!(p23, plan_pass(&drained));
-    assert_eq!(
-        retired(&p23.commands),
-        vec![
-            (1, RetireReason::Drain),
-            (2, RetireReason::Drain),
-            (3, RetireReason::Drain)
-        ]
-    );
+    assert_eq!(retired(&p23.commands), without_a_job);
 }
 
 /// A draining host with one listening runner, at `minutes` past the first pass, after `memory`.
@@ -756,23 +752,31 @@ fn should_ask_again_when_the_clock_was_set_back_during_the_wait() {
 }
 
 #[test]
-fn should_wait_when_a_drain_begins_after_a_surplus_request_was_answered_busy() {
+fn should_wait_when_a_stop_or_drain_begins_after_a_surplus_request_was_answered_busy() {
     // given: a surplus runner asked, GitHub's busy answer withdrawn before any other pass, so no
     // pass saw the request pending
     let idle = runners(vec![lease(1, "lin", RunnerStage::Listening)], 0);
     let asked = at(&idle, 5, &plan_pass(&idle));
-    let mut draining = idle;
+    let mut draining = idle.clone();
     draining.hosts[0].draining = true;
     draining.hosts[0].admission_open = false;
 
-    // when: the host drains a minute later, and once the wait is over
-    let early = at(&draining, 6, &asked);
-    let late = at(&draining, 10, &asked);
+    // when: the run stops, or the host drains, a minute later and once the wait is over
+    let stop = |minutes: u64| {
+        let mut later = idle.clone();
+        later.now = Millis::new(idle.now.get() + minutes * MINUTE);
+        later.memory = asked.memory.clone();
+        stopping_pass(plan_pass, &later, &host_id("h1"))
+    };
 
     // then
     assert_eq!(retired(&asked.commands), vec![(1, RetireReason::Surplus)]);
-    assert!(retired(&early.commands).is_empty(), "{:?}", early.commands);
-    assert_eq!(retired(&late.commands), vec![(1, RetireReason::Drain)]);
+    for early in [stop(6), at(&draining, 6, &asked)] {
+        assert!(retired(&early.commands).is_empty(), "{:?}", early.commands);
+    }
+    for late in [stop(10), at(&draining, 10, &asked)] {
+        assert_eq!(retired(&late.commands), vec![(1, RetireReason::Drain)]);
+    }
 }
 
 #[test]

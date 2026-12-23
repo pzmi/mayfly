@@ -51,7 +51,7 @@ Accepted. The owner's answers to `doc/domain-model.md` §10 (OD1–OD20) and `do
 | [ADR 0028](adr/0028-scale-sets-only-with-prepared-unregistered-vms.md) | Scale sets only, no classic mode; only prepared, unregistered VMs ahead of demand, no registered standby (OD18, OD8). Amended by 0048 (registration token as an auth-chain step only; accepted by the owner, 2026-11-10). Amended 2026-12-22 (CP-11, accepted by the owner): demand counts the trusted jobs that wait, `totalAssignedJobs` only its ceiling. | Accepted; amended by the owner, 2026-12-22 |
 | [ADR 0029](adr/0029-registration-reaper-and-the-wire-behaviour-of-pause-drain-and-safe-mode.md) | Registration aggregate and reaper; `maxCapacity` and acquisition under pause, drain and safe mode (OD11, OD15). | Accepted |
 | [ADR 0030](adr/0030-runner-baked-into-the-image-with-refresh-tooling.md) | Runner baked in, self-update off, breaker on expiry, `mayfly image refresh` (OD12). | Accepted |
-| [ADR 0031](adr/0031-service-modes-and-the-internal-watchdog.md) | `mayflyd` in the foreground by hand or under launchd; internal watchdog plus `KeepAlive` (OD16, OD17). Amended 2026-11-12: Ctrl-C escalates (a graceful stop of idle VMs, a warning, then P24); SIGTERM stays P24. Amended 2026-12-22 for the split roles: Ctrl-C in a shared terminal stops the data plane at once (ADR 0094). | Accepted; amended by the owner, 2026-11-12, 2026-12-22 |
+| [ADR 0031](adr/0031-service-modes-and-the-internal-watchdog.md) | `mayflyd` in the foreground by hand or under launchd; internal watchdog plus `KeepAlive` (OD16, OD17). Amended 2026-11-12: Ctrl-C escalates (a graceful stop of idle VMs, a warning, then P24); SIGTERM stays P24. Amended 2026-12-22 (RT-05b): the stop removes listening runners at GitHub and follows jobs to their end. Amended 2026-12-22 for the split roles: Ctrl-C in a shared terminal stops the data plane at once (ADR 0094). | Accepted; amended by the owner, 2026-11-12 and 2026-12-22 |
 | [ADR 0032](adr/0032-support-softnet-with-the-daemon-kept-non-root.md) | Support Softnet; privilege model by NET-01's ADR; the daemon stays non-root (OD19). | Accepted |
 | [ADR 0033](adr/0033-secret-providers-selected-by-uri.md) | `SecretProvider` port, backends selected per secret by URI (`keychain:`, `file:`, `env:`, `exec:`) (OD20). | Accepted |
 | [ADR 0034](adr/0034-event-store-choices-for-directives-receipts-epochs-snapshots-and-rebuild.md) | Directives as events (no outbox table), refusal receipts bound to a revision, epochs now, model before delivery, snapshots, online projection rebuild (E2, E3, E6–E9). | Accepted |
@@ -242,6 +242,8 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | CP-11 | Demand counts trusted waiting jobs only; surplus listening runners retired, model first | CP-05, CP-09, CP-10, GH-08, E2E-02 | opus | |
 | CP-12 | A busy orphaned runner is asked to retire once an interval, not in a loop during a graceful stop, model first | CP-11, GH-12, RT-05a | opus | |
 | CP-13 | Trusted jobs that wait beyond `totalAssignedJobs`: a WARN when it lasts, and their expiry on evidence | CP-11 | opus | |
+| CP-14 | A stop or a drain retires at once an activation whose registration was never requested, model first | CP-12, RT-05b | opus | |
+| CP-15 | A stop or a host drain advertises no room for new jobs, model first | CP-11, RT-05b | opus | |
 | DP-08 | Image listing on the link: resolve `Unknown` placements after a restart | CP-07, VER-09 | opus | |
 | DP-09 | Observe a runner's exit: `RunnerExited` from the guest's runner status | DP-05, LNK-02, RT-07 | opus | |
 | DP-10 | A VM gone between `tart list` and `tart get` is observed absent; the listing stays complete, model first | DP-04, TART-01, DEC-07 | opus | |
@@ -267,6 +269,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | RT-07 | `mayflyd`'s GitHub wiring: the client, the registration manager and the reaper | CP-05, GH-04, RT-02 | sonnet | |
 | RT-08 | Recovery plan drawer, `mayfly recover` and `mayfly safe-mode enter` | RT-03, RT-07 | opus | |
 | RT-09 | A journal query by `recorded_at` for `mayfly events --since` | RT-03, ES-09 | sonnet | |
+| RT-10 | `mayfly status` names a run that is stopping and what it waits for | RT-03, RT-05b | sonnet | |
 | E2E-01 | Walking skeleton: static demand, fake-tart, one job end to end | RT-03, DP-05, VER-09, CP-10, DP-09 | opus | ⛳ |
 | GH-00R | Settle the scale-set spec from public evidence | DEC-03 | opus | |
 | GH-01 | `mayfly-fake-github`: Scale Set and REST fake server | FND-02, GH-00R, DEC-03 | opus | |
@@ -275,13 +278,14 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | GH-02H | GitHub transport hardening: service and queue host rule, HTTP/2 health, JIT throttling | GH-02 | sonnet | |
 | KER-06G | `ScaleSet` aggregate follows GH-00R's model: assigned-job classification, numbering restart, scale set re-created | KER-06, GH-00R | opus | |
 | GH-04 | Listener use case: inbox, statistics demand, acquire policy, ack after commit | GH-03, KER-06G, CP-04 | opus | |
-| GH-11 | GHES: plan the acquirable jobs listed when a session opens, model first | GH-04 | opus | |
+| GH-11 | (Not planned: owner, 2026-12-22, see GH-15) GHES: plan the acquirable jobs listed when a session opens, model first | GH-04 | opus | |
 | GH-12 | P12's grace: a job ended whose runner never reports its exit, and an exit without a completed job, model first | GH-04, CP-05, DP-09 | opus | |
 | GH-10 | Workflow-run lookup of assigned jobs and the cancel of refused runs | GH-02, KER-06G | sonnet | |
 | GH-08 | Trust on github.com: the trust config, the start-up checks, refusals wired | GH-03, GH-10, KER-06G, RT-01 | opus | |
 | GH-09 | (Withdrawn by GH-00S) Operator release of a refusal and the release window | — | — | |
 | GH-13 | Pace run lookups for a burst of assigned jobs | CP-11 | sonnet | |
 | GH-14 | A GitHub rate limit's reset becomes the failing stream's `retry_at` | LNK-01 | sonnet | |
+| GH-15 | GitHub Enterprise Server is not planned: say so, and list what exists only for it | GH-04, RT-07 | sonnet | |
 | E2E-02 | Scale-set end to end, 100-job backlog on 2 slots | GH-04, GH-08, CP-05, CP-09, LNK-02, RT-07, E2E-01, DP-09 | sonnet | ⛳ |
 | E2E-03 | The full 100-job backlog as its own weekly stage | E2E-02 | sonnet | |
 | GH-07 | Several organisations: one scale set per pool per organisation, one App | E2E-02, GH-08, CP-11, VER-10 | opus | |
@@ -2171,6 +2175,41 @@ wait exceed `totalAssignedJobs` for long. (2) Such a job expires on evidence tha
 workflow run read as completed, for example), never on a timer alone.
 Accept: a component test of each; model first where the expiry changes `formal/scaleset.qnt`.
 
+#### CP-14 A stop or a drain retires an activation nobody asked GitHub about
+Open. Cites: ADR 0031 (amended 2026-12-22, known limitations); dm P9, P11, P23, I19, I21; RT-05b's note.
+The pass never retires an `Activating` attempt (`reconcile::retirements`), so a stop and an
+operator's host drain both wait for its runner to come up. While its scale set is degraded the
+registration manager requests no registration (`scale_set_degraded`, P21), so such an attempt has no
+directive, no JIT config and no runner, and is waited for until the scale set recovers or, in a
+stop, `busy_wait` runs out.
+Rule: a stop or a drain retires at once an `Activating` attempt whose registration is `Unrequested`,
+read in the same save as the retirement, so a request made meanwhile makes the retirement stale and
+nothing is retired. Not on the attempt's `Jit::None` alone: the registration is `Requested`, and even
+`Issued`, before the attempt records its handle, and the attempt itself would then accept the
+retirement and leave a runner behind. `retirements` is shared with P23, so an operator's drain
+changes too.
+Accept: model first (`formal/registration.qnt`, and `formal/recovery.qnt`'s `STOP_RETIRES`) with a
+negative control that reads the handle alone; component tests: a stop and a drain with a degraded
+scale set each end with no wait; a crash in the middle of a mint is not retired this way; a mint
+that races the retirement leaves no runner registered.
+
+#### CP-15 A stop or a host drain advertises no room for new jobs
+Open. Cites: ADR 0029 decision 2, ADR 0031 (amended 2026-12-22, known limitations), ADR 0090 (the
+sink's pin); `formal/scaleset.qnt`; `doc/github-scaleset.md` §12 items 3 and 12. While a run stops or
+a host drains, nothing new is reserved, started or granted, but the pool's wire mode stays `Open` and
+`reported_max` counts every live lease that is not quarantined, prepared VMs being deleted included
+(`capacity::plan`). GitHub assigns jobs up to that number, and they wait for the next start, or for
+another host.
+Suggested: pin the wire max at the assigned count, never above `reported_max`, as the refusal sink's
+`sink_pin` does (`demand::wire_max`). Not 0: what GitHub does with a max below the assigned count is
+not verified (HW-02, items 3 and 12). A pool that another host still serves keeps that host's room.
+If the offer flow still exists (GH-15), its offers are declined `Held`, as `Budget::frozen` does.
+Does not gate HW-03: the orchestrator's reading of the owner's answer of 2026-12-22 (GH-15), not the
+owner's words.
+Accept: model first (`formal/scaleset.qnt`'s `wireMax`), with a negative control; an amendment of ADR
+0029 put to the owner; a component test that a stop and a host drain advertise no more than the
+assigned count; an e2e test that a job queued during a stop is not assigned to it.
+
 #### DP-01 Data-plane executor and observer
 Cites: plan §3.1, §8.1, §9; ADR 0024. `mayfly-data`: ports `VmProvider`, `ImageStore`,
 `GuestTransport`, `HostProbe`; executor applying the KER-08 FSM with per-directive deadlines and
@@ -2601,7 +2640,7 @@ mode, the reconciler plans the host as draining for the rest of the run
 `StartHostDrain`, no new event; a `CompleteHostDrain` the host's stream would refuse is not
 issued; the capacity inputs recorded are re-planned by the next run), so nothing is reserved,
 started or granted there, prepared attempts are retired `drain` (an attempt still preparing is
-retired once Prepared; granted and listening ones wait like busy ones, RT-05b), and unstarted
+retired once Prepared; granted and listening ones waited like busy ones until RT-05b), and unstarted
 reservations are released at once (a
 draining host's start grace is nil, P23 included: `reconcile.rs`); the saga stops and deletes
 each VM with its proof. The daemon reads the host's leases after every commit and ends the run
@@ -2623,7 +2662,7 @@ adoption (Retiring: cleanup continues), modelled by
 `forcedStopMidDeleteIsFinishedByTheNextStartTest`; its end is not driven here: the left stop is in
 flight under the previous run, so it is read again only after its directive's 2-minute deadline,
 beyond a test's 120 s bound. Not here: an idle *Listening* runner and the Busy wait over a real job (RT-05b,
-GitHub), `mayfly status` naming a stopping run.
+GitHub), `mayfly status` naming a stopping run (RT-10).
 
 #### RT-05b Terminal mode over real jobs: deregistration and the Busy wait
 Cites: as RT-05; dm P11, P12. Deps: RT-05a, GH-04, GH-08, GH-10, RT-07, LNK-02. The graceful stop
@@ -2637,6 +2676,44 @@ Accept: an e2e test over fake-tart and fake-github: Ctrl-C with an idle, a Prepa
 attempt ends with no runner registered, no `mf-*` VM left and the bases untouched once the job
 ends; during the wait the second Ctrl-C warns and the third forces the stop, leaving what
 remains recorded.
+
+As built (RT-05b, 2026-12-22):
+- **What changed.** `reconcile::stopping_pass` spares no attempt any more: it is the drain's plan
+  without its completion. A granted attempt is retired at once (nothing is registered for it). A
+  listening one is asked of GitHub first (P11): removed, its attempt is retired and its VM deleted;
+  busy, the retirement is withdrawn and the VM kept. The listener, the job facts and the
+  registration manager already ran until the run's end, so a job's start and end are read during the
+  wait.
+- **No loop.** A runner that turns busy is asked once in 5 minutes (CP-12's rule), and never once its
+  job's start is read. In a component test 101 passes at one instant ask GitHub once. A job that
+  ends is cleaned up at once: its end, not another request, retires it.
+- **An activation half done is finished, not cut**: while its launch is in flight the attempt would
+  refuse the retirement; once its runner listens the next pass asks for it. One whose registration
+  was never requested could be retired at once and is not (CP-14). An attempt still preparing is
+  likewise retired once Prepared.
+- **GitHub does not answer:** the request stays pending and the VM up until GitHub answers or
+  `busy_wait` runs out; then P24 leaves the VM running under its shim with the request recorded.
+- **P12's grace** (5 min) of a runner that exited runs inside `busy_wait`; what is left when that
+  runs out is P24's.
+- **Accepted by the owner** (2026-12-22): ADR 0031's amendment, which marks what is the implementer's
+  in it. Its costs and known limitations are listed there.
+- **Models:** `formal/recovery.qnt` (`stopDeregisterWith`, `stopJobStartedWith`, `jobEndsWith`,
+  `stopJobOverWith`, the negative controls `stopIgnoringTheBusyAnswerViolatesTest` and
+  `stopEndingAnUnfinishedJobViolatesTest`).
+- **Tests:** `mayfly-cli`'s `tests/e2e_mayflyd/terminal_stop.rs` (the Accept's; GitHub silent and an
+  exited runner's grace outlasting `busy_wait`), `mayfly-control`'s `tests/store/activation/stop.rs`,
+  `mayfly-control-domain`'s
+  `tests/reconcile.rs::should_retire_every_attempt_without_a_job_when_the_run_stops`.
+- **Split roles** (ADR 0094). A Ctrl-C that reaches `--role control` alone does the same stop. One that
+  reaches both planes, or a data plane that leaves during the stop, ends it at once: no job is waited
+  for and VMs stay. Pinned in `terminal_stop.rs`:
+  `should_follow_the_job_to_its_end_when_ctrl_c_reaches_the_control_plane_alone`,
+  `should_end_without_waiting_for_the_job_when_one_ctrl_c_reaches_both_planes`,
+  `should_end_the_stop_when_the_data_plane_leaves_while_the_job_is_waited_for`.
+- **Limits.** A listening or activating runner may still be given a job after the first Ctrl-C; the
+  stop then waits for it. A trusted job whose VM the stop retired gets no other one from this run; it
+  waits at GitHub for the next start (read in the code, no test). While it stops, the run still
+  advertises its live leases to GitHub (CP-15). `mayfly status` does not name a stopping run (RT-10).
 
 #### RT-06 Measured host sizing
 Cites: ADR 0052 (amended 2026-11-12), ADR 0024, ADR 0087, plan §9, §11. The owner (2026-11-12):
@@ -2739,8 +2816,8 @@ and, on Linux,
 on one guest launcher's stdin once, by SHA-256, and in no output: LNK-02's daemon-level launch).
 Not driven by a daemon test: the runner's removal on retirement (P11, pinned by CP-05's
 component tests), since nothing retires a listening attempt under `mayflyd` within the test
-runner's 120 s bound: the online deadline is two minutes, and Ctrl-C spares a listening runner
-until RT-05b. *Corrected 2026-11-13 (DP-09's intake):* this note first said DP-09's observed exit
+runner's 120 s bound: the online deadline is two minutes, and Ctrl-C spared a listening runner
+until RT-05b, whose end-to-end test drives it. *Corrected 2026-11-13 (DP-09's intake):* this note first said DP-09's observed exit
 would drive P11; it does not, since an exited runner is retired with no deregistration (KER-04G)
 and GitHub removes a runner that ran a job itself; DP-09 drives the job path's exit, retirement,
 delete and release instead. Also pinned:
@@ -2776,6 +2853,16 @@ display, never read by a decision, so ES-I17's "no global order" for decisions s
 serve `--since` from it.
 Accept: the contract case on memory, SQLite and PostgreSQL; `events --since` reads no stream
 outside the window.
+
+#### RT-10 `mayfly status` names a stopping run
+Open. Cites: ADR 0031 (amended 2026-12-22, known limitations); plan §10, §11. After the first Ctrl-C the
+run's phase stays `operating` until the stop ends: the stop is kept in memory
+(`Reconciler::set_stopping`) and `status` reads the `HostRun` stream (`operator::status::run`). Show
+that the run is stopping, when `busy_wait` runs out, and what it waits for: each attempt left, with
+its job, its removal pending at GitHub, a busy answer being waited out, or its grace. Additive fields
+only (no socket field is renamed); nothing is journaled for it.
+Accept: tests of the mapping for each thing waited for; an e2e test that `mayfly status --json` names
+the busy attempt while the graceful stop waits for its job.
 
 #### RT-04B Journal-derived metrics
 Cites: plan §12, fnd §5.4, §5.5 (amended 2026-12-21), ADR 0092 decisions 5-7. Created on the
@@ -3205,6 +3292,7 @@ for a job that ended while its runner never reports its exit (GH-12); the daemon
 local lease, the job-facts consumer's registration and the gap's metric (RT-07).
 
 #### GH-11 GHES: the acquirable jobs listed when a session opens
+*Not planned (owner, 2026-12-22), see GH-15.*
 Cites: `doc/github-scaleset.md` §6.1, plan §7.2 step 5, `formal/scaleset.qnt`, GH-03's GH-00R
 note, GH-04's note. Found at GH-04 (2026-11-13): an offer made while no session lived is not
 offered again to the next one, so a GHES listener lists `acquirablejobs` after a session opens
@@ -3596,6 +3684,26 @@ bounded by a stated cap, so a wrong header cannot park a stream for ever).
 Accept: a component test over the fake GitHub in which a limit resetting after the call budget leaves
 the stream unasked until the reset, then asks it once; a failure that names no wait keeps the backoff;
 a wait above the cap is cut to it.
+
+#### GH-15 GitHub Enterprise Server is not planned
+Open. The owner, 2026-12-22, asked when mayfly must stop taking jobs while it stops: "We don't plan
+supporting enterprise server". Say so: a non-goal in plan §1.2, in §7.2's two flows and §11's
+`[github]` keys, and in the configuration reference (`mayfly_composition::config`'s documentation).
+Then list what exists only for it:
+- the offer and acquire flow: `demand::decide_offer` and `plan_acquire`, the `ScaleSet` stream's
+  reservations, the listener's acquire step, the client's `acquire_jobs` and `acquirable_jobs`, and GH-11,
+  not built;
+- `[github] api_url` and `web_url` for an Enterprise host (tests also use them for a loopback fake);
+- `allowed_repositories` being optional off github.com;
+- the acquire half of `formal/scaleset.qnt` (`initAcquire`) and its traces;
+- `Flow::Acquire` in the fake and in the contract suites, and the offers' fixtures.
+**Tests that use it to drive demand:** the walking skeleton, `mayfly-composition`'s `tests/daemon.rs`
+(its launch and mint tests) and many of `mayfly-control`'s `tests/store/listener.rs`. They would have
+to move to direct assignment before any of it could go.
+**Open for the owner:** whether that code is then removed or kept, unsupported. This card removes
+none. A removal needs its own card and ADR, since journaled events stay readable.
+Accept: the non-goal in each place named; the list checked against the code; the question put to the
+owner with the cost of each choice.
 
 #### GH-07 Several organisations
 Cites: ADR 0040 (amended 2026-11-11), `doc/github-scaleset.md` §1. One daemon serves pools in

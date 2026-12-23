@@ -602,6 +602,14 @@ max_running = {max_running}
 
     /// The `mf-*` VMs `tart list` shows now, as an operator's own `tart` would list them.
     pub fn vms(&self) -> BTreeSet<String> {
+        self.all_vms()
+            .into_iter()
+            .filter(|name| name.starts_with("mf-"))
+            .collect()
+    }
+
+    /// Every VM `tart list` shows now, the image base included.
+    pub fn all_vms(&self) -> BTreeSet<String> {
         let listed = Command::new(sibling("tart"))
             .env_clear()
             .env("TART_HOME", self.tart_home())
@@ -615,7 +623,6 @@ max_running = {max_running}
             .expect("a list")
             .iter()
             .filter_map(|vm| vm["Name"].as_str())
-            .filter(|name| name.starts_with("mf-"))
             .map(str::to_owned)
             .collect()
     }
@@ -730,7 +737,7 @@ pub struct Daemon {
     budget: Budget,
 }
 
-/// How a [`Daemon`] stopped on SIGTERM.
+/// How a [`Daemon`] stopped on a signal.
 pub struct Stopped {
     pub code: Option<i32>,
     /// Everything it wrote to stdout.
@@ -776,18 +783,29 @@ impl Daemon {
 
     /// SIGTERM to this test's own daemon, by its pid; its exit code and its stdout once it
     /// exited.
-    pub fn terminate(mut self) -> Stopped {
+    pub fn terminate(self) -> Stopped {
+        self.signal(rustix::process::Signal::TERM);
+        let bound = self.budget.cleanup();
+        self.exited(bound, "mayflyd to exit after SIGTERM")
+    }
+
+    /// Ctrl-C to this test's own daemon: one SIGINT, by its pid.
+    pub fn interrupt(&self) {
+        self.signal(rustix::process::Signal::INT);
+    }
+
+    fn signal(&self, signal: rustix::process::Signal) {
         let pid = rustix::process::Pid::from_child(&self.child);
-        rustix::process::kill_process(pid, rustix::process::Signal::TERM).expect("SIGTERM");
+        rustix::process::kill_process(pid, signal).expect("a signal to the daemon");
+    }
+
+    /// Waits up to `bound` for the daemon to exit by itself; its exit code and its stdout.
+    pub fn exited(mut self, bound: Duration, what: &str) -> Stopped {
         let mut status = None;
-        poll::wait_until(
-            self.budget.cleanup(),
-            "mayflyd to exit after SIGTERM",
-            || {
-                status = self.child.try_wait().expect("try_wait");
-                status.is_some()
-            },
-        );
+        poll::wait_until(bound, what, || {
+            status = self.child.try_wait().expect("try_wait");
+            status.is_some()
+        });
         self.join_reader().unwrap_or_else(|why| panic!("{why}"));
         Stopped {
             code: status.and_then(|s| s.code()),

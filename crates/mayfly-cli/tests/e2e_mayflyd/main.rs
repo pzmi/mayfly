@@ -7,8 +7,9 @@
 //! - `walking_skeleton` (E2E-01): a static demand, two slots under a demand of three, a crash.
 //! - `scale_set` (E2E-02): demand from the scale set alone: one job, a backlog, cancelled and
 //!   reassigned jobs, declined offers, refused assignments.
+//! - `terminal_stop` (RT-05b): Ctrl-C over an idle runner, a prepared VM and a busy runner.
 //!
-//! One binary, so both modules share one `harness`.
+//! One binary, so its modules share one `harness`.
 //!
 //! What the tests read is what an operator or GitHub could: the daemon's ready line (its
 //! documented "recovery finished" signal), `mayfly status --json` and `mayfly events --since
@@ -34,4 +35,5 @@
 
 mod harness;
 mod scale_set;
+mod terminal_stop;
 mod walking_skeleton;

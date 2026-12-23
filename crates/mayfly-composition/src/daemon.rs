@@ -72,19 +72,21 @@
 //! start to adopt. The loops are bounded by [`SHUTDOWN_DEADLINE`] and the runtime by
 //! [`RUNTIME_SHUTDOWN`], under a service manager's own.
 //!
-//! # Terminal mode's graceful stop (RT-05a, ADR 0031's amendment of 2026-11-12)
+//! # Terminal mode's graceful stop (RT-05a, RT-05b, ADR 0031's amendments)
 //!
 //! The first Ctrl-C ([`Stops::graceful`]) stops working here. Once the run's recovery
 //! completed in normal mode, the reconciler plans this host as draining for the rest of the run
-//! ([`Reconciler::set_stopping`]: nothing reserved, started or granted; prepared attempts
-//! retired `drain`; unstarted reservations released; granted and listening ones wait, their
-//! deregistration being RT-05b's), and the attempt saga
+//! ([`Reconciler::set_stopping`]: nothing reserved, started or granted; prepared, granted and
+//! listening attempts retired `drain`; unstarted reservations released), the registration
+//! manager removes a listening runner at GitHub before its VM may stop (P11; a busy answer keeps
+//! both), and the attempt saga
 //! stops and deletes each retired VM with its ownership proof (ADR 0026) as after any
 //! retirement: never a base, a foreign VM or an unrecorded one. The stop reads the host's
 //! leases after every commit; once every lease left is quarantined (an operator's case, never
 //! deleted automatically, ADR 0025), or none is left, the run ends as P24 records it and the
 //! daemon exits 0, releasing the state-dir lock. A busy job keeps its lease, so the stop waits
-//! for it. No drain is recorded on the host's stream, so a forced stop or a crash leaves
+//! for it; the listener and the job facts run until the run ends, so its end is read and its
+//! attempt retired as at any other time. No drain is recorded on the host's stream, so a forced stop or a crash leaves
 //! nothing the next start must undo; the capacity inputs the stopping passes record are
 //! re-planned by the next run's passes.
 //!
@@ -96,7 +98,15 @@
 //! so the first Ctrl-C is P24 at once. Pinned by
 //! `tests/daemon.rs::placement::should_delete_the_idle_vms_and_exit_when_ctrl_c_is_pressed_once`,
 //! `should_force_p24_when_ctrl_c_is_pressed_a_third_time_during_the_wait` and
-//! `should_take_p24_when_the_busy_wait_runs_out`.
+//! `should_take_p24_when_the_busy_wait_runs_out`; over runners and a real job by `mayfly-cli`'s
+//! `tests/e2e_mayflyd/terminal_stop.rs`.
+//!
+//! Under `--role control` it is the same stop for as long as the data plane stays. Once that one
+//! leaves (a Ctrl-C in a terminal both share reaches it too) nothing can stop a VM, so the stop
+//! ends at once, a running job not waited for. Pinned by `terminal_stop.rs`'s
+//! `should_follow_the_job_to_its_end_when_ctrl_c_reaches_the_control_plane_alone`,
+//! `should_end_without_waiting_for_the_job_when_one_ctrl_c_reaches_both_planes` and
+//! `should_end_the_stop_when_the_data_plane_leaves_while_the_job_is_waited_for`.
 //!
 //! # Seams left for later tasks
 //!
@@ -117,9 +127,8 @@
 //! the attempt saga then prepares its VM over the provider; a VM that becomes Prepared kicks a
 //! pass at once (`Notifier::prepared`), so a grant does not wait for the interval (nothing
 //! grants under `mayflyd` until a trusted job is recorded: on github.com's direct flow only
-//! once GH-08 and GH-10 classify assignments; an acquired GHES offer is one). Logging (RT-04),
-//! terminal mode over real jobs (deregistration and the Busy wait, RT-05b) and the watchdog's
-//! `crash_loop` (OPS-05) are separate tasks.
+//! once GH-08 and GH-10 classify assignments; an acquired GHES offer is one). Logging (RT-04) and
+//! the watchdog's `crash_loop` (OPS-05) are separate tasks.
 //!
 //! # The control plane alone (`--role control`, LNK-01, ADR 0094)
 //!

@@ -3742,8 +3742,8 @@ mod placement {
         // attempt's runner is minted, and its config crosses the link to the guest launcher's
         // stdin (LNK-02). Its removal on retirement is not driven here: nothing retires a
         // listening attempt under `mayflyd` within the test's bound (no data-plane source of
-        // `RunnerExited` yet, the online deadline is two minutes, and Ctrl-C spares a listening
-        // runner until RT-05b); CP-05's component tests pin P11
+        // `RunnerExited` yet, and the online deadline is two minutes); `mayfly-cli`'s end-to-end
+        // `terminal_stop` drives it, and CP-05's component tests pin P11
         let delivered = |stdins: &[String]| {
             github
                 .fake

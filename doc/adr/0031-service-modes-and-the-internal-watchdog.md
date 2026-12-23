@@ -10,6 +10,8 @@ stop of the host's idle VMs (see the amendment below).
 Amended 2026-12-22 (owner, ADR 0094) for the experimental split roles only: Ctrl-C in a terminal that
 `--role control` and `--role data` share reaches both; the data plane stops at the first press, so the
 graceful stop ends at once and idle VMs stay until the next start. `--role all` is unchanged.
+Amended 2026-12-22 (owner, RT-05b): the graceful stop removes listening runners at GitHub and
+follows real jobs to their end (see the last section).
 
 ## Context
 
@@ -75,7 +77,7 @@ signal chooses. Planner's choices (RT-05a):
   passes record are re-planned by the next run's passes), and an operator's own `host drain`
   is never cancelled by a stop. No event, field or protocol message is added: an older build
   reading the journal is unaffected.
-- **Granted and listening runners wait**, as a busy one does (bounded by `busy_wait`, then
+- *(Replaced by the amendment of 2026-12-22, RT-05b.)* **Granted and listening runners wait**, as a busy one does (bounded by `busy_wait`, then
   P24): their runner is deregistered before its VM stops (P11), which needs GitHub; RT-05b
   adds them to the stop's retirements with their deregistration.
 - **The stop is settled** when no lease is left on the host but quarantined ones: a lease is
@@ -96,3 +98,75 @@ Consequences: `formal/recovery.qnt` models the graceful stop (`ctrlC`, `stopReti
 `should_force_p24_when_ctrl_c_is_pressed_a_third_time_during_the_wait`,
 `should_take_p24_when_the_busy_wait_runs_out`), `supervise::tests::should_escalate_to_p24_when_ctrl_c_is_pressed_three_times`
 and `mayfly-control`'s `tests/store/reconciler.rs::should_retire_and_admit_nothing_on_its_host_when_the_run_stops`.
+
+## Amended 2026-12-22 (owner, RT-05b): runners and real jobs during the graceful stop
+
+Status: **Accepted (owner, 2026-12-22)**, proposed by the implementer. It carries out what the
+amendment of 2026-11-12 left to RT-05b and replaces one of its planner's choices: granted and
+listening runners no longer wait for `busy_wait` to run out.
+
+Context: until now the graceful stop retired prepared VMs only. A runner that listened for a job,
+the usual state of an idle pool with demand just gone, held the stop for the whole of `busy_wait`,
+and its VM was then left running.
+
+Decision, as put to the owner and accepted:
+
+1. **A listening runner is removed at GitHub first** (P11), and its VM is deleted only after the
+   answer.
+2. **A runner still starting up finishes starting, then is removed** as in 1.
+3. **A job is followed to its end.** The listener and the job facts run until the stop ends.
+4. **`busy_wait` still bounds everything.** When it runs out the stop is P24: VMs stay under their
+   shims, and the next start goes on from what is recorded.
+5. **The third Ctrl-C still forces the stop.**
+
+And the wait of CP-12 (owner, the same day: "Keep 5 minutes", for stops and drains, no setting): a
+runner GitHub calls busy keeps its VM, since the job may be one whose start mayfly has not read yet,
+and is asked again only 5 minutes later, unless its job is seen to end.
+
+The implementer's, within that:
+
+- **A granted attempt is retired at once.** No runner is registered for it.
+- **Why an activation is finished and not cut.** While its launch is in flight the attempt refuses a
+  retirement, and once a config may be minted a runner may exist that only GitHub can remove. That
+  is not so at every point: before its registration is requested nothing exists at GitHub and the
+  attempt would accept the retirement. The stop finishes it all the same (a known limitation,
+  below).
+- **P12's grace runs inside the stop.** A runner that exited with no known job is waited for as in
+  normal running, 5 minutes by default.
+
+Costs to the operator:
+
+- A listening or activating runner can still be given a job after the Ctrl-C. The stop then waits
+  for that job, and past `busy_wait` its VM is left running.
+- A wrong busy answer (a job just cancelled, for example) adds about 5 minutes.
+- A GitHub that does not answer, or a degraded scale set, can use the whole of `busy_wait`.
+- A runner that exited with no known job can hold the stop for its 5-minute grace.
+- A trusted job whose VM the stop retired, or that GitHub assigned during the stop, waits for the
+  next start. No test pins this.
+
+Known limitations, each with its card:
+
+- **An activation whose registration was never requested is not retired** (CP-14). While its scale
+  set is degraded nothing is minted, so it stays `Activating` with no directive, no JIT config and
+  no runner, and holds the stop until the scale set recovers or `busy_wait` runs out. An operator's
+  host drain waits for it in the same way. Read in the code; no test.
+- **The stop still advertises room** (CP-15). "Nothing more is acquired" in the amendment of
+  2026-11-12 holds for VMs: none is reserved, started or granted. It does not hold at GitHub. The
+  scale set stays open and its `maxCapacity` still counts every live lease, the ones being deleted
+  included, so GitHub can assign jobs up to it while the stop runs. Where GitHub offers jobs instead
+  (Enterprise Server, not planned: GH-15), mayfly can still acquire them.
+- **`mayfly status` does not say that a run is stopping**, nor what it waits for (RT-10).
+
+**Under the split roles** (ADR 0094 decision 6, the owner's; what follows is how RT-05b meets it, no
+new decision). A Ctrl-C that reaches the control plane alone stops as `--role all` does. One that
+reaches both planes ends the stop at once, as does a data plane that leaves later in the stop: no job
+is waited for, and VMs stay until the next start. The control plane may by then have removed an idle
+runner at GitHub or asked for a VM's deletion, so such a VM can stay without its runner; what was
+recorded is the next start's to finish.
+
+No event, configuration key or protocol message is added; an older build reads the journal as before.
+
+Consequences: `formal/recovery.qnt` (`stopDeregisterWith`, `stopJobStartedWith`, `jobEndsWith`,
+`stopJobOverWith`); pinned by `crates/mayfly-cli/tests/e2e_mayflyd/terminal_stop.rs`,
+`crates/mayfly-control/tests/store/activation/stop.rs` and
+`crates/mayfly-control-domain/tests/reconcile.rs::should_retire_every_attempt_without_a_job_when_the_run_stops`.

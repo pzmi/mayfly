@@ -34,14 +34,15 @@
 //! reserves nothing twice (pinned by
 //! `tests/store/reconciler.rs::should_reserve_nothing_twice_when_a_pass_is_repeated_over_the_same_revisions`).
 //!
-//! **A stopping run (RT-05a).** Terminal mode's graceful stop names this run's host with
+//! **A stopping run (RT-05a, RT-05b).** Terminal mode's graceful stop names this run's host with
 //! [`Reconciler::set_stopping`]: every pass is then [`stopping_pass`], which plans that host as
-//! draining (nothing reserved, started or granted there, its prepared attempts retired `drain`,
-//! its unstarted reservations released; granted and listening ones wait, their deregistration
-//! being RT-05b's). No drain is recorded on the host's stream, so nothing is left that the next
+//! draining (nothing reserved, started or granted there, its prepared, granted and listening
+//! attempts retired `drain`, a listening one only once GitHub removed its runner (P11), its
+//! unstarted reservations released). No drain is recorded on the host's stream, so nothing is left that the next
 //! start must undo; the capacity inputs the passes record are re-planned by the next run's
 //! passes. Pinned by
-//! `tests/store/reconciler.rs::should_retire_and_admit_nothing_on_its_host_when_the_run_stops`.
+//! `tests/store/reconciler.rs::should_retire_and_admit_nothing_on_its_host_when_the_run_stops` and
+//! `tests/store/activation/stop.rs`.
 //!
 //! **A busy answer (CP-12).** A listening runner is asked to retire at most once in
 //! [`Settings::busy_retry`] (5 minutes): GitHub answers busy when it runs a job whose start is not

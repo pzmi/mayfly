@@ -80,7 +80,8 @@ plane take the control plane with it.
    can delete nothing. A data plane stops at the first Ctrl-C. **In a shared terminal one Ctrl-C
    reaches both** (this amends ADR 0031 for the split roles): the data plane stops at once, so the
    control plane's graceful stop has nobody to stop a VM and ends at once, and idle VMs stay until
-   the next start.
+   the next start. (Note, 2026-12-23, RT-05b: the stop now also removes idle runners at GitHub and
+   follows jobs; ADR 0031's last section says what that means here.)
 7. **Deadlines outside the executor** read the control plane's clock through the session's
    handshake, as the executor does: the expiry of JIT configs too, in both roles that have a data
    plane.

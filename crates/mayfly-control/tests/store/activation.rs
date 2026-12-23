@@ -41,6 +41,7 @@ use mayfly_testkit::github::{DEFAULT_GROUP, FakeRunnerRegistry, FakeScaleSetApi}
 use mayfly_testkit::journal::MemoryJournal;
 
 mod busy;
+mod stop;
 
 const SECOND: u64 = 1_000;
 

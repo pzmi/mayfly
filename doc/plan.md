@@ -732,10 +732,11 @@ intent then outcome (I31). A plan never asserts an outcome (ADR 0025).
 to a timeout, then alert; never force. `--force` is a separate, explicit operator action.
 **Shutdown** (P24, SIGTERM or Ctrl-C): close admission, stop acquiring and acking, finish durable
 writes, leave VMs running under their shims, exit before the service manager's deadline.
-**Terminal mode** (ADR 0031, amended 2026-11-12; RT-05a): Ctrl-C escalates. The first is a graceful
+**Terminal mode** (ADR 0031, amended by the owner 2026-11-12, RT-05a, and 2026-12-22, RT-05b): Ctrl-C escalates. The first is a graceful
 stop: admission closes for the run (the host planned as draining, in memory), idle and Prepared
-attempts are retired and their VMs stopped and deleted with their ownership proof, Busy ones are
-waited for, and once only quarantined leases (or none) are left the run ends clean and the
+attempts are retired and their VMs stopped and deleted with their ownership proof, a listening
+runner's only once GitHub removed it (P11; a busy answer keeps both), Busy ones are
+waited for until their jobs end, and once only quarantined leases (or none) are left the run ends clean and the
 daemon exits, releasing the lock; never a base or a foreign VM. The second prints a warning that
 the next forces the stop; the third is P24, as SIGTERM always is. `[shutdown] busy_wait`
 (default 30 min) bounds the graceful stop, then P24. In safe mode the first Ctrl-C is P24.

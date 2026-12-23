@@ -20,12 +20,13 @@
  * is the hardest case for I10. A frame stays on the link after it executes (at-least-once) and
  * may arrive in a later session, where it is never executed (ADR 0042).
  *
- * Terminal mode (RT-05a, ADR 0031's amendment of 2026-11-12): the first Ctrl-C after recovery
- * completed in a trusted journal is a graceful stop (`stopping`). The run stops acquiring and
- * acking, the stop retires every record whose VM serves no job (`stopRetireWith`), the saga
- * deletes each with its proof as after any retirement, and the daemon exits only once every
- * record is settled (deleted, lost or quarantined: `gracefulExit`). A Busy or registered runner
- * is never retired by it; the stop waits for it instead, and the third Ctrl-C (or the busy wait
+ * Terminal mode (RT-05a, RT-05b, ADR 0031's amendments): the first Ctrl-C after recovery
+ * completed in a trusted journal is a graceful stop (`stopping`). The run admits nothing new, the
+ * stop retires every record whose VM serves no job (`stopRetireWith`), a listening runner only
+ * once GitHub removed it (`stopDeregisterWith`), the saga deletes each with its proof as after any
+ * retirement, and the daemon exits only once every record is settled (deleted, lost or
+ * quarantined: `gracefulExit`). A runner under its job is never retired; the stop follows it to
+ * its job's end (`stopJobOverWith`) instead, and the third Ctrl-C (or the busy wait
  * running out) is P24, which this model reads as a `crash`: the volatile run is lost, the
  * journal and the provider are kept, and the next start's recovery continues what the stop left.
  * Admission closes for the stopping run in memory only (the reconciler plans the host as
@@ -188,7 +189,10 @@ module recovery {
     done: Set[int],
   }
 
-  type Gh = { pending: Set[int], acked: Set[int] }
+  /// GitHub's side and the guests': its messages, and the attempts whose job is over (its
+  /// completion read with the runner's exit, or P12's grace and its probe), set by the environment
+  /// alone (`jobEndsWith`). An attempt serves one job, so it stays set.
+  type Gh = { pending: Set[int], acked: Set[int], jobsOver: Set[int] }
 
   type Ghost = {
     // "init" | "pipeline" | "observation" | "saga" | "plan" | "env" | "fault"
@@ -443,7 +447,7 @@ module recovery {
       plan' = { phase: "none", heads: STREAMS.mapBy(_ => 0), ep: 0, inv: EMPTY_INV,
                 actions: ATTEMPTS.mapBy(_ => KEEP), intent: Set(), wrote: ATTEMPTS.mapBy(_ => UNWRITTEN),
                 done: Set() },
-      gh' = { pending: Set(), acked: Set() },
+      gh' = { pending: Set(), acked: Set(), jobsOver: Set() },
       g' = {
         lastKind: "init", progress: 0, lastSession: fl, sessionNotIncreasing: false,
         trustedBelowFloor: false, epochUsedAboveFloor: false, staleExecuted: false,
@@ -755,10 +759,14 @@ module recovery {
 
   // ---- GitHub: the listener records before it acks (I12) ------------------------------------
 
-  /// The listener polls, records and acks only while the run operates (or holds in safe mode):
-  /// a graceful stop stops acquiring and acking (P24's rule), so a message delivered before it
-  /// is redelivered to the next start.
-  val listening = daemon.phase == OPERATING or (daemon.safe and daemon.phase == INVENTORIED)
+  /// The listener polls, records and acks while the run operates (or holds in safe mode), a
+  /// graceful stop included: the Busy wait reads its jobs' starts and ends from these messages
+  /// (RT-05b). The capacity advertised then is not modelled here: the stopping pass keeps every
+  /// pool's wire mode open and still counts the attempts it retires, so GitHub may assign, and the
+  /// listener acquire, jobs meanwhile; the stop starts no VM for them. P24 ends it: a message not
+  /// acked is redelivered to the next start.
+  val listening = Set(OPERATING, STOPPING).contains(daemon.phase)
+    or (daemon.safe and daemon.phase == INVENTORIED)
 
   action ghDeliver(m: int): bool = all {
     listening,
@@ -785,7 +793,7 @@ module recovery {
     j.msgs.contains(m),
     j' = j, backup' = backup, floor' = floor, world' = world, net' = net, daemon' = daemon, dp' = dp,
     plan' = plan,
-    gh' = { pending: gh.pending.exclude(Set(m)), acked: gh.acked.union(Set(m)) },
+    gh' = { ...gh, pending: gh.pending.exclude(Set(m)), acked: gh.acked.union(Set(m)) },
     g' = { ...ghostAfter(g, "env", j, j),
            ackWithoutRecord: g.ackWithoutRecord or not(j.msgs.contains(m)) },
   }
@@ -949,10 +957,12 @@ module recovery {
 
   // ---- terminal mode: the graceful stop (RT-05a) -------------------------------------------
 
-  /// The phases the graceful stop retires: a VM, or a reservation, that serves no job and holds
-  /// no registration. A Busy, Activating or Listening runner is never retired by it (F13; the
-  /// deregistration of a listening runner is RT-05b's, `registration.qnt`'s
-  /// `deregisterBeforeStop`), nor a record in cleanup already (Finished, Retiring, Deleting).
+  /// The phases the graceful stop retires at once: a VM, or a reservation, that serves no job and
+  /// holds no registration, a granted one (still Prepared) included. A Listening runner is asked
+  /// of GitHub first (`stopDeregisterWith`, RT-05b); a Busy one is never retired under its job
+  /// (F13); an Activating one is launched and then asked as a listening one (the launch is not
+  /// modelled here: such a record waits, as for a busy one); a record in cleanup already
+  /// (Finished, Retiring, Deleting) goes on.
   pure val STOP_RETIRES = Set(RESERVED, BOOTING, VERIFYING, PREPARED)
 
   /// A record the graceful stop has nothing left to wait for: its VM's deletion or loss was
@@ -999,6 +1009,89 @@ module recovery {
     stopRetireWith(a)
   }
 
+  /// GitHub's answers to a runner's removal that let its VM go: removed (it was online or
+  /// offline) or already gone.
+  pure val REMOVED_VIEWS = Set("online", "offline", "absent")
+
+  /// The stop asks GitHub to remove a listening runner before its VM stops (P11, RT-05b), the
+  /// request and its answer as one step: removed or gone, it is retired; busy, it takes a job, so
+  /// the retirement is withdrawn and the record stays Listening with its VM, its job's start read
+  /// or not; unreachable, it stays as well, the request pending. How often a busy runner is asked
+  /// is `registration.qnt`'s (`busyAskedOnceAWait`).
+  action stopDeregisterWith(a: int, view: str): bool = {
+    val r = j.recs.get(a)
+    val r2 = if (REMOVED_VIEWS.contains(view)) stopRetired(r, daemon.epoch) else r
+    all {
+      daemon.phase == STOPPING,
+      r.phase == LISTENING,
+      r.pending == NO_DIRECTIVE,
+      not(r.unknown),
+      not(r.hold),
+      commit("saga", { ...j, recs: j.recs.set(a, r2), heads: bump(j.heads, a) }, daemon,
+        { ...g, busyRetiredWhileRunning: g.busyRetiredWhileRunning
+                  or (r2.phase == RETIRING and retiredWhileServing(r, RETIRE, world.get(a), view)) }),
+    }
+  }
+
+  action stopDeregister = {
+    nondet a = ATTEMPTS.oneOf()
+    nondet view = Set("online", "offline", "absent", "busy", "unreachable").oneOf()
+    stopDeregisterWith(a, view)
+  }
+
+  /// The job a listening runner took is read from GitHub while the run stops: the listener and the
+  /// job facts go on until the run ends.
+  action stopJobStartedWith(a: int): bool = {
+    val r = j.recs.get(a)
+    all {
+      daemon.phase == STOPPING,
+      r.phase == LISTENING,
+      r.pending == NO_DIRECTIVE,
+      not(r.unknown),
+      commit("env", { ...j, recs: j.recs.set(a, { ...r, phase: BUSY }), heads: bump(j.heads, a) },
+             daemon, g),
+    }
+  }
+
+  /// The job of attempt `a` ends, whatever the daemon does meanwhile: a runner listening (its
+  /// job's start not read yet) or busy.
+  action jobEndsWith(a: int): bool = all {
+    Set(LISTENING, BUSY).contains(j.recs.get(a).phase),
+    not(gh.jobsOver.contains(a)),
+    j' = j, backup' = backup, floor' = floor, world' = world, net' = net, daemon' = daemon, dp' = dp,
+    plan' = plan,
+    gh' = { ...gh, jobsOver: gh.jobsOver.union(Set(a)) },
+    g' = ghostAfter(g, "env", j, j),
+  }
+
+  /// A Busy record is retired by its job's end: only with that end read, else a running VM lost
+  /// its runner under a job (F13).
+  def retiredUnderItsJob(a: int): bool =
+    retiredWhileServing(j.recs.get(a), RETIRE, world.get(a), "unreachable")
+      and not(gh.jobsOver.contains(a))
+
+  /// The job is over (`jobEndsWith`; a Finished record says so itself): the attempt is retired
+  /// `job_done` and its cleanup follows, so the Busy wait ends with it. Without that guard
+  /// `busyNeverRetiredWhileRunning` fails (`stopEndingAnUnfinishedJobViolatesTest`).
+  action stopJobOverWith(a: int): bool = {
+    val r = j.recs.get(a)
+    all {
+      daemon.phase == STOPPING,
+      Set(BUSY, FINISHED).contains(r.phase),
+      r.phase == FINISHED or gh.jobsOver.contains(a),
+      r.pending == NO_DIRECTIVE,
+      not(r.unknown),
+      commit("env", { ...j, recs: j.recs.set(a, stopRetired(r, daemon.epoch)),
+                      heads: bump(j.heads, a) }, daemon,
+        { ...g, busyRetiredWhileRunning: g.busyRetiredWhileRunning or retiredUnderItsJob(a) }),
+    }
+  }
+
+  action stopJob = {
+    nondet a = ATTEMPTS.oneOf()
+    any { jobEndsWith(a), stopJobStartedWith(a), stopJobOverWith(a) }
+  }
+
   /// The stop ends once every record is settled: the run ends clean (`BeginShutdown`,
   /// `EndRun`), the state-dir lock is released, and the process exits.
   action gracefulExit = all {
@@ -1030,6 +1123,35 @@ module recovery {
     }
   }
 
+  /// Negative control (in no step relation): a stop that retires a listening runner whatever
+  /// GitHub answers. `stopIgnoringTheBusyAnswerViolatesTest` shows `busyNeverRetiredWhileRunning`
+  /// catches it.
+  action stopRetireListeningWith(a: int, view: str): bool = {
+    val r = j.recs.get(a)
+    all {
+      daemon.phase == STOPPING,
+      r.phase == LISTENING,
+      commit("saga", { ...j, recs: j.recs.set(a, stopRetired(r, daemon.epoch)),
+                       heads: bump(j.heads, a) }, daemon,
+        { ...g, busyRetiredWhileRunning: g.busyRetiredWhileRunning
+                  or retiredWhileServing(r, RETIRE, world.get(a), view) }),
+    }
+  }
+
+  /// Negative control (in no step relation): a stop that takes a Busy record's job for over
+  /// without its end. `stopEndingAnUnfinishedJobViolatesTest` shows `busyNeverRetiredWhileRunning`
+  /// catches it.
+  action stopJobPresumedOverWith(a: int): bool = {
+    val r = j.recs.get(a)
+    all {
+      daemon.phase == STOPPING,
+      r.phase == BUSY,
+      commit("env", { ...j, recs: j.recs.set(a, stopRetired(r, daemon.epoch)),
+                      heads: bump(j.heads, a) }, daemon,
+        { ...g, busyRetiredWhileRunning: g.busyRetiredWhileRunning or retiredUnderItsJob(a) }),
+    }
+  }
+
   /// Negative control (in no step relation): an exit once every retirement is requested, before
   /// the deletes are observed. `exitBeforeDeletesObservedViolatesTest` shows
   /// `gracefulStopSettles` catches it.
@@ -1046,7 +1168,7 @@ module recovery {
              or ATTEMPTS.exists(a => not(settled(j.recs.get(a)))) },
   }
 
-  action terminalStop = any { ctrlC, stopRetire, gracefulExit }
+  action terminalStop = any { ctrlC, stopRetire, stopDeregister, stopJob, gracefulExit }
 
   // ---- faults -------------------------------------------------------------------------------
 
@@ -1220,7 +1342,8 @@ module recovery {
   val quarantineNeverDeleted = not(g.quarantinedDeleted)
 
   /// busyNeverRetiredWhileRunning: recovery never retires a running VM whose runner may serve a
-  /// job: a Busy attempt's, or a registered attempt's whose runner GitHub shows busy (F13).
+  /// job: a Busy attempt's, or a registered attempt's whose runner GitHub shows busy (F13). The
+  /// graceful stop retires a Busy one only with its job's end read.
   val busyNeverRetiredWhileRunning = not(g.busyRetiredWhileRunning)
 
   /// gracefulStopSettles (RT-05a): terminal mode's graceful stop exits only once every record's
@@ -1639,6 +1762,74 @@ module recovery {
         and j.recs.get(1).epoch == 3 and allInvariants)
   }
 
+  /// A stopping run with a listening runner (1) and nothing else.
+  action stoppingWithListening: bool =
+    initWith(recWith(LISTENING, 1), recWith(DELETED, 2), running(1), R_ABSENT, R_ABSENT, 1, true,
+             Set())
+      .then(startTo(true)).then(finish("online", "unreachable"))
+      .then(ctrlC)
+
+  // RT-05b: a listening runner with no job is removed from GitHub, then retired and its VM
+  // deleted with its proof, and the stop ends.
+  run gracefulStopRemovesAnIdleRunnerTest = {
+    stoppingWithListening
+      .expect(not(settled(j.recs.get(1))) and not(STOP_RETIRES.contains(j.recs.get(1).phase)))
+      .then(stopDeregisterWith(1, "online"))
+      .expect(j.recs.get(1).phase == RETIRING)
+      .then(issueNextWith(1))
+      .then(dpExecuteWith({ epoch: 2, name: 1, kind: DELETE_VM, proof: 1 }, false, 1))
+      .then(inventoryWith(true)).then(observeWith(1)).then(gracefulExit)
+      .expect(daemon.phase == DOWN and not(world.get(1).exists) and world.get(BASE).exists
+        and allInvariants)
+  }
+
+  // RT-05b: the runner turned busy, its job's start not read yet: the answer keeps it and its VM;
+  // the start is read, the job runs to its end, and only then is it retired and the stop over.
+  run gracefulStopFollowsALateJobToItsEndTest = {
+    stoppingWithListening
+      .then(stopDeregisterWith(1, "busy"))
+      .expect(j.recs.get(1).phase == LISTENING and world.get(1).running)
+      .then(ghDeliver(1)).then(ghRecord(1)).then(ghAck(1))
+      .then(stopJobStartedWith(1))
+      .expect(j.recs.get(1).phase == BUSY and world.get(1).running and not(settled(j.recs.get(1))))
+      .then(jobEndsWith(1)).then(stopJobOverWith(1)).then(issueNextWith(1))
+      .then(dpExecuteWith({ epoch: 2, name: 1, kind: DELETE_VM, proof: 1 }, false, 1))
+      .then(inventoryWith(true)).then(observeWith(1)).then(gracefulExit)
+      .expect(daemon.phase == DOWN and not(world.get(1).exists) and allInvariants)
+  }
+
+  /// A stopping run with a runner (1) under its job and nothing else.
+  action stoppingWithBusy: bool =
+    initWith(recWith(BUSY, 1), recWith(DELETED, 2), running(1), R_ABSENT, R_ABSENT, 1, true, Set())
+      .then(startTo(true)).then(finish("busy", "unreachable"))
+      .then(ctrlC)
+
+  // RT-05b: while its job runs a Busy record is not retired as over.
+  run gracefulStopRetiresABusyRunnerOnlyOnceItsJobIsOverTest = {
+    stoppingWithBusy.then(stopJobOverWith(1).fail())
+  }
+
+  // The job ended while the daemon was down: the next run's stop still reads its end.
+  run jobEndedWhileDownIsReadByTheNextStopTest = {
+    stoppingWithBusy
+      .then(crash).then(jobEndsWith(1))
+      .then(startTo(true)).then(finish("busy", "unreachable")).then(ctrlC)
+      .then(stopJobOverWith(1))
+      .expect(j.recs.get(1).phase == RETIRING and allInvariants)
+  }
+
+  // RT-05b: GitHub does not answer: the runner keeps its VM until the wait runs out (P24), and
+  // the next start adopts it.
+  run gracefulStopWithGitHubDownLeavesTheRunnerTest = {
+    stoppingWithListening
+      .then(stopDeregisterWith(1, "unreachable"))
+      .expect(j.recs.get(1).phase == LISTENING)
+      .then(crash)
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .expect(daemon.phase == OPERATING and j.recs.get(1).phase == LISTENING
+        and world.get(1).running and allInvariants)
+  }
+
   // P24 cuts the stop between the retirement's delete and its execution: the record stays
   // Deleting with its VM, the old session's frame never executes, and the next start's recovery
   // re-issues the delete with its proof under the new epoch.
@@ -1687,6 +1878,26 @@ module recovery {
       .then(startTo(true)).then(finish("busy", "unreachable"))
       .then(ctrlC).then(stopRetireAnyWith(1))
       .expect(not(busyNeverRetiredWhileRunning))
+  }
+
+  // Negative control: a stop that does not heed GitHub's busy answer stops a VM under its job.
+  run stopIgnoringTheBusyAnswerViolatesTest = {
+    stoppingWithListening
+      .then(stopRetireListeningWith(1, "busy"))
+      .expect(not(busyNeverRetiredWhileRunning))
+  }
+
+  // Negative control: a job taken for over without its end stops a VM under it; the same step with
+  // the end read violates nothing, so it is the missing end the invariant catches.
+  run stopEndingAnUnfinishedJobViolatesTest = {
+    stoppingWithBusy
+      .then(stopJobPresumedOverWith(1))
+      .expect(not(busyNeverRetiredWhileRunning))
+  }
+  run stopEndingAFinishedJobViolatesNothingTest = {
+    stoppingWithBusy
+      .then(jobEndsWith(1)).then(stopJobPresumedOverWith(1))
+      .expect(allInvariants)
   }
 
   // Negative control: an exit once the retirements are requested, before the deletes are seen.

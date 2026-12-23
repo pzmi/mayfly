@@ -1034,15 +1034,17 @@ fn surplus_runners(
     out
 }
 
-/// The pass of terminal mode's graceful stop (RT-05a, ADR 0031 amended 2026-11-12): `plan`
-/// over `inputs` with `host` planned as draining (its gate closed: nothing reserved, started or
-/// granted there; its unstarted reservations released; its prepared attempts retired `drain`),
-/// less what the host's own stream would refuse or what needs GitHub first: no
-/// `CompleteHostDrain` (the stream is not draining), and no retirement of a granted or listening
-/// attempt, whose runner P11 deregisters before its VM stops (RT-05b): the stop waits for those
-/// as for a busy one. A host whose stream drains already (an operator's `host drain`) is planned
-/// as its stream says, P23 unchanged. `formal/recovery.qnt`'s `STOP_RETIRES`. Pinned by
-/// `tests/reconcile.rs::should_retire_only_prepared_attempts_when_the_run_stops`.
+/// The pass of terminal mode's graceful stop (RT-05a, RT-05b, ADR 0031 amended): `plan` over
+/// `inputs` with `host` planned as draining: its gate closed (nothing reserved, started or granted
+/// there), its unstarted reservations released, its prepared, granted and listening attempts
+/// retired `drain`. For a listening one that is a request: GitHub removes its runner before the VM
+/// stops, or answers busy and both stay (P11, I21), asked again only after
+/// [`Settings::busy_retry`]. An attempt still preparing or activating finishes that step first and
+/// is retired by a later pass; a busy one is waited for. `CompleteHostDrain` is dropped, since the
+/// host's own stream does not drain. A host whose stream drains already (an operator's `host
+/// drain`) is planned as its stream says, P23 unchanged. `formal/recovery.qnt`'s `STOP_RETIRES`
+/// and `stopDeregisterWith`. Pinned by
+/// `tests/reconcile.rs::should_retire_every_attempt_without_a_job_when_the_run_stops`.
 #[must_use]
 pub fn stopping_pass(plan: fn(&PassInputs) -> Pass, inputs: &PassInputs, host: &HostId) -> Pass {
     let Some(view) = inputs.hosts.iter().find(|h| &h.host_id == host) else {
@@ -1051,22 +1053,6 @@ pub fn stopping_pass(plan: fn(&PassInputs) -> Pass, inputs: &PassInputs, host: &
     if view.draining {
         return plan(inputs);
     }
-    let waiting: BTreeSet<AttemptId> = view
-        .leases
-        .iter()
-        .filter(|l| match l.stage {
-            RunnerStage::Granted | RunnerStage::Listening => true,
-            RunnerStage::NotStarted
-            | RunnerStage::Preparing
-            | RunnerStage::Prepared
-            | RunnerStage::Activating
-            | RunnerStage::Busy
-            | RunnerStage::Ending
-            | RunnerStage::Gone(..)
-            | RunnerStage::Quarantined => false,
-        })
-        .map(|l| l.attempt_id)
-        .collect();
     let mut stopped = inputs.clone();
     for h in stopped.hosts.iter_mut().filter(|h| &h.host_id == host) {
         h.draining = true;
@@ -1075,11 +1061,11 @@ pub fn stopping_pass(plan: fn(&PassInputs) -> Pass, inputs: &PassInputs, host: &
     let mut pass = plan(&stopped);
     pass.commands.retain(|c| match c {
         PassCommand::CompleteHostDrain { host_id } => host_id != host,
-        PassCommand::Retire { attempt_id, .. } => !waiting.contains(attempt_id),
         PassCommand::ApplyCapacity { .. }
         | PassCommand::ReserveSlot { .. }
         | PassCommand::Start { .. }
         | PassCommand::Activate { .. }
+        | PassCommand::Retire { .. }
         | PassCommand::ReleaseSlot { .. }
         | PassCommand::CompletePoolDrain { .. } => true,
     });
