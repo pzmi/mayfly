@@ -33,6 +33,8 @@
 //! - [`secrets`]: the `SecretProvider` port, its refusals and the `doctor` check (ADR 0033).
 //! - [`github`]: the `ScaleSetApi` and `RunnerRegistry` ports (plan §7.2, §7.3), their value
 //!   types and failure classes (GH-03).
+//! - [`breaker`]: the breaker policy (P15): each failed attempt counted once on its pool, by
+//!   image digest, by a durable consumer of attempt streams (CP-06).
 //! - [`terms`]: the terms policy (P4): each pool's terms applied on every host, at the pool's
 //!   terms revision, by a level-triggered pass (CP-08).
 //! - [`registration`]: the registration manager and the reaper (P9 to P14, P12 with
@@ -44,6 +46,7 @@
 //!   session opened, each message recorded with its inbox key before it is acked, the planned
 //!   acquisitions made, and the job facts turned into registration and attempt commands (P12).
 
+pub mod breaker;
 pub mod commands;
 pub mod delivery;
 pub mod github;

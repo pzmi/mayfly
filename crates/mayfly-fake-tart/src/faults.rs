@@ -24,6 +24,7 @@
 //! job_stdout = "done"            # exec only: what the guest command prints on stdout at the end
 //! job_stderr = "started"         # exec only: what it prints on stderr when the job starts
 //! route_to = "mf-other"          # exec only: the VM whose guest answers (a misrouted exec, F39)
+//! launch_exit_code = 7           # exec only: the launcher takes the config, launches nothing and exits so
 //! echo_stdin = true              # exec only: the launcher echoes the config it read on stderr
 //! ```
 //!
@@ -147,6 +148,7 @@ pub(crate) struct Rule {
     pub job_stdout: Option<String>,
     pub job_stderr: Option<String>,
     pub route_to: Option<String>,
+    pub launch_exit_code: Option<i32>,
     #[serde(default)]
     pub echo_stdin: bool,
 }

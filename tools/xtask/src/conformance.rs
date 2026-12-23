@@ -44,11 +44,18 @@ pub struct Driven {
 
 /// The models `mayfly-conformance` has a driver for (its `run::DRIVEN`). VER-02 and ES-07
 /// add theirs.
-pub const DRIVEN: &[Driven] = &[Driven {
-    name: "lifecycle",
-    init: "init",
-    steps: &["step", "serveStep", "activationStep"],
-}];
+pub const DRIVEN: &[Driven] = &[
+    Driven {
+        name: "lifecycle",
+        init: "init",
+        steps: &["step", "serveStep", "activationStep"],
+    },
+    Driven {
+        name: "breaker",
+        init: "init",
+        steps: &["step", "exitStep"],
+    },
+];
 
 /// The budget of one generation run.
 #[derive(Debug, Clone, PartialEq, Eq)]

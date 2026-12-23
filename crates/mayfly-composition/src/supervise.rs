@@ -164,6 +164,8 @@ pub async fn on_signals(stops: Stops, warn: impl Fn(&str)) -> std::io::Result<()
 pub struct Notifier {
     /// The attempt saga's worker.
     pub saga: Kicks,
+    /// The breaker policy's worker, P15 (CP-06).
+    pub breaker: Kicks,
     /// The directive relay's worker.
     pub relay: Kicks,
     /// The reconciler.
@@ -213,6 +215,7 @@ impl Notifier {
     pub fn new() -> Self {
         Self {
             saga: Kicks::new(KICK_CAPACITY),
+            breaker: Kicks::new(KICK_CAPACITY),
             relay: Kicks::new(KICK_CAPACITY),
             reconciler: Kicks::new(KICK_CAPACITY),
             prepared: Kicks::new(KICK_CAPACITY),
@@ -252,6 +255,7 @@ impl StoreNotifier for Notifier {
     /// `tests::should_kick_the_prepared_wake_only_when_an_attempt_is_prepared_given_its_job_or_exited`.
     fn committed(&self, commit: &Committed) {
         self.saga.committed(commit);
+        self.breaker.committed(commit);
         self.relay.committed(commit);
         // before the reconciler's own kick, which wakes its loop: the tick then finds it
         kick_prepared(&self.prepared, commit);
@@ -401,6 +405,7 @@ mod tests {
 
         // then
         assert_eq!(notifier.saga.take(), std::slice::from_ref(&stream));
+        assert_eq!(notifier.breaker.take(), std::slice::from_ref(&stream));
         assert_eq!(notifier.relay.take(), std::slice::from_ref(&stream));
         assert_eq!(notifier.reconciler.take(), std::slice::from_ref(&stream));
         assert_eq!(notifier.placement.take(), std::slice::from_ref(&stream));

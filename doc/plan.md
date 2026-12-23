@@ -437,7 +437,8 @@ Rules (each pinned by a test and by `formal/lifecycle.qnt`):
    start's `target_absent`, or the inventory), is a desync. The attempt records `VmVanished`, is
    lost and closed and never resurrected; the reconciler provisions a fresh attempt for the
    remaining demand, as a controller restores desired state. The desync is kept in the journal,
-   shown (`attempts` view, `mayfly status`, the bundle) and counted by the breaker. An
+   shown (`attempts` view, `mayfly status`, the bundle) and counted by the breaker,
+   unless the VM was quarantined. An
    incomplete listing concludes nothing (I25).
 
 The **data plane** has its own small FSM per directive (`Received → Executing → Done |

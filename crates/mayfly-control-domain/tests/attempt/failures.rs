@@ -1,0 +1,476 @@
+//! What P15's breaker counts of one attempt (`pool::first_failure`, the CP-06 card), over
+//! histories the attempt itself decided.
+
+use mayfly_control_domain::Actor;
+use mayfly_control_domain::attempt::{
+    AttemptCommand, AttemptEvent, AttemptRejection, Fact, GuestRejection, RefusalReason,
+    RetireReason, Stage,
+};
+use mayfly_control_domain::pool::{FailureCause, PoolFailure, first_failure};
+use mayfly_domain::{Deadline, Millis};
+
+use crate::support::{
+    SAGA, Step, apply, at, backoff_holding_registration, booting, busy, directive, event,
+    finished_without_a_job, issue, jit_issued, listening, observe, observe_in, prepared,
+    quarantined, reach, retiring, started, then, vanished, verifying,
+};
+
+fn history(path: &[Step]) -> Vec<AttemptEvent> {
+    reach(path).1
+}
+
+/// The cause and stage counted for `path` when no job of it is known.
+fn counted(path: &[Step]) -> Option<(FailureCause, Stage)> {
+    first_failure(&history(path), false).map(|f| (f.cause, f.stage))
+}
+
+fn request(reason: RetireReason) -> AttemptCommand {
+    AttemptCommand::RequestRetirement { reason }
+}
+
+fn exit() -> AttemptCommand {
+    observe(Fact::RunnerExited { code: 1 })
+}
+
+fn refused(n: u128) -> AttemptCommand {
+    refused_for(n, RefusalReason::EffectFailed)
+}
+
+fn refused_for(n: u128, reason: RefusalReason) -> AttemptCommand {
+    observe(Fact::DirectiveRefused {
+        directive_id: directive(n),
+        reason,
+    })
+}
+
+/// The refusals by which the host declines: nothing was tried.
+const DECLINED: [RefusalReason; 3] = [
+    RefusalReason::InsufficientResources,
+    RefusalReason::SafeMode,
+    RefusalReason::StaleEpoch,
+];
+
+#[test]
+fn should_count_a_stage_failure_only_when_its_budget_is_spent() {
+    // given: a budget of two clones
+    let once = then(started(), [issue(1), refused(1)]);
+    let twice = then(once.clone(), [issue(2), refused(2)]);
+
+    // when
+    let (backed_off, spent) = (counted(&once), counted(&twice));
+
+    // then
+    assert_eq!(backed_off, None);
+    assert_eq!(spent, Some((FailureCause::StageFailed, Stage::Clone)));
+}
+
+#[test]
+fn should_count_the_last_backoff_when_the_budget_is_spent_holding_a_registration() {
+    // given: activation failed for good with a JIT issued, so the attempt waits for its
+    // deregistration; then it retires
+    let mut waiting = backoff_holding_registration();
+    waiting.push(at(2, SAGA, issue(7)));
+    waiting.push(at(
+        2,
+        SAGA,
+        observe_in(
+            2,
+            Fact::DirectiveRefused {
+                directive_id: directive(7),
+                reason: RefusalReason::EffectFailed,
+            },
+        ),
+    ));
+    let mut retired = waiting.clone();
+    retired.push(at(2, SAGA, AttemptCommand::ConfirmRetirement));
+
+    // when
+    let (first, after) = (
+        first_failure(&history(&waiting), false),
+        first_failure(&history(&retired), false),
+    );
+
+    // then: the backoff is the failure, and the retirement that follows is the same one
+    assert_eq!(
+        first.map(|f| (f.cause, f.stage)),
+        Some((FailureCause::StageFailed, Stage::Activate))
+    );
+    assert_eq!(first, after);
+    assert!(history(&retired).len() > history(&waiting).len());
+}
+
+#[test]
+fn should_count_a_spent_budget_only_when_its_last_try_was_not_declined() {
+    for declined in DECLINED {
+        // given: a budget of two clones, the host declining both, the first or the last
+        let clones = |first, last| {
+            then(
+                started(),
+                [
+                    issue(1),
+                    refused_for(1, first),
+                    issue(2),
+                    refused_for(2, last),
+                ],
+            )
+        };
+        let failed = RefusalReason::EffectFailed;
+
+        // when
+        let (both, first, last) = (
+            counted(&clones(declined, declined)),
+            counted(&clones(declined, failed)),
+            counted(&clones(failed, declined)),
+        );
+
+        // then
+        assert_eq!(both, None, "{declined:?}");
+        assert_eq!(first, Some((FailureCause::StageFailed, Stage::Clone)));
+        assert_eq!(last, None, "{declined:?}");
+    }
+}
+
+#[test]
+fn should_count_a_spent_budget_when_a_listing_shows_the_last_try_not_applied() {
+    // given: the host declined the first clone; the second was sent, its outcome unknown, and a
+    // complete listing does not show the VM
+    let path = then(
+        started(),
+        [
+            issue(1),
+            refused_for(1, RefusalReason::InsufficientResources),
+            issue(2),
+            observe(Fact::OutcomeUnknown {
+                directive_id: directive(2),
+            }),
+            observe(Fact::VmAbsent),
+        ],
+    );
+
+    // when
+    let found = counted(&path);
+
+    // then: no one declined the last one
+    assert!(
+        history(&path)
+            .iter()
+            .any(|e| matches!(e, AttemptEvent::DirectiveObservedNotApplied(_)))
+    );
+    assert_eq!(found, Some((FailureCause::StageFailed, Stage::Clone)));
+}
+
+#[test]
+fn should_count_neither_the_backoff_nor_its_retirement_when_the_host_declined_the_last_try() {
+    // given: activation's last try declined with a JIT issued, then the retirement confirmed
+    let mut path = backoff_holding_registration();
+    for body in [
+        issue(7),
+        observe_in(
+            2,
+            Fact::DirectiveRefused {
+                directive_id: directive(7),
+                reason: RefusalReason::SafeMode,
+            },
+        ),
+        AttemptCommand::ConfirmRetirement,
+    ] {
+        path.push(at(2, SAGA, body));
+    }
+    let events = history(&path);
+
+    // when
+    let found = first_failure(&events, false);
+
+    // then
+    assert!(matches!(
+        events.last(),
+        Some(AttemptEvent::AttemptRetired(e)) if e.reason == RetireReason::StageFailed
+    ));
+    assert_eq!(found, None);
+}
+
+#[test]
+fn should_count_a_refused_launch_only_when_it_was_tried() {
+    // given: a launch answered with each reason that retires the attempt
+    let launch = |reason| then(jit_issued(), [issue(5), refused_for(5, reason)]);
+
+    // when
+    let failed = counted(&launch(RefusalReason::EffectFailed));
+    let declined = DECLINED.map(|reason| counted(&launch(reason)));
+
+    // then
+    assert_eq!(failed, Some((FailureCause::LaunchFailed, Stage::Activate)));
+    assert_eq!(declined, [None; 3]);
+}
+
+/// A launch whose outcome is unknown: it failed after the config was written, or timed out.
+fn unknown_launch() -> Vec<Step> {
+    then(
+        jit_issued(),
+        [
+            issue(5),
+            observe(Fact::RunnerLaunchUnknown {
+                directive_id: directive(5),
+            }),
+        ],
+    )
+}
+
+#[test]
+fn should_count_an_unknown_launch_once_retired_only_when_no_job_is_known() {
+    // given: the config presumed leaked, its runner removed; and the runner's exit read as well
+    let leaked = request(RetireReason::JitPresumedLeaked);
+    let confirm = AttemptCommand::ConfirmRetirement;
+    let waiting = then(unknown_launch(), [leaked.clone()]);
+    let retired = then(waiting.clone(), [confirm.clone()]);
+    let exited = then(unknown_launch(), [exit(), leaked, confirm]);
+
+    for path in [retired, exited] {
+        let events = history(&path);
+
+        // when
+        let (unknown, known) = (first_failure(&events, false), first_failure(&events, true));
+
+        // then: at the retirement, once the runner can take no job any more
+        assert_eq!(
+            unknown,
+            Some(PoolFailure {
+                at: events.len() - 1,
+                cause: FailureCause::LaunchUnknown,
+                stage: Stage::Activate,
+            })
+        );
+        assert_eq!(known, None);
+    }
+    assert_eq!(counted(&unknown_launch()), None);
+    assert_eq!(counted(&waiting), None);
+}
+
+#[test]
+fn should_not_count_an_unknown_launch_when_the_attempt_ended_for_another_reason() {
+    // given: a drain asked first, or the VM was seen stopped, as for a runner that exited
+    let drained = then(
+        unknown_launch(),
+        [
+            request(RetireReason::Drain),
+            AttemptCommand::ConfirmRetirement,
+        ],
+    );
+    let stopped = then(unknown_launch(), [observe(Fact::VmObservedStopped)]);
+
+    // when
+    let found = [counted(&drained), counted(&stopped)];
+
+    // then
+    assert_eq!(found, [None; 2]);
+}
+
+#[test]
+fn should_count_a_launch_a_restart_cut_off_only_when_its_outcome_is_recorded_unknown() {
+    // given: a launch sent under run 1 and unanswered; the next run adopts the attempt, whose
+    // handle is orphaned
+    let adopted = |answer: Option<Fact>| {
+        let mut path = then(
+            jit_issued(),
+            [
+                issue(5),
+                AttemptCommand::RecordDirectiveSent {
+                    directive_id: directive(5),
+                    deadline: Deadline::at(Millis::new(600_000)),
+                },
+            ],
+        );
+        let adopt = AttemptCommand::Adopt {
+            inventory_ref: event(3),
+        };
+        path.push(at(2, Actor::Startup, adopt));
+        if let Some(fact) = answer {
+            path.push(at(2, SAGA, observe_in(2, fact)));
+        }
+        path
+    };
+    let leaked = || at(2, SAGA, request(RetireReason::JitPresumedLeaked));
+    let retired = |answer| {
+        let mut path = adopted(Some(answer));
+        path.push(leaked());
+        path.push(at(2, SAGA, AttemptCommand::ConfirmRetirement));
+        path
+    };
+
+    // when: nothing answers it, or the new session answers unknown, or launched
+    let (waiting, _) = reach(&adopted(None));
+    let held = apply(&waiting, leaked());
+    let unknown = counted(&retired(Fact::RunnerLaunchUnknown {
+        directive_id: directive(5),
+    }));
+    let answered = counted(&retired(Fact::RunnerLaunched {
+        directive_id: directive(5),
+    }));
+
+    // then: unanswered, it cannot retire (`Unknown` leaves only on an observation), so it is
+    // held and counts nothing; an answered launch did not fail
+    assert_eq!(held.err(), Some(AttemptRejection::OutcomeUnknown));
+    assert_eq!(counted(&adopted(None)), None);
+    assert_eq!(
+        unknown,
+        Some((FailureCause::LaunchUnknown, Stage::Activate))
+    );
+    assert_eq!(answered, None);
+}
+
+#[test]
+fn should_not_count_a_vanish_when_the_attempt_is_quarantined() {
+    // given: a launch whose VM was not the recorded one quarantined the attempt, and its VM is
+    // then gone; and a guest rejected, whose VM is gone too
+    let doubted = then(
+        jit_issued(),
+        [
+            issue(5),
+            refused_for(5, RefusalReason::ProofMismatch),
+            observe(Fact::VmAbsent),
+        ],
+    );
+    let rejected = then(quarantined(), [observe(Fact::VmAbsent)]);
+
+    // when
+    let (held, first) = (counted(&doubted), counted(&rejected));
+
+    // then: only the rejection, which came before the quarantine, counts
+    assert!(matches!(
+        history(&doubted).last(),
+        Some(AttemptEvent::VmVanished(_))
+    ));
+    assert_eq!(held, None);
+    assert_eq!(first, Some((FailureCause::GuestRejected, Stage::Verify)));
+}
+
+#[test]
+fn should_count_under_the_phases_stage_when_a_vm_vanishes() {
+    // given
+    let gone = |path: Vec<Step>| then(path, [observe(Fact::VmAbsent)]);
+    let paths = [
+        (gone(booting()), Stage::Boot),
+        (gone(verifying()), Stage::Verify),
+        (gone(prepared()), Stage::Verify),
+        (gone(listening()), Stage::Activate),
+        (gone(busy()), Stage::Activate),
+        (gone(retiring()), Stage::Activate),
+        (vanished(), Stage::Boot),
+    ];
+
+    for (path, stage) in paths {
+        // when
+        let found = counted(&path);
+
+        // then
+        assert_eq!(found, Some((FailureCause::VmVanished, stage)));
+    }
+}
+
+#[test]
+fn should_count_a_rejected_guest_when_its_challenge_fails() {
+    // given
+    let path = then(
+        verifying(),
+        [
+            issue(3),
+            observe(Fact::GuestRejected {
+                directive_id: directive(3),
+                reason: GuestRejection::ChallengeFailed,
+            }),
+        ],
+    );
+
+    // when
+    let found = counted(&path);
+
+    // then
+    assert_eq!(found, Some((FailureCause::GuestRejected, Stage::Verify)));
+}
+
+#[test]
+fn should_count_an_unbound_exit_only_when_no_job_is_known() {
+    // given: the runner exited, the grace asked for the retirement, the removal confirmed it
+    let path = then(
+        finished_without_a_job(),
+        [
+            request(RetireReason::VmStopped),
+            AttemptCommand::ConfirmRetirement,
+        ],
+    );
+    let events = history(&path);
+
+    // when
+    let (unknown, known) = (first_failure(&events, false), first_failure(&events, true));
+
+    // then
+    assert_eq!(
+        unknown,
+        Some(PoolFailure {
+            at: events.len() - 1,
+            cause: FailureCause::UnboundExit,
+            stage: Stage::Activate,
+        })
+    );
+    assert_eq!(known, None);
+}
+
+#[test]
+fn should_count_nothing_when_the_attempt_ended_without_failing() {
+    // given
+    let confirm = AttemptCommand::ConfirmRetirement;
+    let paths = [
+        // a VM seen stopped
+        then(listening(), [observe(Fact::VmObservedStopped)]),
+        // recovery's request for one, an exit read while it waits
+        then(
+            listening(),
+            [request(RetireReason::VmStopped), exit(), confirm.clone()],
+        ),
+        // a drain of an exited runner
+        then(
+            listening(),
+            [exit(), request(RetireReason::Drain), confirm.clone()],
+        ),
+        // a short job read within the grace
+        then(
+            finished_without_a_job(),
+            [request(RetireReason::GuestDied), confirm.clone()],
+        ),
+        then(
+            finished_without_a_job(),
+            [request(RetireReason::JobDone), confirm],
+        ),
+        busy(),
+    ];
+
+    for path in paths {
+        // when
+        let found = counted(&path);
+
+        // then
+        assert_eq!(found, None);
+    }
+}
+
+#[test]
+fn should_name_only_the_first_failure_when_an_attempt_fails_twice() {
+    // given: a VM vanished after its unbound exit retired it, and the job known or not
+    let path = then(
+        finished_without_a_job(),
+        [
+            request(RetireReason::VmStopped),
+            AttemptCommand::ConfirmRetirement,
+            observe(Fact::VmAbsent),
+        ],
+    );
+    let events = history(&path);
+
+    // when
+    let (unknown, known) = (first_failure(&events, false), first_failure(&events, true));
+
+    // then: with a job known the exit is no failure, and the vanish is the first
+    assert_eq!(unknown.map(|f| f.cause), Some(FailureCause::UnboundExit));
+    assert_eq!(known.map(|f| f.cause), Some(FailureCause::VmVanished));
+    assert!(unknown.map(|f| f.at) < known.map(|f| f.at));
+}

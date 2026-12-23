@@ -864,3 +864,103 @@ step = "heldAtRestartSentUnderNewRun"
 max_steps = 11
 seed = "0x5ce1"
 invariant = "allInvariants"
+
+[[trace]]
+file = "breaker-unboundExitsTrip.itf.json"
+model = "breaker.qnt"
+main = "breaker_traces"
+init = "tinit"
+step = "unboundExitsTrip"
+max_steps = 14
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "breaker-vanishesTripOnce.itf.json"
+model = "breaker.qnt"
+main = "breaker_traces"
+init = "tinit"
+step = "vanishesTripOnce"
+max_steps = 9
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "breaker-otherEndsDoNotCount.itf.json"
+model = "breaker.qnt"
+main = "breaker_traces"
+init = "tinit"
+step = "otherEndsDoNotCount"
+max_steps = 22
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "breaker-outOfOrderDoesNotTrip.itf.json"
+model = "breaker.qnt"
+main = "breaker_traces"
+init = "tinit"
+step = "outOfOrderDoesNotTrip"
+max_steps = 6
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "breaker-onlyWhatFailedCounts.itf.json"
+model = "breaker.qnt"
+main = "breaker_traces"
+init = "tinit"
+step = "onlyWhatFailedCounts"
+max_steps = 7
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "breaker-onlyATriedLaunchCounts.itf.json"
+model = "breaker.qnt"
+main = "breaker_traces"
+init = "tinit"
+step = "onlyATriedLaunchCounts"
+max_steps = 6
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "breaker-unknownLaunchesTrip.itf.json"
+model = "breaker.qnt"
+main = "breaker_traces"
+init = "tinit"
+step = "unknownLaunchesTrip"
+max_steps = 22
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "breaker-anAnsweredLeakDoesNotCount.itf.json"
+model = "breaker.qnt"
+main = "breaker_traces"
+init = "tinit"
+step = "anAnsweredLeakDoesNotCount"
+max_steps = 5
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "breaker-aCountStandsWhenReadLate.itf.json"
+model = "breaker.qnt"
+main = "breaker_traces"
+init = "tinit"
+step = "aCountStandsWhenReadLate"
+max_steps = 11
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "breaker-oldOnesDoNotTrip.itf.json"
+model = "breaker.qnt"
+main = "breaker_traces"
+init = "tinit"
+step = "oldOnesDoNotTrip"
+max_steps = 7
+seed = "0x5ce1"
+invariant = "allInvariants"

@@ -88,6 +88,10 @@ pub const MODELS: &[Model] = &[
         file: "image_store.qnt",
         steps: &["step"],
     },
+    Model {
+        file: "breaker.qnt",
+        steps: &["step", "exitStep"],
+    },
 ];
 
 /// The backend flags of every `quint run` and `quint test`: the TypeScript evaluator in

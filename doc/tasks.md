@@ -244,6 +244,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | CP-13 | Trusted jobs that wait beyond `totalAssignedJobs`: a WARN when it lasts, and their expiry on evidence | CP-11 | opus | |
 | CP-14 | A stop or a drain retires at once an activation whose registration was never requested, model first | CP-12, RT-05b | opus | |
 | CP-15 | A stop or a host drain advertises no room for new jobs, model first | CP-11, RT-05b | opus | |
+| CP-16 | No VM is placed on a host whose capacity report shows pressure, model first | CP-06 | opus | |
 | DP-08 | Image listing on the link: resolve `Unknown` placements after a restart | CP-07, VER-09 | opus | |
 | DP-09 | Observe a runner's exit: `RunnerExited` from the guest's runner status | DP-05, LNK-02, RT-07 | opus | |
 | DP-10 | A VM gone between `tart list` and `tart get` is observed absent; the listing stays complete, model first | DP-04, TART-01, DEC-07 | opus | |
@@ -325,7 +326,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | HW-01 | (owner) Run `cargo xtask hw01` on the owner's Mac and send the report | HW-01X | sonnet | |
 | GH-00 | (owner) Live remainder of the scale-set spec, folded into HW-02 | GH-00R, GH-03 | sonnet | |
 | HW-02 | (owner) Live GitHub scale set on a disposable organisation | GH-04, HW-01, GH-00 | sonnet | |
-| HW-03 | (owner) Canary next to Tartelet, then cutover | E2E-02, HW-02, OPS-03, OPS-12, CP-11; CP-06 and CP-12 before the cutover | sonnet | |
+| HW-03 | (owner) Canary next to Tartelet, then cutover | E2E-02, HW-02, OPS-03, OPS-12, CP-11, CP-16; CP-06 and CP-12 before the cutover | sonnet | |
 
 ## Tasks
 
@@ -1396,6 +1397,70 @@ new command an older daemon answers `unknown_command`), served in
 one is built, `ARCH-operator-actor`), with a `--json` golden in
 `crates/mayfly-cli/tests/fixtures/json/` and the `vm_vanished_externally`/desync wording of
 DEC-05/DEC-07.
+Split at implementation, each part sound by itself: **CP-06a** the breaker, **CP-06b** quarantine
+and `Unknown`, **CP-06c** the operator's commands.
+As built (CP-06a): the durable consumer `breaker_policy` (`mayfly_control::breaker`) counts an
+attempt's **first** pool failure and nothing after it, so an attempt whose stage failed and whose
+VM then vanishes is one failure, an operator's reset in between or not
+(`tests/store/breaker.rs::should_count_once_when_a_failure_is_delivered_again_after_a_reset`). What
+is a failure is the pure `mayfly_control_domain::pool::first_failure`, by rules (a) and (b) above,
+which still hold after CP-12, RT-05b and LNK-01. The stage is that of the phase the attempt failed
+in; one that vanished while it retired takes the last stage it entered, and an unbound exit
+`activate`. A failure counts at its journaled instant, not its delivery's, and the window ends at
+the newest failure the pool knows, since streams are not delivered in time order: a failure more
+than a window older than one already counted records nothing. The policy runs in safe mode, where
+it can only close admission. A breaker closes only by `mayfly pool reset-breaker` (I27).
+Decided (owner, 2026-12-23), and built in CP-06a:
+1. a host that turned an attempt down (short of memory, disk or VM slots, or in safe mode) does
+   not count;
+2. a runner launch that was tried and failed counts; a launch the host declined to try does not;
+3. a failure already more than the breaker window (30 min by default) old when the breaker reads
+   it does not count. Accepted cost: failures from just before a long stop may be missed;
+4. a VM that disappears while quarantined does not count. One that disappears during normal work
+   still does;
+5. an attempt whose launch outcome stayed unknown and on which no job ever ran counts once, treated
+   like a runner that exits without ever getting a job: a launcher that breaks after it took its
+   config would otherwise be tried for ever. The launch stays recorded as unknown. Accepted cost:
+   a launch that was cut off or timed out counts too.
+
+Chosen by the implementation, not by the owner: a `stale_epoch` refusal is treated like rule 1
+(the host declined, nothing was tried); an attempt whose budget was spent on a mix counts only if
+its final failure counts (the model showed no better rule); a failure exactly one window old still
+counts. Rule 5 is read at `AttemptRetired{jit_presumed_leaked}` after a `RunnerLaunchUnknown`, once the
+runner is removed at GitHub, so what the registration knows of a job is final: with a job known the
+attempt does not count, and a job read after the removal is refused `terminal`, its result not
+recorded, and changes neither the count nor a trip
+(`tests/store/breaker.rs::should_refuse_a_late_job_when_the_unknown_launch_was_counted`). As for an
+unbound exit, one that a drain or another request retired first, or whose VM was seen stopped, does
+not count, nor does a launch that was answered and whose handle a restart orphaned. A sent launch
+that a restart or its deadline left with no answer at all (`DirectiveOutcomeUnknown`) counts only
+if the data plane then reports it unknown; until it is answered the attempt cannot retire, since `Unknown` leaves only
+on an observation, so it holds its slot and starts nothing again.
+Pinned by `mayfly-control-domain`'s `tests/attempt/failures.rs` (rules 1, 2, 4, 5) and
+`tests/pool/rules.rs::should_count_a_failure_only_when_it_is_read_within_a_window` (rule 3), and
+over the store by `tests/store/breaker.rs`; rule 5 also through the built daemon, by
+`mayfly-composition`'s
+`tests/daemon.rs::should_stop_starting_attempts_when_every_launcher_breaks_after_taking_its_config`.
+Rule 3 compares two wall-clock times, the failure's and that of its first reading. A clock that
+jumped forward between them can make a fresh failure read as old, which is missed; one that went
+back gives it age zero, which counts. The first answer is kept by the command's receipt: a
+redelivery neither counts again nor changes it, wherever the clock went
+(`tests/store/breaker.rs::should_keep_the_first_answer_when_the_clock_moves_before_a_redelivery`).
+A failure counted while the clock was ahead stays the newest known, so later ones a window behind
+it count nothing until the clock passes it or an operator resets the breaker.
+The reading may also come late in one run. A first catch-up that takes longer than the window, over
+a long journal, reads its last streams too late, and the failures among them are missed. A delivery
+lease the last run left open ends after 30 s, and retries back off up to a minute: only a window set
+near its minimum of a minute could miss a failure for those.
+Limits: a job whose `JobStarted` and `JobCompleted` were both lost counts as an unbound exit; an
+attempt already on its way when the breaker trips still runs its course; `deadline_expired` and the
+hypervisor's own refusal of a macOS guest reach the attempt as `effect_failed`, so they still
+count; a launch whose config the data plane does not hold (the link lost it, its deadline passed, a
+restart emptied it) is refused `effect_failed` like one that failed in the guest, and counts:
+nothing the control plane receives tells the two apart without a new protocol value; once an operator resolves a quarantine
+with a delete, a vanish counts again; **until CP-16 lands, a host under memory pressure can clone
+a VM, refuse its start and delete it without limit**, since rule 1 stops the breaker from capping
+that loop.
 
 #### CP-07 Image placement manager
 Cites: dm P17, P18; ADRs 0030, 0039. Pin → placement on every host serving the pool; the pool is
@@ -2136,7 +2201,10 @@ As built (CP-12, 2026-12-22):
   its own wait, so a leaked runner gets at most two removals in 5 minutes, with these exceptions:
   - each end of the job newly recorded lifts the manager's wait, so it adds one request;
   - an operator's or a quarantine's request is not held back;
-  - a restart forgets both waits, and each asker may ask once more;
+  - a restart forgets both waits, and each asker may ask once more; so does a new run of the same
+    daemon, for example when a data plane reconnects in the split roles: the reconciler and the
+    registration manager are built again for each run, so each may then ask once per run, and
+    runs are spaced by up to 5 s while sessions stay short;
   - a wall clock set back ends a wait begun before it, so each asker may ask once more;
   - the reconciler's wait runs from the last pass that saw the request pending, not from GitHub's
     answer, so it can end up to a pass's interval (about a minute) short of 5 minutes after it.
@@ -2212,6 +2280,38 @@ owner's words.
 Accept: model first (`formal/scaleset.qnt`'s `wireMax`), with a negative control; an amendment of ADR
 0029 put to the owner; a component test that a stop and a host drain advertise no more than the
 assigned count; an e2e test that a job queued during a stop is not assigned to it.
+
+#### CP-16 No VM is placed on a host under pressure
+Open; before HW-03 (the owner agreed to it with CP-06's rule 1, 2026-12-23). Cites: ADR 0024;
+`mayfly_control_domain::reconcile` (the hold after a refusal, CP-03F); CP-06's limits. The control
+plane places no VM on a host whose capacity report shows pressure.
+Facts, read in the code on 2026-12-23:
+- the data plane refuses a directive that needs memory, disk or a macOS guest while its probe flags
+  that dimension's pressure, whatever is free (`Ledger::fits`), and reports the flag in the
+  report's `reasons` (`memory_pressure`, `disk_low_water`, `hypervisor_limit`);
+- `hypervisor_limit` is not only pressure: `Ledger::report` also sets it when the macOS guests in
+  use reach the total, which is ordinary fullness. Admission counts those guests already, so the
+  reason alone must not be read as pressure, nor hold back a Linux VM;
+- admission ignores both `reasons` and `free`: `inbox::reported_capacity` keeps the report's totals,
+  foreign use, slots and unknown dimensions only;
+- `HostCommand::RecordResourceThreshold` has no production caller, only the domain's own cases and
+  tests, so the `Host` never learns of pressure that way either;
+- a clone needs no memory, so under memory pressure it succeeds and the start is refused. The
+  attempt retires and its clone is deleted; both change the ledger, the data plane sends a new
+  report (`capacity_on_change`), and the newer report lifts the reconciler's hold. The next attempt
+  does the same. The breaker does not cap it (CP-06, rule 1). Both halves are tested, not the whole
+  loop: `mayfly-data`'s `tests/executor/main.rs::should_send_a_newer_report_after_the_delete_when_a_start_was_refused_under_memory_pressure`,
+  and `mayfly-control-domain`'s
+  `tests/reconcile.rs::should_start_no_reservation_on_a_host_when_a_refusal_holds_it_until_a_newer_report`.
+  A pass that first reads the refusal after that report holds until the next one.
+
+`reasons` also holds `operator_reserve` and `foreign_guests`, which are no pressure: they are in the
+totals and the foreign use already.
+Accept: model first (`formal/scheduling.qnt`), with a negative control; a component test that a host
+whose report shows memory pressure, low disk or the hypervisor's limit is given no VM that needs
+that dimension, and is again once a report shows none; one that a host merely full of macOS guests
+is still given a Linux VM; one that a refused start under lasting
+pressure is not followed by another clone; CP-06's limit removed from its card.
 
 #### DP-01 Data-plane executor and observer
 Cites: plan §3.1, §8.1, §9; ADR 0024. `mayfly-data`: ports `VmProvider`, `ImageStore`,
@@ -4537,5 +4637,7 @@ repository, and the App has "Actions: Write" (`doc/security.md`).
 Order (owner, 2026-12-22): the watched canary may start before CP-06; the cutover may not. Until
 its breaker exists, an image whose runner crashes at launch is started again without limit (GH-12).
 CP-12 was also required before the cutover, and is built.
+Depends on CP-16 too (the owner agreed, 2026-12-23): until it lands, a host under memory pressure can
+clone and delete VMs without limit (CP-06).
 Open (CP-11): count on the canary the extra VMs started because a short job's `JobStarted` came late
 (its attempt still holds a slot for GH-12's grace beside them).

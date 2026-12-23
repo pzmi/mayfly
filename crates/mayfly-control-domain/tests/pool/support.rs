@@ -28,6 +28,14 @@ pub fn auto(body: PoolCommand) -> Step {
     at(1, POLICY, body)
 }
 
+/// A policy's command issued at `now`.
+pub fn auto_at(now: u64, body: PoolCommand) -> Step {
+    Command {
+        issued_at: Millis::new(now),
+        ..auto(body)
+    }
+}
+
 pub fn digest() -> ImageDigest {
     ImageDigest::sample()
 }

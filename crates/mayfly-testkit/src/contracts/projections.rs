@@ -439,21 +439,33 @@ fn store_over<S: Journal>(journal: S, projections: &Projections) -> Store<S> {
 
 /// Saves `step` as command `id`; returns whether `decide` accepted it.
 async fn run_step<S: Journal>(store: &Store<S>, id: u128, step: &PoolStep) -> Result<bool, String> {
-    run_command::<S, Pool>(store, id, step.pool, step.actor, step.body.clone()).await
+    let command = (id, issued_at(&step.body), step.actor);
+    run_command::<S, Pool>(store, command, step.pool, step.body.clone()).await
 }
 
-/// Saves `body` for `instance` of `A` as command `id` from `actor`; returns whether `decide`
-/// accepted it.
+/// When a step that names no time is issued.
+const NOW: Millis = Millis::new(1_700_000_000_000);
+
+/// When `body` is issued: a failure when it happens, since one read too late records nothing
+/// (P15).
+const fn issued_at(body: &PoolCommand) -> Millis {
+    match body {
+        PoolCommand::CountAttemptFailure { at, .. } => *at,
+        _ => NOW,
+    }
+}
+
+/// Saves `body` for `instance` of `A` as a command of this id, time and actor; returns whether
+/// `decide` accepted it.
 async fn run_command<S: Journal, A: Aggregate>(
     store: &Store<S>,
-    id: u128,
+    (id, issued_at, actor): (u128, Millis, Actor),
     instance: &str,
-    actor: Actor,
     body: A::Body,
 ) -> Result<bool, String> {
     let command = Command::new(
         CommandId::from_u128(id),
-        Millis::new(1_700_000_000_000),
+        issued_at,
         Epoch::new(1),
         actor,
         body,
@@ -632,6 +644,7 @@ pub async fn rebuild_equals_live<F: ProjectionFactory>(
         .into_iter()
         .map(|step| Step {
             instance: step.pool.to_owned(),
+            issued_at: issued_at(&step.body),
             body: step.body,
             actor: step.actor,
         })
@@ -646,6 +659,8 @@ pub async fn rebuild_equals_live<F: ProjectionFactory>(
 pub struct Step<B> {
     /// The stream's instance (`a`: stream `<aggregate>-a`).
     pub instance: String,
+    /// When it is issued.
+    pub issued_at: Millis,
     /// The command.
     pub body: B,
     /// Who issues it.
@@ -680,9 +695,12 @@ where
     for (n, step) in steps.iter().enumerate() {
         run_command::<_, A>(
             &store,
-            1_000 + u128::try_from(n).unwrap_or(0),
+            (
+                1_000 + u128::try_from(n).unwrap_or(0),
+                step.issued_at,
+                step.actor,
+            ),
             &step.instance,
-            step.actor,
             step.body.clone(),
         )
         .await?;
@@ -787,6 +805,7 @@ pub fn host_history(seed: u64, len: usize) -> Vec<Step<HostCommand>> {
         ] {
             steps.push(Step {
                 instance: host.to_owned(),
+                issued_at: NOW,
                 body,
                 actor: Actor::Startup,
             });
@@ -820,6 +839,7 @@ pub fn host_history(seed: u64, len: usize) -> Vec<Step<HostCommand>> {
         };
         steps.push(Step {
             instance: host.to_owned(),
+            issued_at: NOW,
             body,
             actor: Actor::Automation { policy: "contract" },
         });
@@ -845,6 +865,7 @@ pub fn attempt_history(seed: u64, len: usize) -> Vec<Step<AttemptCommand>> {
     let mut steps: Vec<Step<AttemptCommand>> = (1..=3_u128)
         .map(|n| Step {
             instance: crate::attempts::instance(n),
+            issued_at: NOW,
             body: crate::attempts::start(n),
             actor: saga,
         })
@@ -884,6 +905,7 @@ pub fn attempt_history(seed: u64, len: usize) -> Vec<Step<AttemptCommand>> {
         };
         steps.push(Step {
             instance: crate::attempts::instance(attempt),
+            issued_at: NOW,
             body,
             actor: saga,
         });

@@ -31,7 +31,9 @@
 //!    (`catch_up` per consumer, ES-05): the attempt saga, the directive relay and the placement
 //!    relay; then one complete pass of the terms policy (P4, CP-08) applies each pool's terms
 //!    to this host; once all of that succeeded, one ready line is reported ([`Ready`]), and the
-//!    terms policy's own loop starts.
+//!    terms policy's own loop starts. The breaker policy (P15, CP-06) consumes in a loop of its
+//!    own from recovery on, in safe mode too: it only journals, and the ready line does not wait
+//!    for it.
 //!
 //! # The operator socket (RT-03)
 //!
@@ -157,6 +159,7 @@ use mayfly_adapter_tart::{
     ImageDeadlines, RegistryManifests, RunnerPlatform, ShimProgram, TartConfig, TartGuestTransport,
     TartImageStore, TartProvider,
 };
+use mayfly_control::breaker::BreakerPolicy;
 use mayfly_control::delivery::{
     DeliveryConfig, DeliveryWorker, DirectiveRelay, Kicks, LinkSink, PlacementRelay,
     PlacementRelayConfig, SinkConfig,
@@ -197,7 +200,7 @@ use tokio::sync::watch;
 
 use crate::clocks::{AnchoredStoreClock, DataClock, OsRng, RandomObservationIds, SystemClock};
 use crate::config::{Config, ConfigError, ConfigErrorKind, ConfigErrors, GuestOs, LoadError, Tier};
-use crate::consume::Consuming;
+use crate::consume::{Consuming, Wake};
 use crate::data_role::Pace;
 use crate::details::{ConfigDetails, Placements};
 use crate::exit_code;
@@ -1817,6 +1820,8 @@ impl Daemon<'_> {
             ))
         };
         let (saga_worker, relay_worker, placement_worker) = (workers()?, workers()?, workers()?);
+        let breaker_worker = workers()?;
+        let breaker = BreakerPolicy::new(&self.store, epoch);
         let saga = AttemptSaga::new(&self.store, sessions.clone(), SagaConfig::default());
         let placement_relay = PlacementRelay::new(
             &self.store,
@@ -2048,6 +2053,29 @@ impl Daemon<'_> {
             }
         };
 
+        // CP-06: the consumers that only journal (P15), in a loop of their own from recovery on:
+        // the ready line does not wait for them, nor does the saga. They run in safe mode too.
+        let journaling = {
+            let mut cancel = run.signal();
+            let mut recovered = recovered.clone();
+            let (breaker, breaker_worker) = (&breaker, &breaker_worker);
+            async move {
+                tokio::select! {
+                    () = cancel.cancelled() => return,
+                    Ok(_) = recovered.wait_for(Option::is_some) => {}
+                }
+                let mut breakers =
+                    Consuming::new(breaker_worker, breaker, &self.notifier.breaker).await;
+                breakers.turn(Wake::Due).await;
+                loop {
+                    tokio::select! {
+                        () = cancel.cancelled() => return,
+                        wake = breakers.woken() => breakers.turn(wake).await,
+                    }
+                }
+            }
+        };
+
         let timeouts = {
             let mut cancel = run.signal();
             let mut recovered = recovered.clone();
@@ -2255,10 +2283,11 @@ impl Daemon<'_> {
             }
         };
 
-        let ((), ended, (), (), (), (), (), (), (), ()) = tokio::join!(
+        let ((), ended, (), (), (), (), (), (), (), (), ()) = tokio::join!(
             forward,
             observe,
             consume,
+            journaling,
             timeouts,
             reconcile,
             place,

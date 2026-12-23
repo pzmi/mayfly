@@ -4382,6 +4382,166 @@ mod placement {
         }
     }
 
+    /// The failures P15 counted on the pool, and whether its breaker tripped.
+    fn failures(journal: &SqliteJournal) -> (Vec<AttemptId>, bool) {
+        let stream = stream_of::<Pool>(POOL).expect("the pool's stream");
+        let events: Vec<PoolEvent> = block_on(journal.read_stream(&stream, None, None))
+            .expect("the pool's events")
+            .iter()
+            .map(|e| decode_event::<PoolEvent>(e).expect("a pool event"))
+            .collect();
+        let counted = events
+            .iter()
+            .filter_map(|e| match e {
+                PoolEvent::AttemptFailureCounted(f) => Some(f.attempt_id),
+                _ => None,
+            })
+            .collect();
+        let tripped = events
+            .iter()
+            .any(|e| matches!(e, PoolEvent::PoolBreakerTripped(_)));
+        (counted, tripped)
+    }
+
+    #[test]
+    fn should_stop_starting_attempts_when_every_clone_of_the_pools_image_fails() {
+        // given: F36, an image whose clones all fail once its base is made (the first `clone`
+        // materialises it), and a pool that holds one VM prepared
+        // ahead of demand, so it starts another attempt whenever one is gone
+        let (image, registry) = registry();
+        let world = serving(&registry, &image, true);
+        let _reaped = Reaped(&world);
+        std::fs::write(
+            world.tart_home().join("faults.toml"),
+            "[[rule]]\nid = \"broken-image\"\ncommand = \"clone\"\nskip = 1\naction = \"fail_before_effect\"\nexit_code = 1\n",
+        )
+        .expect("the rule");
+        let (daemon, host) = pinned_run(&world);
+
+        // when: a bounded poll of `mayfly status --json` for the pool's tripped breaker
+        let mut last = Value::Null;
+        let waited = mayfly_testkit_shared::poll::try_wait_until(
+            BOUND,
+            "the pool's breaker tripped, in mayfly status",
+            || {
+                last = world.try_status();
+                last["pools"][0]["tripped"]
+                    .as_array()
+                    .is_some_and(|b| !b.is_empty())
+            },
+        );
+        let exit = daemon.terminate();
+
+        // then: the threshold's three attempts counted, once each, and none started after them
+        let journal = open_journal(&world);
+        let (counted, tripped) = failures(&journal);
+        assert!(
+            waited.is_ok(),
+            "{waited:?}; status: {last}; counted: {counted:?}"
+        );
+        assert_eq!(exit, Some(0));
+        assert!(tripped);
+        assert_eq!(counted.len(), 3, "{counted:?}");
+        let started = reserved_attempts(&journal, &host)
+            .into_iter()
+            .filter(|a| !attempt_events(&journal, *a).is_empty())
+            .count();
+        assert!(started <= 4, "{started}: the last pass may race the trip");
+    }
+
+    /// Lets the world's pool hold one VM, so its attempts come one after another.
+    fn one_at_a_time(world: &World) {
+        let config = std::fs::read_to_string(world.config()).expect("the config");
+        assert!(config.contains("max_running = 2\n"), "{config}");
+        let config = config.replace("max_running = 2\n", "max_running = 1\n");
+        std::fs::write(world.config(), config).expect("the config");
+        world.config_mode(0o644);
+    }
+
+    #[test]
+    fn should_stop_starting_attempts_when_every_launcher_breaks_after_taking_its_config() {
+        // given: an image whose launcher takes its config and exits 7, so mayfly cannot know that
+        // the launch failed, and one queued job that no runner ever takes
+        let started = std::time::Instant::now();
+        let (image, registry) = registry();
+        let github = ServedGithub::start(daemon_knobs());
+        let mut world = serving(&registry, &image, true);
+        world.serve_github(&github);
+        one_at_a_time(&world);
+        let _reaped = Reaped(&world);
+        std::fs::write(
+            world.tart_home().join("faults.toml"),
+            format!(
+                "[[rule]]\nid = \"broken-launcher\"\ncommand = \"exec\"\narg0 = \"{}\"\nlaunch_exit_code = 7\n",
+                mayfly_adapter_tart::guest::LAUNCHER
+            ),
+        )
+        .expect("the rule");
+        github.fake.queue_job(pool_job(9));
+        let (daemon, host) = pinned_run(&world);
+
+        // when: the pool's terms closed on the host, which refuses every reservation from then
+        // on; then every attempt deleted and its slot released, the job still queued. One more
+        // attempt may have been reserved between the trip and the terms pass that closed the
+        // host (up to a second), and runs its course: its VM may then stay prepared
+        let mut last = Value::Null;
+        let closed = mayfly_testkit_shared::poll::try_wait_until(
+            left(started),
+            "the pool's breaker tripped and its terms closed, in mayfly status",
+            || {
+                last = world.try_status();
+                last["pools"][0]["tripped"]
+                    .as_array()
+                    .is_some_and(|b| !b.is_empty())
+                    && world.pool_on(host.as_str())["terms_open"] == Value::Bool(false)
+            },
+        );
+        let at_the_trip = reserved_attempts(&open_journal(&world), &host);
+        let idle = mayfly_testkit_shared::poll::try_wait_until(
+            left(started),
+            "every attempt released, or prepared",
+            || {
+                let journal = open_journal(&world);
+                reserved_attempts(&journal, &host).into_iter().all(|a| {
+                    released(&journal, &host, a)
+                        || attempt_events(&journal, a)
+                            .iter()
+                            .any(|e| matches!(e, AttemptEvent::AttemptPrepared(_)))
+                            && !failures(&journal).0.contains(&a)
+                })
+            },
+        );
+        let exit = daemon.terminate();
+
+        // then: three attempts counted, once each, every one retired with its launch still
+        // recorded unknown, and no VM reserved once the terms had closed
+        let journal = open_journal(&world);
+        let (counted, tripped) = failures(&journal);
+        assert!(
+            closed.is_ok() && idle.is_ok(),
+            "{closed:?} {idle:?}; status: {last}; counted: {counted:?}"
+        );
+        assert_eq!(exit, Some(0));
+        assert!(tripped);
+        assert_eq!(counted.len(), 3, "{counted:?}");
+        for attempt in &counted {
+            let events = attempt_events(&journal, *attempt);
+            let unknown = events
+                .iter()
+                .any(|e| matches!(e, AttemptEvent::RunnerLaunchUnknown(_)));
+            let leaked = events.iter().any(|e| {
+                matches!(e, AttemptEvent::AttemptRetired(r)
+                    if r.reason == RetireReason::JitPresumedLeaked)
+            });
+            assert!(unknown && leaked, "{events:?}");
+        }
+        assert_eq!(reserved_attempts(&journal, &host), at_the_trip);
+        assert!(
+            at_the_trip.len() <= 4,
+            "{at_the_trip:?}: one may race the trip"
+        );
+    }
+
     #[test]
     fn should_deregister_delete_and_release_when_a_launched_runner_exits_without_a_job() {
         // given: GH-12, a granted attempt whose runner is launched, takes no job (none is started
@@ -4398,15 +4558,18 @@ mod placement {
         let mut world = serving(&registry, &image, true);
         world.serve_github(&github);
         world.key_in_file();
+        one_at_a_time(&world);
         let _reaped = Reaped(&world);
         std::fs::write(world.tart_home().join("faults.toml"), runner_rule(1_000))
             .expect("the rule");
-        github.fake.queue_job(pool_job(9));
+        let job = github.fake.queue_job(pool_job(9));
         let (first, host) = pinned_run(&world);
         let launched = await_attempt(&world, &host, left(started), "a runner's exit", |e| {
             matches!(e, AttemptEvent::RunnerExited(_))
         });
         assert_eq!(first.terminate(), Some(0));
+        // no job is left to launch another runner for, so this exit is the only failure
+        github.fake.cancel_job(job).expect("the queued job");
         let before = attempt_events(&open_journal(&world), launched.attempt);
         let seams = Seams {
             job_end: Some(JobEndPace {
@@ -4436,7 +4599,11 @@ mod placement {
             let waited = mayfly_testkit_shared::poll::try_wait_until(
                 left(started),
                 "the exited runner's VM deleted and its slot released",
-                || released(&open_journal(world), &host, launched.attempt),
+                || {
+                    let journal = open_journal(world);
+                    released(&journal, &host, launched.attempt)
+                        && failures(&journal).0.contains(&launched.attempt)
+                },
             );
             if let Err(timed_out) = waited {
                 let journal = open_journal(world);
@@ -4453,7 +4620,7 @@ mod placement {
 
         // then: nothing asked for under the configured grace; after the next run's, retired only
         // once the runner's removal by its journaled id was answered (P11), no job ever bound;
-        // the VM deleted and gone; GitHub lists no runner of that id
+        // counted once as a failure of its pool (P15); the VM deleted and gone; GitHub lists no runner of that id
         assert!(ran.is_ok(), "{ran:?}");
         assert!(
             !before.iter().any(|e| matches!(
@@ -4483,6 +4650,7 @@ mod placement {
                 .any(|e| matches!(e, AttemptEvent::JobBound(_))),
             "{events:?}"
         );
+        assert_eq!(failures(&journal), (vec![launched.attempt], false));
         let registration = registration_events(&journal, launched.attempt);
         let runner = registration
             .iter()

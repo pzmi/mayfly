@@ -25,6 +25,7 @@ case decommission accepted
 case decommissioned refused decommissioned
 case failure_outside_window_does_not_trip accepted
   attempt_failure_counted/v1 {"attempt_id":"0000000000000000000000000000a002","digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","stage":"boot","at":700000}
+case failure_read_too_late_counts_nothing accepted
 case failure_trips_breaker accepted
   attempt_failure_counted/v1 {"attempt_id":"0000000000000000000000000000a002","digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","stage":"boot","at":2000}
   pool_breaker_tripped/v2 {"digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","failures":2,"at":2000,"reason":"failures"}

@@ -200,6 +200,15 @@ pub(super) fn cases() -> Vec<DeterminismCase<Pool>> {
             one_failure(),
             failure(1, 1_500),
         ),
+        case(
+            "failure_read_too_late_counts_nothing",
+            one_failure(),
+            Command {
+                issued_at: Millis::new(700_000),
+                ..auto(failure(2, 2_000))
+            },
+            Expect::Accepted,
+        ),
         accepted("tripped_counts_nothing", tripped(), failure(3, 3_000)),
         accepted(
             "runner_version_trips_breaker",

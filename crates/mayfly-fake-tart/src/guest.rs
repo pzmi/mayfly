@@ -29,6 +29,8 @@
 //! MAC, uptime, status and log are that VM's. A launch keeps only stdin's length and SHA-256
 //! (the `stdin` log event and the VM's `guest_launches`), never the config. The runner's job
 //! is the launch rule's `job_ms` and `job_exit_code`; with no rule it runs until the VM stops.
+//! With `launch_exit_code` the launcher takes the config and exits with that code, no runner
+//! started and none in its status: a broken launcher whose launch nobody can call failed.
 //! A rule's `echo_stdin` makes the launcher print the config it read on stderr (a failing
 //! launcher that leaks what it was given, for the transport's redaction).
 //! The status lives in the guest's record, so a restarted daemon reads it as it was. Pinned by
@@ -214,6 +216,9 @@ fn launch(ctx: &mut Ctx<'_>, guest: &str) -> Result<Done, Fail> {
     };
     if len == 0 {
         return Ok(refused(NO_CONFIG, "no config on stdin"));
+    }
+    if let Some(code) = ctx.rule.and_then(|r| r.launch_exit_code) {
+        return Ok(refused(code, "broken after the config"));
     }
     let _lock = ctx.home.lock()?;
     let mut vm = local_vm(ctx.home, guest)?;

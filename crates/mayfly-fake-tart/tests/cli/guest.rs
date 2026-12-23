@@ -128,6 +128,32 @@ fn should_end_the_runner_with_its_rule_exit_code_when_the_launch_rule_sets_a_job
 }
 
 #[test]
+fn should_take_the_config_and_launch_nothing_when_the_rule_breaks_the_launcher() {
+    // given
+    let fake = Fake::new();
+    running(&fake, &["vm1"]);
+    fake.faults(&format!(
+        "run_mode = \"detached\"\n[[rule]]\ncommand = \"exec\"\narg0 = \"{LAUNCHER}\"\nlaunch_exit_code = 7\n"
+    ));
+    let mac = json(&fake.tart(&["get", "vm1", "--format", "json"]).stdout())["MACAddress"].clone();
+    let mac = mac.as_str().expect("a MAC").to_owned();
+    let hello = format!("n1 {mac}\ncfg");
+
+    // when
+    let launched = fake.tart_with_stdin(&["exec", "-i", "vm1", LAUNCHER], hello.as_bytes());
+    let status = fake.tart(&["exec", "vm1", LAUNCHER, "status"]);
+
+    // then: acknowledged, the config read, and no runner
+    assert_eq!(launched.code(), Some(7));
+    assert!(
+        launched.stdout().starts_with("ok n1 "),
+        "{}",
+        launched.stdout()
+    );
+    assert_eq!(json(&status.stdout())["state"], "none");
+}
+
+#[test]
 fn should_echo_the_config_on_stderr_when_the_launch_rule_asks_for_it() {
     // given
     let fake = Fake::new();

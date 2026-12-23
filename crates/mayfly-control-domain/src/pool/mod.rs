@@ -23,12 +23,16 @@
 //!   `PoolEpochAdvanced` ahead of the command's events
 //!   (`tests/pool/rules.rs::should_refuse_an_older_run_epoch_when_a_newer_one_was_accepted`).
 //!
-//! The model is `formal/scheduling.qnt` (`pausePool`, `resumePool`, `countFailure`,
-//! `resetBreaker`, `applyTerms`).
+//! What counts as a failure is read from the attempt's stream by [`first_failure`] (P15).
+//!
+//! The models are `formal/scheduling.qnt` (`pausePool`, `resumePool`, `countFailure`,
+//! `resetBreaker`, `applyTerms`) and `formal/breaker.qnt` (what is counted, once, and when the
+//! breaker trips).
 
 mod cases;
 mod decide;
 mod events;
+mod failures;
 mod state;
 
 pub use decide::{Decision, decide, evolve};
@@ -37,6 +41,7 @@ pub use events::{
     PoolConfigured, PoolDecommissioned, PoolDrainCompleted, PoolDrainStarted, PoolEpochAdvanced,
     PoolEvent, PoolPaused, PoolResumed,
 };
+pub use failures::{FailureCause, PoolFailure, first_failure};
 pub use state::{
     Breaker, ConfigurePool, Failure, MIN_PREPARED_DEFAULT, PoolCommand, PoolConfig, PoolMode,
     PoolRejection, PoolState, PoolTerms, TripReason, TrustTier, terms,

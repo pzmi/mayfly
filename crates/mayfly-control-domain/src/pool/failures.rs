@@ -1,0 +1,252 @@
+//! What P15's breaker counts, read from one attempt's stream (`doc/domain-model.md` §7, the
+//! CP-06 card): the attempt's **first** pool failure, if it had one, and the stage it is counted
+//! under. Pure; the policy that issues `CountAttemptFailure` is
+//! `mayfly_control::breaker`, and the model is `formal/breaker.qnt` (`failureAt`).
+//!
+//! A pool failure is one of:
+//!
+//! - a stage that failed for good: `AttemptBackedOff` with the retry budget spent, or
+//!   `AttemptRetired{stage_failed}` when the attempt retired at once. When the host declined the
+//!   last try (no room, safe mode, a stale epoch) nothing was tried and it is no failure (owner,
+//!   2026-12-23; the stale epoch is the implementer's reading). Only that last answer decides,
+//!   whatever the budget's earlier tries met. `deadline_expired` and the hypervisor's own refusal
+//!   reach the attempt as `effect_failed`, so they count;
+//! - `AttemptRetired{launch_refused}`: the runner's launch was tried and failed (owner,
+//!   2026-12-23), unless the host declined to try it, as above;
+//! - `AttemptRetired{jit_presumed_leaked}` of an attempt whose launch's outcome stayed unknown and
+//!   whose registration knows no job (owner, 2026-12-23): treated like the unbound exit below.
+//!   The launch stays recorded as unknown; what counts is that the attempt served no job. One
+//!   that was answered, its handle orphaned by a restart, does not count;
+//! - `GuestRejected`: the guest failed its identity challenge;
+//! - `VmVanished`: a VM mayfly did not delete is gone (DEC-07), unless the attempt was
+//!   quarantined: someone may have removed it by hand (owner, 2026-12-23);
+//! - a runner that exited with no job of it known, once P12's grace was over (owner,
+//!   2026-12-22): `AttemptRetired{vm_stopped}` whose last `RetirementRequested` comes after a
+//!   `RunnerExited`, while the registration knows no job. A VM seen stopped retires with no
+//!   exit recorded before it, recovery asks before any exit, and a drain gives another reason.
+//!   That the order says so is pinned by
+//!   `tests/attempt/lifecycle.rs::should_record_the_exit_before_the_retirement_only_when_an_unbound_exit_retires_as_vm_stopped`.
+//!
+//! **Only the first counts.** One attempt is one failure, whatever becomes of its VM later (a
+//! rejected guest is quarantined, and its VM may vanish days after). The pool's own check, once
+//! per attempt, covers only the failures it still keeps: not one outside the window, nor any
+//! after an operator's reset, which a later event of the same attempt must not undo. Pinned by
+//! `tests/attempt/failures.rs::should_name_only_the_first_failure_when_an_attempt_fails_twice`.
+
+use crate::attempt::{
+    AttemptEvent, AttemptState, Phase, RefusalReason, RetireReason, Stage, evolve,
+};
+
+/// Why an attempt counts as a failure of its pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureCause {
+    /// A stage failed with its retry budget spent.
+    StageFailed,
+    /// The runner's launch failed.
+    LaunchFailed,
+    /// The launch's outcome stayed unknown, and no job of the runner is known.
+    LaunchUnknown,
+    /// The guest failed its identity challenge.
+    GuestRejected,
+    /// The VM vanished outside mayfly.
+    VmVanished,
+    /// The runner exited, and no job of it is known.
+    UnboundExit,
+}
+
+/// One attempt's failure, as the breaker counts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolFailure {
+    /// The index in the history of the event that is the failure.
+    pub at: usize,
+    /// Why.
+    pub cause: FailureCause,
+    /// The stage it is counted under: the one that failed, or the last one the attempt entered
+    /// before it failed otherwise. A runner's exit is `activate`'s, whose directive launched it.
+    pub stage: Stage,
+}
+
+/// The first pool failure in `history`, an attempt's stream from its first event, or `None`.
+/// `job_known` says whether the attempt's registration recorded a job (`RegistrationConsumed`):
+/// at a `vm_stopped` or `jit_presumed_leaked` retirement the registration is settled, so no later
+/// fact changes it.
+///
+/// Pinned by `tests/attempt/failures.rs`, one test per cause and per end that must not count.
+#[must_use]
+pub fn first_failure(history: &[AttemptEvent], job_known: bool) -> Option<PoolFailure> {
+    let mut state = AttemptState::initial();
+    let mut stage = Stage::Clone;
+    for (at, event) in history.iter().enumerate() {
+        stage = entered(state.phase, stage);
+        if let Some(cause) = cause(&state, &history[..at], event, job_known) {
+            return Some(PoolFailure { at, cause, stage });
+        }
+        state = evolve(state, event);
+    }
+    None
+}
+
+fn cause(
+    state: &AttemptState,
+    before: &[AttemptEvent],
+    event: &AttemptEvent,
+    job_known: bool,
+) -> Option<FailureCause> {
+    match event {
+        AttemptEvent::AttemptBackedOff(e) => state
+            .identity
+            .as_ref()
+            .is_some_and(|identity| e.n >= identity.retry_budget && !host_declined(before))
+            .then_some(FailureCause::StageFailed),
+        AttemptEvent::AttemptRetired(e) => match e.reason {
+            RetireReason::StageFailed => {
+                (!host_declined(before)).then_some(FailureCause::StageFailed)
+            }
+            RetireReason::LaunchRefused => {
+                (!host_declined(before)).then_some(FailureCause::LaunchFailed)
+            }
+            RetireReason::VmStopped => {
+                (!job_known && exit_asked(before)).then_some(FailureCause::UnboundExit)
+            }
+            RetireReason::JitPresumedLeaked => {
+                (!job_known && launch_unknown(before)).then_some(FailureCause::LaunchUnknown)
+            }
+            RetireReason::JobDone
+            | RetireReason::Surplus
+            | RetireReason::Drain
+            | RetireReason::ImageReplaced
+            | RetireReason::GuestDied
+            | RetireReason::JitLost
+            | RetireReason::QuarantineResolved => None,
+        },
+        AttemptEvent::GuestRejected(_) => Some(FailureCause::GuestRejected),
+        AttemptEvent::VmVanished(_) => {
+            (!quarantined(state.phase)).then_some(FailureCause::VmVanished)
+        }
+        AttemptEvent::AttemptStarted(_)
+        | AttemptEvent::DirectiveIssued(_)
+        | AttemptEvent::DirectiveSent(_)
+        | AttemptEvent::DirectiveRefused(_)
+        | AttemptEvent::DirectiveOutcomeUnknown(_)
+        | AttemptEvent::DirectiveObservedNotApplied(_)
+        | AttemptEvent::StaleObservationIgnored(_)
+        | AttemptEvent::VmCloned(_)
+        | AttemptEvent::VmBooted(_)
+        | AttemptEvent::GuestVerified(_)
+        | AttemptEvent::AttemptPrepared(_)
+        | AttemptEvent::ActivationStarted(_)
+        | AttemptEvent::JitHandleIssued(_)
+        | AttemptEvent::JitHandleTaken(_)
+        | AttemptEvent::JitHandleOrphaned(_)
+        | AttemptEvent::RunnerLaunched(_)
+        | AttemptEvent::RunnerLaunchUnknown(_)
+        | AttemptEvent::JobBound(_)
+        | AttemptEvent::RunnerExited(_)
+        | AttemptEvent::VmObservedStopped(_)
+        | AttemptEvent::RetirementRequested(_)
+        | AttemptEvent::RetirementWithdrawn(_)
+        | AttemptEvent::StopDeregistrationRequested(_)
+        | AttemptEvent::StopDeregistrationConfirmed(_)
+        | AttemptEvent::StopDeregistrationRefusedBusy(_)
+        | AttemptEvent::DiagnosticsExported(_)
+        | AttemptEvent::DiagnosticsLost(_)
+        | AttemptEvent::VmStopped(_)
+        | AttemptEvent::VmDeleted(_)
+        | AttemptEvent::AttemptLost(_)
+        | AttemptEvent::AttemptQuarantined(_)
+        | AttemptEvent::AttemptAdopted(_)
+        | AttemptEvent::CleanupHeld(_)
+        | AttemptEvent::CleanupReleased(_)
+        | AttemptEvent::AttemptClosed(_) => None,
+    }
+}
+
+/// Whether the last directive of `before` that did not happen was declined by the host, which
+/// tried nothing. One a listing showed not applied was sent, and no one declined it.
+fn host_declined(before: &[AttemptEvent]) -> bool {
+    let last = before.iter().rev().find_map(|event| {
+        if let AttemptEvent::DirectiveRefused(e) = event {
+            Some(Some(e.reason))
+        } else if matches!(event, AttemptEvent::DirectiveObservedNotApplied(_)) {
+            Some(None)
+        } else {
+            None
+        }
+    });
+    match last.flatten() {
+        Some(
+            RefusalReason::InsufficientResources
+            | RefusalReason::SafeMode
+            | RefusalReason::StaleEpoch,
+        ) => true,
+        Some(
+            RefusalReason::ProofMismatch
+            | RefusalReason::TargetAbsent
+            | RefusalReason::EffectFailed,
+        )
+        | None => false,
+    }
+}
+
+/// Whether the launch's outcome was recorded unknown. A sent launch that a deadline or a restart
+/// left unanswered holds the attempt until an observation says so or answers it, so no
+/// retirement comes before (pinned by
+/// `tests/attempt/failures.rs::should_count_a_launch_a_restart_cut_off_only_when_its_outcome_is_recorded_unknown`).
+fn launch_unknown(before: &[AttemptEvent]) -> bool {
+    before
+        .iter()
+        .any(|e| matches!(e, AttemptEvent::RunnerLaunchUnknown(_)))
+}
+
+/// Whether a `RunnerExited` comes before the last `RetirementRequested` of `before`.
+fn exit_asked(before: &[AttemptEvent]) -> bool {
+    before
+        .iter()
+        .rposition(|e| matches!(e, AttemptEvent::RetirementRequested(_)))
+        .is_some_and(|asked| {
+            before[..asked]
+                .iter()
+                .any(|e| matches!(e, AttemptEvent::RunnerExited(_)))
+        })
+}
+
+/// Whether `phase` is quarantine.
+const fn quarantined(phase: Phase) -> bool {
+    match phase {
+        Phase::Quarantined { .. } => true,
+        Phase::NotStarted
+        | Phase::Reserved
+        | Phase::Cloning
+        | Phase::Booting
+        | Phase::Verifying
+        | Phase::Prepared
+        | Phase::Activating
+        | Phase::Listening
+        | Phase::Busy
+        | Phase::Finished
+        | Phase::Retiring
+        | Phase::Deleting
+        | Phase::Deleted
+        | Phase::Lost
+        | Phase::Backoff { .. }
+        | Phase::Closed => false,
+    }
+}
+
+/// The stage `phase` belongs to, or `last` for a phase that is none's (retired, quarantined).
+const fn entered(phase: Phase, last: Stage) -> Stage {
+    match phase {
+        Phase::Reserved | Phase::Cloning => Stage::Clone,
+        Phase::Booting => Stage::Boot,
+        Phase::Verifying | Phase::Prepared => Stage::Verify,
+        Phase::Activating | Phase::Listening | Phase::Busy | Phase::Finished => Stage::Activate,
+        Phase::Backoff { stage, .. } => stage,
+        Phase::NotStarted
+        | Phase::Retiring
+        | Phase::Deleting
+        | Phase::Deleted
+        | Phase::Lost
+        | Phase::Quarantined { .. }
+        | Phase::Closed => last,
+    }
+}

@@ -161,6 +161,16 @@ pub const BOUNDED: &[Bound] = &[
         step: "step",
         steps: 10,
     },
+    Bound {
+        file: "breaker.qnt",
+        step: "step",
+        steps: 5,
+    },
+    Bound {
+        file: "breaker.qnt",
+        step: "exitStep",
+        steps: 8,
+    },
 ];
 
 /// Seeds of the multi-seed simulation, derived from one printed base seed.

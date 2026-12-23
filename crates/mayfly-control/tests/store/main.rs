@@ -10,6 +10,7 @@
 
 mod activation;
 mod attempts;
+mod breaker;
 mod codec;
 mod counter;
 mod delivery;

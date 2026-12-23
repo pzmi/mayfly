@@ -741,6 +741,73 @@ fn should_report_the_inventory_and_capacity_when_the_observer_runs() {
     });
 }
 
+/// The highest report id among `seen`.
+fn newest_report(seen: &[mayfly_protocol::Observation]) -> Option<u64> {
+    seen.iter()
+        .filter_map(|o| match &o.kind {
+            ObservationKind::CapacityReported(report) => Some(report.report_id),
+            _ => None,
+        })
+        .max()
+}
+
+#[test]
+fn should_send_a_newer_report_after_the_delete_when_a_start_was_refused_under_memory_pressure() {
+    run(async {
+        // given: a host under memory pressure with a stopped clone on it
+        let fakes = Fakes::new(mayfly_data_domain::HostProbe {
+            memory_pressure: true,
+            ..probe(4)
+        });
+        let id = "0a:00:00:00:01:01";
+        fakes
+            .provider
+            .seed(&vm(1).to_string(), described(id, false));
+        let mut exec = fakes.open(2).await;
+        let start = DirectiveKind::StartVm {
+            vm_name: vm(1),
+            run_options: support::run_options(),
+        };
+        let delete = DirectiveKind::DeleteVm {
+            proof: proof(1, &instance(id)),
+        };
+
+        // when: the start is refused and the clone deleted, the pressure lasting
+        let mut before = None;
+        let (_, after) = session(&mut exec, |feed, mut tap| {
+            let before = &mut before;
+            async move {
+                feed.send(directive(1, start)).await;
+                tap.wait_for(answers(1)).await;
+                let seen = tap.drain();
+                assert!(matches!(
+                    answers_to(&seen, 1).as_slice(),
+                    [ObservationKind::DirectiveRefused { .. }]
+                ));
+                *before = newest_report(&seen);
+                feed.send(directive(2, delete)).await;
+                tap.wait_for(answers(2)).await;
+                feed.send(directive(3, DirectiveKind::ReportInventory))
+                    .await;
+                tap.wait_for(answers(3)).await;
+                tap
+            }
+        })
+        .await;
+
+        // then: the control plane's hold after the refusal ends at this report, which still
+        // says the host is under pressure (CP-16)
+        assert_eq!(answers_to(&after, 2), [ObservationKind::VmDeleted]);
+        assert!(before.is_some());
+        assert!(newest_report(&after) > before, "{before:?} {after:?}");
+        assert!(after.iter().any(|o| matches!(
+            &o.kind,
+            ObservationKind::CapacityReported(report) if report.reasons
+                .contains(&mayfly_protocol::CapacityConstraint::MemoryPressure)
+        )));
+    });
+}
+
 #[test]
 fn should_answer_an_incomplete_inventory_when_no_listing_finishes_by_the_deadline() {
     run(async {

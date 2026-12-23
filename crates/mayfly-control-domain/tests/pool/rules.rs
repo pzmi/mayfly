@@ -2,11 +2,11 @@
 //! configuration revisions, `min_prepared`'s default and the run-epoch fence (I18).
 
 use mayfly_control_domain::pool::{
-    MIN_PREPARED_DEFAULT, PoolCommand, PoolEvent, TripReason, terms,
+    ConfigurePool, MIN_PREPARED_DEFAULT, PoolCommand, PoolEvent, TripReason, terms,
 };
 
 use super::support::{
-    OPERATOR, POLICY, apply, at, auto, configure, digest, failure, outcome, pin, reach,
+    OPERATOR, POLICY, apply, at, auto, auto_at, configure, digest, failure, outcome, pin, reach,
     runner_version_expired,
 };
 
@@ -131,6 +131,58 @@ fn should_trip_at_the_threshold_and_count_nothing_more_when_failures_repeat() {
     assert!(repeat.is_empty(), "one attempt is counted once");
 }
 
+/// The breaker after `failures` of two attempts under a threshold of two, counted in this order.
+fn counted(failures: &[(u128, u64)]) -> (bool, Vec<u64>) {
+    let PoolCommand::ConfigurePool(config) = configure(1, None) else {
+        panic!("not a configuration")
+    };
+    let configured = PoolCommand::ConfigurePool(ConfigurePool {
+        breaker_threshold: 2,
+        ..config
+    });
+    let state = reach(
+        [configured, pin()]
+            .into_iter()
+            .chain(failures.iter().map(|(n, at)| failure(*n, *at))),
+    );
+    state
+        .breakers
+        .get(&digest())
+        .map_or((false, Vec::new()), |b| {
+            let kept = b.failures.iter().map(|f| f.at.get()).collect();
+            (b.tripped_at.is_some(), kept)
+        })
+}
+
+#[test]
+fn should_not_trip_when_failures_a_window_apart_are_counted_newest_first() {
+    // given: two failures exactly the ten-minute window apart, each stream read in its own time
+
+    // when
+    let (in_order, newest_first) = (
+        counted(&[(1, 0), (2, 600_000)]),
+        counted(&[(2, 600_000), (1, 0)]),
+    );
+
+    // then
+    assert_eq!(in_order, (false, vec![600_000]));
+    assert_eq!(newest_first, (false, vec![600_000]));
+}
+
+#[test]
+fn should_trip_when_failures_in_one_window_are_counted_in_any_order() {
+    // given: two failures just inside the window
+
+    // when
+    let (in_order, newest_first) = (
+        counted(&[(1, 0), (2, 599_999)]),
+        counted(&[(2, 599_999), (1, 0)]),
+    );
+
+    // then
+    assert!(in_order.0 && newest_first.0);
+}
+
 #[test]
 fn should_not_trip_when_failures_fall_outside_the_window() {
     // given: two failures, the second eleven minutes after the first
@@ -151,6 +203,28 @@ fn should_not_trip_when_failures_fall_outside_the_window() {
         state.breakers.get(&digest()).map(|b| b.failures.len()),
         Some(2)
     );
+}
+
+#[test]
+fn should_count_a_failure_only_when_it_is_read_within_a_window() {
+    // given: a window of ten minutes, a failure at one second, and when it is read
+    let state = reach([configure(1, None), pin()]);
+    let cases = [
+        ("at once", 1_000, 1),
+        ("exactly a window later", 601_000, 1),
+        ("just over a window later", 601_001, 0),
+        ("sixty days later", 5_184_000_000, 0),
+        ("after the clock went back", 0, 1),
+    ];
+
+    for (name, now, want) in cases {
+        // when
+        let (_, events) =
+            apply(&state, auto_at(now, failure(1, 1_000))).unwrap_or_else(|r| panic!("{r:?}"));
+
+        // then
+        assert_eq!(events.len(), want, "{name}: {events:?}");
+    }
 }
 
 #[test]

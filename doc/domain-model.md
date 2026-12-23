@@ -136,7 +136,8 @@ and before `JitHandleIssued` produces `JitHandleOrphaned` at the next `RunStarte
 is empty by construction) with the same retirement.
 
 **U5 Delivery outcome unknown.** `RunnerLaunchUnknown` → REG `RegistrationPresumedLeaked` →
-deregister if proven ours → ATT `AttemptRetired{reason: jit_presumed_leaked}`; never relaunched.
+deregister if proven ours → ATT `AttemptRetired{reason: jit_presumed_leaked}`; never relaunched;
+P15 counts it once when no job of the runner is known (owner, 2026-12-23).
 
 **U6 Cancel before start (poisoned idle).** DEM `MessageRecorded{job_facts: JobCompleted}` →
 reconciler: a Listening runner beyond the jobs that wait, for the 5-minute hysteresis (owner,
@@ -198,8 +199,8 @@ or `AttemptLost` (one it never recorded) → `SlotReleased` only on observed abs
 lacks a VM the attempt recorded (`VmCloned`) and mayfly did not delete: the stop's or start's
 re-observation (`DirectiveRefused{target_absent}`) or the inventory → `VmVanished{discovered_by,
 instance_id, vm}` (Lost) → `AttemptClosed`, `SlotReleased{attempt_lost}`; the reconciler mints a
-fresh attempt for the remaining demand; P15 counts a pool failure; the `attempts` view, `mayfly
-status` and the bundle show the desync. An incomplete listing concludes nothing (I25).
+fresh attempt for the remaining demand; P15 counts a pool failure, unless the
+attempt was quarantined (owner, 2026-12-23); the `attempts` view, `mayfly status` and the bundle show the desync. An incomplete listing concludes nothing (I25).
 
 ---
 
@@ -838,7 +839,7 @@ one VM's capacity, not two. Beyond it, two options were put to the owner in ADR 
     desync: the attempt records `VmVanished` and is lost and closed, quarantined or not, and
     never resurrected; the reconciler provisions a fresh attempt for the remaining demand, and
     the desync is surfaced (the `attempts` view's `desync`, `mayfly status`, the bundle) and
-    counted by the breaker (P15). Quarantine is for a VM that is present and does not match
+    counted by the breaker (P15) unless the attempt was quarantined. Quarantine is for a VM that is present and does not match
     the record; an incomplete listing concludes nothing (I25). A start refused `proof_mismatch`
     quarantines `provider_identity_mismatch`. (Until DEC-07 such an attempt was quarantined
     `vm_vanished_externally` and kept for an operator, and the inventory's absence was a silent
@@ -1234,7 +1235,7 @@ literally (F25).
 | P12 | `MessageRecorded.JobStarted` / `.JobCompleted` | find registration by runner name (projection) → `BindJob` + `RecordConsumed`; on completion `RecordCompleted{result}`, then `RequestRetirement{job_done}` once `RunnerExited` or grace G expires (then probe); an exit without a completed job: after the same G and the probe, `RequestRetirement{vm_stopped}` when no job is known, `{guest_died}` when one is (GH-12; the wait with no job known: owner, 2026-12-22); P11 deregisters before each stop | DEM→ATT/REG | `request_id` | — | grace G: 5 min, `[github] job_end_grace` | unknown runner name → `UnrecognisedRegistrations`; a JobStarted for a registration already completed → audit, ignore |
 | P13 | `RunnerLaunchUnknown`, `JitHandleOrphaned`, identity doubt after delivery, redaction violation | `PresumeLeaked` → `RequestDeregistration` (if journaled id); attempt `RequestRetirement{jit_presumed_leaked}` or `Quarantine` | REG/SEC | `attempt_id` | GitHub budget | — | deregistration impossible → stays on reaper list; attempt never relaunched (I22) |
 | P14 | `RunStarted`, daily timer, `mayfly doctor`, `SessionOpened` after a long outage | list our scale set's runners; journaled + non-live → `RequestDeregistration`; our name shape, unjournaled → report only | REG reaper | `(run_no, day)` | GitHub budget, ≤ 1 listing per hour | — | report, never delete by name pattern |
-| P15 | final `AttemptBackedOff`, stage-failure `AttemptRetired`, `GuestRejected`, `VmVanished` (DEC-07); a runner that exited unbound, once P12's G is over and its probe did not say busy: `AttemptRetired{vm_stopped}` after a `RunnerExited` (owner, 2026-12-22; how it is told apart: the CP-06 card) | `CountAttemptFailure{digest, stage}` on Pool; trip at N in window W → P4 closes terms | FLT breaker | source `event_id` | backoff | — | — |
+| P15 | final `AttemptBackedOff` or stage-failure `AttemptRetired`, unless the host declined the last try (no room, safe mode, a stale epoch); `AttemptRetired{launch_refused}` with the same exception; `AttemptRetired{jit_presumed_leaked}` after a `RunnerLaunchUnknown` when no job is known (owner, 2026-12-23; the launch stays unknown); `GuestRejected`; `VmVanished` (DEC-07) unless the attempt was quarantined (owner, 2026-12-23, but for the stale epoch and the last-try rule: the CP-06 card); a runner that exited unbound, once P12's G is over and its probe did not say busy: `AttemptRetired{vm_stopped}` after a `RunnerExited` (owner, 2026-12-22; how it is told apart: the CP-06 card) | `CountAttemptFailure{digest, stage}` on Pool, for the attempt's first failure only, under the stage of the phase it failed in (a runner's exit: `activate`); trip at N in window W, measured from the newest failure known; a failure already more than W old when it is read counts nothing (owner, 2026-12-23) → P4 closes terms; only an operator closes it | FLT breaker | source `event_id` | backoff | — | runs in safe mode too: it can only close admission |
 | P16 | `AttemptQuarantined` | `QuarantineLease` (Host), `QuarantineCaseOpened` (ERROR event, metric, status), `StopVm` unless a job is live; the lease keeps counting, so a pool whose capacity is consumed admits nothing (I28) | OPS | `attempt_id` | backoff | escalation at T_q1 (ticket), T_q2 (page) | every reason → escalate only; never delete, never on a timer or a cap (ADR 0025) |
 | P17 | `ImagePinned` | `PlacementRequested` per host; on `ImageMaterialised` the pool becomes admissible there; prepared attempts on the old digest retired; old digest unreferenced → `EvictionRequested`; `WithdrawImage` refused while pinned | IMG placement manager | `(host, digest)` | backoff; single pull per host | pull deadline (large) | `PlacementFailed` → pool not admissible on that host, reason shown; drift → `ImageRejected` |
 | P18 | `ImageRunnerVersionExpired` | trip the breaker for that digest with reason `runner_version`; alert the maintainer | IMG→FLT | `digest` | — | — | admission for the pool stops with a named reason, never silent queueing |

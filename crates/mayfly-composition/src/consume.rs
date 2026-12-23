@@ -1,5 +1,5 @@
 //! When a durable consumer's loop looks at its marked streams (`doc/event-store.md` §5.1): the
-//! one waking rule of the daemon's five consumers.
+//! one waking rule of every consumer of the daemon.
 //!
 //! A consumer is woken by a kick (a commit moved a stream) or because it is **due**: the
 //! earliest instant at which a stream already marked can be claimed, which the ledger tells from

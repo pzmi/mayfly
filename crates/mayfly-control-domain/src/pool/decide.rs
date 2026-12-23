@@ -29,6 +29,7 @@ pub fn decide(state: &PoolState, command: Command<PoolCommand>) -> Decision {
         run_epoch,
         actor,
         body,
+        issued_at,
         ..
     } = command;
     let events = match state.mode {
@@ -38,7 +39,7 @@ pub fn decide(state: &PoolState, command: Command<PoolCommand>) -> Decision {
             if run_epoch < state.epoch {
                 return Err(PoolRejection::StaleRun);
             }
-            decide_configured(state, actor, body)?
+            decide_configured(state, issued_at, actor, body)?
         }
     };
     Ok(with_epoch(state.epoch, run_epoch, events))
@@ -85,7 +86,12 @@ fn configured(c: ConfigurePool) -> PoolEvent {
     })
 }
 
-fn decide_configured(state: &PoolState, actor: Actor, body: PoolCommand) -> Decision {
+fn decide_configured(
+    state: &PoolState,
+    issued_at: Millis,
+    actor: Actor,
+    body: PoolCommand,
+) -> Decision {
     match body {
         PoolCommand::ConfigurePool(c) => match state.config {
             Some(config) if c.revision <= config.revision => Err(PoolRejection::StaleRevision),
@@ -131,7 +137,9 @@ fn decide_configured(state: &PoolState, actor: Actor, body: PoolCommand) -> Deci
             digest,
             stage,
             at,
-        } => Ok(decide_count_failure(state, attempt_id, digest, stage, at)),
+        } => Ok(decide_count_failure(
+            state, attempt_id, digest, stage, at, issued_at,
+        )),
         PoolCommand::TripBreaker { digest, reason, at } => {
             Ok(decide_trip(state, digest, reason, at))
         }
@@ -163,34 +171,67 @@ fn decide_pin(state: &PoolState, digest: ImageDigest, verified_ref: Option<Event
     })])
 }
 
+/// The end of the window a failure at `at` is counted in: the newest failure known, since the
+/// streams of two attempts are not delivered in time order, so `at` may be older than one
+/// already counted.
+fn window_end(breaker: &Breaker, at: Millis) -> Millis {
+    breaker.failures.iter().map(|f| f.at).fold(at, Millis::max)
+}
+
+/// Whether a failure at `at` is inside the window that ends at `end`: less than `window` before
+/// it.
+const fn inside(at: Millis, end: Millis, window: Millis) -> bool {
+    end.get().saturating_sub(at.get()) < window.get()
+}
+
 /// Failures inside the window, oldest first, as of `at`.
 fn in_window(breaker: &Breaker, window: Millis, at: Millis) -> usize {
     breaker
         .failures
         .iter()
-        .filter(|f| at.get().saturating_sub(f.at.get()) < window.get())
+        .filter(|f| inside(f.at, at, window))
         .count()
 }
 
 /// I27: a failure is counted once per attempt and only while the breaker is closed (so the
 /// count is bounded by the threshold); the one that reaches the threshold inside the window
-/// trips it. Pinned by `tests/pool/rules.rs::should_trip_at_the_threshold_and_count_nothing_more_when_failures_repeat`.
+/// trips it. The window ends at the newest failure known, whatever order they come in: one
+/// already outside it records nothing, so a breaker never trips on failures a window apart.
+///
+/// **One more than a window old at `now`, when the policy reads it, records nothing** (owner,
+/// 2026-12-23): a first start over an old journal trips nothing, and failures from just before a
+/// long stop may be missed. The acceptance's receipt keeps that first answer, so a redelivery
+/// neither counts it nor takes back a count. Ages are wall-clock: a failure ahead of `now` (the
+/// clock went back) is of age zero, and one the clock jumped past reads as old. Pinned by
+/// `tests/pool/rules.rs::should_count_a_failure_only_when_it_is_read_within_a_window`.
+///
+/// Pinned by `tests/pool/rules.rs::should_trip_at_the_threshold_and_count_nothing_more_when_failures_repeat`,
+/// `should_not_trip_when_failures_a_window_apart_are_counted_newest_first` and
+/// `should_trip_when_failures_in_one_window_are_counted_in_any_order`.
 fn decide_count_failure(
     state: &PoolState,
     attempt_id: AttemptId,
     digest: ImageDigest,
     stage: Stage,
     at: Millis,
+    now: Millis,
 ) -> Vec<PoolEvent> {
     let Some(config) = state.config else {
         return vec![];
     };
+    if now.get().saturating_sub(at.get()) > config.breaker_window.get() {
+        return vec![];
+    }
     let empty = Breaker::default();
     let breaker = state.breakers.get(&digest).unwrap_or(&empty);
     if breaker.tripped_at.is_some() || breaker.failures.iter().any(|f| f.attempt_id == attempt_id) {
         return vec![];
     }
-    let failures = u32::try_from(in_window(breaker, config.breaker_window, at))
+    let end = window_end(breaker, at);
+    if !inside(at, end, config.breaker_window.max(Millis::new(1))) {
+        return vec![];
+    }
+    let failures = u32::try_from(in_window(breaker, config.breaker_window, end))
         .unwrap_or(u32::MAX)
         .saturating_add(1);
     let mut events = vec![PoolEvent::AttemptFailureCounted(AttemptFailureCounted {
@@ -290,9 +331,8 @@ pub fn evolve(mut state: PoolState, event: &PoolEvent) -> PoolState {
         PoolEvent::AttemptFailureCounted(e) => {
             let window = state.config.map_or(Millis::new(0), |c| c.breaker_window);
             let breaker = state.breakers.entry(e.digest.clone()).or_default();
-            breaker
-                .failures
-                .retain(|f| e.at.get().saturating_sub(f.at.get()) < window.get());
+            let end = window_end(breaker, e.at);
+            breaker.failures.retain(|f| inside(f.at, end, window));
             breaker.failures.push(Failure {
                 attempt_id: e.attempt_id,
                 at: e.at,

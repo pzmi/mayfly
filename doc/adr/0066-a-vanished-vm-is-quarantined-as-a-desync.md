@@ -126,7 +126,8 @@ handled the same way:
    `mayfly status` and `mayfly vm inspect` show (RT-03) and the diagnostics bundle carries
    (OPS-07); a metric counts it (RT-04: no metrics port exists in the control plane yet).
 4. **Counted.** A vanish is a pool failure for the breaker (P15, CP-06), so repeated vanishes of
-   one pool's image open it.
+   one pool's image open it. (Owner, 2026-12-23: a VM that disappears while quarantined does not
+   count; one that disappears during normal work still does.)
 5. **Quarantine is for what is present.** It remains for a VM that is present and does not match
    the record (another instance id under our name, ADR 0026; an unknown `mf-*` VM). Such a VM
    stays quarantined while it is listed; once the recorded VM's absence is observed on a
@@ -170,7 +171,7 @@ the inventory shows its VM absent.
   it and starts in safe mode (foundation.md §6 rule 8): safe, nothing destructive. No release
   has been cut, so no deployed build meets it; after the first release such a change ships as
   prepare then activate (`doc/event-store.md` §6).
-- Later work: CP-06 counts `VmVanished` in the breaker; RT-03 shows the desync in `status` and
+- Later work: CP-06 counts `VmVanished` in the breaker, but for a quarantined VM's (decision 4); RT-03 shows the desync in `status` and
   `vm inspect`; RT-04 adds its metric; OPS-07 bundles it (notes on their cards).
 
 **Alternatives considered.** Keep quarantining (decision 3): every vanish waits on an operator

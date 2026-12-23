@@ -203,7 +203,8 @@ pub enum PoolCommand {
     StartPoolDrain,
     /// The drain policy saw no lease left in scope.
     CompletePoolDrain,
-    /// An attempt failed a stage with this digest (command id: the attempt's event id).
+    /// An attempt failed a stage with this digest (command id: the attempt's event id). The
+    /// command's `issued_at` is when the policy read it, which tells how old the failure is.
     CountAttemptFailure {
         /// The attempt.
         attempt_id: AttemptId,
