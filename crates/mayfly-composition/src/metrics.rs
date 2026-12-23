@@ -3,8 +3,9 @@
 //! by the operator's own scraper. Nothing is sent anywhere (ADR 0036).
 //!
 //! **What it shows.** Every family of [`FAMILIES`], in that order, each with its `# HELP` and
-//! `# TYPE` lines. The values are read at scrape time from what the daemon already holds: four
-//! of the control plane's projections ([`read_fleet`]: attempts, hosts, pools and scale sets,
+//! `# TYPE` lines. The values are read at scrape time from what the daemon already holds: five
+//! of the control plane's projections ([`read_fleet`]: attempts, hosts, pools, scale sets and
+//! quarantine cases,
 //! each row decoded into only the fields a family reads), the pending effects, the host run,
 //! the GitHub client's request counters and the listeners' last polls ([`Polls`]). Counters
 //! that derive from a projection (`mayfly_vms_vanished_total`) count rows the journal holds,
@@ -67,9 +68,11 @@ use mayfly_adapter_github::RequestCount;
 use mayfly_control::journal::{MAX_PAGE, ProjectionName};
 use mayfly_control::projection::views::{self, PendingEffectRow};
 use mayfly_control::projection::{ProjectionSpec, ProjectionStore};
-use mayfly_control_domain::attempt::{QuarantineReason, VanishDiscovery};
+use mayfly_control::unknown::limited;
+use mayfly_control_domain::attempt::{QuarantineReason, Reobserve, VanishDiscovery};
 use mayfly_control_domain::operations::hostrun::{HostRunState, RunPhase};
 use mayfly_control_domain::operations::mode::{EffectiveMode, ModeFlags, mode};
+use mayfly_control_domain::operations::quarantine::EscalationLevel;
 use mayfly_domain::{Millis, PoolName};
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Deserializer};
@@ -231,6 +234,18 @@ pub const FAMILIES: &[Family] = &[
         help: "VMs that vanished outside mayfly, by pool (the attempt's, configured when it started) and discovered_by (inventory, stop_vm, start_vm).",
         labels: &["pool", "discovered_by"],
     },
+    Family {
+        name: "mayfly_quarantine_cases",
+        kind: Kind::Gauge,
+        help: "Quarantine cases waiting for an operator, by the level their age reached (opened, ticket, page).",
+        labels: &["level"],
+    },
+    Family {
+        name: "mayfly_provider_limited_effects",
+        kind: Kind::Gauge,
+        help: "Directives of unknown outcome that no listing has answered for 15 minutes: the provider cannot say, and the slot stays held.",
+        labels: &[],
+    },
 ];
 
 /// What one pool's listener last saw.
@@ -314,6 +329,15 @@ pub struct ScaleSetFacts {
     pub active: bool,
 }
 
+/// The fields of a quarantine-cases-view row (`views::QuarantineCaseRow`) the metrics read.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct CaseFacts {
+    /// Whether it waits for an operator.
+    pub open: bool,
+    /// The level it reached.
+    pub escalation: Option<EscalationLevel>,
+}
+
 fn not_empty<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
     Vec::<IgnoredAny>::deserialize(deserializer).map(|items| !items.is_empty())
 }
@@ -329,9 +353,11 @@ pub struct Fleet {
     pub pools: BTreeMap<String, PoolFacts>,
     /// Every scale set, in key order.
     pub scale_sets: Vec<ScaleSetFacts>,
+    /// Every attempt's latest quarantine case.
+    pub cases: Vec<CaseFacts>,
 }
 
-/// Reads the four views the metrics use, page by page as `mayfly_control::queries::all_rows`
+/// Reads the five views the metrics use, page by page as `mayfly_control::queries::all_rows`
 /// does, each row decoded into only the fields a family reads. Pinned, against rows of the
 /// views' own types, by `tests/metrics.rs::should_render_the_golden_exposition_when_every_family_has_a_sample`.
 ///
@@ -354,6 +380,11 @@ pub async fn read_fleet<P: ProjectionStore>(store: &P) -> Result<Fleet, String> 
             .into_iter()
             .collect(),
         scale_sets: rows_of::<views::ScaleSets, ScaleSetFacts, P>(store)
+            .await?
+            .into_iter()
+            .map(|(_, row)| row)
+            .collect(),
+        cases: rows_of::<views::QuarantineCases, CaseFacts, P>(store)
             .await?
             .into_iter()
             .map(|(_, row)| row)
@@ -583,6 +614,24 @@ fn samples(name: &str, inputs: &Inputs<'_>) -> Samples {
         .into_iter()
         .map(|((pool, found), n)| (vec![pool, found], n.to_string()))
         .collect(),
+        "mayfly_quarantine_cases" => {
+            let open = |level| {
+                let cases = view.cases.iter();
+                cases.filter(|c| c.open && c.escalation == level).count()
+            };
+            [
+                ("opened", None),
+                ("ticket", Some(EscalationLevel::Ticket)),
+                ("page", Some(EscalationLevel::Page)),
+            ]
+            .into_iter()
+            .map(|(name, level)| (vec![name.to_owned()], open(level).to_string()))
+            .collect()
+        }
+        "mayfly_provider_limited_effects" => {
+            let limited = limited(inputs.effects, Reobserve::default(), inputs.now);
+            vec![(Vec::new(), limited.len().to_string())]
+        }
         _ => Vec::new(),
     }
 }

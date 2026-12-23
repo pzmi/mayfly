@@ -73,9 +73,11 @@ impl Consumer for Misnamed {
 
 const SEED: u64 = 9;
 
+type Worker = DeliveryWorker<MemoryJournal, MemoryLedger<FakeClock>, SeededRng, FakeClock>;
+
 struct Harness {
     store: AggregateStore<MemoryJournal, FakeClock, SeededRng, Kicks>,
-    worker: DeliveryWorker<MemoryJournal, MemoryLedger<FakeClock>, SeededRng, FakeClock>,
+    worker: Worker,
     kicks: Kicks,
     store_clock: FakeClock,
 }
@@ -135,6 +137,80 @@ fn should_deliver_a_saved_unit_when_its_kick_is_drained() {
     assert_eq!(report.map(|r| r.delivered), Ok(1));
     assert_eq!(consumer.seen(), [(counter_1(), StreamRevision::new(0))]);
     assert_eq!(h.kicks.take(), Vec::<StreamId>::new());
+}
+
+/// Stops its worker while it handles revision `at`.
+struct StopsAt<'h> {
+    h: &'h Harness,
+    at: StreamRevision,
+    seen: Seen,
+}
+
+impl Consumer for StopsAt<'_> {
+    const NAME: &'static str = Seen::NAME;
+
+    async fn handle(&self, delivery: Delivery<'_>) -> Result<(), ConsumerError> {
+        if delivery.event.revision == self.at {
+            self.h.worker.stop();
+        }
+        self.seen.handle(delivery).await
+    }
+}
+
+/// A worker of the next run, over the same journal and ledger.
+fn next_worker(h: &Harness) -> Worker {
+    DeliveryWorker::new(
+        h.store.journal().clone(),
+        h.worker.ledger().clone(),
+        SeededRng::new(SEED),
+        h.store_clock.clone(),
+        DeliveryConfig::default(),
+    )
+}
+
+#[test]
+fn should_release_the_stream_after_the_event_in_hand_when_stopped() {
+    // given: four events of one stream, and a stop while the second is handled
+    let h = harness(8);
+    for id in 1..=4 {
+        increment(&h, id);
+    }
+    let stopped = StopsAt {
+        h: &h,
+        at: StreamRevision::new(1),
+        seen: Seen::default(),
+    };
+    let next = Seen::default();
+
+    // when: the next worker catches up at once, the store's clock standing still
+    let first = block_on(h.worker.catch_up(&stopped)).unwrap_or_else(|e| panic!("{e}"));
+    let rest = block_on(next_worker(&h).catch_up(&next)).unwrap_or_else(|e| panic!("{e}"));
+
+    // then: the event in hand was finished, nothing is handled twice, and no lease is waited for
+    let revisions =
+        |seen: &Seen| -> Vec<u64> { seen.seen().iter().map(|(_, r)| r.get()).collect() };
+    assert_eq!(first.delivered, 2);
+    assert_eq!(first.inconsistent, Vec::new());
+    assert_eq!(revisions(&stopped.seen), [0, 1]);
+    assert_eq!(rest.delivered, 2);
+    assert_eq!(revisions(&next), [2, 3]);
+}
+
+#[test]
+fn should_claim_nothing_when_the_worker_was_stopped() {
+    // given: a marked stream
+    let h = harness(8);
+    let consumer = Seen::default();
+    increment(&h, 1);
+
+    // when
+    h.worker.stop();
+    let report = block_on(h.worker.catch_up(&consumer)).unwrap_or_else(|e| panic!("{e}"));
+    let next = block_on(next_worker(&h).catch_up(&consumer)).unwrap_or_else(|e| panic!("{e}"));
+
+    // then: it is left to the next worker
+    assert_eq!(report.delivered, 0);
+    assert_eq!(next.delivered, 1);
 }
 
 #[test]

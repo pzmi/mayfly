@@ -333,6 +333,9 @@ struct Queued {
 struct Waiter {
     key: Key,
     due: Millis,
+    /// It arrived while a pass was running, whose listing may be older than the ask: the next
+    /// pass answers it.
+    missed: bool,
 }
 
 /// An effect in flight: when it is due, and whether it was answered `Unknown{deadline}`.
@@ -1076,7 +1079,11 @@ impl Core {
                     self.answer(run, progress);
                 }
                 DirectiveKind::ReportInventory => {
-                    run.waiters.push(Waiter { key, due });
+                    run.waiters.push(Waiter {
+                        key,
+                        due,
+                        missed: run.passing,
+                    });
                     run.observe_due = true;
                 }
                 kind => run.queue.push_back(Queued {
@@ -1125,6 +1132,9 @@ impl Core {
         if run.observe_due && !run.passing && self.gate.idle() {
             run.observe_due = false;
             run.passing = true;
+            for waiter in &mut run.waiters {
+                waiter.missed = false;
+            }
             let ticket = self.gate.begin_listing();
             let due = after(ports.clock.monotonic(), self.config.listing_timeout);
             let measures = self.config.sizing.measures_disks();
@@ -1374,6 +1384,10 @@ impl Core {
         }
     }
 
+    /// Takes a finished pass in and answers each `ReportInventory` that came before it began:
+    /// an answer's listing is never older than its ask, which is what the control plane
+    /// dates it by. Pinned by
+    /// `tests/executor/main.rs::should_answer_with_a_later_listing_when_asked_during_one`.
     fn apply_pass(&mut self, run: &mut Run<'_>, pass: Pass) {
         let ledger = &mut self.plane.ledger;
         // Applied even from a discarded pass: the probe measures the host and foreign VMs, not
@@ -1398,7 +1412,12 @@ impl Core {
             .observed(&pass.inventory, &self.plane.ledger.vms);
         let observed = beside(pass.inventory.observation(), pass.images.as_ref());
         run.unsolicited(observed.clone());
-        for waiter in std::mem::take(&mut run.waiters) {
+        let (missed, answered): (Vec<Waiter>, Vec<Waiter>) = std::mem::take(&mut run.waiters)
+            .into_iter()
+            .partition(|w| w.missed);
+        run.observe_due |= !missed.is_empty();
+        run.waiters = missed;
+        for waiter in answered {
             let progress = self.plane.finish(
                 waiter.key.0,
                 waiter.key.1,

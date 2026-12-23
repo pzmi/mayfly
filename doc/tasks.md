@@ -1449,9 +1449,13 @@ redelivery neither counts again nor changes it, wherever the clock went
 A failure counted while the clock was ahead stays the newest known, so later ones a window behind
 it count nothing until the clock passes it or an operator resets the breaker.
 The reading may also come late in one run. A first catch-up that takes longer than the window, over
-a long journal, reads its last streams too late, and the failures among them are missed. A delivery
-lease the last run left open ends after 30 s, and retries back off up to a minute: only a window set
-near its minimum of a minute could miss a failure for those.
+a long journal, reads its last streams too late, and the failures among them are missed. A killed
+run leaves its delivery lease on the stream it was handling, which ends after 30 s, and retries back
+off up to a minute: only a window set near its minimum of a minute could miss a failure for those. A
+stop, or a run that ends for a reconnect, leaves no lease: the event in hand is finished and its
+stream released (`mayfly-composition`'s
+`src/consume.rs::should_leave_no_lease_when_cancelled_during_a_catch_up`), unless it takes more than
+5 s.
 Limits: a job whose `JobStarted` and `JobCompleted` were both lost counts as an unbound exit; an
 attempt already on its way when the breaker trips still runs its course; `deadline_expired` and the
 hypervisor's own refusal of a macOS guest reach the attempt as `effect_failed`, so they still
@@ -1461,6 +1465,29 @@ nothing the control plane receives tells the two apart without a new protocol va
 with a delete, a vanish counts again; **until CP-16 lands, a host under memory pressure can clone
 a VM, refuse its start and delete it without limit**, since rule 1 stops the breaker from capping
 that loop.
+As built (CP-06b): the durable consumer `quarantine_policy` (`mayfly_control::quarantine`) holds
+the lease and opens the case; the loop `mayfly_composition::attention` escalates (4 h, 24 h:
+OD9's recommendation, which the owner's decision does not restate) and asks for a listing while an
+outcome is unknown (at 2, 4, 8 and 16 minutes, then every 15), one ask per pass whatever the number
+of effects, and reports an effect as a provider limitation from 15 minutes on (both the
+implementer's proposal, for the owner to confirm). Neither touches a VM or an outcome. It runs in safe mode too. ERROR events:
+`attempt_quarantined`, `vm_vanished_outside_mayfly`, `quarantine_case_escalated`,
+`provider_cannot_answer`; metrics `mayfly_quarantine_cases{level}` and
+`mayfly_provider_limited_effects`; `status` lists both. Of KER-10F's points: (1) the case is
+addressed by the attempt; (2) the listing a release rests on is held in memory by the run that
+asked for it (`mayfly_control::inventories`), not loaded from the journal, which stores of an
+inventory only what each attempt draws from it. After a restart a release is refused until a new
+listing is in, so this fails closed. It must be **asked for** after the case opened, since a
+listing may be older than its arrival; (3) the delete is refused unless the attempt's recorded id,
+which the `DeleteVm` carries, is the case's. The data plane now answers a `ReportInventory` that
+arrives during a listing with the next one
+(`mayfly-data`'s `tests/executor/main.rs::should_answer_with_a_later_listing_when_asked_during_one`).
+Limits: placements of unknown outcome are counted in `status`, not watched here; `provider_cannot_answer`
+is logged once per effect and run, so a link that keeps dropping, each time a new run, repeats it; a data
+plane older than this answers an ask with the listing it is already running, which may be older than the
+ask, and this control plane cannot tell; a case whose VM an observation ended stops escalating and stays open until an operator
+releases it; a wall clock set back between an ask and an opening can make the age check wrong, and
+the VM must still be missing from the listing.
 
 #### CP-07 Image placement manager
 Cites: dm P17, P18; ADRs 0030, 0039. Pin → placement on every host serving the pool; the pool is

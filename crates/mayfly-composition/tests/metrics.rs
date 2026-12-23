@@ -14,11 +14,12 @@ use mayfly_composition::metrics::{
 };
 use mayfly_composition::supervise::Shutdown;
 use mayfly_control::projection::views::{
-    AttemptRow, HostRow, PendingEffectRow, PoolRow, ScaleSetRow, TrippedBreaker,
+    AttemptRow, HostRow, PendingEffectRow, PoolRow, QuarantineCaseRow, ScaleSetRow, TrippedBreaker,
 };
 use mayfly_control_domain::attempt::{QuarantineReason, RunnerRequestId, VanishDiscovery};
 use mayfly_control_domain::demand::Capacity;
 use mayfly_control_domain::operations::hostrun::{HostRunState, RunPhase};
+use mayfly_control_domain::operations::quarantine::{EscalationLevel, Holds};
 use mayfly_domain::{
     AttemptId, Deadline, DirectiveId, Epoch, Generation, HostId, ImageDigest, Millis, OwnedVmName,
     PoolName, Resources, Sample as _, Slot,
@@ -141,7 +142,7 @@ fn attempts() -> Vec<AttemptRow> {
 }
 
 /// A fleet with a sample in every family: two pools, the [`attempts`], a host draining, a
-/// tripped breaker; `mac` also has retired scale sets, inactive, before and after its active one,
+/// tripped breaker, cases open and resolved; `mac` also has retired scale sets, inactive, before and after its active one,
 /// whose counts are not its pool's.
 fn fleet() -> Fleet {
     let host = HostRow {
@@ -174,6 +175,33 @@ fn fleet() -> Fleet {
         .iter()
         .map(narrow)
         .collect(),
+        cases: [
+            (true, None),
+            (true, Some(EscalationLevel::Page)),
+            (false, Some(EscalationLevel::Page)),
+        ]
+        .map(|(open, escalation)| narrow(&case(open, escalation)))
+        .to_vec(),
+    }
+}
+
+fn case(open: bool, escalation: Option<EscalationLevel>) -> QuarantineCaseRow {
+    QuarantineCaseRow {
+        attempt_id: AttemptId::from_u128(3),
+        open,
+        inspected: false,
+        reason: QuarantineReason::OwnershipDoubt,
+        instance_id: None,
+        holds: Holds {
+            disk_bytes: 1,
+            memory_bytes: None,
+            macos_guest: false,
+        },
+        evidence: Vec::new(),
+        opened_at: Millis::new(NOW - 1_000),
+        escalation,
+        resolution: None,
+        revision: 1,
     }
 }
 

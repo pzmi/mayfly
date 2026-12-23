@@ -20,6 +20,8 @@
 //!   providers' and the GitHub ports' (ver §5).
 //! - [`attempts`]: attempts in a real `AggregateStore` and fixed directive details, for the
 //!   saga's and the directive relay's component tests.
+//! - [`held`]: quarantined attempts and effects of unknown outcome over a set of VMs, the world of
+//!   `formal/quarantine.qnt` (CP-06).
 //! - [`failing`]: attempts that fail, or end without failing, for the breaker policy's tests and
 //!   its conformance driver (CP-06).
 //! - [`fleet`]: hosts, pools and scale sets in a real `AggregateStore`, a world that plays the
@@ -45,6 +47,7 @@ pub mod failing;
 pub mod fleet;
 pub mod github;
 pub mod golden;
+pub mod held;
 pub mod journal;
 mod projections;
 pub mod secrets;

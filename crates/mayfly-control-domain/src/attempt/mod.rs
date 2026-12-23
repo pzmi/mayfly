@@ -70,6 +70,7 @@ mod evolve;
 mod rejection;
 mod saga;
 mod state;
+mod unknown;
 
 pub use command::{
     AttemptCommand, DiagnosticsLoss, Fact, GuestFacts, GuestOs, GuestRejection, Observation,
@@ -95,6 +96,7 @@ pub use state::{
     Pending, Phase, QuarantineReason, RetireReason, RunnerRequestId, Stage, StopDeregistration,
     VanishDiscovery, VmCondition,
 };
+pub use unknown::{Asks, Reobserve, asks_at, provider_limited};
 
 use crate::aggregate::{Aggregate, DeterminismCase, DeterminismCases};
 use crate::command::Command;

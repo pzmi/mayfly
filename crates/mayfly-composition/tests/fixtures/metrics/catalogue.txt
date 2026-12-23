@@ -9,3 +9,5 @@ mayfly_unknown_effects gauge age_bucket
 mayfly_quarantined gauge pool,reason
 mayfly_breaker_open gauge pool
 mayfly_vms_vanished_total counter pool,discovered_by
+mayfly_quarantine_cases gauge level
+mayfly_provider_limited_effects gauge -

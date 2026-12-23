@@ -29,10 +29,12 @@
 
 mod cases;
 mod decide;
+mod escalation;
 mod events;
 mod state;
 
 pub use decide::{Decision, decide, evolve};
+pub use escalation::{EscalateAfter, level_due, next_escalation};
 pub use events::{
     QuarantineCaseEscalated, QuarantineCaseEvent, QuarantineCaseInspected, QuarantineCaseOpened,
     QuarantineCaseResolved, QuarantineCaseResolvedV1, QuarantineEpochAdvanced,

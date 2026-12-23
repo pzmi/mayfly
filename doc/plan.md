@@ -868,6 +868,8 @@ an ERROR. Metrics (bounded labels, no ids) on a loopback HTTP endpoint: `mayfly_
 `mayfly_last_poll_age_seconds{pool}`, `mayfly_orphans`,
 `mayfly_disk_free_bytes`, `mayfly_reconcile_errors_total{kind}`, plus dm §8's `mayfly_mode{mode}`,
 `mayfly_epoch`, `mayfly_unknown_effects{age_bucket}`, `mayfly_quarantined{pool,reason}`,
+`mayfly_quarantine_cases{level}` (open cases: `opened`, `ticket`, `page`) and
+`mayfly_provider_limited_effects` (effects unknown past T_u2; both CP-06b),
 `mayfly_breaker_open{pool}`, `mayfly_vms_vanished_total{pool,discovered_by}` (DEC-07),
 `mayfly_registrations{phase}`, `mayfly_job_result_total{pool,result}`,
 `mayfly_heartbeat_timestamp_seconds`, `mayfly_secret_handles_outstanding`. Nothing is sent

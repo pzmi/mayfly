@@ -49,3 +49,11 @@ mayfly_breaker_open{pool="mac"} 1
 # TYPE mayfly_vms_vanished_total counter
 mayfly_vms_vanished_total{pool="lin",discovered_by="inventory"} 1
 mayfly_vms_vanished_total{pool="mac",discovered_by="stop_vm"} 1
+# HELP mayfly_quarantine_cases Quarantine cases waiting for an operator, by the level their age reached (opened, ticket, page).
+# TYPE mayfly_quarantine_cases gauge
+mayfly_quarantine_cases{level="opened"} 1
+mayfly_quarantine_cases{level="ticket"} 0
+mayfly_quarantine_cases{level="page"} 1
+# HELP mayfly_provider_limited_effects Directives of unknown outcome that no listing has answered for 15 minutes: the provider cannot say, and the slot stays held.
+# TYPE mayfly_provider_limited_effects gauge
+mayfly_provider_limited_effects 1

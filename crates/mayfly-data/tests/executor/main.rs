@@ -256,6 +256,47 @@ fn should_discard_the_listing_when_an_effect_overlaps_it() {
 }
 
 #[test]
+fn should_answer_with_a_later_listing_when_asked_during_one() {
+    run(async {
+        // given: the listing for one ask runs
+        let fakes = Fakes::new(probe(4));
+        let mut exec = fakes.open(1).await;
+        let first = fakes.provider.hold_next(Op::Inventory);
+        let provider = &fakes.provider;
+
+        // when: another ask arrives meanwhile, and the listing after it runs a while too
+        let (_, seen) = session(&mut exec, |feed, mut tap| async move {
+            feed.send(directive(1, DirectiveKind::ReportInventory))
+                .await;
+            first.started().await;
+            feed.send(directive(2, DirectiveKind::ReportInventory))
+                .await;
+            // the link is in order: answered, the report proves the ask before it was taken in
+            feed.send(directive(3, DirectiveKind::ReportCapacity)).await;
+            tap.wait_for(answers(3)).await;
+            let second = provider.hold_next(Op::Inventory);
+            first.release();
+            second.started().await;
+            feed.send(directive(4, DirectiveKind::ReportCapacity)).await;
+            tap.wait_for(answers(4)).await;
+            assert!(answers_to(&tap.drain(), 2).is_empty(), "answered too soon");
+            second.release();
+            tap.wait_for(answers(2)).await;
+            tap
+        })
+        .await;
+
+        // then: each answered by its own listing
+        for id in [1, 2] {
+            assert!(matches!(
+                answers_to(&seen, id).as_slice(),
+                [ObservationKind::Inventory { .. }]
+            ));
+        }
+    });
+}
+
+#[test]
 fn should_list_before_further_effects_when_a_pass_is_due() {
     run(async {
         // given

@@ -121,7 +121,7 @@ fn decided<R: Rejection>(saved: Result<Outcome<R>, SaveError>) -> Result<(), Com
 
 /// Runs `body` against `instance` of `A` by `actor` under `run_epoch`, its id derived from
 /// `parts` and the stream's revision read now.
-async fn issue<A, J, C, R, N>(
+pub(crate) async fn issue<A, J, C, R, N>(
     store: &AggregateStore<J, C, R, N>,
     instance: &str,
     parts: &[&[u8]],

@@ -323,6 +323,42 @@ pub struct AttemptStatus {
     pub unknown_effects: u32,
     /// Attempts whose VM vanished outside mayfly (DEC-07, ADR 0066 amended).
     pub desync: Vec<Desync>,
+    /// The quarantine cases that wait for an operator (CP-06). Absent when there is none; an
+    /// older client ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quarantine_cases: Vec<OpenCase>,
+    /// The unknown effects the provider has not answered for a quarter of an hour (P19, ADR
+    /// 0025). Absent when there is none; an older client ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_limited: Vec<ProviderLimited>,
+}
+
+/// A quarantine case that waits for an operator: its VM is kept until one resolves it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenCase {
+    /// The attempt, which names the case.
+    pub attempt: String,
+    /// Why it was quarantined.
+    pub reason: String,
+    /// When the case opened, Unix-epoch milliseconds.
+    pub opened_at: u64,
+    /// The level its age reached (`ticket`, `page`), or `null` before the first.
+    pub level: Option<String>,
+}
+
+/// An effect whose outcome the provider cannot tell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderLimited {
+    /// The attempt.
+    pub attempt: String,
+    /// Its pool.
+    pub pool: String,
+    /// What the unanswered directive asked.
+    pub directive: String,
+    /// Since when its outcome is unknown, Unix-epoch milliseconds.
+    pub since: u64,
+    /// The same in plain words.
+    pub note: String,
 }
 
 /// A desync: an attempt whose VM vanished outside mayfly.

@@ -24,6 +24,11 @@ use mayfly_control::store::Rng;
 use tokio::time::Instant;
 
 use crate::daemon::{COARSE, TIMER_FLOOR};
+use crate::supervise::ShutdownSignal;
+
+/// The longest a cancelled [`Consuming::run`] waits for the event in hand: well inside
+/// [`crate::daemon::SHUTDOWN_DEADLINE`], and far above what a consumer that only journals takes.
+const STOP_WITHIN: Duration = Duration::from_secs(5);
 
 /// Why a consumer's loop woke.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +97,39 @@ where
         }
     }
 
+    /// Catches up, then takes a turn at each wake until `cancel`. A turn under way then ends
+    /// after the event in hand, however much is left to read, and its stream is released, so the
+    /// next run takes it up at once and not when a lease ends 30 s later
+    /// ([`DeliveryWorker::stop`]). An event still in hand after [`STOP_WITHIN`] is dropped, its
+    /// stream left under its lease as after a kill. Pinned by
+    /// `tests::should_leave_no_lease_when_cancelled_during_a_catch_up` and
+    /// `tests::should_stop_within_its_bound_when_the_event_in_hand_never_ends`.
+    pub async fn run(mut self, mut cancel: ShutdownSignal) {
+        let worker = self.worker;
+        let mut cancelled = cancel.clone();
+        let cut = async {
+            cancelled.cancelled().await;
+            worker.stop();
+            tokio::time::sleep(STOP_WITHIN).await;
+        };
+        let turns = async {
+            let mut wake = Wake::Due;
+            loop {
+                self.turn(wake).await;
+                wake = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return,
+                    wake = self.woken() => wake,
+                };
+            }
+        };
+        tokio::select! {
+            biased;
+            () = cut => {}
+            () = turns => {}
+        }
+    }
+
     /// Drains the kicked streams, or catches every marked stream up, then settles when to look
     /// next. A failure is reported and retried.
     pub async fn turn(&mut self, wake: Wake) {
@@ -136,6 +174,7 @@ where
 mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
+    use tokio::sync::Notify;
 
     use mayfly_control::delivery::{
         Claim, ConsumerError, ConsumerName, ConsumerState, Delivery, DeliveryConfig, LeaseError,
@@ -150,8 +189,10 @@ mod tests {
     use mayfly_testkit::delivery::MemoryLedger;
     use mayfly_testkit::fleet::{T0, store};
     use mayfly_testkit::journal::MemoryJournal;
+    use mayfly_testkit_shared::poll::within;
 
     use super::*;
+    use crate::supervise::Shutdown;
 
     /// The store clock on Tokio's paused time, so leases, backoffs and the loop's sleeps move
     /// together.
@@ -253,12 +294,17 @@ mod tests {
         /// Never returns: its worker is dropped while it holds the lease, as by a kill.
         Hangs,
         FailsFirst(u32),
+        /// Says it has the delivery ([`Probe::begun`]) and records once told to
+        /// ([`Probe::finish`]), one delivery each.
+        WaitsToFinish,
     }
 
     struct Probe {
         does: Does,
         calls: AtomicU32,
         started: Instant,
+        begun: Notify,
+        finish: Notify,
         /// When each delivery was handled, since `started`.
         handled: Mutex<Vec<Duration>>,
     }
@@ -269,6 +315,8 @@ mod tests {
                 does,
                 calls: AtomicU32::new(0),
                 started,
+                begun: Notify::new(),
+                finish: Notify::new(),
                 handled: Mutex::default(),
             }
         }
@@ -288,6 +336,10 @@ mod tests {
             match self.does {
                 Does::Hangs => std::future::pending().await,
                 Does::FailsFirst(n) if call < n => return Err(ConsumerError::new("not_yet")),
+                Does::WaitsToFinish => {
+                    self.begun.notify_one();
+                    self.finish.notified().await;
+                }
                 Does::FailsFirst(_) | Does::Records => {}
             }
             self.handled
@@ -338,9 +390,13 @@ mod tests {
 
         /// A stream with one event: a run started.
         async fn record(&self) {
+            self.record_on(1, "h1").await;
+        }
+
+        async fn record_on(&self, id: u128, host: &str) {
             let fleet = store(&self.journal, &FakeClock::at(T0));
             let start = Command::new(
-                CommandId::from_u128(1),
+                CommandId::from_u128(id),
                 T0,
                 Epoch::new(0),
                 Actor::Startup,
@@ -350,7 +406,7 @@ mod tests {
                 },
             );
             fleet
-                .execute::<HostRun>(SaveRequest::new("h1".to_owned(), start))
+                .execute::<HostRun>(SaveRequest::new(host.to_owned(), start))
                 .await
                 .unwrap_or_else(|e| panic!("{e}"));
         }
@@ -395,6 +451,76 @@ mod tests {
     }
 
     const LEASE: Duration = Duration::from_secs(30);
+
+    #[test]
+    fn should_leave_no_lease_when_cancelled_during_a_catch_up() {
+        paused(async {
+            // given: two streams to catch up
+            let world = Store::new();
+            world.record_on(1, "h1").await;
+            world.record_on(2, "h2").await;
+            let second = Duration::from_secs(1);
+            let (worker, slow) = (
+                world.worker(DeliveryConfig::default()),
+                Probe::new(Does::WaitsToFinish, world.started),
+            );
+            let (stop, consuming) = (
+                Shutdown::new(),
+                Consuming::new(&worker, &slow, &world.kicks).await,
+            );
+
+            // when: cancelled during the first, which ends a second later, and the next run
+            // catches up at once
+            let (ended, ()) = tokio::join!(
+                within(COARSE, "the stop", consuming.run(stop.signal())),
+                async {
+                    slow.begun.notified().await;
+                    stop.cancel();
+                    tokio::time::advance(second).await;
+                    slow.finish.notify_one();
+                }
+            );
+            let (stopped, claims) = (world.started.elapsed(), world.claims());
+            let next = Probe::new(Does::Records, world.started);
+            let report = world
+                .worker(DeliveryConfig::default())
+                .catch_up(&next)
+                .await;
+
+            // then: the one in hand finished, no other begun, and no lease to wait for
+            assert_eq!(ended, Ok(()));
+            assert_eq!((slow.handled(), stopped), (vec![second], second));
+            assert_eq!(claims, 1);
+            assert_eq!(report.map(|r| r.delivered), Ok(1));
+            assert_eq!(next.handled(), [second]);
+        });
+    }
+
+    #[test]
+    fn should_stop_within_its_bound_when_the_event_in_hand_never_ends() {
+        paused(async {
+            // given
+            let world = Store::new();
+            world.record().await;
+            let (worker, hung) = (
+                world.worker(DeliveryConfig::default()),
+                Probe::new(Does::Hangs, world.started),
+            );
+            let (stop, consuming) = (
+                Shutdown::new(),
+                Consuming::new(&worker, &hung, &world.kicks).await,
+            );
+
+            // when
+            let run = within(COARSE, "the stop", consuming.run(stop.signal()));
+            let (ended, ()) = tokio::join!(biased; run, async { stop.cancel() });
+
+            // then
+            assert_eq!((ended, hung.calls.load(Ordering::SeqCst)), (Ok(()), 1));
+            assert_eq!(world.started.elapsed(), STOP_WITHIN);
+            assert!(STOP_WITHIN * 2 < crate::daemon::SHUTDOWN_DEADLINE);
+        });
+    }
 
     #[test]
     fn should_deliver_when_the_dead_workers_lease_ends_when_its_kick_was_used_up() {

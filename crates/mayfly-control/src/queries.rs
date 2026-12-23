@@ -16,7 +16,7 @@ use mayfly_domain::AttemptId;
 use crate::journal::{MAX_PAGE, ProjectionName, StorageError};
 use crate::projection::views::{
     AttemptRow, FailureRow, HostRow, ImageRow, PendingEffectRow, PlacementRow, PoolRow,
-    ScaleSetRow, SlotRow,
+    QuarantineCaseRow, ScaleSetRow, SlotRow,
 };
 use crate::projection::{ProjectionSpec, ProjectionStore, views};
 
@@ -140,6 +140,21 @@ pub async fn pending_effects<P: ProjectionStore>(
         .collect();
     let unknown = rows.iter().filter(|r| r.unknown_since.is_some()).count();
     Ok((rows, unknown))
+}
+
+/// The quarantine cases, resolved ones included, by attempt (P16). Pinned by
+/// `crates/mayfly-control/tests/store/quarantine.rs::should_open_one_case_and_hold_the_slot_when_an_attempt_is_quarantined`.
+///
+/// # Errors
+/// [`QueryError`].
+pub async fn quarantine_cases<P: ProjectionStore>(
+    store: &P,
+) -> Result<BTreeMap<AttemptId, QuarantineCaseRow>, QueryError> {
+    Ok(all_rows::<views::QuarantineCases, P>(store)
+        .await?
+        .into_iter()
+        .map(|(_, row)| (row.attempt_id, row))
+        .collect())
 }
 
 /// What the reconciler reads (CP-03): every host, its live leases, every attempt, which of them

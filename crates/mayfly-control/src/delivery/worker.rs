@@ -7,13 +7,16 @@
 //! [`DeliveryLedger::advance`] to that event's revision, never to the head; a consumer error, or
 //! a `handle` cut at its deadline, is `failHandle` ([`DeliveryLedger::release`] with a backoff);
 //! the end of the read is `release`. The worker starts no task and holds nothing between calls
-//! but its books (failure counts, reported short reads): the supervision tree (RT-02) owns the loop that calls it, so stopping
-//! it is dropping the future.
+//! but its books (failure counts, reported short reads): the supervision tree (RT-02) owns the
+//! loop that calls it. That loop stops it by [`DeliveryWorker::stop`], which lets the event in hand
+//! finish and releases its stream; dropping the future instead leaves that stream's lease to run
+//! out, as a kill does.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::task::Poll;
 
@@ -250,6 +253,8 @@ pub struct DeliveryWorker<J, L, R, T> {
     /// its stream advances, is drained to its mark or is lost to another worker, and each book
     /// holds at most [`MAX_BOOK_ENTRIES`].
     books: Mutex<Books>,
+    /// [`DeliveryWorker::stop`] was called.
+    stopping: AtomicBool,
 }
 
 impl<J, L, R, T> fmt::Debug for DeliveryWorker<J, L, R, T> {
@@ -303,7 +308,23 @@ impl<J: Journal, L: DeliveryLedger, R: Rng, T: DeliveryTimer> DeliveryWorker<J, 
             timer,
             config,
             books: Mutex::new(Books::new(MAX_BOOK_ENTRIES)),
+            stopping: AtomicBool::new(false),
         }
+    }
+
+    /// Stops the worker for good: from now on it claims no stream, and a drain under way ends
+    /// after the event in hand, its stream released where it stands (the model's `release`), so
+    /// another worker takes it up at once and not when the lease ends. What is left stays marked.
+    /// Pinned by
+    /// `tests/store/delivery.rs::should_release_the_stream_after_the_event_in_hand_when_stopped`
+    /// and `should_claim_nothing_when_the_worker_was_stopped`.
+    pub fn stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether [`DeliveryWorker::stop`] was called.
+    pub fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
     }
 
     /// The ledger.
@@ -409,6 +430,9 @@ impl<J: Journal, L: DeliveryLedger, R: Rng, T: DeliveryTimer> DeliveryWorker<J, 
         for _ in 0..self.config.max_rounds {
             let mut claimed = false;
             for _ in 0..self.config.claim_limit.max(1) {
+                if self.stopping() {
+                    return Ok(report);
+                }
                 let claims = self
                     .ledger
                     .claim(&name, self.config.lease_ttl, 1, only)
@@ -452,7 +476,7 @@ impl<J: Journal, L: DeliveryLedger, R: Rng, T: DeliveryTimer> DeliveryWorker<J, 
         Ok(report)
     }
 
-    /// Ends a claim of a stream this drain gave up on without reading it: the lease ends now and
+    /// Ends a claim of a stream this drain gave up on, or stopped at: the lease ends now and
     /// nothing else moves (its `retry_at` had passed, or the claim would not have been taken).
     async fn hand_back(&self, claim: &Claim) -> Result<(), DeliveryError> {
         match self.ledger.release(claim, None).await {
@@ -487,6 +511,10 @@ impl<J: Journal, L: DeliveryLedger, R: Rng, T: DeliveryTimer> DeliveryWorker<J, 
         let budget = self.config.handle_budget();
         let mut through = claim.checkpoint;
         for event in &events {
+            if self.stopping() {
+                self.hand_back(claim).await?;
+                return Ok(Ended::Done);
+            }
             match self.ledger.renew(claim, ttl).await {
                 Ok(()) => {}
                 Err(LeaseError::Lost) => return Ok(Ended::Lost),

@@ -31,9 +31,11 @@
 //!    (`catch_up` per consumer, ES-05): the attempt saga, the directive relay and the placement
 //!    relay; then one complete pass of the terms policy (P4, CP-08) applies each pool's terms
 //!    to this host; once all of that succeeded, one ready line is reported ([`Ready`]), and the
-//!    terms policy's own loop starts. The breaker policy (P15, CP-06) consumes in a loop of its
-//!    own from recovery on, in safe mode too: it only journals, and the ready line does not wait
-//!    for it.
+//!    terms policy's own loop starts. The breaker and quarantine policies (P15, P16, CP-06)
+//!    consume in a loop of their own from recovery on, in safe mode too: they only journal, and
+//!    the ready line does not wait for them. So does the loop that escalates quarantine cases
+//!    and asks for listings while an effect is of unknown outcome (P16, P19,
+//!    `crate::attention`).
 //!
 //! # The operator socket (RT-03)
 //!
@@ -166,8 +168,10 @@ use mayfly_control::delivery::{
 };
 use mayfly_control::images::{self, CatalogError, PinError};
 use mayfly_control::inbox::Inbox;
+use mayfly_control::inventories::{INVENTORY_DEADLINE, Inventories};
 use mayfly_control::placement::{PlacementConfig, PlacementIndex, PlacementManager};
 use mayfly_control::projection::{self, BuildId};
+use mayfly_control::quarantine::QuarantinePolicy;
 use mayfly_control::reconciler::{Reconciler, ReconcilerConfig};
 use mayfly_control::recovery::{
     Recovery, Startup, StartupConfig, StartupError, enter_safe_mode, session_ended,
@@ -198,9 +202,10 @@ use mayfly_protocol::{
 use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 
+use crate::attention::Attention;
 use crate::clocks::{AnchoredStoreClock, DataClock, OsRng, RandomObservationIds, SystemClock};
 use crate::config::{Config, ConfigError, ConfigErrorKind, ConfigErrors, GuestOs, LoadError, Tier};
-use crate::consume::{Consuming, Wake};
+use crate::consume::Consuming;
 use crate::data_role::Pace;
 use crate::details::{ConfigDetails, Placements};
 use crate::exit_code;
@@ -243,9 +248,6 @@ const OBSERVE_EVERY: Millis = Millis::new(30_000);
 /// VM and slot are held for it. One `tart exec` per watched VM each time; the guests answer from
 /// a file.
 pub(crate) const RUNNER_STATUS_EVERY: Millis = Millis::new(10_000);
-
-/// The deadline of the inventory asked for at the start of a run.
-const INVENTORY_DEADLINE: Millis = Millis::new(60_000);
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
@@ -1063,6 +1065,10 @@ struct Daemon<'a> {
     /// The minted JIT configs held for their launch, which each run's control-plane link end
     /// takes from (LNK-02) and the registration manager mints into (RT-07).
     broker: Arc<JitBroker>,
+    /// The listings the current run asked for (CP-06).
+    inventories: Inventories,
+    /// The operator's wish for a listing, which [`Attention`] asks for (CP-06).
+    listing_wanted: tokio::sync::Notify,
 }
 
 /// The opened session one run's control plane serves.
@@ -1253,6 +1259,7 @@ async fn run_control_plane(
     .with_projections(projections);
     let key: [u8; 32] = random_bytes().map_err(|_| DaemonError::Start("the random generator"))?;
     let placements = Placements::default();
+    let inventories = Inventories::new(host.clone());
     let daemon = Daemon {
         config,
         manifests: &loaded.manifests,
@@ -1273,6 +1280,8 @@ async fn run_control_plane(
         github: GithubSide::new(github),
         job_end: seams.job_end,
         broker: Arc::new(JitBroker::new()),
+        inventories,
+        listing_wanted: tokio::sync::Notify::new(),
     };
     let service = Service {
         store: &daemon.store,
@@ -1332,7 +1341,7 @@ async fn run_control_plane(
 }
 
 /// The metrics endpoint's source (RT-04), served through [`crate::metrics::Cached`]: a scrape
-/// reads the host run, the four views the families use (narrowly, [`crate::metrics::read_fleet`]),
+/// reads the host run, the five views the families use (narrowly, [`crate::metrics::read_fleet`]),
 /// the pending effects and the GitHub side's counters as they are then, so nothing is counted
 /// twice (a gauge from the projections, not a running tally).
 struct Scraper<'a, 'd> {
@@ -1439,6 +1448,7 @@ impl Daemon<'_> {
     async fn begin(&self, epoch: Epoch, directives: &impl mayfly_protocol::DirectiveSink) {
         self.configure_pools(epoch).await;
         self.pin_images(epoch).await;
+        self.inventories.restart();
         let inventory = Directive {
             directive_id: DirectiveId::from_u128(derive(&[
                 b"report_inventory",
@@ -1820,8 +1830,10 @@ impl Daemon<'_> {
             ))
         };
         let (saga_worker, relay_worker, placement_worker) = (workers()?, workers()?, workers()?);
-        let breaker_worker = workers()?;
+        let (breaker_worker, quarantine_worker) = (workers()?, workers()?);
         let breaker = BreakerPolicy::new(&self.store, epoch);
+        let quarantine = QuarantinePolicy::new(&self.store, epoch);
+        let attention = Attention::new(&self.store, epoch, &self.inventories, directives.clone());
         let saga = AttemptSaga::new(&self.store, sessions.clone(), SagaConfig::default());
         let placement_relay = PlacementRelay::new(
             &self.store,
@@ -1968,7 +1980,10 @@ impl Daemon<'_> {
                         }
                         continue;
                     }
-                    if inbox.record(&observation).await.is_err() {
+                    // only what the inbox recorded may prove a VM absent (CP-06)
+                    if inbox.record(&observation).await.is_ok() {
+                        self.inventories.observed(&observation);
+                    } else {
                         tracing::warn!("observation_not_recorded");
                     }
                     if is_inventory && held {
@@ -2053,26 +2068,39 @@ impl Daemon<'_> {
             }
         };
 
-        // CP-06: the consumers that only journal (P15), in a loop of their own from recovery on:
+        // CP-06: the consumers that only journal (P15, P16), in a loop of their own from recovery on:
         // the ready line does not wait for them, nor does the saga. They run in safe mode too.
+        // Each has its own turns, so a quarantined VM's slot is held and its case opened without
+        // waiting for the breaker's first catch-up, which reads the whole journal.
         let journaling = {
             let mut cancel = run.signal();
             let mut recovered = recovered.clone();
             let (breaker, breaker_worker) = (&breaker, &breaker_worker);
+            let (quarantine, quarantine_worker) = (&quarantine, &quarantine_worker);
             async move {
                 tokio::select! {
                     () = cancel.cancelled() => return,
                     Ok(_) = recovered.wait_for(Option::is_some) => {}
                 }
-                let mut breakers =
+                let quarantines =
+                    Consuming::new(quarantine_worker, quarantine, &self.notifier.quarantine).await;
+                let breakers =
                     Consuming::new(breaker_worker, breaker, &self.notifier.breaker).await;
-                breakers.turn(Wake::Due).await;
-                loop {
-                    tokio::select! {
-                        () = cancel.cancelled() => return,
-                        wake = breakers.woken() => breakers.turn(wake).await,
-                    }
+                tokio::join!(quarantines.run(cancel.clone()), breakers.run(cancel));
+            }
+        };
+
+        // CP-06: cases escalated (P16) and unknown effects asked about (P19), in safe mode too
+        let attend = {
+            let mut cancel = run.signal();
+            let mut recovered = recovered.clone();
+            let attention = &attention;
+            async move {
+                tokio::select! {
+                    () = cancel.cancelled() => return,
+                    Ok(_) = recovered.wait_for(Option::is_some) => {}
                 }
+                attention.run(&self.listing_wanted, &mut cancel).await;
             }
         };
 
@@ -2283,11 +2311,12 @@ impl Daemon<'_> {
             }
         };
 
-        let ((), ended, (), (), (), (), (), (), (), (), ()) = tokio::join!(
+        let ((), ended, (), (), (), (), (), (), (), (), (), ()) = tokio::join!(
             forward,
             observe,
             consume,
             journaling,
+            attend,
             timeouts,
             reconcile,
             place,

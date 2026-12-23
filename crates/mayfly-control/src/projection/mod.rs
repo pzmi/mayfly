@@ -17,7 +17,7 @@
 //!   writes and a cutover fence). The cutover is refused while a stream moved since it was
 //!   folded, and a generation belongs to the rebuild that claimed it.
 //! - [`views`]: `attempts`, `pending_effects`, `slots`, `pools`, `recent_failures`, `hosts`,
-//!   `scale_sets`, `images`, `placements` and `open_registrations`.
+//!   `scale_sets`, `images`, `placements`, `open_registrations` and `quarantine_cases`.
 //!
 //! **Locality (ES-I10).** A spec sees one stream and returns suffixes; the fold keys them under
 //! that stream; the journal refuses a write for a stream the unit does not append to, or a key
@@ -42,8 +42,8 @@ pub use spec::{EventMeta, ProjectionSpec, RowChange, Rows, SpecEvent, SpecState,
 
 /// The control plane's projections: [`views::Attempts`], [`views::PendingEffects`],
 /// [`views::Slots`], [`views::Pools`], [`views::RecentFailures`], [`views::Hosts`],
-/// [`views::ScaleSets`], [`views::Images`], [`views::Placements`] and
-/// [`views::OpenRegistrations`].
+/// [`views::ScaleSets`], [`views::Images`], [`views::Placements`],
+/// [`views::OpenRegistrations`] and [`views::QuarantineCases`].
 ///
 /// # Errors
 /// [`ProjectionError::InvalidSpec`] if a spec's name is not a journal name (a build-time
@@ -60,6 +60,7 @@ pub fn control() -> Result<Projections, ProjectionError> {
         Projection::of::<views::Images>()?,
         Projection::of::<views::Placements>()?,
         Projection::of::<views::OpenRegistrations>()?,
+        Projection::of::<views::QuarantineCases>()?,
     ])
 }
 
@@ -81,6 +82,7 @@ mod tests {
             "images",
             "placements",
             "open_registrations",
+            "quarantine_cases",
         ];
 
         // when

@@ -2638,16 +2638,19 @@ mod roles {
 mod placement {
     use mayfly_adapter_tart::shim::{self, RunRecord};
     use mayfly_composition::state_dir::StateDirLock;
+    use mayfly_control::store::{Outcome, SaveRequest};
     use mayfly_control_domain::attempt::{
-        Attempt, AttemptEvent, GuestOs, RefusalReason, RetireReason,
+        Attempt, AttemptCommand, AttemptEvent, GuestOs, QuarantineReason, RefusalReason,
+        RetireReason,
     };
     use mayfly_control_domain::demand::RefusalReason as TrustRefusal;
     use mayfly_control_domain::image::{RunnerVersion, base_name};
     use mayfly_control_domain::placement::{
         ImagePlacement, PlacementDirective, PlacementEvent, placement_instance,
     };
+    use mayfly_control_domain::{Actor, Command};
     use mayfly_data::Shim;
-    use mayfly_domain::{AttemptId, HostId};
+    use mayfly_domain::{AttemptId, CommandId, HostId};
     use mayfly_fake_registry::{FakeRegistry, Images, Served, TartImage, seed_tart_home};
 
     use super::*;
@@ -3010,6 +3013,74 @@ mod placement {
                 "{command}: {commands:?}"
             );
         }
+    }
+
+    /// Quarantines the prepared attempt of `world` while no daemon runs, under `epoch`, and
+    /// returns it with its VM's name.
+    fn quarantine_while_stopped(world: &World, host: &HostId, epoch: Epoch) -> (AttemptId, String) {
+        let attempt = prepared(&open_journal(world), host).expect("a prepared attempt");
+        let store = AggregateStore::new::<ControlAggregates>(
+            open_journal(world),
+            FakeClock::at(Millis::new(1)),
+            SeededRng::new(1),
+            NoNotifier,
+        )
+        .expect("a store");
+        let command = Command::new(
+            CommandId::from_u128(0xCA5E),
+            Millis::new(1),
+            epoch,
+            Actor::Automation { policy: "test" },
+            AttemptCommand::Quarantine {
+                reason: QuarantineReason::ForensicRetention,
+            },
+        );
+        let instance = attempt.to_string();
+        let saved = block_on(store.execute::<Attempt>(SaveRequest::new(&instance, command)));
+        assert!(matches!(saved, Ok(Outcome::Accepted { .. })), "{saved:?}");
+        let state = block_on(store.load::<Attempt>(&instance)).expect("the attempt");
+        let vm = state.identity.expect("started").vm_name.to_string();
+        (attempt, vm)
+    }
+
+    #[test]
+    fn should_open_a_case_and_keep_the_stopped_vm_when_an_attempt_was_quarantined() {
+        // given: an attempt quarantined between two runs, its VM still running
+        let (image, registry) = registry();
+        let world = serving(&registry, &image, true);
+        let _reaped = Reaped(&world);
+        let daemon = world.start();
+        let epoch = daemon.ready();
+        let host = host_of(&world);
+        await_attempts(&world, 1);
+        assert_eq!(daemon.terminate(), Some(0));
+        let (attempt, vm) = quarantine_while_stopped(&world, &host, epoch);
+
+        // when: the next run (bounded polls of `mayfly status --json` for its open cases, and
+        // of the journal for the VM's stop, which the quarantine asks for)
+        let (daemon, _) = pinned_run(&world);
+        let mut last = Value::Null;
+        let waited = mayfly_testkit_shared::poll::try_wait_until(
+            BOUND,
+            "the quarantine's case in mayfly status, its VM stopped",
+            || {
+                last = world.try_status();
+                last["attempts"]["quarantine_cases"][0]["attempt"] == attempt.to_string()
+                    && attempt_events(&open_journal(&world), attempt)
+                        .iter()
+                        .any(|e| matches!(e, AttemptEvent::VmStopped(_)))
+            },
+        );
+        let exit = daemon.terminate();
+
+        // then: the VM is kept and holds its slot
+        let events = attempt_events(&open_journal(&world), attempt);
+        assert!(waited.is_ok(), "{waited:?}; status: {last}; {events:?}");
+        assert_eq!(exit, Some(0));
+        let case = &last["attempts"]["quarantine_cases"][0];
+        assert_eq!(case["reason"], "forensic_retention");
+        assert!(world.names().contains(&vm), "{:?}", world.names());
+        assert!(!released(&open_journal(&world), &host, attempt));
     }
 
     /// The fault file that holds the first `tart pull` once its effect is done (a fake-tart

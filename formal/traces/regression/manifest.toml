@@ -1,7 +1,7 @@
 # The committed regression traces and how each one is regenerated (ver §6.2; ES-06 exports the
 # event store's, VER-01 the lifecycle's; VER-01's `formal-freshness` stage checks them all, and
-# `mayfly-conformance` replays every trace whose model has a driver: the lifecycle's now, the
-# event store's from ES-07).
+# `mayfly-conformance` replays every trace whose model has a driver: the lifecycle's, the
+# breaker's and the quarantine's now, the event store's from ES-07).
 #
 # Every trace listed here is regenerated with the locked Quint, from the repository root:
 #
@@ -40,7 +40,8 @@
 # `formal/image_store.qnt` (`main = "image_store_traces"`, `init = "tinit"`), one model action per
 # step: DP-08's decision B (`sentAtRestartListedResolves`, `sentAtRestartAbsentNotApplied`,
 # `heldAtRestartSentUnderNewRun`); the image store has no driver yet, so they are decoded and
-# checked, not replayed.
+# checked, not replayed. The breaker's are `breaker_traces` in `formal/breaker.qnt` and the
+# quarantine's `quarantine_traces` in `formal/quarantine.qnt` (CP-06), both with a driver.
 # Every
 # `*.itf.json` here has exactly one entry.
 
@@ -962,5 +963,45 @@ main = "breaker_traces"
 init = "tinit"
 step = "oldOnesDoNotTrip"
 max_steps = 7
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "quarantine-keptWhateverTheTime.itf.json"
+model = "quarantine.qnt"
+main = "quarantine_traces"
+init = "tinit"
+step = "keptWhateverTheTime"
+max_steps = 15
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "quarantine-unknownUntilObserved.itf.json"
+model = "quarantine.qnt"
+main = "quarantine_traces"
+init = "tinit"
+step = "unknownUntilObserved"
+max_steps = 20
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "quarantine-releasedOnProof.itf.json"
+model = "quarantine.qnt"
+main = "quarantine_traces"
+init = "tinit"
+step = "releasedOnProof"
+max_steps = 13
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "quarantine-deletedByTheOperator.itf.json"
+model = "quarantine.qnt"
+main = "quarantine_traces"
+init = "tinit"
+step = "deletedByTheOperator"
+max_steps = 16
 seed = "0x5ce1"
 invariant = "allInvariants"

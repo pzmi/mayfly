@@ -560,12 +560,15 @@ where
             return Answer::failed("query_failed", "the host run does not read");
         };
         let journal = self.store.journal();
-        let (view, effects) = match (
+        let (view, effects, cases) = match (
             queries::fleet(journal).await,
             queries::pending_effects(journal).await,
+            queries::quarantine_cases(journal).await,
         ) {
-            (Ok(view), Ok((_, unknown))) => (view, unknown),
-            (Err(e), _) | (_, Err(e)) => return Answer::failed("query_failed", e.to_string()),
+            (Ok(view), Ok((effects, _)), Ok(cases)) => (view, effects, cases),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                return Answer::failed("query_failed", e.to_string());
+            }
         };
         Answer::served(&Status {
             host: self.host.as_str().to_owned(),
@@ -575,7 +578,7 @@ where
             unmeasured_images: self.sizing.unmeasured_images.clone(),
             pools: status::pools(&view),
             hosts: status::hosts(&view),
-            attempts: status::attempts(&view, effects),
+            attempts: status::attempts(&view, &effects, &cases, self.store.clock().now()),
             metrics: self.metrics.map(|address| address.to_string()),
         })
     }

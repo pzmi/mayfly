@@ -5,15 +5,19 @@
 
 use std::collections::BTreeMap;
 
+use mayfly_control::projection::views::{PendingEffectRow, QuarantineCaseRow};
 use mayfly_control::queries::FleetView;
+use mayfly_control::unknown::limited;
 use mayfly_control_domain::Aggregate;
+use mayfly_control_domain::attempt::Reobserve;
 use mayfly_control_domain::host::Host;
 use mayfly_control_domain::operations::hostrun::{HostRunState, RunPhase, SafeModeReason};
 use mayfly_control_domain::pool::Pool;
+use mayfly_domain::{AttemptId, Millis};
 
 use super::wire::{
-    AttemptStatus, Desync, HostStatus, PoolOnHost, PoolStatus, RunStatus, SizingValue, Tripped, Vm,
-    desync_note,
+    AttemptStatus, Desync, HostStatus, OpenCase, PoolOnHost, PoolStatus, ProviderLimited,
+    RunStatus, SizingValue, Tripped, Vm, desync_note,
 };
 use crate::sizing::SizingReport;
 
@@ -23,7 +27,7 @@ fn instance_of<A: Aggregate>(key: &str) -> Option<&str> {
 }
 
 /// A `snake_case` serde form, without its quotes.
-fn code<T: serde::Serialize>(value: &T) -> String {
+pub(crate) fn code<T: serde::Serialize>(value: &T) -> String {
     match serde_json::to_value(value) {
         Ok(serde_json::Value::String(text)) => text,
         Ok(other) => other.to_string(),
@@ -159,10 +163,18 @@ pub fn hosts(view: &FleetView) -> Vec<HostStatus> {
     out
 }
 
-/// The attempts' counts and desyncs; `unknown_effects` from the pending-effects query. Pinned
-/// by `tests::should_name_a_desync_in_plain_words_when_a_vm_vanished`.
+/// The attempts' counts and desyncs, the effects of unknown outcome, and what waits for a
+/// person: the open cases and the effects the provider cannot answer, as `now` has them. Pinned
+/// by `tests::should_name_a_desync_in_plain_words_when_a_vm_vanished` and
+/// `should_show_the_open_cases_and_what_the_provider_cannot_answer_when_attempts_are_mapped`.
 #[must_use]
-pub fn attempts(view: &FleetView, unknown_effects: usize) -> AttemptStatus {
+pub fn attempts(
+    view: &FleetView,
+    effects: &[PendingEffectRow],
+    cases: &BTreeMap<AttemptId, QuarantineCaseRow>,
+    now: Millis,
+) -> AttemptStatus {
+    let unknown = effects.iter().filter(|e| e.unknown_since.is_some()).count();
     let mut by_phase: BTreeMap<String, u32> = BTreeMap::new();
     let mut desync = Vec::new();
     for row in view.attempts.values() {
@@ -180,10 +192,34 @@ pub fn attempts(view: &FleetView, unknown_effects: usize) -> AttemptStatus {
     }
     AttemptStatus {
         by_phase,
-        unknown_effects: u32::try_from(unknown_effects).unwrap_or(u32::MAX),
+        unknown_effects: u32::try_from(unknown).unwrap_or(u32::MAX),
         desync,
+        quarantine_cases: cases
+            .values()
+            .filter(|case| case.open)
+            .map(|case| OpenCase {
+                attempt: case.attempt_id.to_string(),
+                reason: code(&case.reason),
+                opened_at: case.opened_at.get(),
+                level: case.escalation.map(|level| code(&level)),
+            })
+            .collect(),
+        provider_limited: limited(effects, Reobserve::default(), now)
+            .into_iter()
+            .map(|effect| ProviderLimited {
+                attempt: effect.attempt_id.to_string(),
+                pool: effect.pool.as_str().to_owned(),
+                directive: effect.directive.clone(),
+                since: effect.unknown_since.map_or(0, Millis::get),
+                note: LIMITED_NOTE.to_owned(),
+            })
+            .collect(),
     }
 }
+
+/// What [`ProviderLimited`] says in plain words.
+const LIMITED_NOTE: &str = "the VM provider cannot say whether this took effect: mayfly keeps \
+     asking and keeps the slot, and assumes neither outcome";
 
 /// The phases in which an attempt has no VM to list: never started, deleted, closed.
 const NO_VM: &[&str] = &["not_started", "deleted", "closed"];
@@ -217,11 +253,12 @@ mod tests {
     use mayfly_control::projection::views::{
         AttemptRow, HostRow, HostTermsRow, PlacementRow, PoolRow, SlotRow,
     };
-    use mayfly_control_domain::attempt::{GuestOs, VanishDiscovery};
+    use mayfly_control_domain::attempt::{GuestOs, QuarantineReason, VanishDiscovery};
     use mayfly_control_domain::operations::hostrun::SafeMode;
+    use mayfly_control_domain::operations::quarantine::{EscalationLevel, Holds};
     use mayfly_domain::{
-        AttemptId, Epoch, Generation, HostId, ImageDigest, Millis, OwnedVmName, PoolName,
-        Resources, Sample as _, Slot,
+        AttemptId, Deadline, DirectiveId, Epoch, Generation, HostId, ImageDigest, Millis,
+        OwnedVmName, PoolName, Resources, Sample as _, Slot,
     };
 
     use super::*;
@@ -388,7 +425,10 @@ mod tests {
         };
 
         // when
-        let (status, listed) = (attempts(&fleet, 0), vms(&fleet));
+        let (status, listed) = (
+            attempts(&fleet, &[], &BTreeMap::new(), Millis::new(0)),
+            vms(&fleet),
+        );
 
         // then
         assert_eq!(status.by_phase.get("lost"), Some(&1));
@@ -403,6 +443,72 @@ mod tests {
         );
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].desync.as_deref(), Some("stop_vm"));
+    }
+
+    #[test]
+    fn should_show_the_open_cases_and_what_the_provider_cannot_answer_when_attempts_are_mapped() {
+        // given: an open case, a resolved one, and effects unknown for 15 minutes and for less
+        let case = |n, open| {
+            let row = QuarantineCaseRow {
+                attempt_id: AttemptId::from_u128(n),
+                open,
+                inspected: false,
+                reason: QuarantineReason::OwnershipDoubt,
+                instance_id: None,
+                holds: Holds {
+                    disk_bytes: 1,
+                    memory_bytes: None,
+                    macos_guest: false,
+                },
+                evidence: Vec::new(),
+                opened_at: Millis::new(9),
+                escalation: Some(EscalationLevel::Ticket),
+                resolution: None,
+                revision: 1,
+            };
+            (row.attempt_id, row)
+        };
+        let cases = [case(1, true), case(2, false)].into_iter().collect();
+        let effect = |n, unknown_since| PendingEffectRow {
+            attempt_id: AttemptId::from_u128(n),
+            pool: PoolName::sample(),
+            host_id: HostId::sample(),
+            directive_id: DirectiveId::from_u128(n),
+            directive: "stop_vm".to_owned(),
+            sent: true,
+            unknown_since,
+            deadline: Deadline::at(Millis::new(5)),
+        };
+        let effects = [
+            effect(3, Some(Millis::new(1))),
+            effect(4, Some(Millis::new(2))),
+            effect(5, None),
+        ];
+
+        // when
+        let now = Millis::new(15 * 60_000 + 1);
+        let status = attempts(&FleetView::default(), &effects, &cases, now);
+
+        // then
+        assert_eq!(status.unknown_effects, 2);
+        assert_eq!(
+            status.quarantine_cases,
+            [OpenCase {
+                attempt: AttemptId::from_u128(1).to_string(),
+                reason: "ownership_doubt".to_owned(),
+                opened_at: 9,
+                level: Some("ticket".to_owned()),
+            }]
+        );
+        let limited: Vec<_> = status
+            .provider_limited
+            .iter()
+            .map(|l| (l.attempt.clone(), l.directive.as_str(), l.since))
+            .collect();
+        assert_eq!(
+            limited,
+            [(AttemptId::from_u128(3).to_string(), "stop_vm", 1)]
+        );
     }
 
     #[test]

@@ -535,8 +535,8 @@ pins the same reason, so the lab is never the only evidence.
 | F43 | Zombie writer of an older run | replay a delayed command with run epoch e−1 | every aggregate refuses it; nothing changes | I18 | ● | KER-03 determinism |
 | F44 | Unknown message type | fake-github injects a new type | recorded and acked; degraded past threshold; never safe mode | I12 | | GH-04 component |
 | F45 | Recovery plan applied after the world moved | inventory changes between dry run and apply | `RecoveryPlanRefused{stale}`; no action executed | I31 | | KER-10 unit |
-| F46 | Hostile workflow wedges its VM repeatedly | fake-tart stop/delete hang per attempt | quarantined VMs kept, never deleted; the pool's capacity consumed, it admits nothing; page; other pools intact | I28 | | CP-06 component |
-| F47 | Provider cannot answer for a long time | fake-tart `list` hangs or fails after a lost delete reply | effect stays `Unknown`, reported as a provider limitation; slot held; nothing asserted or released | I10, I25 | ● | CP-06 component |
+| F46 | Hostile workflow wedges its VM repeatedly | fake-tart stop/delete hang per attempt | quarantined VMs kept, never deleted; the pool's capacity consumed, it admits nothing; page; other pools intact | I28 | | CP-06 component: `mayfly-control`'s `tests/store/quarantine.rs::should_keep_the_vm_when_time_and_escalations_pass` |
+| F47 | Provider cannot answer for a long time | fake-tart `list` hangs or fails after a lost delete reply | effect stays `Unknown`, reported as a provider limitation; slot held; nothing asserted or released | I10, I25 | ● | CP-06 component: `mayfly-control`'s `tests/store/unknown.rs::should_hold_the_slot_and_report_when_the_provider_cannot_answer` |
 | F48 | Daemon killed and upgraded while VMs run | SIGKILL `mayflyd`, restart a newer binary | shims keep VMs running; re-adopted from shim locks and `exit.json`; a Busy job completes | I04, I11 | ● | DP-04 integration |
 
 Core gate: F01–F16, F19, F20, F24, F31–F36, F39, F41–F43, F47, F48. Every scenario declares the faults it requires; a
@@ -614,8 +614,8 @@ an unnamed test is needed to kill it.
 | 23 | Accept an older run epoch | any aggregate | determinism cases (KER-03, I18); F43 |
 | 24 | Execute a directive that does not fit the resource ledger | data-plane executor | unit (KER-08, I33); scheduling conformance; F37 |
 | 25 | Delete without re-reading the instance id | data-plane executor | `VmProvider` contract (`MacBlindProvider`); unit (KER-08); F39 |
-| 26 | Delete a quarantined VM on a timer or a cap | quarantine policy | component (CP-06, I28); F46 |
-| 27 | Resolve `Unknown` without an observation | `Attempt` aggregate / P19 | matrix (KER-04, I10); F47 |
+| 26 | Delete a quarantined VM on a timer or a cap | quarantine policy | component (CP-06, I28); F46; the `quarantine` conformance driver's control `should_diverge_at_the_page_when_a_cap_retires_a_quarantined_vm` |
+| 27 | Resolve `Unknown` without an observation | `Attempt` aggregate / P19 | matrix (KER-04, I10); F47; the `quarantine` conformance driver's control `should_diverge_at_the_ask_when_a_watch_asserts_an_outcome` |
 | 28 | Start a VM while its memory is unknown (drop `not(dp.memUnknown)` from `dpFits`) | `formal/scheduling.qnt` / data-plane ledger | scenario `unknownMemoryStartsNothingTest` and simulation of `step` (`noStartWhileCapacityUnknown`, ADR 0052); unit `ledger.rs::should_refuse_capacity_unknown_and_never_undercount_when_a_running_vm_has_unknown_memory` (DEC-04) |
 | 29 | Read a listed but unproven target as absent (a `DeleteVm` answered `VmDeleted`) | data-plane executor (`reobserve`) | unit `executor.rs::should_refuse_proof_mismatch_when_a_listed_target_has_no_instance_id`, `should_refuse_proof_mismatch_when_an_unparseable_mf_name_is_listed`, `should_refuse_proof_mismatch_when_the_reobserved_name_generation_or_instance_id_differs` (DEC-04F, ADR 0053) |
 

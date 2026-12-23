@@ -55,6 +55,11 @@ pub const DRIVEN: &[Driven] = &[
         init: "init",
         steps: &["step", "exitStep"],
     },
+    Driven {
+        name: "quarantine",
+        init: "init",
+        steps: &["step"],
+    },
 ];
 
 /// The budget of one generation run.

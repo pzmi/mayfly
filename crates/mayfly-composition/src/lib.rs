@@ -26,6 +26,7 @@
 //! - [`metrics`]: the metric families, their exposition and the loopback endpoint (RT-04,
 //!   ADR 0092).
 
+mod attention;
 pub mod clocks;
 pub mod config;
 mod consume;

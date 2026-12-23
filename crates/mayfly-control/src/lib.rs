@@ -35,6 +35,12 @@
 //!   types and failure classes (GH-03).
 //! - [`breaker`]: the breaker policy (P15): each failed attempt counted once on its pool, by
 //!   image digest, by a durable consumer of attempt streams (CP-06).
+//! - [`quarantine`]: the quarantine policy (P16): the case of each quarantined attempt opened, its
+//!   lease held, the case escalated with time, and an operator's resolution carried out; no
+//!   policy deletes or stops anything (CP-06).
+//! - [`unknown`]: the watch over effects of unknown outcome (P19): listings asked for at growing
+//!   gaps and a provider that cannot answer reported, never an outcome (CP-06).
+//! - [`inventories`]: the last listing asked for: what proves a quarantined VM absent (CP-06).
 //! - [`terms`]: the terms policy (P4): each pool's terms applied on every host, at the pool's
 //!   terms revision, by a level-triggered pass (CP-08).
 //! - [`registration`]: the registration manager and the reaper (P9 to P14, P12 with
@@ -53,10 +59,12 @@ pub mod github;
 mod ids;
 pub mod images;
 pub mod inbox;
+pub mod inventories;
 pub mod journal;
 pub mod listener;
 pub mod placement;
 pub mod projection;
+pub mod quarantine;
 pub mod queries;
 pub mod reconciler;
 pub mod recovery;
@@ -67,3 +75,4 @@ pub mod sessions;
 pub mod start;
 pub mod store;
 pub mod terms;
+pub mod unknown;

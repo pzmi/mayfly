@@ -146,6 +146,8 @@ fn status() -> Status {
                 discovered_by: "inventory".to_owned(),
                 note: "vanished".to_owned(),
             }],
+            quarantine_cases: Vec::new(),
+            provider_limited: Vec::new(),
         },
         metrics: Some("127.0.0.1:9464".to_owned()),
     }

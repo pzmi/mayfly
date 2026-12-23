@@ -109,6 +109,24 @@ fn status(s: &Status, out: &mut dyn Write) {
             desync.attempt, desync.pool, desync.vm, desync.note
         );
     }
+    for case in &s.attempts.quarantine_cases {
+        let level = case
+            .level
+            .as_ref()
+            .map_or_else(String::new, |level| format!(", {level}"));
+        let _ = writeln!(
+            out,
+            "quarantine: attempt {} ({}{level}): its VM is kept until an operator resolves the case",
+            case.attempt, case.reason
+        );
+    }
+    for limited in &s.attempts.provider_limited {
+        let _ = writeln!(
+            out,
+            "unanswered: attempt {} (pool {}, {}): {}",
+            limited.attempt, limited.pool, limited.directive, limited.note
+        );
+    }
     let sizing: Vec<String> = s
         .sizing
         .iter()

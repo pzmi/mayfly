@@ -10,8 +10,8 @@ use mayfly_control::journal::{
     StreamHead, StreamId, StreamRevision, SupportedEpochs, UnitOfWork,
 };
 use mayfly_control::projection::views::{
-    Attempts, Hosts, Images, OpenRegistrations, PendingEffects, Placements, Pools, RecentFailures,
-    ScaleSets, Slots, settled,
+    Attempts, Hosts, Images, OpenRegistrations, PendingEffects, Placements, Pools, QuarantineCases,
+    RecentFailures, ScaleSets, Slots, settled,
 };
 use mayfly_control::projection::{
     BuildId, ProjectionSpec, ProjectionStore, SpecEvent, control, prepare,
@@ -82,6 +82,7 @@ fn should_subscribe_to_every_kind_a_projection_reacts_to_when_case_histories_are
         ("images", subscriptions::<Images>()),
         ("placements", subscriptions::<Placements>()),
         ("open_registrations", subscriptions::<OpenRegistrations>()),
+        ("quarantine_cases", subscriptions::<QuarantineCases>()),
     ];
 
     // when

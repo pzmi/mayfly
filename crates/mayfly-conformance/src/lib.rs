@@ -10,6 +10,8 @@
 //!   `AggregateStore` over `MemoryJournal`.
 //! - [`breaker`]: `formal/breaker.qnt` against the breaker policy, its attempts and its pool
 //!   (CP-06).
+//! - [`quarantine`]: `formal/quarantine.qnt` against the quarantine policy, the watch over
+//!   effects of unknown outcome and the operator's resolutions (CP-06).
 //! - [`run`]: replays every trace of a manifest with the driver of its model; a model without a
 //!   driver yet (`event_store` until ES-07; the VER-02 models) is decoded and checked, and
 //!   reported as such, never counted as replayed.
@@ -23,5 +25,6 @@ pub mod breaker;
 pub mod itf;
 pub mod lifecycle;
 pub mod manifest;
+pub mod quarantine;
 pub mod replay;
 pub mod run;
