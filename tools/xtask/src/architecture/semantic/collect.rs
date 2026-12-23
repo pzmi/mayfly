@@ -546,6 +546,7 @@ impl Collector<'_> {
             self.facts.tests.push(TestFn {
                 site,
                 name: test.name,
+                module: self.module.clone(),
                 body: if test_macro { test.body } else { None },
             });
         }
@@ -1191,6 +1192,7 @@ impl<'ast> Visit<'ast> for Collector<'_> {
             self.facts.tests.push(TestFn {
                 site,
                 name: paths::name(&item.sig.ident),
+                module: self.module.clone(),
                 body: Some((braces.open().start().line, braces.close().end().line)),
             });
         }

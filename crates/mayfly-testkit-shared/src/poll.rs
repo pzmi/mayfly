@@ -11,8 +11,10 @@
 //! future that would hang is reported at once and deterministically; under a real clock it
 //! waits at most the bound.
 //!
-//! This file is the single exemption of `ARCH-test-sleep`; its behaviour is pinned by the tests
-//! below.
+//! This file is the single exemption of `ARCH-test-sleep`. Pinned by
+//! `tests::should_return_when_the_condition_holds_after_several_checks`,
+//! `tests::should_report_the_reason_when_the_condition_never_holds` and
+//! `tests::should_report_the_reason_when_a_future_does_not_complete_within_the_bound`.
 
 use std::fmt;
 use std::future::Future;

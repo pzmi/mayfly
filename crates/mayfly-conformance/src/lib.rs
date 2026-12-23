@@ -17,7 +17,7 @@
 //!   reported as such, never counted as replayed.
 //!
 //! Traces are made by `cargo xtask conformance` (generated, seeded) and committed under
-//! `formal/traces/regression/` (pinned by `formal-freshness`); the binary `mayfly-conformance`
+//! `formal/traces/regression/` (kept current by the `formal-freshness` stage); the binary `mayfly-conformance`
 //! replays a manifest for xtask, and `tests/` replays the committed traces and runs
 //! the negative controls.
 

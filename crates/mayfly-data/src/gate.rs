@@ -52,7 +52,7 @@ impl ListingGate {
     /// Whether the listing of `ticket`, ending now, overlapped no effect: none ran when it
     /// started and none started since. Pinned by
     /// `tests::should_discard_a_listing_when_an_effect_ran_or_started_during_it` and
-    /// `tests/executor/main.rs::should_discard_the_listing_when_it_overlaps_a_clone`.
+    /// `tests/executor/main.rs::should_discard_the_listing_when_an_effect_overlaps_it`.
     #[must_use]
     pub const fn clean(&self, ticket: Ticket) -> bool {
         ticket.idle && ticket.started == self.started

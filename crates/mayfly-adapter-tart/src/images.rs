@@ -106,7 +106,7 @@ pub struct ImageConfig {
     /// it installs. The runner ships one package per platform, so a version is pinned per
     /// platform; the base's guest OS (from the image's `config.json`) selects the pin. A version,
     /// or a platform of it, not here is never installed (HW-01X). Pinned by
-    /// `tests::should_pick_the_pin_of_the_image_guest_when_a_version_has_one_per_platform`.
+    /// `tests/tart/images.rs::should_pick_the_pin_of_the_image_guest_when_a_version_has_one_per_platform`.
     pub runners: BTreeMap<String, BTreeMap<RunnerPlatform, String>>,
     /// This deployment's id, recorded on every base it makes.
     pub deployment_id: String,

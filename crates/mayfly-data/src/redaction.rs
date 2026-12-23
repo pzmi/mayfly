@@ -6,7 +6,9 @@
 //! `ghr_`, `ghp_`, `gho_`, `ghu_`, `github_pat_`), a `Bearer` credential, or a run of at least
 //! [`BLOB_RUN`] base64 characters (a JIT config is base64). One function serves the Tart
 //! transport and the in-memory guests, so the fake masks exactly what the real one does.
-//! Pinned by the tests below and the `GuestTransport` contract's GT-10.
+//! Pinned by `tests::should_mask_each_kind_of_secret_line_when_redacting_a_log`,
+//! `tests::should_match_after_dropping_control_characters_when_an_escape_splits_a_secret` and the
+//! `GuestTransport` contract's GT-10.
 
 /// What masks a redacted line.
 pub const REDACTED_LINE: &str = "[redacted]";

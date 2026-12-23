@@ -2,7 +2,8 @@
 //!
 //! Before it runs, the command, its directory and every directory above it are checked
 //! (`path.rs`): owned by root or the daemon's user and writable by neither group nor others, the
-//! command and its directory no symlink. Pinned by the contract's EX-07.
+//! command and its directory no symlink. Pinned by the contract's EX-07, which
+//! `tests/contract.rs::should_pass_exec_contract_when_provider_is_exec_provider` runs.
 
 use std::ffi::OsString;
 use std::fmt;

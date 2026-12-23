@@ -1,0 +1,5 @@
+rule: ARCH-test-reference
+at: crates/mayfly-domain/src/lib.rs:3
+contains: no test is named `should_double_when_given_an_integer`
+contains: the nearest existing test is `should_double_when_given_a_number`
+only: true

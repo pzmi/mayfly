@@ -96,7 +96,8 @@ owner wants Free organisations and public repositories to work.
   `assignmentExpires` (A7: the window outlasts GitHub's releases), `operatorReleasesRefusal`;
   invariants `vmOnlyForAJobClassifiedTrusted`, `refusedJobNeverGetsAVm`,
   `assignedJobsClassified`, `cancelOnlyRefused`; tests `reassignedJobIsClassifiedAfreshTest`, `failedLookupRefusesTest`,
-  `cancelledRefusedRunReleasesTheHoldTest`, `failedCancelFallsBackToTheWindowTest` and the
+  `cancelledRefusedRunReleasesTheHoldTest` (removed by GH-00S),
+  `failedCancelFallsBackToTheWindowTest` (removed by GH-00S) and the
   progress scenarios; mutants `RUN_ASSIGNED`, `IGNORE_REFUSALS`, `IGNORE_PENDING` and
   `CANCEL_ANY`.
 - KER-06G (the aggregate, demand and the reconciler's gate), GH-08 (config, the start-up checks
@@ -105,8 +106,8 @@ owner wants Free organisations and public repositories to work.
   routes.
 - **The limit**, stated rather than hidden: a runner started for a trusted job may take an
   untrusted job GitHub assigned after the last message mayfly recorded, whether before or after
-  the runner started (`runnerMayTakeAJobAssignedBeforeItStartedTest`,
-  `runnerMayTakeAJobAssignedAfterItStartedTest`; not invariants): mayfly cannot know of an
+  the runner started (`runnerMayTakeAJobAssignedBeforeItStartedTest` (removed by
+  GH-00S), `runnerMayTakeAJobAssignedAfterItStartedTest` (removed by GH-00S); not invariants): mayfly cannot know of an
   assignment it has not received. Nothing in the scale-set protocol prevents it; the per-job
   check stops every runner it can, the cancel option shortens what is left, the proposed
   job-started hook (amendment below) would stop the job inside the guest, and with public

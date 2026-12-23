@@ -11,7 +11,11 @@
 //! attempt or epoch is refused and discards the config, a second put for a handle held or
 //! already taken is refused, and a restart empties the broker: the attempt's handle is then
 //! orphaned and its registration presumed leaked (P13), never minted again (I19, I22).
-//! Nothing here logs, journals or persists a config (ADR 0014). Pinned by the tests below.
+//! Nothing here logs, journals or persists a config (ADR 0014). Pinned by
+//! `tests::should_hand_a_config_out_once_when_it_is_taken_for_its_scope`,
+//! `tests::should_discard_the_config_when_it_is_taken_for_another_scope`,
+//! `tests::should_refuse_a_second_put_when_the_handle_was_held_or_taken` and
+//! `tests::should_not_show_the_config_when_the_broker_is_debug_printed`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};

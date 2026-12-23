@@ -1,0 +1,5 @@
+rule: ARCH-test-reference
+at: doc/notes.md:3
+contains: no Quint run is named `lampBreaksTest`
+absent: lampLightsTest
+only: true

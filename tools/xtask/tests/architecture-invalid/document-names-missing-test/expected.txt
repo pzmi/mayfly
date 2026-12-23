@@ -1,0 +1,5 @@
+rule: ARCH-test-reference
+at: doc/notes.md:4
+contains: no test is named `should_halve_when_given_a_number`
+absent: should_treble
+only: true

@@ -172,7 +172,7 @@ enum Fault {
 /// Judges an owner and a mode against the daemon's uid and the mode the path must have: the
 /// owner must be the daemon, no permission bit beyond `required` may be set, and the owner's
 /// bits of `required` must all be set (a directory without owner access cannot be used).
-/// Pinned by `tests/state_dir.rs::should_refuse_a_path_when_its_owner_or_mode_is_wrong`.
+/// Pinned by `tests::should_refuse_a_path_when_its_owner_or_mode_is_wrong`.
 fn judge(owner: u32, mode: u32, daemon: u32, required: u32) -> Option<Fault> {
     if owner != daemon {
         return Some(Fault::NotOwned { owner });

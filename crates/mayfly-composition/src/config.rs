@@ -12,7 +12,8 @@
 //!   keys. Pinned by `tests/config.rs::should_refuse_the_input_when_a_fixture_is_invalid`
 //!   (`unknown_key.toml`).
 //! - **Refused keys get their reason.** `allow_untrusted_prs` (ADR 0027) and a classic `mode`
-//!   (ADR 0028) are refused with a message naming what replaced them. Pinned by the same test
+//!   (ADR 0028) are refused with a message naming what replaced them. Pinned by
+//!   `tests/config.rs::should_refuse_the_input_when_a_fixture_is_invalid`
 //!   (`refused_allow_untrusted_prs.toml`, `refused_classic_mode.toml`).
 //! - **Secrets are references, never values** (ADR 0033): a secret field holds a
 //!   [`SecretRef`], and neither a refused reference nor a syntax error ever repeats the text it

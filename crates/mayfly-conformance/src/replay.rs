@@ -321,7 +321,7 @@ pub struct Replayed {
 
 /// Checks a trace's length against its manifest entry: at most `max_steps + 1` states. A
 /// generated trace may be shorter, since Quint ends a run when no action is enabled (the
-/// lifecycle stops at `Closed`); a committed one is pinned byte for byte by `formal-freshness`.
+/// lifecycle stops at `Closed`); the `formal-freshness` stage compares a committed one byte for byte.
 ///
 /// # Errors
 /// [`TraceError::Length`] for a longer trace.

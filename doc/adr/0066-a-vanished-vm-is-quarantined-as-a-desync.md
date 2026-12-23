@@ -77,13 +77,16 @@ desynced somehow and we must inform user about it and us to ship eventual fix."
   `attempt_quarantined/v1.vm-vanished-externally.json`), the determinism case
   `vanished_vm_quarantines`, the matrix state `quarantined/vanished` and stimulus
   `directive_refused_absent`. Pinned by `tests/attempt/lifecycle.rs`:
-  `should_quarantine_as_vanished_when_a_stop_or_start_finds_its_vm_absent`,
-  `should_keep_a_vanished_vm_quarantined_when_the_inventory_shows_it_absent`,
+  `should_quarantine_as_vanished_when_a_stop_or_start_finds_its_vm_absent` (renamed
+  `should_close_as_vanished_when_a_stop_or_start_finds_its_vm_absent` by the amendment),
+  `should_keep_a_vanished_vm_quarantined_when_the_inventory_shows_it_absent` (renamed
+  `should_close_as_vanished_when_the_inventory_shows_a_recorded_vm_absent` by the amendment),
   `should_quarantine_when_the_data_plane_refuses_the_proof_of_a_start`.
 - `formal/lifecycle.qnt` (model first): `replyTargetAbsent`, the attempt's `vanished` flag,
   `inventoryAbsent` keeping a vanished quarantine, `replyProofRefused` for a start, invariant
-  `vanishedStaysQuarantined`, scenarios `stopOfVanishedVmQuarantinesTest` and
-  `startOfVanishedVmQuarantinesTest`. A scratch mutation that lets the inventory release it is
+  `vanishedStaysQuarantined`, scenarios `stopOfVanishedVmQuarantinesTest` (renamed
+  `stopOfVanishedVmIsClosedAsDesyncTest` by the amendment) and
+  `startOfVanishedVmQuarantinesTest` (renamed `startOfVanishedVmIsClosedAsDesyncTest` by it). A scratch mutation that lets the inventory release it is
   found by simulation.
 - The new enum variants are additions to existing v1 event payloads. No release has been cut,
   so no journal holds the old shape; after the first release such a change ships as prepare

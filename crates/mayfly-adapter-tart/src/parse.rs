@@ -1,7 +1,7 @@
 //! Tart's output, parsed against the versions it was pinned for (plan §8.2).
 //!
-//! The shapes are those of Tart's `list --format json` and `get --format json`, pinned by the
-//! fixtures in `tests/fixtures/tart-<version>/` (synthetic values in the shape the release's
+//! The shapes are those of Tart's `list --format json` and `get --format json`, pinned by
+//! `tests::should_parse_every_pinned_fixture_when_the_version_is_supported` over the fixtures in `tests/fixtures/tart-<version>/` (synthetic values in the shape the release's
 //! source prints; its `README.md` names the source of each). Fields this adapter does not read
 //! are ignored; a field it reads that is missing or of another type makes the whole output
 //! unparseable, never a default (ADR 0052). A version outside [`SUPPORTED_VERSIONS`] is refused

@@ -1,0 +1,5 @@
+rule: ARCH-test-reference
+at: crates/mayfly-domain/src/lib.rs:4
+contains: no such test in `crates/mayfly-domain/tests/numbers.rs`
+contains: is in crates/mayfly-domain/src/lib.rs:14
+only: true

@@ -231,6 +231,9 @@ rules! {
     FixturesLock => "ARCH-fixtures-lock", "ES-03R",
         "A golden fixture (tests/fixtures/**) differs from its fixtures.lock line, a listed fixture is gone, a fixture is not listed, or the lock is malformed or missing.",
         ["frozen-fixture-changed"];
+    TestReference => "ARCH-test-reference", "ARCH-06",
+        "A comment or a document names a test, a file::item or a Quint run that does not exist (a document may say that a test was renamed or removed), spells one so that nothing can resolve it, or a claim (Pinned by, pinned by) in a Rust comment names nothing that can be resolved.",
+        ["comment-misspells-test", "document-misspells-test", "document-names-missing-scenario", "document-names-missing-test", "pinned-by-mid-sentence-names-nothing", "pinned-by-missing-test", "pinned-by-names-nothing", "pinned-by-wrong-file"];
 }
 
 /// Compares the catalog with the negative fixtures in `dir`: every rule has fixtures, each

@@ -14,8 +14,9 @@
 //! - anything else: `404` with an OCI error body (`MANIFEST_UNKNOWN`, `BLOB_UNKNOWN`,
 //!   `NAME_UNKNOWN`), or `405` for another method.
 //!
-//! No credentials are asked for (an anonymous pull with no token challenge); the token flow is
-//! pinned by `mayfly-adapter-tart`'s own tests.
+//! No credentials are asked for (an anonymous pull with no token challenge); of the token
+//! flow, `mayfly-adapter-tart`'s own tests cover the challenge and where it may lead, and none
+//! asks for a token.
 //!
 //! **Independent** (D11, ADR 0012): no workspace crate is imported, and no production crate
 //! imports this one; it is a dev-dependency of the tests that need it.

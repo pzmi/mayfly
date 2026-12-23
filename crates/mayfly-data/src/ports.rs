@@ -83,7 +83,8 @@ pub trait VmProvider: Send + Sync {
     /// is answered [`VmError::Ambiguous`] (`ProcessLost`), never `Definite`: the executor
     /// re-observes the name before it clones, so the VM appeared since, made by a process this
     /// call did not run (a clone left running by a killed daemon), and only an observation can
-    /// say whose it is (CP-04D). Pinned by the provider contract's VP-02.
+    /// say whose it is (CP-04D). Pinned by the provider contract's VP-02
+    /// (`mayfly-testkit-data/src/provider_contract.rs::clone_onto_existing_refused`).
     ///
     /// # Errors
     /// [`VmError`].
@@ -260,7 +261,7 @@ pub trait GuestTransport: Send + Sync {
     /// child (ADR 0037) and that its instance id is `instance_id` (ADR 0026); either mismatch
     /// is [`LaunchAnswer::IdentityRefused`]. A launcher that already started a runner answers
     /// [`LaunchAnswer::Delivered`] without a second delivery. Pinned by the `GuestTransport`
-    /// contract (`mayfly-testkit-data`'s `guest_contract`).
+    /// contract (`mayfly-testkit-data/src/guest_contract.rs`).
     ///
     /// # Errors
     /// [`VmError`]: `Definite` when nothing was delivered (no config behind the handle, the

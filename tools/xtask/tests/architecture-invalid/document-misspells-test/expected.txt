@@ -1,0 +1,4 @@
+rule: ARCH-test-reference
+at: doc/notes.md:3
+contains: not a test name
+only: true

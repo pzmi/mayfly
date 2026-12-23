@@ -72,7 +72,8 @@ impl DeliveryConfig {
     /// of `lease_ttl` and at least 1 ms. The quarter left is the margin for the renewal before
     /// the call and the advance after it, which must land while the lease lives: a `handle`
     /// that ran past the lease could only end in a lost claim and the same event delivered
-    /// again, round after round (pinned by DC-26, `slow_handle_cut`).
+    /// again, round after round (case DC-26, `slow_handle_cut`; pinned by
+    /// `mayfly-testkit/tests/delivery_contract.rs::should_pass_delivery_contract_when_the_ledger_is_in_memory`).
     #[must_use]
     pub const fn handle_budget(&self) -> Millis {
         let ceiling = self.lease_ttl.get() - self.lease_ttl.get() / 4;

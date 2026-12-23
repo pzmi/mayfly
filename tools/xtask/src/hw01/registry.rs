@@ -15,7 +15,8 @@
 //! ```
 //!
 //! A manifest is served as stored, with `Docker-Content-Digest` the hash of the bytes served
-//! (which is how a drifted manifest is told apart). Pinned by this module's tests.
+//! (which is how a drifted manifest is told apart). Pinned by
+//! `tests::should_serve_back_what_was_pushed_when_blobs_and_a_manifest_are_uploaded`.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};

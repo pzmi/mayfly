@@ -272,7 +272,7 @@ fn new_queue_token(state: &mut State) -> String {
 }
 
 /// One live session per scale set: a second answers 409 `RunnerScaleSetSessionConflictException`
-/// (spec §3.1). Pinned by: the contract's WC-03.
+/// (spec §3.1). Pinned by the contract's WC-03 (`contract/cases.rs::wc03`).
 fn create_session(state: &mut State, ctx: &Ctx<'_>) -> FakeResponse {
     let set = match live_set(state, ctx.params.id) {
         Ok(set) => set,

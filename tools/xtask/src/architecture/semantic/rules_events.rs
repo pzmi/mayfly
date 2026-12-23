@@ -28,9 +28,9 @@
 //!   negative cases do).
 //!
 //! Matching is by name, like the other declaration rules: a type, trait or macro is not
-//! resolved. Each rule is pinned by its negative fixtures (`event-payload-try-from-enum`,
+//! resolved. Each rule has negative fixtures (`event-payload-try-from-enum`,
 //! `event-payload-alias-field`, `event-payload-flatten`, `validated-type-without-sample`,
-//! `event-set-by-hand`) and by the unit tests at the end of this file.
+//! `event-set-by-hand`) and unit tests at the end of this file.
 
 use std::collections::{BTreeMap, BTreeSet};
 

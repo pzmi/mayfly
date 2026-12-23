@@ -1,0 +1,4 @@
+rule: ARCH-test-reference
+at: crates/mayfly-domain/src/lib.rs:3
+contains: not a test name
+only: true

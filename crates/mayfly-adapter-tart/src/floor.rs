@@ -12,7 +12,9 @@
 //!
 //! **Never lowered.** [`FloorFile::raise`] to an epoch below the stored one is refused: the
 //! session is not entered (the domain only raises to a welcome above the floor it read at start,
-//! so this guards against a second writer, never a normal path). Pinned by the tests below.
+//! so this guards against a second writer, never a normal path). Pinned by
+//! `tests::should_refuse_the_floor_when_its_file_is_corrupt` and
+//! `tests::should_refuse_to_lower_the_floor_when_a_lower_epoch_is_raised`.
 
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};

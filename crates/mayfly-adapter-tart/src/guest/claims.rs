@@ -3,7 +3,10 @@
 //! the whole answer (the transport's claims limit); here each field is bounded too: a nonce of
 //! exactly 32 lowercase hex digits, an operating system of a known name, a MAC of at most
 //! [`MAC_LIMIT`] characters of `[0-9a-f:]`, an exit code that fits `i32`, and `v` 1. Unknown
-//! fields are ignored, so a newer launcher may add some. Pinned by the tests below.
+//! fields are ignored, so a newer launcher may add some. Pinned by
+//! `tests::should_parse_claims_when_they_have_the_contract_shape`,
+//! `tests::should_refuse_claims_when_a_field_is_out_of_shape_or_bounds` and
+//! `tests::should_read_each_status_when_the_status_file_has_the_contract_shape`.
 
 use std::str::FromStr;
 

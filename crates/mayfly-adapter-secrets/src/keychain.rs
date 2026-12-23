@@ -10,8 +10,10 @@
 //!
 //! `security -w` ends the password with a line break, which is dropped; then the port's one
 //! rule applies as to every source, so an item whose value itself ends in a line break resolves
-//! without it, as a file would (ADR 0058; pinned by the contract's SP-06 over the fake). It prints a password holding non-printable bytes in hex, which then resolves
-//! to that hex text: Keychain secrets are text (ADR 0058).
+//! without it, as a file would (ADR 0058; case SP-06 of the contract, pinned by
+//! `tests/contract.rs::should_pass_secret_contract_when_keychain_is_read_through_a_fake_security`).
+//! It prints a password holding non-printable bytes in hex, which then resolves to that hex text:
+//! Keychain secrets are text (ADR 0058).
 
 use std::ffi::OsString;
 use std::path::PathBuf;

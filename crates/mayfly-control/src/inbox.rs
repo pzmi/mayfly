@@ -707,8 +707,9 @@ struct Listed<'a> {
 }
 
 /// What `listed` shows about `directive` of `digest`'s placement, as the command that records
-/// it; `None` when it shows nothing (see the module docs). Pinned by the placement tests the
-/// module docs name.
+/// it; `None` when it shows nothing (see the module docs, which name every test). Pinned by
+/// `tests/store/placement.rs::should_resolve_an_unknown_pull_from_the_listing_when_its_image_is_listed`
+/// and `tests/store/placement.rs::should_resolve_nothing_when_the_listed_base_is_not_ready`.
 fn resolution(
     directive_id: DirectiveId,
     directive: PlacementDirective,

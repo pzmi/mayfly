@@ -23,7 +23,7 @@
 //! their file, line and context (production or test code); `rules_purity`, `rules_include`,
 //! `rules_runtime`, `rules_types`, `rules_events`, `rules_hygiene`, `rules_cqrs`,
 //! `rules_transition`, `rules_seams`, `rules_store`, `rules_append`, `rules_projection`, `rules_order`,
-//! `rules_journal_sql`, `rules_locks` and `rules_actor` turn facts into diagnostics, and
+//! `rules_journal_sql`, `rules_locks`, `rules_test_refs` and `rules_actor` turn facts into diagnostics, and
 //! `rules_clippy` checks the pure crates' Clippy configuration, the
 //! semantic layer behind these syntactic rules.
 
@@ -46,6 +46,7 @@ mod rules_purity;
 mod rules_runtime;
 mod rules_seams;
 mod rules_store;
+mod rules_test_refs;
 mod rules_transition;
 mod rules_types;
 
@@ -437,6 +438,8 @@ pub struct TestFn {
     pub site: Site,
     /// Its name.
     pub name: String,
+    /// The module of the target it is written in (the root is empty).
+    pub module: Vec<String>,
     /// First and last line of its body; `None` for a test in a macro body.
     pub body: Option<(usize, usize)>,
 }
@@ -512,6 +515,7 @@ pub fn check(
     out.extend(rules_events::check(&every));
     out.extend(rules_seams::check(&every));
     out.extend(rules_locks::check(root, &every));
+    out.extend(rules_test_refs::check(root, &every));
     out.extend(hygiene.finish());
     // Line numbers are computed; the parsed sources need not stay in this thread's span map.
     proc_macro2::extra::invalidate_current_thread_spans();

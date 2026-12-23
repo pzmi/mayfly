@@ -27,7 +27,7 @@ use super::{Context, Facts, Site, first_hit};
 pub const APPLICATION: &str = "mayfly-control";
 
 /// Whether a production [`APPLICATION`] must have both [`COMMANDS`] and [`QUERIES`]. Off until
-/// CP-01 writes them (then pinned by the `missing-query-selector` fixture CP-01 adds).
+/// CP-01 writes them (the `missing-query-selector` fixture CP-01 adds then shows that it can fail).
 pub const CQRS_SELECTORS_REQUIRED: bool = false;
 
 /// The command module of [`APPLICATION`].

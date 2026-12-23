@@ -37,7 +37,9 @@ impl Slot {
 
 /// A VM name with exactly the shape mayfly produces. Round trip pinned by
 /// `should_round_trip_when_any_owned_name_is_formatted_and_parsed`; refusals by
-/// `should_refuse_vm_name_when_it_is_malformed` and `should_not_parse_foreign_names_as_owned`.
+/// `should_refuse_vm_name_when_it_is_malformed`,
+/// `should_not_parse_foreign_names_as_owned_when_a_provider_reports_them` and
+/// `should_not_parse_foreign_names_as_owned_when_they_are_arbitrary_or_near_miss_text`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct OwnedVmName {

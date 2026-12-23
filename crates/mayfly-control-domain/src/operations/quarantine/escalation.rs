@@ -43,7 +43,7 @@ pub fn level_due(after: EscalateAfter, case: &Case, now: Millis) -> Option<Escal
 }
 
 /// When `case`, escalated to `level` so far, is due its next one; `None` at the last. Pinned by
-/// the same test.
+/// `tests/quarantine/escalation.rs::should_be_due_each_level_at_its_threshold_when_a_case_ages`.
 #[must_use]
 pub fn next_escalation(
     after: EscalateAfter,

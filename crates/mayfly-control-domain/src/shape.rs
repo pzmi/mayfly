@@ -45,7 +45,11 @@
 //! or untagged enums or `flatten`, no hand-written serde impls), and `ARCH-sample-coverage`
 //! keeps every validated value type of `mayfly_domain` on the list below.
 //!
-//! Each behaviour is pinned by a unit test at the end of this file.
+//! Pinned by `tests::should_list_every_field_when_struct_has_optional_ones`,
+//! `tests::should_reach_every_variant_when_enum_is_nested`,
+//! `tests::should_report_opaque_leaves_when_enums_are_coded_as_strings_or_integers` and
+//! `tests::should_stop_after_one_matching_unrolling_when_type_is_recursive`; the other tests of
+//! this file take one gap or container each.
 
 use std::any::type_name;
 use std::cell::RefCell;

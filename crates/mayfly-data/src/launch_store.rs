@@ -9,7 +9,11 @@
 //! config) until [`USED_GRACE`] after its deadline, when the handle is forgotten so the store's
 //! memory stays bounded; [`LaunchStore::expire`] drops what passed its deadline, and the transport discards
 //! a handle whatever its launch's outcome, so nothing lingers once the directive has ended. In
-//! memory only: a restart empties it. Pinned by the tests below.
+//! memory only: a restart empties it. Pinned by
+//! `tests::should_refuse_and_discard_when_taken_for_another_vm_or_instance_id`,
+//! `tests::should_refuse_a_second_put_when_the_handle_is_held_or_was_taken`,
+//! `tests::should_drop_a_config_when_its_deadline_passes_or_it_is_discarded` and
+//! `tests::should_forget_a_used_handle_only_when_its_grace_after_the_deadline_passed`.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
