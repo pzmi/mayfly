@@ -89,6 +89,15 @@ warn about it: it does not read a repository's visibility.
 - **`--leave-vms` leaves VMs that nothing manages**, running whatever job they hold, until a
   `mayflyd` runs again with the same state directory.
 
+### What `mayfly doctor` does with a configuration (OPS-01)
+
+It runs only what a trusted configuration names (owned by root or the user `doctor` runs as,
+writable by neither group nor others): the App key's reference is resolved, which for `exec:`
+runs the command (the line says so), and one unauthenticated request goes to `api_url`. As root it resolves no
+secret. Pinned by `crates/mayfly-composition/tests/host_checks.rs::should_read_no_secret_when_doctor_runs_as_root`,
+`should_read_the_date_of_the_api_without_a_credential_when_the_system_is_asked` and
+`crates/mayfly-cli/tests/operator.rs::should_fail_doctor_when_the_config_is_writable`.
+
 ### Who may have written the configuration and the image manifests (OPS-10, OPS-12; ADR 0091 decision 8, owner, 2026-12-21 and 2026-12-23)
 
 The configuration says which manifests to use and can name a command to run for a secret

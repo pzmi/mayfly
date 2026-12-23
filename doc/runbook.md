@@ -24,7 +24,8 @@ in at the screen (auto-login for an unattended host).
    (`~/Library/Application Support/mayfly`), and whether a `mayflyd` was seen running. It refuses
    what it can tell `mayflyd` would refuse, and writes over nothing it did not write. Stop a
    `mayflyd` started by hand first.
-3. `mayfly --config <config> doctor`.
+3. `mayfly --config <config> doctor`. Run over SSH it does not prove that the service's login
+   session reaches the Keychain.
 
 **Stop** with `launchctl bootout gui/$(id -u)/io.github.pzmi.mayfly` (until the next login), or
 `launchctl kill SIGTERM` on the same target. launchd's stop never waits for a job: a running
@@ -40,8 +41,8 @@ the VMs with their jobs.
 again. A job that is loaded and not running is started by
 `launchctl kickstart gui/$(id -u)/io.github.pzmi.mayfly`.
 
-**The service is installed and `mayflyd` is not running.** Nothing alerts you. Read the end of
-`~/Library/Logs/mayfly/mayflyd.log`. A line
+**The service is installed and `mayflyd` is not running.** Nothing alerts you. `mayfly doctor`
+names the log, `~/Library/Logs/mayfly/mayflyd.log`, and the command. A line
 `mayflyd: a restart would not mend this` follows a proven refusal (bad content, a wrong owner or
 permissions, another `mayflyd` running, data of a newer version): fix it and kickstart. Any
 other end, such as a taken port, a disk not mounted or a file that may not be read (a macOS
@@ -88,6 +89,34 @@ reinstall starts drained until `mayfly host resume`. `--leave-vms` uninstalls an
 behind whatever VMs run (and their runner registrations), which nothing manages until a
 `mayflyd` runs again with the same state directory. Without a drain, a job may take a VM between
 the check and the unload.
+
+## `mayfly doctor`'s checks of the host
+
+<!-- Pinned by crates/mayfly-composition/tests/host_checks.rs (each verdict) and
+     crates/mayfly-cli/tests/operator.rs::should_fail_doctor_when_the_config_is_writable
+     (nothing a refused configuration names is read). The `pmset` reading has only synthetic
+     input. -->
+
+Every answer is about the user `doctor` runs as: run it as `mayflyd`'s user. `not checked:`
+means just that, and says why. The checks below use nothing from a configuration that does not
+load or may not be trusted (`image_manifests` still opens the manifests it names, to judge them).
+
+| Check | Fails when | What to do |
+|:--|:--|:--|
+| `service` | the plist names a program that is gone (a warning: not loaded, not as installed, or a log over 100 MiB) | the line says which |
+| `tart_version` | the Tart release is not one mayfly reads (not run as root) | install a supported one |
+| `tart_home` | not private to the user, or its marker does not read | the line says which |
+| `disk` | less is free than `[host] reserve_disk_gib` | free space |
+| `memory` | the reserve and the smallest pool's VM exceed the host | a smaller pool or reserve |
+| `socket` | not a socket of mode 0600 in a private directory | restart `mayflyd` |
+| `secrets` | the App key's reference does not resolve (`env:`: a warning) | fix the reference |
+| `sleep` | the host sleeps when idle (macOS) | `sudo pmset -a sleep 0` |
+| `clock` | ahead by more than 60 s or behind by more than 540 s | turn on time synchronisation |
+
+`secrets` reads the reference as `mayflyd` would: an `exec:` command is run, and the macOS
+Keychain may ask. It is not checked as root, and nor is `tart_version`. A drained host is a
+warning (`drain`). `clock` sends one request without a credential to
+the configured `api_url` and compares its `Date`. Not checked: Softnet.
 
 ## `mayflyd` refuses its configuration or an image manifest
 

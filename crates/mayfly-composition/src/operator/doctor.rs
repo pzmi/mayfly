@@ -1,5 +1,5 @@
-//! `mayfly doctor [--json]`, basic (RT-03): what an operator checks first, from the CLI's side.
-//! OPS-01 adds the real host checks (launchd, Softnet, the App's permissions); RT-07 added the
+//! `mayfly doctor [--json]` (RT-03): what an operator checks first, from the CLI's side.
+//! OPS-01 added the checks of the host ([`super::host_checks`]); RT-07 added the
 //! reaper's last report (`reaper`: a sweep asked of the run, within P14's hourly budget, then
 //! its runners of mayfly's name shape that no registration recorded, which mayfly never
 //! removes). GH-08 added `github_trust` (the daemon's start-up trust checks: the fork-PR
@@ -29,9 +29,13 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::client;
-use super::wire::{Reaper, Request, Status, Trust};
+use super::host_checks::{self, Host, Subject};
+use super::wire::{HostStatus, Reaper, Request, Status, Trust};
 use crate::config::{Config, LoadError};
 use crate::manifest::{self, ManifestLoadError};
+use crate::paths::PlatformEnv;
+use crate::service::State;
+use crate::service::plist::LABEL;
 use crate::trusted_file::{self, Fault};
 
 /// One check's verdict.
@@ -57,8 +61,9 @@ pub struct Check {
     pub detail: String,
 }
 
-/// Every check, in a fixed order: `config`, `image_manifests`, `tart`, `daemon`, `ready`,
-/// `safe_mode`, `breakers`, `desync`, `metrics`, `reaper`, `github_trust`.
+/// Every check, in a fixed order: `config`, `image_manifests`, `folders`, `tart`, the host's
+/// ([`host_checks::checks`]), then `daemon`, `ready`, `safe_mode`, `breakers`, `desync`,
+/// `metrics`, `reaper`, `github_trust`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
     /// The checks.
@@ -73,7 +78,7 @@ impl Report {
     }
 }
 
-fn check(name: &str, verdict: Verdict, detail: impl Into<String>) -> Check {
+pub(super) fn check(name: &str, verdict: Verdict, detail: impl Into<String>) -> Check {
     Check {
         name: name.to_owned(),
         verdict,
@@ -104,13 +109,20 @@ pub enum SocketFrom {
 }
 
 /// Runs every check: the configuration at `config` (when given; an invalid one is a `fail`,
-/// and the other checks still run), `tart` on `path` (the `PATH` value), and the daemon at
-/// `socket` through `status`.
+/// and the other checks still run), `tart` on `path` (the `PATH` value), the host as `host` and
+/// `env` tell it, and the daemon at `socket` through `status`.
 ///
 /// # Panics
 /// When called from inside a Tokio runtime, as [`client::request`].
 #[must_use]
-pub fn run(config: Option<&Path>, socket: &Path, from: SocketFrom, path: Option<&OsStr>) -> Report {
+pub fn run(
+    config: Option<&Path>,
+    socket: &Path,
+    from: SocketFrom,
+    path: Option<&OsStr>,
+    env: &PlatformEnv,
+    host: &mut dyn Host,
+) -> Report {
     let mut checks = Vec::new();
     let euid = trusted_file::effective_uid();
     let inspected = config.map(|path| (path, Config::inspect(path, euid)));
@@ -135,6 +147,18 @@ pub fn run(config: Option<&Path>, socket: &Path, from: SocketFrom, path: Option<
         Some(_) => check("tart", Verdict::Ok, "found on PATH"),
         None => check("tart", Verdict::Fail, "no executable `tart` on PATH"),
     });
+    // the host's checks run and read nothing a configuration that may not be trusted names
+    let trusted = match &inspected {
+        Some((_, (Ok(config), None))) => Some(config),
+        _ => None,
+    };
+    let subject = Subject {
+        config: trusted,
+        socket,
+        euid,
+        env,
+    };
+    checks.extend(host_checks::checks(subject, host));
     let status = match client::request(socket, &Request::Status) {
         Ok(answer) if answer.ok => answer
             .result
@@ -148,7 +172,11 @@ pub fn run(config: Option<&Path>, socket: &Path, from: SocketFrom, path: Option<
     let status = match status {
         Ok(status) => status,
         Err(why) => {
-            checks.push(check("daemon", Verdict::Fail, why));
+            checks.push(check(
+                "daemon",
+                Verdict::Fail,
+                with_service_hint(why, host, euid),
+            ));
             return Report { checks };
         }
     };
@@ -173,6 +201,7 @@ pub fn run(config: Option<&Path>, socket: &Path, from: SocketFrom, path: Option<
             format!("in safe mode ({reason}): nothing is created or destroyed"),
         ),
     });
+    checks.extend(drain_check(&status.hosts));
     let tripped: Vec<&str> = status
         .pools
         .iter()
@@ -246,6 +275,63 @@ pub fn run(config: Option<&Path>, socket: &Path, from: SocketFrom, path: Option<
     checks.push(reaper_check(socket));
     checks.push(trust_check(socket));
     Report { checks }
+}
+
+/// `why` the daemon does not answer, with the log and the command that starts the installed
+/// service again: nothing else tells the operator of a service that stayed stopped (ADR 0095).
+/// Pinned by `tests/host_checks.rs::should_name_the_log_and_the_restart_when_an_installed_service_does_not_answer`.
+fn with_service_hint(why: String, host: &mut dyn Host, euid: u32) -> String {
+    let service = host.service();
+    let log = host.log().map(|(path, _)| path);
+    service_hint(why, service, log, euid)
+}
+
+/// [`with_service_hint`] on what the host answered. Under `sudo` a command would name root's
+/// session, and a service that could not be asked about is not claimed to be installed. Pinned
+/// by `tests::should_print_no_command_when_it_would_be_a_guess_or_roots`.
+fn service_hint(
+    why: String,
+    service: Option<Result<State, String>>,
+    log: Option<PathBuf>,
+    euid: u32,
+) -> String {
+    let loaded = match service {
+        Some(Ok(State::Installed { loaded })) => Some(loaded),
+        // whether there is a service is not known, so none is claimed
+        Some(Err(_)) => None,
+        _ => return why,
+    };
+    let Some(loaded) = loaded.filter(|_| euid != 0) else {
+        return format!(
+            "{why}; the installed service could not be asked about: run doctor as mayflyd's user, without sudo"
+        );
+    };
+    let command = if loaded {
+        format!("launchctl kickstart gui/{euid}/{LABEL}")
+    } else {
+        format!("launchctl bootstrap gui/{euid} ~/Library/LaunchAgents/{LABEL}.plist")
+    };
+    let log = log.map_or_else(|| "its log".to_owned(), |path| path.display().to_string());
+    format!("{why}; the service is installed: read {log}, then `{command}`")
+}
+
+/// A warning for a host that takes no new job, only when there is one.
+fn drain_check(hosts: &[HostStatus]) -> Option<Check> {
+    let drained: Vec<String> = hosts
+        .iter()
+        .filter(|h| h.drain != "open")
+        .map(|h| format!("{} is {}", h.host, h.drain))
+        .collect();
+    (!drained.is_empty()).then(|| {
+        check(
+            "drain",
+            Verdict::Warn,
+            format!(
+                "{}: no new job runs until `mayfly host resume`",
+                drained.join(", ")
+            ),
+        )
+    })
 }
 
 /// What `doctor` says of `line`, the daemon's refusal of `subject` (the field and the path) for
@@ -675,6 +761,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn should_warn_of_a_drain_only_when_a_host_takes_no_new_job() {
+        // given
+        let host = |drain: &str| HostStatus {
+            host: "mac-1".to_owned(),
+            admission_open: drain == "open",
+            drain: drain.to_owned(),
+            leases: 0,
+            unknown_placements: 0,
+        };
+
+        // when
+        let open = drain_check(&[host("open")]);
+        let drained = drain_check(&[host("open"), host("drained")]);
+
+        // then
+        assert_eq!(open, None);
+        assert!(drained.is_some_and(|c| {
+            c.verdict == Verdict::Warn && c.detail.contains("mayfly host resume")
+        }));
+    }
+
+    #[test]
     fn should_say_only_what_it_can_when_the_owner_is_another_user() {
         // given: the daemon's line, for a file of uid 502
         let other = |euid| Fault::OwnedByOther { owner: 502, euid };
@@ -872,5 +980,39 @@ mod tests {
         for part in ["pending", "pool mac", "unavailable", "not been read"] {
             assert!(pending.detail.contains(part), "{}", pending.detail);
         }
+    }
+
+    fn hint(service: Result<State, String>, euid: u32) -> String {
+        let log = Some(PathBuf::from("/logs/mayflyd.log"));
+        service_hint("down".to_owned(), Some(service), log, euid)
+    }
+
+    #[test]
+    fn should_print_no_command_when_it_would_be_a_guess_or_roots() {
+        // given
+        let installed = |loaded| Ok(State::Installed { loaded });
+
+        // when
+        let loaded = hint(installed(true), 501);
+        let unloaded = hint(installed(false), 501);
+        let root = hint(installed(true), 0);
+        let unknown = hint(Err("print failed".to_owned()), 501);
+        let absent = hint(Ok(State::NotInstalled), 501);
+
+        // then
+        assert!(
+            loaded.contains("read /logs/mayflyd.log, then `launchctl kickstart gui/501/"),
+            "{loaded}"
+        );
+        assert!(
+            unloaded.contains("launchctl bootstrap gui/501 "),
+            "{unloaded}"
+        );
+        for line in [&root, &unknown] {
+            assert!(!line.contains("launchctl"), "{line}");
+            assert!(!line.contains("is installed:"), "{line}");
+            assert!(line.contains("run doctor as mayflyd's user"), "{line}");
+        }
+        assert_eq!(absent, "down");
     }
 }

@@ -6,12 +6,14 @@
 //!   actor is built (`ARCH-operator-actor`), the commands and queries it serves.
 //! - [`status`]: `status`, `pool list` and `vm list` from the control plane's views.
 //! - [`client`]: the CLI's blocking end.
-//! - [`doctor`]: `mayfly doctor`, basic.
+//! - [`doctor`]: `mayfly doctor`.
+//! - [`host_checks`]: its checks of the host.
 //!
 //! The socket's place is [`crate::paths::socket`]; [`socket_for`] is the CLI's way to it.
 
 pub mod client;
 pub mod doctor;
+pub mod host_checks;
 pub mod server;
 pub mod status;
 pub mod wire;

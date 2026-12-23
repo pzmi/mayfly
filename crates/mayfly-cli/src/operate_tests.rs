@@ -8,6 +8,7 @@ use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 
+use mayfly_composition::operator::host_checks::SystemHost;
 use mayfly_composition::operator::wire::{
     self, Answer, AttemptStatus, Desync, EventLine, Following, HostStatus, Lagged, OpenCase,
     PoolList, PoolOnHost, PoolStatus, ProviderLimited, QuarantineList, QuarantineResolution,
@@ -16,7 +17,7 @@ use mayfly_composition::operator::wire::{
 };
 use mayfly_composition::paths::PlatformEnv;
 
-use super::{BUSY, REFUSED, Target, UNAVAILABLE, USAGE, doctor, operate};
+use super::{BUSY, REFUSED, Target, UNAVAILABLE, USAGE, doctor_on, operate};
 
 /// A socket that answers its n-th connection with the n-th list of lines, then closes it.
 struct Canned {
@@ -431,7 +432,8 @@ fn should_report_each_check_when_doctor_meets_a_daemon_in_trouble() {
     let path = bin.path().as_os_str().to_owned();
     let doctor_of = |target: &Target, json: bool, path: Option<&std::ffi::OsStr>| {
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = doctor(
+        let code = doctor_on(
+            &mut no_mac_host(&PlatformEnv::default()),
             target,
             json,
             &PlatformEnv::default(),
@@ -439,7 +441,8 @@ fn should_report_each_check_when_doctor_meets_a_daemon_in_trouble() {
             &mut out,
             &mut err,
         );
-        (code, String::from_utf8_lossy(&out).into_owned())
+        let out = String::from_utf8_lossy(&out).into_owned();
+        (code, without_host_checks(&out))
     };
     let bad_config = Target {
         socket: None,
@@ -463,6 +466,7 @@ fn should_report_each_check_when_doctor_meets_a_daemon_in_trouble() {
          ok   daemon: mayflyd 9.9.9 answers: run 2, epoch 3, operating\n\
          warn ready: the run has not reported ready yet\n\
          FAIL safe_mode: in safe mode (epoch_below_floor): nothing is created or destroyed\n\
+         warn drain: h1 is draining: no new job runs until `mayfly host resume`\n\
          warn breakers: tripped in mac: `mayfly pool reset-breaker <pool>` once fixed\n\
          warn desync: 1 VM(s) vanished outside mayfly: a desync; send the diagnostics bundle\n\
          warn quarantine: 1 quarantined VM(s) kept until you resolve them: `mayfly quarantine \
@@ -522,7 +526,15 @@ fn should_say_to_ask_for_the_delete_again_when_it_was_cut_off() {
     let (_, shown, _) = run(&target, &Request::Status, false);
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let env = PlatformEnv::default();
-    doctor(&target, false, &env, None, &mut out, &mut err);
+    doctor_on(
+        &mut no_mac_host(&env),
+        &target,
+        false,
+        &env,
+        None,
+        &mut out,
+        &mut err,
+    );
 
     // then
     assert!(
@@ -678,3 +690,36 @@ fn should_print_the_quarantined_vms_when_the_operator_asks() {
         value(r#"{"api":1,"command":"quarantine_resolve","attempt":"a1","resolution":"delete"}"#)
     );
 }
+
+/// The host `doctor` asks about in these tests: it runs no `launchctl` or `pmset`.
+fn no_mac_host(env: &PlatformEnv) -> SystemHost {
+    let mut host = SystemHost::from_process(None, env, 501);
+    host.mac_tools = false;
+    host
+}
+
+/// `doctor`'s human output without the host checks' lines, which say what this machine is
+/// (`mayfly-composition/tests/host_checks.rs` judges them).
+fn without_host_checks(out: &str) -> String {
+    let host = |line: &&str| {
+        line.split_whitespace()
+            .nth(1)
+            .and_then(|name| name.strip_suffix(':'))
+            .is_some_and(|name| HOST_CHECKS.contains(&name))
+    };
+    out.split_inclusive('\n')
+        .filter(|line| !host(line))
+        .collect()
+}
+
+const HOST_CHECKS: [&str; 9] = [
+    "service",
+    "tart_version",
+    "tart_home",
+    "disk",
+    "memory",
+    "socket",
+    "secrets",
+    "sleep",
+    "clock",
+];

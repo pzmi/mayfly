@@ -10,9 +10,11 @@ use std::path::PathBuf;
 
 use mayfly_composition::daemon::{DaemonError, Options};
 use mayfly_composition::operator::doctor::{SocketFrom, Verdict};
+use mayfly_composition::operator::host_checks::{Host, SystemHost};
 use mayfly_composition::operator::wire::{Failure, QuarantineResolution, Request};
 use mayfly_composition::operator::{self, client, client::ClientError};
 use mayfly_composition::paths::PlatformEnv;
+use mayfly_composition::trusted_file;
 
 pub mod render;
 pub mod service;
@@ -566,6 +568,21 @@ pub fn doctor(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> u8 {
+    let tart = path.and_then(|p| find_on_path("tart", p));
+    let mut host = SystemHost::from_process(tart, env, trusted_file::effective_uid());
+    doctor_on(&mut host, target, json, env, path, out, err)
+}
+
+/// [`doctor`] asking `host` about the machine, so that a test runs no `launchctl` or `pmset`.
+pub fn doctor_on(
+    host: &mut dyn Host,
+    target: &Target,
+    json: bool,
+    env: &PlatformEnv,
+    path: Option<&std::ffi::OsStr>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
     let (socket, from) = match &target.socket {
         Some(socket) => (Ok(socket.clone()), SocketFrom::Named),
         None => (
@@ -581,7 +598,7 @@ pub fn doctor(
             return USAGE;
         }
     };
-    let report = operator::doctor::run(target.config.as_deref(), &socket, from, path);
+    let report = operator::doctor::run(target.config.as_deref(), &socket, from, path, env, host);
     if json {
         let _ = writeln!(out, "{}", operator::wire::pretty(&report));
     } else {

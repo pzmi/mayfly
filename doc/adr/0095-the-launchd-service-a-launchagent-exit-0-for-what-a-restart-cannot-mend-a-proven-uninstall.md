@@ -82,8 +82,10 @@ process group. A VM's `tart run` runs under its shim in the shim's own session (
    is run through the process runner of the Tart adapter from `mayfly-composition`: argv only, a
    cleared environment, its own process group, a deadline; only its exit status is read, and
    only the status for "no such service" means not loaded.
-9. **The log is not rotated**: a `newsyslog.d` entry needs root, and launchd opens
-   `StandardErrorPath` when it starts the job.
+9. **`doctor` runs `pmset -g custom`** the same way on macOS, and `tart --version` (not as
+   root); its clock check sends one unauthenticated request to the configured `api_url` and
+   reads the `Date` header. **The log is not rotated**: a `newsyslog.d` entry needs root, and
+   launchd opens `StandardErrorPath` when it starts the job. `doctor` warns when it is large.
 10. **The plist names the places (the orchestrator's choice, not the owner's).** Install writes
     the state directory, `TART_HOME` and operator socket it resolved into the job's arguments:
     `--installed-state-dir`, `--installed-tart-home`, `--installed-socket`. A `mayflyd` given

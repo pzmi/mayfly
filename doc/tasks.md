@@ -4232,7 +4232,9 @@ the plist passes `--config`, which `mayflyd` requires.
 (with `--leave-vms`), `mayflyd --launchd` with `--installed-state-dir|-tart-home|-socket` (the
 orchestrator's choice, ADR 0095 decision 10, not put to the owner), the plist golden
 (`crates/mayfly-composition/tests/fixtures/service/`), the log not rotated (a documented
-limitation), `ExitTimeOut` 45 s. Owner, 2026-12-23: the label `io.github.pzmi.mayfly`, the
+limitation), `ExitTimeOut` 45 s. `doctor`'s host checks are `operator/host_checks.rs` with their
+JSON golden (`tests/fixtures/doctor/host-healthy.json`). Softnet is not checked; the App's
+permissions are GH-08's `github_trust`. Owner, 2026-12-23: the label `io.github.pzmi.mayfly`, the
 per-user state directory, staying stopped only for proven refusals, uninstall refused while VMs
 run. (owner) still open: install on the Mac, and there check that `bootstrap`, `bootout` and
 `kickstart` behave as their manual pages say; what `bootout` answers while a job is still going;
@@ -4240,7 +4242,7 @@ that `launchctl print` exits 113 for a job it does not hold; that a VM and its s
 `bootout`; that `current_exe()` under Homebrew gives the versioned Cellar path (which an upgrade
 removes) or the linked one; what the Login Items background controls show and do to the job; that
 `tart` and the Keychain key are reached from the LaunchAgent; that the log is appended to after
-truncation.
+truncation; and that `doctor`'s `sleep` check reads `pmset -g custom` as that Mac prints it.
 
 #### IMG-02 In-guest job-started hook: the hard trust boundary
 Cites: ADR 0090 (amended 2026-11-12, owner: accepted and required), ADRs 0030, 0082,

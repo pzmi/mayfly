@@ -10,6 +10,10 @@
 //! `mayfly-fake-tart` is found next to this test executable's directory, where a workspace
 //! build puts it (`cargo build -p mayfly-fake-tart`).
 
+use mayfly_cli::Target;
+use mayfly_composition::operator::doctor::{Check, Report, Verdict as HostVerdict};
+use mayfly_composition::operator::host_checks::SystemHost;
+use mayfly_composition::paths::PlatformEnv;
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -140,33 +144,28 @@ max_running = 2
         set_mode(&self.path("lin.toml"), mode);
     }
 
-    /// `mayfly doctor`'s stdout, the process killed if it has not ended within the bound: a
-    /// `doctor` that opened a FIFO would never end. Its report is far smaller than a pipe's
-    /// buffer, so it cannot block on a stdout nobody reads yet.
+    /// `mayfly doctor`'s stdout, failing if it has not ended within the bound: a `doctor`
+    /// that opened a FIFO would never end.
     fn doctor_within_the_bound(&self) -> String {
-        let mut child = std::process::Command::new(sibling("mayfly"))
-            .env_clear()
-            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
-            .env("PATH", self.path("bin"))
-            .arg("--config")
-            .arg(self.config())
-            .arg("doctor")
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .expect("run mayfly");
-        let ended = mayfly_testkit_shared::poll::try_wait_until(BOUND, "doctor to end", || {
-            child.try_wait().expect("try_wait").is_some()
-        });
-        if ended.is_err() {
-            child.kill().expect("kill doctor");
-        }
-        let output = child.wait_with_output().expect("reaped");
-        assert_eq!(ended, Ok(()));
+        let (done, ended) = std::sync::mpsc::channel();
+        let (config, path) = (self.config(), self.path("bin"));
+        std::thread::spawn(move || done.send(doctor_in_process(Some(config), None, false, &path)));
+        // a real wait: what is timed is a blocking read of the file system
+        let output = ended.recv_timeout(BOUND).expect("doctor to end");
         text(&output.stdout)
     }
 
     /// `mayfly --config <config> <args>`, with a cleared environment but `PATH` (for doctor).
     fn mayfly(&self, args: &[&str]) -> std::process::Output {
+        let doctor = match args {
+            ["doctor"] => Some((None, false)),
+            ["doctor", "--json"] => Some((None, true)),
+            ["--socket", socket, "doctor"] => Some((Some(PathBuf::from(socket)), false)),
+            _ => None,
+        };
+        if let Some((socket, json)) = doctor {
+            return doctor_in_process(Some(self.config()), socket, json, &self.path("bin"));
+        }
         Command::cargo_bin("mayfly")
             .expect("the mayfly binary")
             .env_clear()
@@ -242,6 +241,49 @@ impl Drop for Daemon {
         let _ = self.child.wait();
     }
 }
+
+/// The checks of the host, between `tart` and `daemon`.
+/// `mayfly doctor` in this process, with `bin` as its `PATH` and no home.
+fn doctor_in_process(
+    config: Option<PathBuf>,
+    socket: Option<PathBuf>,
+    json: bool,
+    bin: &Path,
+) -> std::process::Output {
+    let env = PlatformEnv::default();
+    let tart = Some(bin.join("tart")).filter(|t| t.is_file());
+    let euid = mayfly_composition::trusted_file::effective_uid();
+    let mut host = SystemHost::from_process(tart, &env, euid);
+    host.mac_tools = false;
+    let target = Target { socket, config };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = mayfly_cli::doctor_on(
+        &mut host,
+        &target,
+        json,
+        &env,
+        Some(bin.as_os_str()),
+        &mut out,
+        &mut err,
+    );
+    std::process::Output {
+        status: std::os::unix::process::ExitStatusExt::from_raw(i32::from(code) << 8),
+        stdout: out,
+        stderr: err,
+    }
+}
+
+const HOST_CHECKS: [&str; 9] = [
+    "service",
+    "tart_version",
+    "tart_home",
+    "disk",
+    "memory",
+    "socket",
+    "secrets",
+    "sleep",
+    "clock",
+];
 
 fn golden(name: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -407,9 +449,40 @@ fn should_report_every_check_when_doctor_runs_against_a_ready_daemon() {
     let json = world.mayfly(&["doctor", "--json"]);
     let human = world.mayfly(&["doctor"]);
 
-    // then
-    assert_eq!(json.status.code(), Some(0), "{}", text(&json.stderr));
-    assert_eq!(world.normalised(&text(&json.stdout)), golden("doctor"));
+    // then: the host's checks say what this machine is (judged with a fake in
+    // `mayfly-composition/tests/host_checks.rs`), so only their names and what the daemon and
+    // the configuration decide are pinned here
+    let mut report: Report = serde_json::from_slice(&json.stdout).expect("a report");
+    let is_host = |c: &Check| HOST_CHECKS.contains(&c.name.as_str());
+    let host: Vec<Check> = report
+        .checks
+        .iter()
+        .filter(|c| is_host(c))
+        .cloned()
+        .collect();
+    report.checks.retain(|c| !is_host(c));
+    let names: Vec<&str> = host.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, HOST_CHECKS);
+    let verdict = |name: &str| host.iter().find(|c| c.name == name).map(|c| c.verdict);
+    for name in ["tart_home", "socket"] {
+        assert_eq!(verdict(name), Some(HostVerdict::Ok), "{host:?}");
+    }
+    // as root, doctor runs no `tart`
+    let tart_version = if mayfly_composition::trusted_file::effective_uid() == 0 {
+        HostVerdict::Warn
+    } else {
+        HostVerdict::Ok
+    };
+    assert_eq!(verdict("tart_version"), Some(tart_version), "{host:?}");
+    let failed = host.iter().any(|c| c.verdict == HostVerdict::Fail);
+    assert_eq!(
+        json.status.code(),
+        Some(i32::from(failed)),
+        "{}",
+        text(&json.stdout)
+    );
+    let rest = serde_json::to_string_pretty(&report).expect("json") + "\n";
+    assert_eq!(world.normalised(&rest), golden("doctor"));
     assert!(
         text(&human.stdout).starts_with(
             "ok   config: valid\nok   image_manifests: every pool's manifest is owned by root or the \
@@ -476,6 +549,9 @@ fn should_fail_doctor_when_the_config_is_writable() {
                 "FAIL image_manifests: pools[0].image_manifest: {}",
                 world.path("lin.toml").display()
             ),
+            // and nothing it names is read or run
+            "warn secrets: not checked: no usable --config\n".to_owned(),
+            "warn clock: not checked: no usable --config\n".to_owned(),
         ] {
             assert!(stdout.contains(&expected), "{stdout}");
         }
@@ -497,17 +573,8 @@ fn should_warn_in_doctor_when_others_can_write_a_folder_above() {
     set_mode(&config, 0o644);
     let socket = world.path("no.sock");
     let doctor = || {
-        let output = Command::cargo_bin("mayfly")
-            .expect("the mayfly binary")
-            .env_clear()
-            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
-            .arg("--config")
-            .arg(&config)
-            .arg("--socket")
-            .arg(&socket)
-            .arg("doctor")
-            .output()
-            .expect("run mayfly");
+        let none = world.path("none");
+        let output = doctor_in_process(Some(config.clone()), Some(socket.clone()), false, &none);
         text(&output.stdout)
     };
     let warned = |folder: &Path| {

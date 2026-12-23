@@ -1,0 +1,49 @@
+{
+  "checks": [
+    {
+      "name": "service",
+      "verdict": "ok",
+      "detail": "installed and loaded (whether mayflyd runs is the daemon check)"
+    },
+    {
+      "name": "tart_version",
+      "verdict": "ok",
+      "detail": "2.41.1, a supported version"
+    },
+    {
+      "name": "tart_home",
+      "verdict": "ok",
+      "detail": "DIR/state/tart: private, with its deployment marker"
+    },
+    {
+      "name": "disk",
+      "verdict": "ok",
+      "detail": "200 GiB free at DIR/state/tart, 50 GiB reserved"
+    },
+    {
+      "name": "memory",
+      "verdict": "ok",
+      "detail": "32768 MiB, 20480 MiB available, 8192 MiB reserved"
+    },
+    {
+      "name": "socket",
+      "verdict": "ok",
+      "detail": "DIR/state/mayfly.sock: 0600 in a private directory, uid UID"
+    },
+    {
+      "name": "secrets",
+      "verdict": "ok",
+      "detail": "github.private_key (file:/keys/app.pem) resolves for uid UID"
+    },
+    {
+      "name": "sleep",
+      "verdict": "ok",
+      "detail": "the host does not sleep when idle (`pmset`: sleep 0)"
+    },
+    {
+      "name": "clock",
+      "verdict": "ok",
+      "detail": "2s ahead of the `Date` of api.github.com"
+    }
+  ]
+}
