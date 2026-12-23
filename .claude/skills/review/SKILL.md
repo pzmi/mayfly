@@ -98,9 +98,9 @@ delete without proof is HIGH.
 
 **Scale-set listener** (plan §7.2): inbox record, statistics and desired count commit in one
 transaction **before** `DeleteMessage` (ack after commit); a redelivered message is a no-op;
-`AcquireJobs` is idempotent per request id; demand is
-`min(C, TotalAssignedJobs + warm_registered)`, never counting messages or adding
-`TotalRunningJobs`; the poller never waits on VM work; 401/403/429 and Retry-After honoured.
+`AcquireJobs` is idempotent per request id; demand is the trusted jobs that wait, with
+`totalAssignedJobs` as its ceiling and never its source (ADR 0028 and 0069, as amended), never a
+count of messages; the poller never waits on VM work; 401/403/429 and Retry-After honoured.
 
 **Directives and delivery** (plan §5.4, ADR 0034): a directive is a `DirectiveIssued` event (no
 outbox table) carrying a `SecretHandle`, never a JIT config; durable consumers progress by
@@ -124,6 +124,17 @@ tree, cancellable and joined or bounded on shutdown; no blocking I/O on the runt
 `spawn_blocking` (the SQLite writer thread is the one owner of the connection); no lock held
 across `.await`; bounded channels; startup follows plan §10's order; SIGTERM drains safely; the
 state dir is `flock`ed, `0700`, the socket and DB `0600`.
+
+**Upgrade, time and waiting**: ask what the change does on its first start over months of
+journal, when the wall clock steps either way, and when a message is delivered late or twice.
+Every await that a peer, a child or a lock can hold has a deadline or a documented reason for
+none, and is inside the cancel select. An event or reason the change treats as "any other" is
+listed and judged one by one: a catch-all arm that decides a failure, a retry or a cleanup is
+MEDIUM.
+
+**What an operator is told**: a check that could not look says so and never reports `ok`; a
+suggested command, run as printed by the reader it is printed for, repairs the fault and breaks
+nothing that works (try it); a message names what was recorded, not what was asked.
 
 **Formal conformance** (ver §6, D10): a lifecycle, scheduling, recovery, scale-set or link
 change updates the Quint model, named scenarios and the conformance driver in the same change
@@ -155,7 +166,8 @@ deviation is recorded in `doc/plan.md`/`doc/tasks.md` in the same commit or is a
 decision without an ADR (crate boundary, dependency of consequence, protocol, security or
 recovery policy, rule exception) is MEDIUM; code contradicting an Accepted ADR is MEDIUM, HIGH
 if it loosens a security or architecture rule. A Proposed decision flipped to Accepted by an
-agent is MEDIUM.
+agent is MEDIUM. Text that credits the owner with more than the record of the decision holds (a
+default, a number, a later step the implementer chose) is a finding, fixed before landing.
 
 **Tests** (ver §2): each `Accept:` clause has a test that would fail without the change, at the
 lowest level that can fail for its reason; names `should_<outcome>_when_<condition>` with
