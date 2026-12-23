@@ -8,7 +8,12 @@
     {
       "name": "image_manifests",
       "verdict": "ok",
-      "detail": "no pool's manifest is writable by group or others"
+      "detail": "every pool's manifest is owned by root or the user doctor runs as, and is not writable by group or others"
+    },
+    {
+      "name": "folders",
+      "verdict": "ok",
+      "detail": "no folder above the configuration or a manifest lets another user swap it"
     },
     {
       "name": "tart",

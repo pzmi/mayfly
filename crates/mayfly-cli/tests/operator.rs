@@ -123,6 +123,7 @@ max_running = 2
             ),
         )
         .expect("the config");
+        set_mode(&world.config(), 0o644);
         world
     }
 
@@ -386,8 +387,10 @@ fn should_report_every_check_when_doctor_runs_against_a_ready_daemon() {
     assert_eq!(world.normalised(&text(&json.stdout)), golden("doctor"));
     assert!(
         text(&human.stdout).starts_with(
-            "ok   config: valid\nok   image_manifests: no pool's manifest is writable by group or \
-             others\nok   tart: found on PATH\n"
+            "ok   config: valid\nok   image_manifests: every pool's manifest is owned by root or the \
+             user doctor runs as, and is not writable by group or others\nok   folders: no folder \
+             above the configuration or a manifest lets another user swap it\nok   tart: found on \
+             PATH\n"
         ),
         "{}",
         text(&human.stdout)
@@ -419,6 +422,111 @@ fn should_fail_doctor_when_a_pool_manifest_is_writable() {
             "{}",
             text(&doctor.stdout)
         );
+    }
+}
+
+#[test]
+fn should_fail_doctor_when_the_config_is_writable() {
+    // given: the config group-writable, then writable by others; no daemon runs
+    let world = World::new();
+    let config = world.config().display().to_string();
+    let socket = world.path("no.sock").display().to_string();
+
+    for mode in [0o664, 0o646] {
+        set_mode(&world.config(), mode);
+        set_mode(&world.path("lin.toml"), mode);
+
+        // when
+        let doctor = world.mayfly(&["--socket", &socket, "doctor"]);
+
+        // then: both refusals, the config's and the manifest's, each in the daemon's own line
+        assert_eq!(doctor.status.code(), Some(1));
+        let stdout = text(&doctor.stdout);
+        for expected in [
+            format!(
+                "FAIL config: config: {config} is writable by group or others (mode 0{mode:o}): \
+                 whoever can write it chooses what mayfly runs (fix: chmod go-w '{config}')\n"
+            ),
+            format!(
+                "FAIL image_manifests: pools[0].image_manifest: {}",
+                world.path("lin.toml").display()
+            ),
+        ] {
+            assert!(stdout.contains(&expected), "{stdout}");
+        }
+    }
+}
+
+#[test]
+fn should_warn_in_doctor_when_others_can_write_a_folder_above() {
+    // given: the config and the manifest in private folders beside each other, so that neither
+    // folder is above the other file; no daemon runs
+    let world = World::new();
+    let [conf, images] = ["conf", "images"].map(|name| world.path(name));
+    private_dir(&conf);
+    private_dir(&images);
+    std::fs::rename(world.path("lin.toml"), images.join("lin.toml")).expect("move the manifest");
+    let config = conf.join("config.toml");
+    let text_of = std::fs::read_to_string(world.config()).expect("the config");
+    std::fs::write(&config, text_of.replace("lin.toml", "images/lin.toml")).expect("the config");
+    set_mode(&config, 0o644);
+    let socket = world.path("no.sock");
+    let doctor = || {
+        let output = Command::cargo_bin("mayfly")
+            .expect("the mayfly binary")
+            .env_clear()
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
+            .arg("--config")
+            .arg(&config)
+            .arg("--socket")
+            .arg(&socket)
+            .arg("doctor")
+            .output()
+            .expect("run mayfly");
+        text(&output.stdout)
+    };
+    let warned = |folder: &Path| {
+        format!(
+            "{}: group or others can write to this folder",
+            folder.display()
+        )
+    };
+
+    // when
+    set_mode(&images, 0o770);
+    let one = doctor();
+    set_mode(&conf, 0o707);
+    let two = doctor();
+
+    // then: each unsafe folder is named, once, as a warning
+    assert!(
+        one.contains(&format!("warn folders: {}", warned(&images))),
+        "{one}"
+    );
+    assert_eq!(one.matches("can write to this folder").count(), 1, "{one}");
+    assert!(two.contains(&warned(&conf)), "{two}");
+    assert!(two.contains(&warned(&images)), "{two}");
+    assert_eq!(two.matches("can write to this folder").count(), 2, "{two}");
+    assert!(two.contains("ok   config: valid\n"), "{two}");
+}
+
+#[test]
+fn should_say_the_manifests_folders_were_not_checked_when_the_config_does_not_load() {
+    // given: a config that does not parse, then none at its path
+    let world = World::new();
+    std::fs::write(world.config(), "schema_version = 7\n").expect("the config");
+    let socket = world.path("no.sock").display().to_string();
+    let expected = "warn folders: the configuration did not load: the manifests' folders were not \
+                    checked\n";
+
+    // when
+    let unparsed = text(&world.mayfly(&["--socket", &socket, "doctor"]).stdout);
+    std::fs::remove_file(world.config()).expect("remove the config");
+    let missing = text(&world.mayfly(&["--socket", &socket, "doctor"]).stdout);
+
+    // then
+    for stdout in [unparsed, missing] {
+        assert!(stdout.contains(expected), "{stdout}");
     }
 }
 
@@ -593,6 +701,9 @@ fn should_validate_a_configuration_offline_when_config_validate_runs() {
     )
     .expect("a bad config");
 
+    // and a configuration `mayflyd` would refuse to start over: validate reads it all the same
+    set_mode(&world.config(), 0o666);
+
     // when
     let valid = world.mayfly(&["config", "validate", &world.config().display().to_string()]);
     let invalid = world.mayfly(&[
@@ -601,8 +712,10 @@ fn should_validate_a_configuration_offline_when_config_validate_runs() {
         &world.path("bad.toml").display().to_string(),
     ]);
     let usage = world.mayfly(&["pool", "frobnicate"]);
+    let status = world.mayfly(&["status"]);
 
-    // then
+    // then: status read it too, to find the socket, where no daemon listens
+    assert_eq!(status.status.code(), Some(69), "{}", text(&status.stderr));
     assert_eq!(valid.status.code(), Some(0), "{}", text(&valid.stderr));
     assert!(
         text(&valid.stdout).starts_with("configuration valid: "),

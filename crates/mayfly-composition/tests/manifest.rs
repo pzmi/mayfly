@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use mayfly_composition::config::{Config, ConfigErrorKind, GuestOs};
 use mayfly_composition::manifest::{Arch, Manifest, ManifestErrors, ManifestLoadError, resolve};
+use mayfly_composition::trusted_file::{Fault, effective_uid};
 use mayfly_control_domain::attempt::GuestOs as DomainOs;
 use mayfly_control_domain::image::{ImageManifest, RunnerVersion};
 use mayfly_domain::PoolName;
@@ -361,6 +362,19 @@ fn manifest_file(dir: &Path, name: &str, mode: u32) -> PathBuf {
     path
 }
 
+/// Makes the file at `path`, just written here, a third user's for the returned mayfly user, and
+/// returns its owner too. Only root can give a file away; anyone else asks as a user that does
+/// not own it, so the same refusal is reached whoever runs the test.
+fn foreign_to(path: &Path) -> (u32, u32) {
+    let me = effective_uid();
+    if me == 0 {
+        std::os::unix::fs::chown(path, Some(65534), None).unwrap_or_else(|e| panic!("{e}"));
+        (65534, 0)
+    } else {
+        (me, me + 1)
+    }
+}
+
 fn chmod(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap_or_else(|e| panic!("{e}"));
 }
@@ -375,10 +389,10 @@ fn should_refuse_the_manifest_when_group_or_others_can_write_it() {
         let path = manifest_file(dir.path(), "mac.toml", mode);
 
         // when
-        let refused = Manifest::load_trusted(&path);
+        let refused = Manifest::load_trusted(&path, effective_uid());
 
         // then: refused for the configuration's exit code, the file and the mending `chmod` named
-        let Err(error @ ManifestLoadError::Writable { .. }) = refused else {
+        let Err(error @ ManifestLoadError::Refused { .. }) = refused else {
             panic!("{mode:o}: {refused:?}");
         };
         assert_eq!(error.exit_code(), 78);
@@ -394,6 +408,28 @@ fn should_refuse_the_manifest_when_group_or_others_can_write_it() {
 }
 
 #[test]
+fn should_refuse_the_manifest_when_a_third_user_owns_it() {
+    // given: a private manifest of a user that is neither root nor mayfly's
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let path = manifest_file(dir.path(), "mac.toml", 0o600);
+    let (owner, mayfly) = foreign_to(&path);
+
+    // when
+    let refused = Manifest::load_trusted(&path, mayfly);
+
+    // then
+    assert_eq!(
+        refused.map(|_| ()).map_err(|e| e.to_string()),
+        Err(format!(
+            "{path} is owned by uid {owner}, neither root nor uid {mayfly}, the user mayfly runs \
+             as: its owner can change it, and whoever can write it chooses the runner; run `sudo \
+             chown {mayfly} '{path}'`",
+            path = path.display()
+        ))
+    );
+}
+
+#[test]
 fn should_read_the_manifest_when_only_its_owner_can_write_it() {
     // given
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
@@ -403,7 +439,7 @@ fn should_read_the_manifest_when_only_its_owner_can_write_it() {
         let path = manifest_file(dir.path(), &format!("{mode:o}.toml"), mode);
 
         // when
-        let loaded = Manifest::load_trusted(&path);
+        let loaded = Manifest::load_trusted(&path, effective_uid());
 
         // then
         assert_eq!(loaded.ok(), Some(macos()), "{mode:o}");
@@ -422,7 +458,7 @@ fn should_report_the_read_failure_when_the_manifest_cannot_be_read() {
 
     for path in [missing, directory] {
         // when
-        let refused = Manifest::load_trusted(&path);
+        let refused = Manifest::load_trusted(&path, effective_uid());
 
         // then
         assert!(
@@ -444,14 +480,14 @@ fn should_judge_the_target_when_the_manifest_is_a_symlink() {
 
     // when
     let (accepted, refused) = (
-        Manifest::load_trusted(&to_private),
-        Manifest::load_trusted(&to_shared),
+        Manifest::load_trusted(&to_private, effective_uid()),
+        Manifest::load_trusted(&to_shared, effective_uid()),
     );
 
     // then
     assert!(accepted.is_ok(), "{accepted:?}");
     assert!(
-        matches!(&refused, Err(ManifestLoadError::Writable { path, mode: 0o664 }) if *path == to_shared),
+        matches!(&refused, Err(ManifestLoadError::Refused { path, fault: Fault::Writable { mode: 0o664, .. } }) if *path == to_shared),
         "{refused:?}"
     );
 }
@@ -463,7 +499,7 @@ fn should_quote_the_path_in_the_chmod_when_it_holds_a_space_and_a_quote() {
     let path = manifest_file(dir.path(), "Bo's images.toml", 0o664);
 
     // when
-    let refused = Manifest::load_trusted(&path).map(|_| ());
+    let refused = Manifest::load_trusted(&path, effective_uid()).map(|_| ());
 
     // then
     let text = refused.map_or_else(|e| e.to_string(), |()| String::new());

@@ -46,9 +46,14 @@ use std::time::Duration;
 
 use mayfly_adapter_sqlite::{SqliteJournal, SqliteOptions};
 use mayfly_adapter_tart::FloorFile;
-use mayfly_composition::daemon::{DaemonError, Options, Ready, child_environment, run_with};
+use mayfly_composition::config::Config;
+use mayfly_composition::daemon::{
+    DaemonError, Options, Ready, child_environment, load_as, run_with,
+};
+use mayfly_composition::manifest::{Manifest, resolve};
 use mayfly_composition::paths::{self, Places, PlatformEnv};
 use mayfly_composition::supervise::{Seams, SessionCut, Shutdown, Stops};
+use mayfly_composition::trusted_file::effective_uid;
 use mayfly_control::journal::Journal as _;
 use mayfly_control::placement::image_instance;
 use mayfly_control::store::{AggregateStore, NoNotifier, decode_event, stream_of};
@@ -252,6 +257,7 @@ max_running = 2
 "#,
         );
         std::fs::write(world.config(), config).expect("the config");
+        world.config_mode(0o644);
         world
     }
 
@@ -282,9 +288,11 @@ max_running = 2
     }
 
     fn manifest_mode(&self, mode: u32) {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(self.manifest(), std::fs::Permissions::from_mode(mode))
-            .expect("the manifest's mode");
+        set_mode(&self.manifest(), mode);
+    }
+
+    fn config_mode(&self, mode: u32) {
+        set_mode(&self.config(), mode);
     }
 
     /// The fake run directly, as an operator's own `tart` with this home would.
@@ -1586,6 +1594,151 @@ fn should_refuse_to_start_when_a_pool_manifest_names_a_tag() {
     assert!(
         !world.state().join("journal.db").exists(),
         "nothing was started"
+    );
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("the mode");
+}
+
+/// Refused with the configuration's exit code, the config and its `chmod` named, before an
+/// identity or a journal was written.
+fn assert_config_refused(world: &World, mode: u32, (code, report): (Option<i32>, String)) {
+    assert_eq!(code, Some(78), "{report}");
+    let path = world.config().display().to_string();
+    let expected = format!(
+        "config: {path} is writable by group or others (mode 0{mode:o}): whoever can write it \
+         chooses what mayfly runs (fix: chmod go-w '{path}')"
+    );
+    assert!(report.contains(&expected), "{report}");
+    assert!(
+        !world.state().join("journal.db").exists() && !world.state().join("host-id").exists(),
+        "nothing was started"
+    );
+}
+
+#[test]
+fn should_refuse_to_start_when_the_config_is_writable_in_the_all_role() {
+    // given
+    let world = World::new(true);
+    world.config_mode(0o664);
+
+    // when
+    let ended = run_until_exit(&world, "all");
+
+    // then
+    assert_config_refused(&world, 0o664, ended);
+}
+
+#[test]
+fn should_refuse_to_start_when_the_config_is_writable_in_the_control_role() {
+    // given: others may write it, the group may not
+    let world = World::new(true);
+    world.config_mode(0o646);
+
+    // when
+    let ended = run_until_exit(&world, "control");
+
+    // then
+    assert_config_refused(&world, 0o646, ended);
+}
+
+#[test]
+fn should_refuse_to_start_when_the_config_is_writable_in_the_data_role() {
+    // given
+    let world = World::new(true);
+    world.config_mode(0o620);
+
+    // when
+    let ended = run_until_exit(&world, "data");
+
+    // then
+    assert_config_refused(&world, 0o620, ended);
+}
+
+/// Makes `path`, one of this user's files, a third user's for the returned mayfly user, and
+/// returns its owner too. Only root can give a file away; anyone else asks as a user that does
+/// not own it.
+fn foreign_to(path: &Path) -> (u32, u32) {
+    let me = effective_uid();
+    if me == 0 {
+        std::os::unix::fs::chown(path, Some(65534), None).expect("give the file away");
+        (65534, 0)
+    } else {
+        (me, me + 1)
+    }
+}
+
+/// The problem and the command that a third user's file is refused with.
+fn assert_names_the_owner(report: &str, path: &Path, (owner, mayfly): (u32, u32)) {
+    let path = path.display();
+    let problem = format!(
+        "{path} is owned by uid {owner}, neither root nor uid {mayfly}, the user mayfly runs as"
+    );
+    let fix = format!("sudo chown {mayfly} '{path}'");
+    assert!(
+        report.contains(&problem) && report.contains(&fix),
+        "{report}"
+    );
+}
+
+/// Root gives the file away and runs the binary. No one else can, so there the daemon's own load
+/// is asked as a user that does not own the file: the same refusal whoever runs the test.
+#[test]
+fn should_refuse_to_start_when_a_third_user_owns_the_config() {
+    // given
+    let world = World::new(true);
+    let users = foreign_to(&world.config());
+
+    // when
+    let report = if effective_uid() == 0 {
+        let (code, report) = run_until_exit(&world, "all");
+        assert_eq!(code, Some(78), "{report}");
+        report
+    } else {
+        match load_as(&world.config(), &world.env, users.1) {
+            Ok(_) => panic!("the daemon's load took a third user's config"),
+            Err(refused) => refused.to_string(),
+        }
+    };
+
+    // then
+    assert_names_the_owner(&report, &world.config(), users);
+    assert!(
+        !world.state().join("journal.db").exists(),
+        "nothing started"
+    );
+}
+
+/// As root, the binary. Anyone else owns the config too, so asking as another user would refuse
+/// that first: there the manifests are read as `daemon::load` reads them.
+#[test]
+fn should_refuse_to_start_when_a_third_user_owns_a_manifest() {
+    // given
+    let world = World::new(true);
+    let users = foreign_to(&world.manifest());
+
+    // when
+    let report = if effective_uid() == 0 {
+        let (code, report) = run_until_exit(&world, "all");
+        assert_eq!(code, Some(78), "{report}");
+        report
+    } else {
+        let config = Config::load(&world.config()).expect("the config");
+        let images = config.images.as_ref().expect("images");
+        let problems = resolve(&config.pools, images, |path| {
+            Manifest::load_trusted(path, users.1)
+        })
+        .expect_err("a third user's manifest was taken");
+        problems.iter().map(ToString::to_string).collect()
+    };
+
+    // then
+    assert_names_the_owner(&report, &world.manifest(), users);
+    assert!(
+        !world.state().join("journal.db").exists(),
+        "nothing started"
     );
 }
 
@@ -3358,6 +3511,7 @@ mod placement {
             config.push_str(&format!("\n[shutdown]\nbusy_wait = \"{wait}\"\n"));
         }
         std::fs::write(world.config(), config).expect("the config");
+        world.config_mode(0o644);
         world
     }
 

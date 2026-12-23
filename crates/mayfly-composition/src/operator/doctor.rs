@@ -7,11 +7,22 @@
 //! permissions against what the options need, ADR 0045). RT-04 added `metrics`: the endpoint's
 //! address from `status`, or "metrics off" when `[metrics] listen` is not set (ADR 0092, owner,
 //! 2026-12-21); off is the default, so it is `ok`, a note rather than a warning. OPS-10 added
-//! `image_manifests`: the mode of each pool's manifest, judged as `mayflyd` judges it at start.
+//! `image_manifests`: each pool's manifest, judged as `mayflyd` judges it at start. OPS-12 judges
+//! the configuration the same way (in `config`) and added `folders`: a warning for a folder above
+//! either that another user can write to.
+//!
+//! **Whose user.** A file's owner is accepted when it is root or the user mayfly runs as
+//! ([`crate::trusted_file`]), and `doctor` knows only its own user, which need not be
+//! `mayflyd`'s. So it judges for its own user and says so beside a refusal; run as root, where
+//! a file of another user's may be exactly the daemon's, it warns instead of failing and
+//! suggests no `chown`, unless the files belong to two such users. An `ok`
+//! means root or `doctor`'s own user owns the file: run it as `mayflyd`'s user for an answer
+//! about the daemon. Pinned by `tests::should_say_only_what_it_can_when_the_owner_is_another_user`.
 //!
 //! Each check is `ok`, `warn` or `fail`; any `fail` makes `mayfly doctor` exit 1. Pinned by
 //! `crates/mayfly-cli/tests/operator.rs::should_report_every_check_when_doctor_runs_against_a_ready_daemon`.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -20,7 +31,8 @@ use serde::{Deserialize, Serialize};
 use super::client;
 use super::wire::{Reaper, Request, Status, Trust};
 use crate::config::{Config, LoadError};
-use crate::manifest;
+use crate::manifest::{self, ManifestLoadError};
+use crate::trusted_file::{self, Fault};
 
 /// One check's verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,8 +112,10 @@ pub enum SocketFrom {
 #[must_use]
 pub fn run(config: Option<&Path>, socket: &Path, from: SocketFrom, path: Option<&OsStr>) -> Report {
     let mut checks = Vec::new();
-    let loaded = config.map(Config::load);
-    checks.push(match &loaded {
+    let euid = trusted_file::effective_uid();
+    let inspected = config.map(|path| (path, Config::inspect(path, euid)));
+    let loaded = inspected.as_ref().map(|(_, (loaded, _))| loaded);
+    checks.push(match &inspected {
         None if from == SocketFrom::Named => check(
             "config",
             Verdict::Warn,
@@ -112,10 +126,11 @@ pub fn run(config: Option<&Path>, socket: &Path, from: SocketFrom, path: Option<
             Verdict::Warn,
             "no --config given: not checked; the socket is looked for in the default places",
         ),
-        Some(Ok(_)) => check("config", Verdict::Ok, "valid"),
-        Some(Err(e)) => check("config", Verdict::Fail, e.to_string()),
+        Some((path, (loaded, fault))) => config_check(path, loaded, *fault, euid),
     });
-    checks.push(manifests_check(loaded.as_ref()));
+    let config_owner = other_owner(inspected.as_ref().and_then(|(_, (_, fault))| *fault));
+    checks.push(manifests_check(loaded, euid, config_owner));
+    checks.push(folders_check(config, loaded));
     checks.push(match path.and_then(|p| on_path("tart", p)) {
         Some(_) => check("tart", Verdict::Ok, "found on PATH"),
         None => check("tart", Verdict::Fail, "no executable `tart` on PATH"),
@@ -194,18 +209,139 @@ pub fn run(config: Option<&Path>, socket: &Path, from: SocketFrom, path: Option<
     Report { checks }
 }
 
+/// What `doctor` says of `line`, the daemon's refusal of `subject` (the field and the path) for
+/// a user `euid` that is `doctor`'s own (see the module's **Whose user**). `writable` judges the
+/// file again for its owner, so that a root `doctor` still fails a file no user's `mayflyd` would
+/// take. A root `doctor`'s warning gives no `chown`: giving a daemon user's private file to root
+/// would stop that daemon reading it.
+fn judged(
+    subject: &str,
+    fault: Fault,
+    euid: u32,
+    line: String,
+    writable: impl FnOnce(u32) -> Option<String>,
+) -> (Verdict, String) {
+    let Fault::OwnedByOther { owner, .. } = fault else {
+        return (Verdict::Fail, line);
+    };
+    if euid != 0 {
+        return (
+            Verdict::Fail,
+            format!(
+                "{line} (judged for uid {euid}, the user doctor runs as: run doctor as mayflyd's \
+                 user before changing the owner)"
+            ),
+        );
+    }
+    if let Some(line) = writable(owner) {
+        return (Verdict::Fail, line);
+    }
+    (
+        Verdict::Warn,
+        format!(
+            "{subject} is owned by uid {owner}: doctor runs as root and cannot tell which user \
+             mayflyd runs as; only a mayflyd run as uid {owner} accepts that owner, so run doctor \
+             as mayflyd's user"
+        ),
+    )
+}
+
+/// The `config` check: the file read and judged once ([`Config::inspect`]), a refusal in the
+/// daemon's own line, its parse problems beside it. Pinned by
+/// `crates/mayfly-cli/tests/operator.rs::should_fail_doctor_when_the_config_is_writable`.
+fn config_check(
+    path: &Path,
+    loaded: &Result<Config, LoadError>,
+    fault: Option<Fault>,
+    euid: u32,
+) -> Check {
+    let refusal = |fault| LoadError::Refused {
+        path: path.to_path_buf(),
+        fault,
+    };
+    let Some(fault) = fault else {
+        return match loaded {
+            Ok(_) => check("config", Verdict::Ok, "valid"),
+            Err(e) => check("config", Verdict::Fail, e.to_string()),
+        };
+    };
+    let subject = format!("config: {}", path.display());
+    let line = refusal(fault).to_string();
+    let (mut verdict, mut detail) = judged(&subject, fault, euid, line, |owner| {
+        let (_, again) = Config::inspect(path, owner);
+        again.map(|fault| refusal(fault).to_string())
+    });
+    if let Err(e) = loaded {
+        verdict = Verdict::Fail;
+        detail = format!("{detail}; {e}");
+    }
+    check("config", verdict, detail)
+}
+
+/// The user a refusal of `fault` is about, when it is about the owner.
+fn other_owner(fault: Option<Fault>) -> Option<u32> {
+    match fault {
+        Some(Fault::OwnedByOther { owner, .. }) => Some(owner),
+        _ => None,
+    }
+}
+
+/// One pool's manifest as `doctor` sees it, or nothing to say, and its owner when that is why it
+/// is refused.
+fn manifest_finding(
+    index: usize,
+    path: &Path,
+    euid: u32,
+) -> Option<(Verdict, String, Option<u32>)> {
+    // a missing one is left to the open, which says why
+    if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
+        return Some((
+            Verdict::Warn,
+            format!(
+                "pools[{index}].image_manifest: {}: not a regular file: not checked",
+                path.display()
+            ),
+            None,
+        ));
+    }
+    let lines = |error| {
+        manifest::load_problems(index, error)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let error = manifest::open_trusted(path, euid).err()?;
+    let ManifestLoadError::Refused { fault, .. } = &error else {
+        return Some((Verdict::Fail, lines(error), None));
+    };
+    let (fault, subject) = (
+        *fault,
+        format!("pools[{index}].image_manifest: {}", path.display()),
+    );
+    let (verdict, line) = judged(&subject, fault, euid, lines(error), |owner| {
+        manifest::open_trusted(path, owner).err().map(lines)
+    });
+    Some((verdict, line, other_owner(Some(fault))))
+}
+
 /// The `image_manifests` check: each pool's manifest opened as `mayflyd` opens it
-/// ([`manifest::open_trusted`]), `fail` with the daemon's own line when group or others may write
-/// it or it cannot be opened. Its content is not judged here (`mayfly image verify`, and
-/// `mayflyd` at start). What is not a regular file (a FIFO, a directory) is a `warn` and is not
-/// opened, so `doctor` never waits on a FIFO. Without a configuration that loads there is no manifest to look at: a
-/// `warn` that says so, as the `config` check does. It reads the files as the user `doctor` runs
-/// as. Pinned by
+/// ([`manifest::open_trusted`]), `fail` with the daemon's own line when it is refused or cannot
+/// be opened. Its content is not judged here (`mayfly image verify`, and `mayflyd` at start).
+/// What is not a regular file (a FIFO, a directory) is a `warn` and is not opened, so `doctor`
+/// never waits on a FIFO. Without a configuration that loads there is no manifest to look at: a
+/// `warn` that says so, as the `config` check does. A root `doctor` fails when `config_owner` and
+/// the manifests' owners are two users besides root, since no `mayflyd` accepts both. Pinned by
+/// `doctor::tests::should_fail_as_root_when_the_files_belong_to_two_users`,
 /// `crates/mayfly-cli/tests/operator.rs::should_fail_doctor_when_a_pool_manifest_is_writable`,
 /// `should_name_the_second_pool_when_only_its_manifest_is_writable`,
 /// `should_warn_without_opening_it_when_a_manifest_is_not_a_regular_file` and
 /// `should_say_there_was_nothing_to_check_when_doctor_has_no_config`.
-fn manifests_check(loaded: Option<&Result<Config, LoadError>>) -> Check {
+fn manifests_check(
+    loaded: Option<&Result<Config, LoadError>>,
+    euid: u32,
+    config_owner: Option<u32>,
+) -> Check {
     let name = "image_manifests";
     let config = match loaded {
         None => {
@@ -224,34 +360,79 @@ fn manifests_check(loaded: Option<&Result<Config, LoadError>>) -> Check {
         }
         Some(Ok(config)) => config,
     };
-    let mut fails = Vec::new();
-    let mut warns = Vec::new();
-    for (index, pool) in config.pools.iter().enumerate() {
-        let path = &pool.image_manifest;
-        // a missing one is left to the open, which says why
-        if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
-            warns.push(format!(
-                "pools[{index}].image_manifest: {}: not a regular file: not checked",
-                path.display()
-            ));
-        } else if let Err(error) = manifest::open_trusted(path) {
-            let problems = manifest::load_problems(index, error);
-            fails.extend(problems.iter().map(ToString::to_string));
-        }
+    let mut owners: BTreeSet<u32> = config_owner.into_iter().collect();
+    let mut findings: Vec<(Verdict, String)> = config
+        .pools
+        .iter()
+        .enumerate()
+        .filter_map(|(index, pool)| manifest_finding(index, &pool.image_manifest, euid))
+        .map(|(verdict, line, owner)| {
+            owners.extend(owner);
+            (verdict, line)
+        })
+        .collect();
+    if euid == 0 && owners.len() > 1 {
+        let owners: Vec<String> = owners.iter().map(ToString::to_string).collect();
+        findings.push((
+            Verdict::Fail,
+            format!(
+                "the configuration and the manifests belong to more than one user besides root \
+                 (uids {}), so no mayflyd accepts them all",
+                owners.join(", ")
+            ),
+        ));
     }
-    let verdict = if !fails.is_empty() {
+    let verdict = if findings.iter().any(|(v, _)| *v == Verdict::Fail) {
         Verdict::Fail
-    } else if !warns.is_empty() {
-        Verdict::Warn
-    } else {
+    } else if findings.is_empty() {
         return check(
             name,
             Verdict::Ok,
-            "no pool's manifest is writable by group or others",
+            "every pool's manifest is owned by root or the user doctor runs as, and is not \
+             writable by group or others",
+        );
+    } else {
+        Verdict::Warn
+    };
+    // the failures first
+    findings.sort_by_key(|(v, _)| *v != Verdict::Fail);
+    let lines: Vec<String> = findings.into_iter().map(|(_, line)| line).collect();
+    check(name, verdict, lines.join("; "))
+}
+
+/// The `folders` check: `warn` naming each folder above the configuration or a pool's manifest
+/// that another user can write to ([`trusted_file::unsafe_folders`]); `mayflyd` starts all the
+/// same. Without a configuration that loads the manifests are not known, which it says, as a
+/// `warn`. Pinned by
+/// `crates/mayfly-cli/tests/operator.rs::should_warn_in_doctor_when_others_can_write_a_folder_above`
+/// and `should_say_the_manifests_folders_were_not_checked_when_the_config_does_not_load`.
+fn folders_check(config: Option<&Path>, loaded: Option<&Result<Config, LoadError>>) -> Check {
+    let name = "folders";
+    let Some(path) = config else {
+        return check(
+            name,
+            Verdict::Warn,
+            "no --config given: there were no folders to check",
         );
     };
-    fails.append(&mut warns);
-    check(name, verdict, fails.join("; "))
+    let loaded = loaded.and_then(|loaded| loaded.as_ref().ok());
+    let pools = loaded.map_or(&[][..], |config| &config.pools);
+    let mut found = trusted_file::unsafe_folders(
+        std::iter::once(path).chain(pools.iter().map(|pool| pool.image_manifest.as_path())),
+    );
+    if loaded.is_none() {
+        found.push(
+            "the configuration did not load: the manifests' folders were not checked".to_owned(),
+        );
+    }
+    if found.is_empty() {
+        return check(
+            name,
+            Verdict::Ok,
+            "no folder above the configuration or a manifest lets another user swap it",
+        );
+    }
+    check(name, Verdict::Warn, found.join("; "))
 }
 
 /// The `metrics` check: `status`'s metrics address (RT-04, ADR 0092). Always `ok`: the endpoint
@@ -450,9 +631,98 @@ fn reaper_check(socket: &Path) -> Check {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
 
     use super::*;
+
+    #[test]
+    fn should_say_only_what_it_can_when_the_owner_is_another_user() {
+        // given: the daemon's line, for a file of uid 502
+        let other = |euid| Fault::OwnedByOther { owner: 502, euid };
+        let line = || "the daemon's line".to_owned();
+        let not_writable = |owner| {
+            assert_eq!(owner, 502);
+            None
+        };
+
+        // when
+        let ask = |fault, euid, writable: Option<String>| {
+            judged("config: /c", fault, euid, line(), |_| writable)
+        };
+        let as_a_user = ask(other(501), 501, None);
+        let as_root = judged("config: /c", other(0), 0, line(), not_writable);
+        let as_root_over_a_writable = ask(other(0), 0, Some("chmod".to_owned()));
+        let mode = Fault::Writable {
+            mode: 0o664,
+            sudo: false,
+        };
+        let writable = ask(mode, 0, None);
+
+        // then: a user's doctor fails and names whom it judged for; root's cannot tell and gives
+        // no `chown`, unless no user's mayflyd would take the file; the mode does not depend on
+        // who asks
+        assert_eq!(
+            as_a_user,
+            (
+                Verdict::Fail,
+                "the daemon's line (judged for uid 501, the user doctor runs as: run doctor as \
+                 mayflyd's user before changing the owner)"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            as_root,
+            (
+                Verdict::Warn,
+                "config: /c is owned by uid 502: doctor runs as root and cannot tell which user \
+                 mayflyd runs as; only a mayflyd run as uid 502 accepts that owner, so run doctor \
+                 as mayflyd's user"
+                    .to_owned()
+            )
+        );
+        assert_eq!(as_root_over_a_writable, (Verdict::Fail, "chmod".to_owned()));
+        assert_eq!(writable, (Verdict::Fail, line()));
+    }
+
+    #[test]
+    fn should_fail_as_root_when_the_files_belong_to_two_users() {
+        // given: a manifest of one user and a configuration of another; only root can give a file
+        // away, anyone else asks as root over its own
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let manifest = dir.path().join("lin.toml");
+        std::fs::write(&manifest, "").unwrap_or_else(|e| panic!("{e}"));
+        let me = trusted_file::effective_uid();
+        let owner = if me == 0 {
+            std::os::unix::fs::chown(&manifest, Some(65534), None)
+                .unwrap_or_else(|e| panic!("{e}"));
+            65534
+        } else {
+            me
+        };
+        let minimal = include_str!("../../tests/fixtures/config/valid/minimal.toml").replace(
+            "/etc/mayfly/images/mac.toml",
+            &manifest.display().to_string(),
+        );
+        let loaded = Ok(Config::parse(&minimal).unwrap_or_else(|e| panic!("{e}")));
+
+        // when
+        let [same, two] = [owner, owner - 1]
+            .map(|config_owner| manifests_check(Some(&loaded), 0, Some(config_owner)));
+
+        // then
+        let expected = format!(
+            "more than one user besides root (uids {}, {owner}), so no mayflyd accepts them all",
+            owner - 1
+        );
+        assert_eq!(
+            (same.verdict, two.verdict),
+            (Verdict::Warn, Verdict::Fail),
+            "{}",
+            same.detail
+        );
+        assert!(two.detail.contains(&expected), "{}", two.detail);
+        assert!(!two.detail.contains("chown"), "{}", two.detail);
+    }
 
     #[test]
     fn should_judge_each_trust_report_when_doctor_reads_it() {

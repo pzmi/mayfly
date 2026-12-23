@@ -210,6 +210,7 @@ use crate::operator::server::{Listener, Operators, Service};
 use crate::paths::{self, Places, PlatformEnv};
 use crate::state_dir::{StateDirError, StateDirLock};
 use crate::supervise::{Cuttable, Notifier, Seams, SessionCut, Shutdown, ShutdownSignal, Stops};
+use crate::trusted_file;
 
 /// How often every consumer catches up and the reconciler passes without a kick: the
 /// level-triggered floor under the kicks (a lost kick costs at most this).
@@ -452,11 +453,16 @@ fn missing(field: &str, problem: &str, fix: &str) -> ConfigError {
 /// The daemon's configuration: the file valid, `[images]` present and every pool's image
 /// manifest valid and consistent with the deployment ([`manifest::resolve`], ADR 0091), each
 /// problem named (exit 78). Without `[images]` the manifests are not read, so that one problem
-/// is reported alone: their checks need the repository it names. A manifest group or others may
-/// write is refused ([`Manifest::load_trusted`]); every role loads through here, so it holds in
-/// `--role all`, `control` and `data`, and it is judged once, at the process's start. Pinned by
-/// `tests/daemon.rs::should_refuse_to_start_when_a_manifest_is_writable_in_the_all_role`,
-/// `..._in_the_control_role` and `..._in_the_data_role`.
+/// is reported alone: their checks need the repository it names. The configuration and every
+/// manifest must be root's or this user's and not writable by group or others
+/// ([`crate::trusted_file`]); a refused configuration is not read at all. Every role loads
+/// through here, so it holds in `--role all`, `control` and `data`, and it is judged at the
+/// process's start only. Pinned by
+/// `tests/daemon.rs::should_refuse_to_start_when_a_manifest_is_writable_in_the_all_role` and
+/// `should_refuse_to_start_when_the_config_is_writable_in_the_all_role`, each with its
+/// `_control_role` and `_data_role` twins, and
+/// `should_refuse_to_start_when_a_third_user_owns_the_config` and
+/// `should_refuse_to_start_when_a_third_user_owns_a_manifest`.
 ///
 /// `[host]`'s sizing keys are optional: absent, each is measured, read
 /// from the image's OCI manifest or Apple's limit ([`crate::sizing`], ADR 0052's amendment of
@@ -467,7 +473,16 @@ fn missing(field: &str, problem: &str, fix: &str) -> ConfigError {
 /// # Errors
 /// [`LoadError`] when the file does not load or lacks what the daemon needs.
 pub fn load(path: &Path, env: &PlatformEnv) -> Result<Loaded, LoadError> {
-    let config = Config::load(path)?;
+    load_as(path, env, trusted_file::effective_uid())
+}
+
+/// [`load`] for a `mayflyd` run as `euid`, the user the files' owner is compared with. [`load`]
+/// passes the process's own; a test passes another, since only root can give a file away.
+///
+/// # Errors
+/// As [`load`].
+pub fn load_as(path: &Path, env: &PlatformEnv, euid: u32) -> Result<Loaded, LoadError> {
+    let config = Config::load_trusted(path, euid)?;
     let mut errors = Vec::new();
     let places = paths::resolve(
         config.state_dir.as_deref(),
@@ -489,9 +504,11 @@ pub fn load(path: &Path, env: &PlatformEnv) -> Result<Loaded, LoadError> {
         ));
     }
     let resolved = config.images.as_ref().and_then(|images| {
-        manifest::resolve(&config.pools, images, Manifest::load_trusted)
-            .map_err(|found| errors.extend(found))
-            .ok()
+        manifest::resolve(&config.pools, images, |manifest| {
+            Manifest::load_trusted(manifest, euid)
+        })
+        .map_err(|found| errors.extend(found))
+        .ok()
     });
     match (places, config.images.clone(), resolved) {
         (Some(places), Some(images), Some(resolved)) if errors.is_empty() => Ok(Loaded {
@@ -2309,6 +2326,13 @@ impl Daemon<'_> {
     }
 }
 
+/// The `[log] level` `mayflyd` run as `euid` logs at: the default for a file it does not act on.
+/// Pinned by `tests::should_log_at_the_default_when_the_config_is_refused`.
+fn log_level(path: &Path, euid: u32) -> tracing::Level {
+    Config::load_trusted(path, euid)
+        .map_or(crate::logging::DEFAULT_LEVEL, |config| config.log.level)
+}
+
 /// Runs `mayflyd` in `role` on its own runtime until SIGTERM, or Ctrl-C's escalation ends it
 /// ([`crate::supervise::on_signals`]: the graceful stop, a warning on stderr, then P24): the
 /// binary's whole body, under umask `077`. Each run's ready line goes to stdout ([`Ready`]'s
@@ -2323,9 +2347,7 @@ pub fn serve(options: Options, role: Role) -> Result<(), DaemonError> {
     // the process's one subscriber (GH-08, RT-04), before anything can log: JSON lines on
     // stderr at `[log] level`; a file that does not load logs at the default, and the run then
     // refuses it with the configuration's own report
-    let level = Config::load(&options.config)
-        .map_or(crate::logging::DEFAULT_LEVEL, |config| config.log.level);
-    crate::logging::install(level);
+    crate::logging::install(log_level(&options.config, trusted_file::effective_uid()));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -2372,6 +2394,7 @@ pub fn serve(options: Options, role: Role) -> Result<(), DaemonError> {
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+    use std::os::unix::fs::PermissionsExt as _;
 
     use mayfly_control_domain::host::Host;
     use mayfly_domain::PoolName;
@@ -2409,6 +2432,31 @@ mod tests {
             .pool_terms
             .get(&lin)
             .map(|t| t.open)
+    }
+
+    #[test]
+    fn should_log_at_the_default_when_the_config_is_refused() {
+        // given: a configuration that asks for debug, private, then writable by its group
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let path = dir.path().join("config.toml");
+        let minimal =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config/valid/minimal.toml");
+        let text = std::fs::read_to_string(minimal).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(&path, format!("{text}\n[log]\nlevel = \"debug\"\n"))
+            .unwrap_or_else(|e| panic!("{e}"));
+
+        // when
+        let [private, shared] = [0o600, 0o664].map(|mode| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+                .unwrap_or_else(|e| panic!("{e}"));
+            log_level(&path, trusted_file::effective_uid())
+        });
+
+        // then
+        assert_eq!(
+            (private, shared),
+            (tracing::Level::DEBUG, crate::logging::DEFAULT_LEVEL)
+        );
     }
 
     #[test]

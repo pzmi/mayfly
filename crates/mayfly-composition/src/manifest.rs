@@ -38,12 +38,11 @@
 //!   other pin of that runner package, and a digest has one manifest across the pools.
 //!
 //! **Whoever can write a manifest chooses the runner** (its checksum joins the data plane's pin
-//! table), so `mayflyd` and `mayfly doctor` refuse one writable by group or others
-//! ([`Manifest::load_trusted`], ADR 0091 decision 8, owner 2026-12-21). Only the file's own
-//! permission bits are judged, on the file opened and then read. A symlinked manifest is
-//! followed, so it is its target that is judged (`chmod` follows the link too). Not judged, each
-//! a limitation in `doc/security.md`: the file's owner, the directories above it and above a
-//! link's target, an ACL the mode bits do not show, and the configuration file that names it.
+//! table), so `mayflyd` and `mayfly doctor` refuse one that someone else may have written:
+//! [`crate::trusted_file`]'s rule, the one the configuration file is held to, on the file opened
+//! and then read ([`Manifest::load_trusted`], ADR 0091 decision 8, owner, 2026-12-21 and
+//! 2026-12-23). A symlinked manifest is followed, so it is its target that is judged (`chmod`
+//! and `chown` follow the link too).
 //!
 //! The host requirement of schema 1 is `arch` (Tart runs arm64 guests on Apple silicon, the
 //! product's host, ADR 0003); a later requirement is a new key, which an older build refuses.
@@ -52,7 +51,6 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::io::Read as _;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use mayfly_control_domain::attempt::GuestOs as DomainOs;
@@ -65,12 +63,10 @@ use crate::config::{
     describe, enum_text, image_repository_ok, runner_version_ok, sha256_ok, syntax_error,
 };
 use crate::exit_code;
+use crate::trusted_file::{self, Fault};
 
 /// The manifest schema this build reads.
 pub const MANIFEST_SCHEMA: i64 = 1;
-
-/// The write bits of group and others: a manifest with either is refused.
-const GROUP_OTHER_WRITE: u32 = 0o022;
 
 const TOP_KEYS: &[&str] = &[
     "schema",
@@ -150,17 +146,18 @@ impl Manifest {
         Self::parse(&text).map_err(ManifestLoadError::Invalid)
     }
 
-    /// [`Manifest::load`] for a manifest that is to be acted on: the file is opened once
-    /// ([`open_trusted`]) and the file whose mode was judged is the one read, so a file swapped
-    /// in at the path after the check is not what is parsed. Pinned by
+    /// [`Manifest::load`] for a manifest that is to be acted on by a mayfly run as `euid`: the
+    /// file is opened once ([`open_trusted`]) and the file that was judged is the one read, so a
+    /// file swapped in at the path after the check is not what is parsed. Pinned by
     /// `tests::should_parse_the_opened_file_when_another_has_taken_its_path`,
-    /// `tests/manifest.rs::should_refuse_the_manifest_when_group_or_others_can_write_it` and
-    /// `should_read_the_manifest_when_only_its_owner_can_write_it`.
+    /// `tests/manifest.rs::should_refuse_the_manifest_when_group_or_others_can_write_it`,
+    /// `should_read_the_manifest_when_only_its_owner_can_write_it` and
+    /// `should_refuse_the_manifest_when_a_third_user_owns_it`.
     ///
     /// # Errors
-    /// [`ManifestLoadError`]; [`ManifestLoadError::Writable`] before anything is parsed.
-    pub fn load_trusted(path: &Path) -> Result<Self, ManifestLoadError> {
-        read_opened(open_trusted(path)?, path)
+    /// [`ManifestLoadError`]; [`ManifestLoadError::Refused`] before anything is parsed.
+    pub fn load_trusted(path: &Path, euid: u32) -> Result<Self, ManifestLoadError> {
+        read_opened(open_trusted(path, euid)?, path)
     }
 
     /// Validates manifest text. Pure: reads no file, no environment and no registry.
@@ -480,41 +477,25 @@ impl fmt::Display for ManifestErrors {
 
 impl std::error::Error for ManifestErrors {}
 
-/// Opens the manifest at `path` for reading, following a symlink, and refuses it when group or
-/// others may write the opened file. Pinned by
+/// Opens the manifest at `path` for reading and refuses it under [`trusted_file`]'s rule for a
+/// mayfly run as `euid`. Pinned by
 /// `tests/manifest.rs::should_judge_the_target_when_the_manifest_is_a_symlink`.
 ///
 /// # Errors
-/// [`ManifestLoadError::Read`] or [`ManifestLoadError::Writable`].
-pub fn open_trusted(path: &Path) -> Result<File, ManifestLoadError> {
-    let file = File::open(path).map_err(|source| ManifestLoadError::Read {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    refuse_writable(&file, path)?;
-    Ok(file)
-}
-
-/// Judges the mode of the open `file` (`fstat`), never of whatever is at `path` by now; `path`
-/// only names it in a refusal. Pinned by
-/// `tests::should_judge_the_open_file_when_another_has_taken_its_path`.
-fn refuse_writable(file: &File, path: &Path) -> Result<(), ManifestLoadError> {
-    let mode = file
-        .metadata()
-        .map_err(|source| ManifestLoadError::Read {
+/// [`ManifestLoadError::Read`] or [`ManifestLoadError::Refused`].
+pub fn open_trusted(path: &Path, euid: u32) -> Result<File, ManifestLoadError> {
+    let (file, fault) =
+        trusted_file::open(path, euid).map_err(|source| ManifestLoadError::Read {
             path: path.to_path_buf(),
             source,
-        })?
-        .permissions()
-        .mode()
-        & 0o7777;
-    if mode & GROUP_OTHER_WRITE != 0 {
-        return Err(ManifestLoadError::Writable {
+        })?;
+    match fault {
+        Some(fault) => Err(ManifestLoadError::Refused {
             path: path.to_path_buf(),
-            mode,
-        });
+            fault,
+        }),
+        None => Ok(file),
     }
-    Ok(())
 }
 
 /// Parses what the open `file` holds, never what is at `path` by now; `path` only names it in
@@ -529,21 +510,8 @@ fn read_opened(mut file: File, path: &Path) -> Result<Manifest, ManifestLoadErro
     Manifest::parse(&text).map_err(ManifestLoadError::Invalid)
 }
 
-/// The command that takes the refused bits away and no others, the path quoted for a shell.
-fn chmod_of(path: &Path) -> String {
-    format!(
-        "chmod go-w '{}'",
-        path.display().to_string().replace('\'', r"'\''")
-    )
-}
-
-/// What is wrong with a manifest of `mode` at `path`.
-fn writable_problem(path: &Path, mode: u32) -> String {
-    format!(
-        "{} is writable by group or others (mode {mode:04o}): whoever can write it chooses the runner",
-        path.display()
-    )
-}
+/// What a writer of a manifest chooses.
+const STAKE: &str = "chooses the runner";
 
 /// Why a manifest file did not load.
 #[derive(Debug)]
@@ -557,12 +525,12 @@ pub enum ManifestLoadError {
     },
     /// The file was read and is not a valid manifest.
     Invalid(ManifestErrors),
-    /// Group or others may write the file ([`open_trusted`]).
-    Writable {
+    /// The file is one someone else may have written ([`open_trusted`]).
+    Refused {
         /// The path asked for.
         path: PathBuf,
-        /// The opened file's permission bits.
-        mode: u32,
+        /// What is wrong with the opened file.
+        fault: Fault,
     },
 }
 
@@ -581,11 +549,11 @@ impl fmt::Display for ManifestLoadError {
                 write!(f, "cannot read image manifest {}: {source}", path.display())
             }
             Self::Invalid(errors) => errors.fmt(f),
-            Self::Writable { path, mode } => write!(
+            Self::Refused { path, fault } => write!(
                 f,
                 "{}; run `{}`",
-                writable_problem(path, *mode),
-                chmod_of(path)
+                fault.problem(path, STAKE),
+                fault.fix(path)
             ),
         }
     }
@@ -625,10 +593,10 @@ pub fn load_problems(index: usize, error: ManifestLoadError) -> Vec<ConfigError>
             format!("cannot be read: {source}"),
             "write the image's manifest there; `mayfly image verify <path>` checks one".to_owned(),
         )],
-        ManifestLoadError::Writable { path, mode } => vec![mismatch(
+        ManifestLoadError::Refused { path, fault } => vec![mismatch(
             index,
-            writable_problem(&path, mode),
-            chmod_of(&path),
+            fault.problem(&path, STAKE),
+            fault.fix(&path),
         )],
         ManifestLoadError::Invalid(found) => found
             .0
@@ -734,6 +702,8 @@ pub fn resolve(
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
     use super::*;
 
     #[test]
@@ -747,7 +717,8 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
             .unwrap_or_else(|e| panic!("{e}"));
         std::fs::write(&other, "not a manifest").unwrap_or_else(|e| panic!("{e}"));
-        let opened = open_trusted(&path).unwrap_or_else(|e| panic!("{e}"));
+        let opened =
+            open_trusted(&path, trusted_file::effective_uid()).unwrap_or_else(|e| panic!("{e}"));
         std::fs::rename(&other, &path).unwrap_or_else(|e| panic!("{e}"));
 
         // when
@@ -755,28 +726,5 @@ mod tests {
 
         // then
         assert!(read.is_ok(), "{read:?}");
-    }
-
-    #[test]
-    fn should_judge_the_open_file_when_another_has_taken_its_path() {
-        // given: a group-writable file, opened, then a private one renamed over its path
-        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
-        let [path, other] = ["mac.toml", "other.toml"].map(|name| dir.path().join(name));
-        for (file, mode) in [(&path, 0o664), (&other, 0o600)] {
-            std::fs::write(file, "").unwrap_or_else(|e| panic!("{e}"));
-            std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode))
-                .unwrap_or_else(|e| panic!("{e}"));
-        }
-        let opened = File::open(&path).unwrap_or_else(|e| panic!("{e}"));
-        std::fs::rename(&other, &path).unwrap_or_else(|e| panic!("{e}"));
-
-        // when
-        let judged = refuse_writable(&opened, &path);
-
-        // then
-        assert!(
-            matches!(judged, Err(ManifestLoadError::Writable { mode: 0o664, .. })),
-            "{judged:?}"
-        );
     }
 }

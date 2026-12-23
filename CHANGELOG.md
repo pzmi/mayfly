@@ -13,6 +13,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   your manifest is `0664`** (the usual result of creating it under umask `002`), run
   `chmod go-w <manifest>`, which the refusal prints with the path, and start `mayflyd` again
   (`doc/runbook.md`).
+- The same rule now covers the configuration file, and both files must be owned by root or the
+  user `mayflyd` runs as; the refusal prints the `chmod` or `chown`. `mayfly doctor` reports
+  both in its `config` and `image_manifests` checks, judged for the user it runs as, and its new
+  `folders` check warns about a folder above them that another user can write to. `mayfly config
+  validate` and the other commands judge neither (`doc/security.md`).
 
 ### Added
 

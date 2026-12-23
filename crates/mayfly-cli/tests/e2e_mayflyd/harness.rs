@@ -380,6 +380,7 @@ max_running = {max_running}
             ),
         )
         .expect("the config");
+        set_mode(&world.config(), 0o644);
         let runner = setup.job_ms.map_or_else(String::new, |ms| {
             format!("[[rule]]\nid = \"runner-job\"\ncommand = \"exec\"\narg0 = \"{LAUNCHER}\"\njob_ms = {ms}\n")
         });

@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -11,6 +12,7 @@ use mayfly_composition::config::{
     CapacityPolicy, Config, ConfigErrorKind, GithubScope, GuestOs, HostConfig, JOB_END_GRACE_FLOOR,
     LoadError, ProviderKind, Tier, TimeOfDay, plan_policy,
 };
+use mayfly_composition::trusted_file::effective_uid;
 use mayfly_control_domain::capacity;
 use mayfly_control_domain::demand::{EventName, RepositoryName, TrustPolicy};
 use mayfly_domain::SecretRef;
@@ -990,4 +992,102 @@ fn should_refuse_the_metrics_address_when_it_is_unspecified_or_ipv4_mapped() {
             "{address}"
         );
     }
+}
+
+/// The minimal configuration in `dir`, its mode set whatever the umask.
+fn config_file(dir: &std::path::Path, name: &str, mode: u32) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, minimal()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    path
+}
+
+#[test]
+fn should_refuse_the_config_when_group_or_others_can_write_it() {
+    // given: each way group or others may write, the group's and others' bits alone and both
+    let dir = tempfile::tempdir().unwrap();
+
+    for mode in [0o620, 0o602, 0o664, 0o646, 0o666] {
+        let path = config_file(dir.path(), "config.toml", mode);
+
+        // when
+        let refused = Config::load_trusted(&path, effective_uid()).unwrap_err();
+
+        // then
+        assert_eq!(refused.exit_code(), 78);
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "config: {path} is writable by group or others (mode 0{mode:o}): whoever can \
+                 write it chooses what mayfly runs (fix: chmod go-w '{path}')",
+                path = path.display()
+            )
+        );
+    }
+}
+
+#[test]
+fn should_read_the_config_when_only_its_owner_can_write_it() {
+    // given
+    let dir = tempfile::tempdir().unwrap();
+
+    for mode in [0o644, 0o600, 0o400] {
+        let path = config_file(dir.path(), &format!("{mode:o}.toml"), mode);
+
+        // when
+        let loaded = Config::load_trusted(&path, effective_uid());
+
+        // then
+        assert!(loaded.is_ok(), "{mode:o}: {loaded:?}");
+    }
+}
+
+#[test]
+fn should_suggest_no_command_when_the_config_is_not_a_regular_file() {
+    // given: a directory anyone may write, as `/tmp` is
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shared");
+    fs::create_dir(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o1777)).unwrap();
+
+    // when
+    let refused = Config::load_trusted(&path, effective_uid()).unwrap_err();
+
+    // then
+    assert_eq!(refused.exit_code(), 78);
+    assert_eq!(
+        refused.to_string(),
+        format!(
+            "cannot read configuration {}: not a regular file",
+            path.display()
+        )
+    );
+}
+
+#[test]
+fn should_refuse_the_config_when_a_third_user_owns_it() {
+    // given: only root can give a file away; anyone else asks as a user that does not own it
+    let dir = tempfile::tempdir().unwrap();
+    let path = config_file(dir.path(), "config.toml", 0o600);
+    let me = effective_uid();
+    let (owner, mayfly) = if me == 0 {
+        std::os::unix::fs::chown(&path, Some(65534), None).unwrap();
+        (65534, 0)
+    } else {
+        (me, me + 1)
+    };
+
+    // when
+    let refused = Config::load_trusted(&path, mayfly).unwrap_err();
+
+    // then
+    assert_eq!(
+        refused.to_string(),
+        format!(
+            "config: {path} is owned by uid {owner}, neither root nor uid {mayfly}, the user \
+             mayfly runs as: its owner can change it, and whoever can write it chooses what \
+             mayfly runs (fix: sudo chown {mayfly} '{path}')",
+            path = path.display()
+        )
+    );
 }

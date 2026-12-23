@@ -107,7 +107,7 @@ when it lands renumbers its record and every citation of it in the same commit.
 | [0082](0082-jit-configs-on-the-data-plane-and-the-guest-launcher-contract.md) | JIT configs on the data plane and the guest launcher contract | Accepted |
 | [0087](0087-service-owned-image-bases-a-durable-record-a-booted-base-and-pull-verification.md) | Service-owned image bases: a durable record, a booted base and pull verification | Accepted. Amended 2026-11-12 |
 | [0090](0090-trust-on-github-com-every-assigned-job-s-run-looked-up-before-a-runner.md) | Trust on github.com: every assigned job's run looked up before a runner | Accepted. Amended 2026-11-12. Amended 2026-12-22 |
-| [0091](0091-the-daemon-s-composition-one-run-per-session-its-configuration-and-identity.md) | The daemon's composition: one run per session, its configuration and identity | Accepted. Amended 2026-12-22 |
+| [0091](0091-the-daemon-s-composition-one-run-per-session-its-configuration-and-identity.md) | The daemon's composition: one run per session, its configuration and identity | Accepted. Amended 2026-12-22. Amended 2026-12-23 |
 | [0092](0092-the-metrics-endpoint-opt-in-loopback-only-pulled.md) | The metrics endpoint: opt-in, loopback only, pulled | Accepted |
 | [0093](0093-a-delivery-worker-wakes-when-a-marked-stream-falls-due.md) | A delivery worker wakes when a marked stream falls due | Accepted |
 | [0094](0094-split-roles-the-two-planes-as-two-processes-over-a-unix-socket.md) | Split roles: the two planes as two processes over a Unix socket | Accepted |

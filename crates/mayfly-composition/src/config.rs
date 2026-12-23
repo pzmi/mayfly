@@ -28,10 +28,16 @@
 //! - **Keys are never renamed** (compatibility rule); a breaking shape raises
 //!   [`SCHEMA_VERSION`]. Pinned by `tests/config.rs::should_accept_every_key_when_the_full_fixture_is_parsed`.
 //!
-//! The config file itself holds no secret, so it carries no permission requirement.
+//! The file holds no secret, but it says which manifests to use and can name a command to run for
+//! one, so a `mayflyd` acts only on a file that root or its own user owns and that neither group
+//! nor others may write ([`crate::trusted_file`], ADR 0091 decision 8;
+//! [`Config::load_trusted`]). [`Config::load`] judges nothing: it is for the commands that only
+//! read the file (`mayfly config validate`, and `--config` to find the socket).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::fs::File;
+use std::io::Read as _;
 use std::ops::RangeInclusive;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -46,6 +52,7 @@ use toml::{Table, Value};
 
 use crate::daemon::RUNNER_STATUS_EVERY;
 use crate::exit_code;
+use crate::trusted_file::{self, Fault};
 
 /// The schema this build reads.
 pub const SCHEMA_VERSION: i64 = 1;
@@ -588,6 +595,20 @@ pub enum LoadError {
     },
     /// The file was read and is not valid.
     Invalid(ConfigErrors),
+    /// The file is one someone else may have written ([`Config::load_trusted`]).
+    Refused {
+        /// The path asked for.
+        path: PathBuf,
+        /// What is wrong with the opened file.
+        fault: Fault,
+    },
+}
+
+fn unreadable(path: &Path, source: std::io::Error) -> LoadError {
+    LoadError::Read {
+        path: path.to_path_buf(),
+        source,
+    }
 }
 
 impl LoadError {
@@ -605,6 +626,12 @@ impl fmt::Display for LoadError {
                 write!(f, "cannot read configuration {}: {source}", path.display())
             }
             Self::Invalid(errors) => errors.fmt(f),
+            Self::Refused { path, fault } => write!(
+                f,
+                "config: {} (fix: {})",
+                fault.problem(path, "chooses what mayfly runs"),
+                fault.fix(path)
+            ),
         }
     }
 }
@@ -612,17 +639,65 @@ impl fmt::Display for LoadError {
 impl std::error::Error for LoadError {}
 
 impl Config {
-    /// Reads and validates the file at `path`.
+    /// Reads and validates the file at `path`, whoever may have written it: see
+    /// [`Config::load_trusted`] for a file that is to be acted on.
     ///
     /// # Errors
     ///
     /// [`LoadError::Read`] when the file cannot be read, [`LoadError::Invalid`] with every
     /// problem when it is not a valid configuration.
     pub fn load(path: &Path) -> Result<Self, LoadError> {
-        let text = std::fs::read_to_string(path).map_err(|source| LoadError::Read {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let file = File::open(path).map_err(|source| unreadable(path, source))?;
+        Self::read(file, path)
+    }
+
+    /// [`Config::load`] for a `mayflyd` run as `euid`: the file is opened once and refused under
+    /// [`crate::trusted_file`]'s rule before anything in it is read, so the file that was judged
+    /// is the one parsed. Pinned by
+    /// `tests::should_parse_the_judged_file_when_another_has_taken_its_path`,
+    /// `tests/config.rs::should_refuse_the_config_when_group_or_others_can_write_it` and
+    /// `should_refuse_the_config_when_a_third_user_owns_it`.
+    ///
+    /// # Errors
+    /// [`LoadError`]; [`LoadError::Refused`] before anything is parsed.
+    pub fn load_trusted(path: &Path, euid: u32) -> Result<Self, LoadError> {
+        Self::load_trusted_after(path, euid, || {})
+    }
+
+    /// [`Config::load_trusted`], `judged` run between the judgement and the read: where a test
+    /// puts another file at the path.
+    fn load_trusted_after(
+        path: &Path,
+        euid: u32,
+        judged: impl FnOnce(),
+    ) -> Result<Self, LoadError> {
+        let (file, fault) =
+            trusted_file::open(path, euid).map_err(|source| unreadable(path, source))?;
+        match fault {
+            Some(fault) => Err(LoadError::Refused {
+                path: path.to_path_buf(),
+                fault,
+            }),
+            None => {
+                judged();
+                Self::read(file, path)
+            }
+        }
+    }
+
+    /// What `mayfly doctor` reads: the file opened once, its content and its fault for a mayfly
+    /// run as `euid`, each reported whatever the other says.
+    pub(crate) fn inspect(path: &Path, euid: u32) -> (Result<Self, LoadError>, Option<Fault>) {
+        match trusted_file::open(path, euid) {
+            Ok((file, fault)) => (Self::read(file, path), fault),
+            Err(source) => (Err(unreadable(path, source)), None),
+        }
+    }
+
+    fn read(mut file: File, path: &Path) -> Result<Self, LoadError> {
+        let mut text = String::new();
+        file.read_to_string(&mut text)
+            .map_err(|source| unreadable(path, source))?;
         Self::parse(&text).map_err(LoadError::Invalid)
     }
 
@@ -1883,5 +1958,33 @@ impl Reader {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    #[test]
+    fn should_parse_the_judged_file_when_another_has_taken_its_path() {
+        // given: a valid private config, and an invalid one to take its path
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let [path, other] = ["config.toml", "other.toml"].map(|name| dir.path().join(name));
+        let valid =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config/valid/minimal.toml");
+        std::fs::copy(valid, &path).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(&other, "not a configuration").unwrap_or_else(|e| panic!("{e}"));
+
+        // when: the other file is renamed over the path once the first was judged
+        let loaded = Config::load_trusted_after(&path, trusted_file::effective_uid(), || {
+            std::fs::rename(&other, &path).unwrap_or_else(|e| panic!("{e}"));
+        });
+
+        // then
+        assert!(loaded.is_ok(), "{loaded:?}");
     }
 }

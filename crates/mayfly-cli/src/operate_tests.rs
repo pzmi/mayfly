@@ -443,6 +443,7 @@ fn should_report_each_check_when_doctor_meets_a_daemon_in_trouble() {
         human.1,
         "warn config: no --config given: not checked; the socket is the one --socket names\n\
          warn image_manifests: no --config given: there was no image manifest to check\n\
+         warn folders: no --config given: there were no folders to check\n\
          ok   tart: found on PATH\n\
          ok   daemon: mayflyd 9.9.9 answers: run 2, epoch 3, operating\n\
          warn ready: the run has not reported ready yet\n\

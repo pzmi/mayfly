@@ -8,6 +8,7 @@ Accepted (owner, 2026-12-21), with its two extensions: "Image manifests and pinn
 2026-11-12), decision 8's question answered there, and "The GitHub side" (RT-07, 2026-11-13).
 Amended 2026-12-22 (owner, ADR 0094): decision 3, for the split roles: under
 `--role control` a link that ends, at any point, is followed by the wait for the next data plane.
+Amended 2026-12-23 (owner): decision 8, the configuration file, a file's owner and the folders.
 
 ## Context
 
@@ -155,11 +156,35 @@ Numbered on from the decisions above.
    carries the runner checksum. **So `mayflyd` refuses to start when a manifest is writable by
    group or others, and `mayfly doctor` shows the same** (owner, 2026-12-21). Built by OPS-10
    (`manifest::open_trusted`): the mode is that of the opened file that is then read, so a symlink
-   is followed and its target judged. The decision covers the file's own mode. Its owner,
-   directories, ACLs and the configuration's mode were not put to the owner and are not judged;
-   `doc/security.md` records each as a limitation. Pinned by `tests/daemon.rs::should_refuse_to_start_when_a_manifest_is_writable_in_the_all_role`
+   is followed and its target judged. Pinned by
+   `tests/daemon.rs::should_refuse_to_start_when_a_manifest_is_writable_in_the_all_role`
    (and `_control_role`, `_data_role`), `tests/manifest.rs::should_refuse_the_manifest_when_group_or_others_can_write_it`
    and `mayfly-cli`'s `tests/operator.rs::should_fail_doctor_when_a_pool_manifest_is_writable`.
+
+   **Amendment, 2026-12-23.** The owner decided three points:
+
+   - The configuration file writable by group or others: refuse to start.
+   - The configuration file or a manifest owned by neither root nor the user mayfly runs as:
+     refuse to start.
+   - A folder above these files that other users can write to: warn in `mayfly doctor`; mayfly
+     still starts.
+
+   Turning that warning into a refusal is left open.
+
+   The rest is the implementer's (OPS-12): one rule, `trusted_file`, for both files, judged on
+   the opened file that is then read, against the effective uid; a refused configuration is not
+   parsed. `doctor` knows only its own user, so it judges for that one, says so beside an owner
+   refusal, and as root warns instead of failing over another user's file, suggests no `chown`,
+   and fails only when the files belong to two users besides root. What is not a regular file is
+   refused with no command. The folder warning
+   applies the daemon's directory rule (`verify::check_path`, sticky folders accepted) to the
+   path and to what it resolves to. Only `mayflyd` refuses: `config validate`, `image verify`
+   and the commands that read `state_dir` from `--config` judge nothing. ACLs, a change after
+   the start and a FIFO remain limitations (`doc/security.md`). Pinned by
+   `tests/daemon.rs::should_refuse_to_start_when_the_config_is_writable_in_the_all_role` (and its
+   twins), `should_refuse_to_start_when_a_third_user_owns_the_config` and
+   `should_refuse_to_start_when_a_third_user_owns_a_manifest` and
+   `mayfly-cli`'s `tests/operator.rs::should_warn_in_doctor_when_others_can_write_a_folder_above`.
 9. **The journal records `{os, runner_version, revision}`** (`ImageRegistered` v1, unchanged):
    what the control plane decides with. The rest stays in the file: the runner's checksum joins
    the data plane's pin table, which checks the package at the materialisation (ADR 0087
