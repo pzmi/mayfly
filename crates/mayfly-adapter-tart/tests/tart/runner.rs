@@ -130,21 +130,32 @@ fn should_keep_only_the_limit_and_mark_truncated_when_stdout_is_longer() {
 
 #[test]
 fn should_give_the_child_only_the_environment_it_is_given_when_the_caller_has_more() {
-    // given
-    let inherited = inherited_variable().expect("a variable of this test's environment");
-    let script = probe_script(&inherited);
-    let call = sh(&script, Duration::from_secs(30), 1024);
+    // given: a child that lists its environment, and one that looks for a variable of this
+    // test's, when this test has one that may not be passed on
+    let listing = sh("/usr/bin/env", Duration::from_secs(30), 4096);
+    let probe = inherited_variable().map(|name| probe_script(&name));
 
     // when
-    let ran = runtime().block_on(run(call));
+    let listed = runtime().block_on(run(listing));
+    let probed =
+        probe.map(|script| runtime().block_on(run(sh(&script, Duration::from_secs(30), 1024))));
 
-    // then
-    let Ran::Exited(exited) = ran else {
-        panic!("an exit, got {ran:?}");
+    // then: given nothing, it has only what a shell sets by itself
+    let stdout = |ran: Ran| match ran {
+        Ran::Exited(exited) => String::from_utf8_lossy(&exited.stdout).into_owned(),
+        other => panic!("an exit, got {other:?}"),
     };
-    assert_eq!(String::from_utf8_lossy(&exited.stdout), NOT_INHERITED);
+    for line in stdout(listed).lines() {
+        let name = line.split('=').next().unwrap_or_default();
+        assert!(
+            ["PATH", "PWD", "SHLVL", "_", "OLDPWD"].contains(&name),
+            "{line}"
+        );
+    }
+    if let Some(probed) = probed {
+        assert_eq!(stdout(probed), NOT_INHERITED);
+    }
 }
-
 #[test]
 fn should_answer_spawn_failed_when_the_program_does_not_exist() {
     // given

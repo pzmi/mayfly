@@ -753,17 +753,20 @@ async fn no_signal_to_run<W: ProviderWorld>(w: &mut W) -> Check {
 }
 
 async fn child_environment_cleared<W: ProviderWorld>(w: &mut W) -> Check {
-    let inherited = inherited_variable()
-        .ok_or("the test's environment has no variable to probe the children with")?;
+    // an empty environment has nothing to probe with, and nothing to leak: the allowlist
+    // below is then the whole check
+    let inherited = inherited_variable();
     w.seed_base(&base());
     let id = started(w, 1).await?;
     listing(w).await?;
     step("stop", w.provider().stop(&proof(1, &id), GRACE)).await?;
     for names in w.child_environments() {
-        ensure(
-            &format!("a child received {inherited} from the test's environment: {names:?}"),
-            !names.contains(&inherited),
-        )?;
+        if let Some(inherited) = &inherited {
+            ensure(
+                &format!("a child received {inherited} from the test's environment: {names:?}"),
+                !names.contains(inherited),
+            )?;
+        }
         let outside: Vec<&String> = names
             .iter()
             .filter(|name| !CHILD_ALLOWLIST.contains(&name.as_str()))

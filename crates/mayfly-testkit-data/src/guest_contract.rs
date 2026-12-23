@@ -522,9 +522,9 @@ async fn config_bound_to_its_vm<W: GuestWorld>(w: &mut W) -> Check {
 }
 
 async fn child_environment_cleared<W: GuestWorld>(w: &mut W) -> Check {
-    let Some(probe) = inherited_variable() else {
-        return Err("this process has no variable to probe with".to_owned());
-    };
+    // an empty environment has nothing to probe with, and nothing to leak: the allowlist
+    // below is then the whole check
+    let probe = inherited_variable();
     let id = w.boot(1).await?;
     w.hold(handle(), 1, CANARY);
     let _verified = w.transport().verify(&vm(1), nonce()).await;
@@ -532,7 +532,9 @@ async fn child_environment_cleared<W: GuestWorld>(w: &mut W) -> Check {
     let _status = w.transport().runner_status(&vm(1)).await;
     let _exported = w.transport().export_diagnostics(&vm(1)).await;
     for names in w.child_environments() {
-        if names.contains(&probe) {
+        if let Some(probe) = &probe
+            && names.contains(probe)
+        {
             return Err(format!("a child inherited {probe}: {names:?}"));
         }
         let extra: Vec<&String> = names
