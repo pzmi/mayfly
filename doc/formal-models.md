@@ -153,16 +153,18 @@ that model's guards and adds no reservation or start. The ghost counts the refus
 itself, each attempt carrying the row it was started in, and the invariants compare the policy's memory
 with that count. Negative controls, each the real relation with one rule changed: a report that ends
 every hold (the code before), a step for each refusal, no bound, a success ignored, one on a second try
-ignored, and all VMs at once, each caught by `triesArePaced`, `triesAreFew`, `waitIsEarned`,
+ignored, all VMs at once, and a quiet pace kept, which the next hold for another pool brings back
+(`keepingAQuietPaceIsCaughtTest`), each caught by `triesArePaced`, `triesAreFew`, `waitIsEarned`,
 `waitIsBounded` or `oneVmATry`; and a wait for the whole host, which a scenario shows to stop a pool
 that was refused nothing. `works` happens once here, while the code reads a VM's stage on every pass:
 that a VM already at work ends no pace is `tests/reconcile.rs`'s to show. The `mayfly-conformance`
 driver runs the real pass, `reconcile::plan_pass`, after every step, and compares how many VMs it
-reserves. `rowStep` is one pool's row alone (one pool, four attempts, no restart): it reaches a second
-VM started beside the one of a third try, nine steps from the start. The full `step` took 4369 s of a
-loaded machine to 8 steps and does not reach that; it is verified to 6 steps, and what this gives up,
-two pools or a restart in the seventh and eighth step, is left to the simulation, which runs both
-relations to 50 steps, and to the scenarios.
+reserves. `rowStep` is one pool's row alone (one pool, four attempts, no restart, and no step of 2 min):
+it reaches a second VM started beside the one of a third try, nine steps from the start. The full `step`
+took 4369 s of a loaded machine to 8 steps and does not reach that; it is verified to 6 steps, and what
+this gives up, two pools or a restart in the seventh and eighth step, is left to the simulation, which
+runs both relations to 50 steps, and to the scenarios. Neither bound reaches the 2 min wait, which takes
+a fourth refused try: only the scenarios and the simulation cover it.
 
 **Terminal mode's graceful stop** (RT-05a, RT-05b, ADR 0031's amendments) is in
 `formal/recovery.qnt`, the model of one host's runs across restarts: a run phase `stopping`

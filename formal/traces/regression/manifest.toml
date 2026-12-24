@@ -1046,3 +1046,13 @@ step = "oneVmAtATime"
 max_steps = 20
 seed = "0x5ce1"
 invariant = "allInvariants"
+
+[[trace]]
+file = "pace-heldForAnother.itf.json"
+model = "pace.qnt"
+main = "pace_traces"
+init = "tinit"
+step = "heldForAnother"
+max_steps = 20
+seed = "0x5ce1"
+invariant = "allInvariants"

@@ -86,6 +86,8 @@ module pace {
   pure val SECOND_TRY_IGNORED = "secondTryIgnored"
   /// A pool refused again starts whatever the report has room for.
   pure val ALL_AT_ONCE = "allAtOnce"
+  /// A pace that went quiet is kept, and the next hold makes it count again.
+  pure val QUIET_KEPT = "quietKept"
 
   pure def min2(x: int, y: int): int = if (x < y) x else y
   pure def max2(x: int, y: int): int = if (x > y) x else y
@@ -116,7 +118,6 @@ module pace {
   /// forgotten.
   def tryUnderWay(pool: str): bool = and {
     paces.get(pool).wait > 0,
-    not(quiet(paces.get(pool), now)),
     ATTEMPTS.exists(a => and {
       attempts.get(a).pool == pool,
       attempts.get(a).phase == STARTED,
@@ -156,10 +157,21 @@ module pace {
   pure def spent(n: int): int =
     if (n <= 2) 0 else if (n == 3) FIRST else 3 * FIRST + MAX * (n - 4)
 
-  /// Whether the pool's row is over because it was free of any hold for long.
-  def rowIsOver(p: str): bool =
+  /// Whether the pool's row is over at `t` because it was free of any hold for long.
+  def rowIsOverAt(p: str, t: int): bool =
     g.rows.get(p) == 0
-      or now - max2(g.last.get(p) + owed(g.rows.get(p)), g.heldAt) >= QUIET
+      or t - max2(g.last.get(p) + owed(g.rows.get(p)), g.heldAt) >= QUIET
+  def rowIsOver(p: str): bool = rowIsOverAt(p, now)
+
+  /// The ghost once the rows of `over` are over: what was started or refused in them counts no more.
+  def without(over: Set[str]): Ghost = { ...g,
+    rows: POOLS.mapBy(p => if (over.contains(p)) 0 else g.rows.get(p)),
+    first: POOLS.mapBy(p => if (over.contains(p)) NEVER else g.first.get(p)),
+    last: POOLS.mapBy(p => if (over.contains(p)) NEVER else g.last.get(p)),
+    tryOf: ATTEMPTS.mapBy(b => if (over.contains(attempts.get(b).pool)) 0 else g.tryOf.get(b)),
+    refusedIn: ATTEMPTS.mapBy(b =>
+      if (over.contains(attempts.get(b).pool)) 0 else g.refusedIn.get(b)),
+  }
 
   /// The VMs of the pool's try under way: started since the latest refused one, neither Prepared nor gone.
   def ofThisTry(p: str): Set[int] = ATTEMPTS.filter(b => and {
@@ -227,10 +239,7 @@ module pace {
       attempts' = attempts.set(a, { ...x, phase: WORKED }),
       paces' = if (proves and rule != SUCCESS_IGNORED) paces.set(p, FREE) else paces,
       g' = if (row > 0 and (g.tryOf.get(a) == row or g.refusedIn.get(a) == row))
-        { ...g, rows: g.rows.set(p, 0), first: g.first.set(p, NEVER), last: g.last.set(p, NEVER),
-          tryOf: ATTEMPTS.mapBy(b => if (attempts.get(b).pool == p) 0 else g.tryOf.get(b)),
-          refusedIn: ATTEMPTS.mapBy(b => if (attempts.get(b).pool == p) 0 else g.refusedIn.get(b)) }
-        else g,
+        without(Set(p)) else g,
       now' = now, held' = held,
     }
   }
@@ -250,14 +259,20 @@ module pace {
     now' = now, attempts' = attempts, paces' = paces, g' = g,
   }
 
-  /// Time goes on, and a pass runs.
-  action passes(d: int): bool = all {
+  /// Time goes on, and a pass runs. While the host is held no pool is free of a hold; else a pool free
+  /// for long has its pace forgotten there and then, so that a later hold, for whichever pool, does not
+  /// bring it back.
+  action passesBy(rule: str, d: int): bool = all {
     now + d <= MAX_NOW,
     now' = now + d,
-    paces' = if (held) paces.keys().mapBy(p => { ...paces.get(p), held: now + d }) else paces,
-    g' = if (held) { ...g, heldAt: now + d } else g,
+    paces' = paces.keys().mapBy(p =>
+      if (held) { ...paces.get(p), held: now + d }
+      else if (quiet(paces.get(p), now + d) and rule != QUIET_KEPT) FREE
+      else paces.get(p)),
+    g' = if (held) { ...g, heldAt: now + d } else without(POOLS.filter(p => rowIsOverAt(p, now + d))),
     held' = held, attempts' = attempts,
   }
+  action passes(d: int): bool = passesBy(RULE, d)
 
   /// mayfly restarts: the pace is lost, and the first pass reads the refusals of the live leases as
   /// new: they hold the host again, and those of VMs still to become Prepared begin a pace. A restart is
@@ -328,7 +343,7 @@ module pace {
   val oneVmATry = not(g.tooMany)
 
   /// triesAreFew: so a row of refused tries takes 30 s, 1 min, then 2 min each, first to last: within
-  /// any time there are at most three more of them than 2 min fit into it.
+  /// any time there are at most four more of them than 2 min fit into it.
   val triesAreFew = POOLS.forall(p =>
     g.rows.get(p) > 0 implies g.last.get(p) - g.first.get(p) >= spent(g.rows.get(p)))
 
@@ -437,6 +452,15 @@ module pace {
       .expect(and { admits("a"), paces.get("a").wait == 0, allInvariants })
   }
 
+  // the pace is forgotten then, and another pool's refusal does not bring it back
+  run anotherPoolsHoldBringsNoPaceBackTest = {
+    init.then(refusedStart(1, "a")).then(refusedStart(2, "a")).then(passes(1)).then(passes(10))
+      .expect(not(paces.get("a").paced))
+      .then(starts(3, "b")).then(refused(3)).then(passes(1)).then(reports)
+      .then(starts(4, "a")).expect(admits("a")).then(starts(5, "a")).then(refused(4))
+      .expect(and { paces.get("a").wait == 0, allInvariants })
+  }
+
   // a host held for long, no report coming, is not quiet
   run aLongHoldIsNotQuietTest = {
     init.then(refusedStart(1, "a")).then(starts(2, "a")).then(refused(2)).then(passes(1))
@@ -482,6 +506,13 @@ module pace {
       .then(refusedStart(3, "a")).then(passes(1)).then(passes(1)).then(refusedStart(4, "a"))
       .then(passes(4)).then(starts(5, "a")).then(refusedBy(NO_BOUND, 5))
       .expect(not(waitIsEarned)).then(reports).then(passes(4)).expect(not(waitIsBounded))
+  }
+
+  run keepingAQuietPaceIsCaughtTest = {
+    init.then(refusedStart(1, "a")).then(refusedStart(2, "a")).then(passes(1))
+      .then(passesBy(QUIET_KEPT, 10)).expect(not(waitIsEarned))
+      .then(starts(3, "b")).then(refused(3)).then(passes(1)).then(reports)
+      .then(starts(4, "a")).expect(not(admits("a")))
   }
 
   run ignoringASuccessIsCaughtTest = {
@@ -536,6 +567,11 @@ module pace_traces {
     s("starts", 5, "a"), s("refused", 5, "a"), s("works", 5, "a"), REPORTS, s("starts", 6, "a"),
   ]
 
+  // "a" refused twice, then quiet; the host held for "b"; then two of "a" together, a first refusal
+  pure val HELD_FOR_ANOTHER = refusedStart(1, "a").concat(refusedStart(2, "a"))
+    .concat([wait(1), wait(10), s("starts", 3, "b"), s("refused", 3, "b"), wait(1), REPORTS])
+    .concat([s("starts", 4, "a"), s("starts", 5, "a"), s("refused", 4, "a"), REPORTS])
+
   action tinit = all { P::init, pc' = 0 }
 
   action recorded(st: Stim): bool = {
@@ -559,4 +595,5 @@ module pace_traces {
   action oneTryOfTwoPools = script(ONE_TRY_OF_TWO_POOLS)
   action quietOrLongHeld = script(QUIET_OR_LONG_HELD)
   action oneVmAtATime = script(ONE_VM_AT_A_TIME)
+  action heldForAnother = script(HELD_FOR_ANOTHER)
 }

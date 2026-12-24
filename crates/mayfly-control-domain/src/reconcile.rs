@@ -810,12 +810,12 @@ const fn works(stage: RunnerStage) -> bool {
 
 /// How many VMs of `pool` may be started on `host` now for its pace there (CP-30): none while it
 /// waits or while the one started since its latest refusal is still to become Prepared, else one.
-/// `None`: it has no pace, that of a first refusal or a quiet one, and nothing limits it.
+/// `None`: it has no pace, or that of a first refusal, and nothing limits it.
 fn vms_to_try(memory: &PassMemory, host: &HostView, pool: &PoolView, now: Millis) -> Option<u32> {
     let pace = memory
         .paces
         .get(&(host.host_id.clone(), pool.pool.clone()))
-        .filter(|p| pace::one_at_a_time(p, now))?;
+        .filter(|p| pace::one_at_a_time(p))?;
     let under_way = host.leases.iter().any(|l| {
         l.pool == pool.pool
             && !l.quarantined
@@ -863,12 +863,35 @@ fn end_paces(host: &HostView, paces: &mut BTreeMap<(HostId, PoolName), Pace>) {
 
 /// The memory after reading every refusal: a refusal not read before holds its host at the
 /// report in force now, and moves the pace of its pool there; if its VM became Prepared since, it
-/// ends that pace. A hold ends once a newer report is applied.
+/// ends that pace. What one pass reads has no order: such an end counts first, so another VM's refusal
+/// begins a new pace. A hold ends once a newer report is applied.
+///
+/// A pace gone quiet is dropped before anything is read, or the next hold, for whichever pool, would
+/// count for it again. Not where the hold of the last pass still lasts: there no pool was free of a hold
+/// since, however long ago that pass was. Pinned by
+/// `tests/reconcile.rs::should_count_a_first_refusal_when_another_pool_was_refused_after_a_quiet_time`,
+/// `should_not_forget_the_pace_when_the_host_was_held_for_long` and
+/// `should_read_the_same_when_refused_attempts_come_in_another_order`.
 fn read_refusals(hosts: &[HostView], before: &PassMemory, now: Millis) -> PassMemory {
     let mut memory = before.clone();
+    memory.held.retain(|host_id, at| {
+        hosts
+            .iter()
+            .find(|h| &h.host_id == host_id)
+            .is_some_and(|h| report_order(h) <= *at)
+    });
+    for ((host_id, _), pace) in &mut memory.paces {
+        if memory.held.contains_key(host_id) {
+            pace.held = now;
+        }
+    }
+    memory.paces.retain(|(host_id, _), pace| {
+        hosts.iter().any(|h| &h.host_id == host_id) && !pace::quiet(pace, now)
+    });
     let mut live = BTreeSet::new();
     for host in hosts {
         end_paces(host, &mut memory.paces);
+        let mut refused: BTreeMap<&PoolName, BTreeSet<AttemptId>> = BTreeMap::new();
         for lease in &host.leases {
             live.insert(lease.attempt_id);
             if let Some(revision) = lease.refusal
@@ -876,38 +899,31 @@ fn read_refusals(hosts: &[HostView], before: &PassMemory, now: Millis) -> PassMe
             {
                 memory.refusals.insert(lease.attempt_id, revision);
                 memory.held.insert(host.host_id.clone(), report_order(host));
-                let key = (host.host_id.clone(), lease.pool.clone());
                 if works(lease.stage) {
                     // refused, tried again and Prepared before this pass read any of it
+                    let key = (host.host_id.clone(), lease.pool.clone());
                     memory.paces.remove(&key);
-                    continue;
+                } else {
+                    refused
+                        .entry(&lease.pool)
+                        .or_default()
+                        .insert(lease.attempt_id);
                 }
-                let started = host
-                    .leases
-                    .iter()
-                    .filter(|l| l.pool == lease.pool && l.stage != RunnerStage::NotStarted)
-                    .map(|l| l.attempt_id)
-                    .collect();
-                let pace = pace::refused(memory.paces.get(&key), lease.attempt_id, &started, now);
-                memory.paces.insert(key, pace);
             }
+        }
+        for (pool, attempts) in refused {
+            let started = host
+                .leases
+                .iter()
+                .filter(|l| l.pool == *pool && l.stage != RunnerStage::NotStarted)
+                .map(|l| l.attempt_id)
+                .collect();
+            let key = (host.host_id.clone(), pool.clone());
+            let pace = pace::refused(memory.paces.get(&key), &attempts, &started, now);
+            memory.paces.insert(key, pace);
         }
     }
     memory.refusals.retain(|attempt, _| live.contains(attempt));
-    memory.held.retain(|host_id, at| {
-        hosts
-            .iter()
-            .find(|h| &h.host_id == host_id)
-            .is_some_and(|h| report_order(h) <= *at)
-    });
-    memory
-        .paces
-        .retain(|(host_id, _), _| hosts.iter().any(|h| &h.host_id == host_id));
-    for ((host_id, _), pace) in &mut memory.paces {
-        if before.held.contains_key(host_id) && memory.held.contains_key(host_id) {
-            pace.held = now;
-        }
-    }
     memory
 }
 

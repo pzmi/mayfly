@@ -483,6 +483,88 @@ fn should_try_the_pool_again_at_once_when_a_vm_that_was_tried_became_prepared() 
 }
 
 #[test]
+fn should_count_a_first_refusal_when_another_pool_was_refused_after_a_quiet_time() {
+    // given: eight jobs of "big", refused twice; an hour later "lin" is refused, and a pass sees the
+    // host held for that a minute on
+    let mut passes = Passes::of_two_pools();
+    passes.inputs.pools = vec![
+        PoolView {
+            scale_set: linux("big", Some(8)).scale_set,
+            ..one_job("big")
+        },
+        one_job("lin"),
+    ];
+    passes.refuse(1);
+    passes.refuse(2);
+    passes.wait(3_600);
+    let mut refused = lease(3, "lin", RunnerStage::Preparing);
+    refused.refusal = Some(7);
+    passes.inputs.hosts[0].leases = vec![refused];
+    let _ = passes.pass();
+    passes.wait(60);
+    let _ = passes.pass();
+    let of_big = |passes: &Passes| {
+        let mut paces = passes.inputs.memory.paces.iter();
+        let found = paces.find(|((_, p), _)| p.as_str() == "big");
+        found.map(|(_, pace)| pace.wait.get())
+    };
+    let forgotten = of_big(&passes);
+
+    // when: the host reports, then refuses "big" once
+    passes.inputs.hosts[0].leases.clear();
+    passes.reports += 1;
+    passes.inputs.hosts[0].report = Some(report(passes.reports, 64, 8));
+    let reserved = passes.reserved();
+    passes.refuse(4);
+
+    // then
+    assert_eq!(forgotten, None);
+    assert_eq!(reserved.iter().filter(|p| *p == "big").count(), 8);
+    assert_eq!(of_big(&passes), Some(0));
+}
+
+#[test]
+fn should_read_the_same_when_refused_attempts_come_in_another_order() {
+    // given: a pool refused twice, then two of its VMs, one Prepared on its second try, one not; or
+    // one known from before and one new
+    let paces = |known: &[u128], leases: Vec<LeaseView>| {
+        let mut passes = Passes::of_two_pools();
+        passes.refuse(1);
+        passes.refuse(2);
+        passes.wait(60);
+        let pace = passes.inputs.memory.paces.values_mut().next();
+        let pace = pace.unwrap_or_else(|| panic!("no pace"));
+        pace.known = known.iter().map(|n| AttemptId::from_u128(*n)).collect();
+        passes.inputs.hosts[0].leases = leases;
+        let _ = passes.pass();
+        let paces = passes.inputs.memory.paces.into_values();
+        paces
+            .map(|p| (p.wait.get(), p.refused.len()))
+            .collect::<Vec<_>>()
+    };
+    let of = |n: u128, stage: RunnerStage| {
+        let mut refused = lease(n, "big", stage);
+        refused.refusal = Some(7);
+        refused
+    };
+    let (waiting, works) = (RunnerStage::Preparing, RunnerStage::Prepared);
+
+    // when: each pair with either one first
+    let one_works = [
+        paces(&[3, 4], vec![of(3, waiting), of(4, works)]),
+        paces(&[3, 4], vec![of(3, works), of(4, waiting)]),
+    ];
+    let one_known = [
+        paces(&[3], vec![of(3, waiting), of(4, waiting)]),
+        paces(&[4], vec![of(3, waiting), of(4, waiting)]),
+    ];
+
+    // then: the one that works ends the pace and the other begins one; both are one refused try
+    assert_eq!(one_works, [vec![(0, 1)], vec![(0, 1)]]);
+    assert_eq!(one_known, [vec![(MINUTE, 2)], vec![(MINUTE, 2)]]);
+}
+
+#[test]
 fn should_not_forget_the_pace_when_the_host_was_held_for_long() {
     // given: a pool refused twice, the second time with no report for 10 min
     let mut passes = Passes::of_two_pools();

@@ -15,12 +15,13 @@
 //!   the pools it was not asked for go on once it has reported.
 //! - **One try, one step.** What is started together is refused together, twice each: refusals of
 //!   attempts started before the last step lengthen nothing.
-//! - **One VM a try.** From the second refusal in a row on, a next VM of the pool is reserved and started on the
-//!   host only once the one before became Prepared or is gone ([`one_at_a_time`]): the room that a
-//!   report shows for eight costs one VM to disprove. A first refusal does not limit the next try: it
+//! - **One VM a try.** From the second refusal in a row on, a next VM of the pool is reserved and
+//!   started on the host only once the one started since the latest refused try became Prepared or is
+//!   gone ([`one_at_a_time`]): the room that a report shows for eight costs one VM to disprove. A first refusal does not limit the next try: it
 //!   would make a pool wait for a boot over a race that the newer report settled.
 //! - **It ends** with a VM of the pool that became Prepared there, started since the latest step or
-//!   refused at it and tried again, or once the pool was free of any hold for 5 min. A report that
+//!   refused at it and tried again, or once the pool was free of any hold for 5 min. The pass then
+//!   forgets it, so a later hold for another pool's refusal does not bring it back. A report that
 //!   shows new room does not end it: it is what each round of the loop brings. The pace so adds at most
 //!   2 min after a refusal; the host's hold for a report is separate, and may last longer.
 //! - **Memory only.** A restart begins the schedule again: two tries at once, then 30 s.
@@ -73,12 +74,12 @@ pub fn quiet(pace: &Pace, now: Millis) -> bool {
     now.get().saturating_sub(pace.until.max(pace.held).get()) >= PACE_QUIET.get()
 }
 
-/// Whether the pool is tried on the host with one VM at a time: refused at least twice in a row there,
-/// until its pace is over. Pinned by
+/// Whether the pool is tried on the host with one VM at a time: refused at least twice in a row there.
+/// A pass drops a pace that is over before it asks. Pinned by
 /// `tests/reconcile.rs::should_try_one_vm_at_a_time_when_a_pool_was_refused_again`.
 #[must_use]
-pub fn one_at_a_time(pace: &Pace, now: Millis) -> bool {
-    pace.wait.get() > 0 && !quiet(pace, now)
+pub fn one_at_a_time(pace: &Pace) -> bool {
+    pace.wait.get() > 0
 }
 
 /// Whether `attempt` becoming Prepared ends the pace: it was started since the latest step, or
@@ -89,15 +90,17 @@ pub fn proves_room(pace: &Pace, attempt: AttemptId) -> bool {
     !pace.known.contains(&attempt) || pace.refused.contains(&attempt)
 }
 
-/// The pace after `attempt` of the pool was refused at `now`, `started` being the pool's attempts
-/// started on the host, `attempt` among them. Pinned by
+/// The pace after a pass at `now` read that `attempts` of the pool were refused, `started` being the
+/// pool's attempts started on the host, `attempts` among them. All that one pass reads is one refusal:
+/// which came first is not known, and changes nothing. Pinned by
 /// `tests::should_wait_ever_longer_up_to_the_longest_when_each_try_is_refused`,
-/// `should_wait_no_longer_when_a_known_attempt_is_refused_again` and
+/// `should_wait_no_longer_when_a_known_attempt_is_refused_again`,
+/// `should_take_one_step_when_a_known_and_a_new_attempt_are_refused_together` and
 /// `should_begin_anew_when_the_pool_was_free_for_long`.
 #[must_use]
 pub fn refused(
     before: Option<&Pace>,
-    attempt: AttemptId,
+    attempts: &BTreeSet<AttemptId>,
     started: &BTreeSet<AttemptId>,
     now: Millis,
 ) -> Pace {
@@ -106,14 +109,14 @@ pub fn refused(
         until: Millis::new(now.get().saturating_add(wait.get())),
         held: now,
         known: started.clone(),
-        refused: BTreeSet::from([attempt]),
+        refused: attempts.clone(),
     };
     match before {
         Some(pace) if !quiet(pace, now) => {
-            if waits(pace, now) || pace.known.contains(&attempt) {
+            if waits(pace, now) || attempts.is_subset(&pace.known) {
                 let mut same = pace.clone();
                 same.held = now;
-                same.refused.insert(attempt);
+                same.refused.extend(attempts);
                 return same;
             }
             let doubled = Millis::new(pace.wait.get().saturating_mul(2));
@@ -138,7 +141,7 @@ mod tests {
     }
 
     fn refuse(before: Option<&Pace>, n: u128, now: Millis) -> Pace {
-        refused(before, AttemptId::from_u128(n), &ids(&[n]), now)
+        refused(before, &ids(&[n]), &ids(&[n]), now)
     }
 
     #[test]
@@ -164,22 +167,30 @@ mod tests {
     fn should_wait_no_longer_when_a_known_attempt_is_refused_again() {
         // given: the second try of a pool, two attempts started together, one refused
         let first = refuse(None, 1, at(0));
-        let second = refused(Some(&first), AttemptId::from_u128(2), &ids(&[2, 3]), at(10));
+        let second = refused(Some(&first), &ids(&[2]), &ids(&[2, 3]), at(10));
 
         // when: the other is refused at once, and once more after the wait
-        let at_once = refused(
-            Some(&second),
-            AttemptId::from_u128(3),
-            &ids(&[2, 3]),
-            at(11),
-        );
-        let later = refused(Some(&at_once), AttemptId::from_u128(3), &ids(&[3]), at(60));
+        let at_once = refused(Some(&second), &ids(&[3]), &ids(&[2, 3]), at(11));
+        let later = refused(Some(&at_once), &ids(&[3]), &ids(&[3]), at(60));
 
         // then
         assert_eq!(second.until, at(40));
         assert_eq!([at_once.until, later.until], [at(40); 2]);
         assert_eq!(later.held, at(60));
         assert_eq!((later.known, later.refused), (ids(&[2, 3]), ids(&[2, 3])));
+    }
+
+    #[test]
+    fn should_take_one_step_when_a_known_and_a_new_attempt_are_refused_together() {
+        // given: a pool refused once, two attempts of it started by then
+        let first = refused(None, &ids(&[2]), &ids(&[1, 2]), at(0));
+
+        // when: one of them is refused again, and one started since
+        let second = refused(Some(&first), &ids(&[1, 3]), &ids(&[1, 2, 3]), at(10));
+
+        // then: a second try refused, and either proves the room if it works after all
+        assert_eq!((second.wait, second.until), (PACE_FIRST, at(40)));
+        assert_eq!(second.refused, ids(&[1, 3]));
     }
 
     #[test]

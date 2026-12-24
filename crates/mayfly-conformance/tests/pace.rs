@@ -71,6 +71,22 @@ impl Rules for SecondTryIgnored {
     }
 }
 
+/// A pace that went quiet is kept: the pass as CP-30 first had it.
+struct QuietKept;
+
+impl Rules for QuietKept {
+    fn pass(inputs: &PassInputs) -> Pass {
+        let mut pass = plan_pass(inputs);
+        for (key, pace) in &inputs.memory.paces {
+            pass.memory
+                .paces
+                .entry(key.clone())
+                .or_insert_with(|| pace.clone());
+        }
+        pass
+    }
+}
+
 #[test]
 fn should_replay_every_committed_pace_trace_when_the_pass_conforms() {
     for step in [
@@ -78,6 +94,7 @@ fn should_replay_every_committed_pace_trace_when_the_pass_conforms() {
         "oneTryOfTwoPools",
         "quietOrLongHeld",
         "oneVmAtATime",
+        "heldForAnother",
     ] {
         // given: a committed script
 
@@ -123,4 +140,16 @@ fn should_diverge_when_a_second_try_that_works_ends_nothing() {
     // then
     assert_eq!((found.step, found.action.as_str()), (18, "works"));
     assert!(found.fields.contains(&"until_a"), "{found}");
+}
+
+#[test]
+fn should_diverge_once_a_pool_was_quiet_when_its_pace_is_kept() {
+    // given: a pool refused twice and then free of any hold for long
+
+    // when
+    let found = divergence(replay::<QuietKept>("heldForAnother"));
+
+    // then
+    assert_eq!((found.step, found.action.as_str()), (12, "passes"));
+    assert!(found.fields.contains(&"wait_a"), "{found}");
 }

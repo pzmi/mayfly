@@ -2750,14 +2750,16 @@ The rules, the orchestrator's choice (2026-12-24), not the owner's (`mayfly_cont
   big VM or a macOS guest so does not stop the others, which go on once the host has reported. If the
   whole host is short, each pool paces itself;
 - **one try is one step.** What is started together is refused together, on both of its tries; only an
-  attempt started since the last step lengthens the wait;
+  attempt started since the last step lengthens the wait. Refusals that one pass reads have no order: they
+  are one refusal, and a refused VM that is Prepared by then ends the pace before the others count;
 - **one VM a try**, from the second refusal in a row on, where the wait by time begins too: one VM of the
   pool at a time is reserved and started there, until one became Prepared. A report that wrongly shows
   room for eight then costs one VM, not eight, to disprove. A single refusal does not limit the next try:
   it is often a race that the newer report settles, and must not serialize a pool behind a boot. The
   price is one more full round of VMs, once per incident;
 - **what ends it**: a VM of the pool seen Prepared there that was started since the latest refused try, or
-  refused in it and tried again; or 5 min without any hold. A report that shows new room does not, since
+  refused in it and tried again; or 5 min without any hold, after which it is forgotten, so that a later
+  hold for another pool's refusal does not bring it back. A report that shows new room does not, since
   each round of the loop brings one. The pace so adds at most 2 min after a refusal, well below the 5 min
   of CP-20's ask, because no report ends it. The host's hold for a report is separate: it may last longer,
   and another pool's refusal renews it;
@@ -2777,13 +2779,16 @@ hold of the host for a report.
 Tests: `mayfly-control-domain`'s
 `src/pace.rs::should_wait_ever_longer_up_to_the_longest_when_each_try_is_refused`,
 `should_wait_no_longer_when_a_known_attempt_is_refused_again`,
+`should_take_one_step_when_a_known_and_a_new_attempt_are_refused_together`,
 `should_begin_anew_when_the_pool_was_free_for_long`,
 `should_hold_nothing_back_when_the_clock_is_set_back_before_the_refusal`,
 `tests/reconcile.rs::should_hold_back_only_the_refused_pool_when_it_is_refused_again_soon`,
 `should_reserve_elsewhere_when_a_pool_is_held_back_on_one_host`,
 `should_try_one_vm_at_a_time_when_a_pool_was_refused_again`,
 `should_try_the_pool_again_at_once_when_a_vm_that_was_tried_became_prepared`,
-`should_not_forget_the_pace_when_the_host_was_held_for_long`; `mayfly-control`'s
+`should_not_forget_the_pace_when_the_host_was_held_for_long`,
+`should_count_a_first_refusal_when_another_pool_was_refused_after_a_quiet_time`,
+`should_read_the_same_when_refused_attempts_come_in_another_order`; `mayfly-control`'s
 `tests/store/reconciler.rs::should_try_a_pool_ever_less_often_when_its_host_refuses_every_start` (eight
 jobs: two rounds of eight VMs at once, then eight single VMs in 15 min; without the pace the loop has no pause at all);
 `mayfly-conformance`'s `tests/pace.rs`.
