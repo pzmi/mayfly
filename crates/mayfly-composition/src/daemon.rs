@@ -3013,10 +3013,18 @@ mod tests {
                 true,
             ),
             (
+                DaemonError::Journal(OpenError::BackupUnread {
+                    version: 6,
+                    error: mayfly_control::journal::StorageError::new("io_error"),
+                }),
+                true,
+            ),
+            (
                 DaemonError::Journal(OpenError::BackupNoSpace {
                     version: 6,
                     folder: at(),
-                    bytes: 1,
+                    needed: 2,
+                    free: 1,
                 }),
                 true,
             ),

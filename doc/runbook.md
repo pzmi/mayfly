@@ -197,50 +197,75 @@ be stapled, so Gatekeeper fetches the ticket online.
 ## The journal's copy before an upgrade
 
 <!-- Pinned by:
-  the copy, its mode, what is set aside and the full disk: the tests of
+  the copy, its mode, what is set aside and too little space: the tests of
     crates/mayfly-adapter-sqlite/src/backup.rs, among them
     tests::should_make_a_new_copy_when_the_one_there_is_cut_short,
     tests::should_set_a_whole_copy_aside_when_the_store_has_moved_on,
-    tests::should_leave_nothing_behind_when_the_disk_is_full and
+    tests::should_set_a_copy_aside_when_another_program_has_had_it_open,
+    tests::should_write_and_rename_nothing_when_there_is_too_little_space,
+    tests::should_run_no_migration_when_a_whole_copy_leaves_too_little_space,
+    tests::should_leave_the_copy_alone_when_the_store_does_not_read and
     tests::should_give_the_copy_to_its_owner_alone_when_the_store_is_wider
-  the full disk's line:
+  the two refusals' lines:
     crates/mayfly-adapter-sqlite/src/journal.rs tests::should_say_what_failed_when_an_open_error_is_displayed
-  a copy put in the journal's place opens:
-    crates/mayfly-adapter-sqlite/src/schema.rs tests::should_open_the_copy_as_the_journal_when_an_operator_puts_it_in_its_place
+  one copy however many changes, and a copy put in the journal's place opens:
+    crates/mayfly-adapter-sqlite/src/schema.rs tests::should_keep_one_whole_copy_when_several_migrations_follow_a_start_cut_short
+    and tests::should_open_the_copy_as_the_journal_when_an_operator_puts_it_in_its_place
   safe mode after going back:
     crates/mayfly-control/tests/store/recovery.rs::should_admit_and_delete_nothing_when_the_journal_was_restored_from_an_older_backup
+  that it cannot be undone follows from two others: a new run's epoch is above the floor, and the
+  floor file is raised to it and never lowered:
+    crates/mayfly-control/tests/store/recovery.rs::should_welcome_with_the_minted_epoch_and_the_clock_when_a_run_starts
+    and crates/mayfly-adapter-tart/src/floor.rs tests::should_refuse_to_lower_the_floor_when_a_lower_epoch_is_raised
   The steps as a whole have no test. -->
 
 **Where it is.** When a new version changes the journal's schema, `mayflyd` first copies
-`journal.db`, in the state directory, to `journal.db.pre-NNNN` beside it (`NNNN` is the number of
-the change; an upgrade over several makes one copy for each). It checks the copy before it changes
-anything. A `.partial` file is a copy that was cut short; the next start that makes that copy
-removes it.
+`journal.db`, in the state directory, to `journal.db.pre-NNNN` beside it: one copy for an upgrade,
+`NNNN` being the number of its first change. It checks the copy before it changes anything. A
+`.partial` file is a copy that was cut short; the next start that makes that copy removes it.
 
-**`not enough disk space in <folder> for the copy of the journal`**: nothing was changed. Free the
-space the line names and start again.
+**`not enough disk space in <folder> for migration N of the journal`**: the journal was not changed
+and no copy was written. Make the room the line names: old `journal.db.pre-NNNN.aside-N` files are the
+first to delete. The service tries again by itself; in a terminal, start `mayflyd` again.
 
-**A WARN `journal_copy_set_aside`**: a copy from an earlier start was damaged, or older than the
-journal, and was moved to `journal.db.pre-NNNN.aside-1` (`-2`, ...). A new copy was made; `reason`
-says what was wrong (`copy_out_of_date`: it was whole, but the journal had moved on).
+**`the journal could not be read before migration N`**: nothing was changed. The file is damaged, or
+its disk does not read. Stop `mayflyd`, copy the state directory to another disk and check this one;
+mayfly has no command that repairs a journal.
+
+**A WARN `journal_copy_set_aside`**: a copy from an earlier start could not be used and was moved to
+`journal.db.pre-NNNN.aside-1` (`-2`, ...), to make a new one in its place. `reason` says why:
+`copy_out_of_date` (whole, but the journal had moved on), `copy_was_opened` (another program had it
+open; look at a copy of the copy), `permission_denied` (another user's file), anything else: damaged,
+or not a copy of this journal.
 
 **When it can be deleted.** mayfly never deletes a copy. Delete `.pre-NNNN` and `.aside-N` files
-once the new version has run your jobs and you will not go back. mayfly needs neither to run.
+once the new version has run your jobs. mayfly needs neither to run.
 
-**Going back to it.** Going back one release needs no copy: install the older version and start it.
-Use the copy only when the older version refuses the journal (`the journal's schema is version ...`).
-What was journalled since the copy is lost, and **mayfly then stays in safe mode**
-(`epoch_below_floor`): it starts no job and deletes no VM, because it cannot prove what happened
-since. Limitation: no command ends that safe mode yet, so prefer going forward to a fixed version.
+**Going back to it: do not, go forward to a fixed version.** Going back one release needs no copy:
+install the older version and start it. When the older version refuses the journal (`the journal's
+schema is version ...`), install a fixed newer one. Putting the copy back gives no working host:
+what was journalled since is lost, and mayfly then starts no job and deletes no VM (safe mode,
+`epoch_below_floor`), because it cannot prove what happened since. No command ends that yet (OPS-08).
+
+What follows is for reading the old state with the old version, or for when a later version can end
+that safe mode.
+
+**Once the older version has started, there is no way back to a working host yet. Its start raises
+the epoch floor in `TART_HOME`, so the newer journal, put back, starts in the same safe mode: the
+files you move away in step 3 are only a record.**
 
 1. Drain the host and wait until `mayfly vm list` is empty, if the new version still runs: VMs
    left behind are managed by nothing.
-2. Stop `mayflyd` (above).
+2. Stop `mayflyd` (see "Running `mayflyd`" above).
 3. In the state directory, move `journal.db`, and `journal.db-wal` and `journal.db-shm` if they are
-   there, to another folder. Keep them: they are the newer history. A `-wal` left behind would
-   be read into the older journal.
-4. `cp -p journal.db.pre-NNNN journal.db`, with the lowest `NNNN` that upgrade made.
-5. Install the older version and start it.
+   there, to another folder. A `-wal` left behind would be read into the older journal.
+4. `cp -p journal.db.pre-NNNN journal.db`. The copy of an upgrade has the date of its first start;
+   if an upgrade failed midway and went on at a later start, there are two of that time: take the
+   lower number, the journal as the older version left it.
+5. Install the older version. In a terminal, start its `mayflyd`; for the service, run its
+   `mayfly --config <config> service install --replace`. If it refuses the history of places, see "A
+   start refused for the history of places" above: it says to run the newer mayfly again, and then
+   this way is closed.
 
 ## `mayfly doctor`'s checks of the host
 

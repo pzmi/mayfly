@@ -2,7 +2,7 @@
 //!
 //! Each migration is one `.sql` file under `src/migrations/`, applied in one transaction with
 //! its row in `schema_meta` (`version`, `applied_at`, `compat_floor`). There is no downgrade.
-//! Before a migration is applied to a store that held a schema when it was opened, the file is copied
+//! Before the first migration a start applies to a store that held a schema, the file is copied
 //! beside itself (`<file>.pre-<version>`, whole and checked: `backup`), so an operator can go
 //! back to the store as it was. A store whose `compat_floor` is above the newest migration this build knows
 //! was written by a build this one cannot run against: it refuses to open, naming both
@@ -112,7 +112,7 @@ pub(crate) fn stored_version(conn: &Connection) -> Result<(u32, u32), OpenError>
 }
 
 /// Brings the store on `conn` up to the last of `migrations`, backing it up to `backup` (the
-/// store's file; `None` for a store with no file) before each migration applied over a schema.
+/// store's file; `None` for a store with no file) before the first migration applied over a schema.
 pub(crate) fn migrate(
     conn: &Connection,
     migrations: &[Migration],
@@ -132,13 +132,12 @@ pub(crate) fn migrate(
         .map_err(|_| OpenError::Engine(StorageError::new("instant_out_of_range")))?;
     let pending: Vec<&Migration> = migrations.iter().filter(|m| m.version > version).collect();
     // Only a store that held a schema when it was opened is copied: a store created now has
-    // nothing to go back to between its own first migrations.
-    let held_schema = version > 0;
-    let mut held = version;
+    // nothing to go back to between its own first migrations. One copy, of the store as this start
+    // found it, however many migrations follow.
+    if let (Some(store), Some(first)) = (backup.filter(|_| version > 0), pending.first()) {
+        backup::before(conn, store, version, first.version)?;
+    }
     for migration in pending {
-        if let Some(store) = backup.filter(|_| held_schema) {
-            backup::before(conn, store, held, migration.version)?;
-        }
         let failed = |error| OpenError::Migration {
             version: migration.version,
             error,
@@ -161,7 +160,6 @@ pub(crate) fn migrate(
             }
             return Err(engine(failed)(e));
         }
-        held = migration.version;
     }
     Ok(())
 }
@@ -269,7 +267,7 @@ mod tests {
     }
 
     #[test]
-    fn should_replace_a_broken_copy_before_a_migration_when_a_start_was_cut_short() {
+    fn should_keep_one_whole_copy_when_several_migrations_follow_a_start_cut_short() {
         // given: half a copy under the name of the one to come, as a crash used to leave it
         let (_dir, path, conn) = store();
         migrate(&conn, MIGRATIONS, Some(&path), Millis::new(7)).unwrap_or_else(|e| panic!("{e}"));
@@ -287,16 +285,14 @@ mod tests {
         // when
         let migrated = migrate(&conn, &two_more, Some(&path), Millis::new(8));
 
-        // then: each copy is whole and at the version before its migration
+        // then: one copy, whole and of the store before the first of them
         assert_eq!(migrated, Ok(()));
         assert_eq!(stored_version(&conn), Ok((7, 2)));
-        for (version, held) in [(6, 5), (7, 6)] {
-            let copy =
-                Connection::open(backup_path(&path, version)).unwrap_or_else(|e| panic!("{e}"));
-            let found: Result<String, _> = copy.query_row("PRAGMA quick_check", [], |r| r.get(0));
-            assert_eq!(found, Ok("ok".to_owned()));
-            assert_eq!(stored_version(&copy), Ok((held, 2)));
-        }
+        let copy = Connection::open(backup_path(&path, 6)).unwrap_or_else(|e| panic!("{e}"));
+        let found: Result<String, _> = copy.query_row("PRAGMA quick_check", [], |r| r.get(0));
+        assert_eq!(found, Ok("ok".to_owned()));
+        assert_eq!(stored_version(&copy), Ok((5, 2)));
+        assert!(!backup_path(&path, 7).exists());
     }
 
     #[test]

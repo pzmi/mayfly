@@ -940,16 +940,18 @@ ordered for display by `recorded_at` and labelled as such. No decision reads it.
 - **Back further:** put the automatic pre-migration copy back, by hand (`doc/runbook.md`) until
   `mayfly restore <backup>` exists (OPS-08); the restored store is detected by the external epoch
   floor (I17).
-- **The copy** (ES-15): before each migration of a store that holds a schema, the SQLite adapter
-  copies it to `<journal>.pre-<version>` beside it, `<version>` being the migration's four digits,
-  mode `0600`. It writes to `.pre-<version>.partial`, syncs it, checks it (it opens, passes
-  `quick_check`, is at the schema version before the migration, and has as many rows in every table
-  as the store), renames it and syncs the directory; only then does the migration run. A leftover
-  `.partial` is removed. A copy already there is used again only if it passes the same check, else
-  it is moved to `.aside-<n>` with the WARN `journal_copy_set_aside` and a new one is made. No copy
-  is ever written over or deleted by mayfly. No copy, no migration: a full disk refuses the open
-  (`OpenError::BackupNoSpace`) and leaves the store as it was. Pinned by the tests of
-  `crates/mayfly-adapter-sqlite/src/backup.rs`.
+- **The copy** (ES-15): before the first migration a start applies to a store that holds a schema,
+  the SQLite adapter copies it once to `<journal>.pre-<version>` beside it, `<version>` being that
+  migration's four digits, mode `0600`. It first asks for the journal's size plus 256 MiB of free
+  space (256 MiB alone when a usable copy is there), and with less it writes and renames nothing. It
+  writes to `.pre-<version>.partial`, syncs it, checks it (it opens, passes `quick_check`, is at the schema version before the migration, and has as many rows in
+  every table and the same stream heads as the store), renames it and syncs the directory; only then
+  do the migrations run. A leftover `.partial` is removed. A copy already there is used again only if
+  it passes the same check, was opened by no other program (WAL mode, a log beside it) and can be made
+  its owner's alone, else it is moved to `.aside-<n>` with the WARN `journal_copy_set_aside` and a new
+  one is made. No copy is ever written over or deleted by mayfly. No copy, no migration: too little
+  space refuses the open (`OpenError::BackupNoSpace`) and leaves the store as it was. Pinned by the
+  tests of `crates/mayfly-adapter-sqlite/src/backup.rs`.
 - **Older build, newer data:** refuses to write the affected streams and says why (§6.3); a
   recovery after a deep rollback quarantines the VMs it cannot prove, never asserts ownership
   (ADR 0025) and never deletes on a doubt.

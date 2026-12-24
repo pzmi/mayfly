@@ -9,7 +9,7 @@ use mayfly_control::journal::StorageError;
 use mayfly_control::store::SaveError;
 
 /// Each code and whether it may pass.
-const CODES: [(&str, bool); 37] = [
+const CODES: [(&str, bool); 38] = [
     ("bound_stream_without_event", false),
     ("busy", true),
     ("cannot_open", true),
@@ -19,6 +19,7 @@ const CODES: [(&str, bool); 37] = [
     ("copy_not_a_file", false),
     ("copy_of_another_version", false),
     ("copy_out_of_date", false),
+    ("copy_was_opened", false),
     ("disk_full", true),
     ("engine_error", false),
     ("fence_exhausted", false),
@@ -120,5 +121,5 @@ fn should_let_a_lost_reply_pass_when_the_code_is_any() {
     let passes = codes.map(|code| SaveError::OutcomeUnknown(code).may_pass());
 
     // then: the next try is answered by the receipt, or decided afresh
-    assert_eq!(passes, [true; 37]);
+    assert_eq!(passes, [true; 38]);
 }

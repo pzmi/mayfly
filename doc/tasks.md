@@ -1084,7 +1084,8 @@ Cites: `doc/event-store.md` §6.1a, ADR 0043. Any file under the copy's name use
 copy, so a crash midway left a broken one for good, and after a full disk the second start migrated
 with an empty file for a copy. Now: written under a temporary name, synced, checked, renamed; one
 already there is checked again and set aside, never deleted, when it is damaged or older than the
-journal; no room refuses the migration and says how much is needed.
+journal; no room refuses the migration and says how much is needed. After its review: one copy per
+start, the free space read before anything is written, and stream heads compared too.
 Accept: a partial copy present at start is replaced and kept; a full disk refuses at every start and
 leaves nothing behind; the runbook says where the copy is, when it can go and how to go back.
 Left open: after going back, `epoch_below_floor` holds the host in safe mode, and no command ends

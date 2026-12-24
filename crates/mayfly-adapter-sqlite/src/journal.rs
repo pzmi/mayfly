@@ -104,15 +104,24 @@ pub enum OpenError {
         /// Why.
         error: StorageError,
     },
-    /// There is no room for the copy taken before a migration; the migration did not run, and
-    /// the journal is as it was.
+    /// The journal could not be read before its first pending migration; nothing was changed.
+    BackupUnread {
+        /// The migration.
+        version: u32,
+        /// Why.
+        error: StorageError,
+    },
+    /// There is no room for the first pending migration, or for the copy taken before it; none ran,
+    /// and the journal is as it was.
     BackupNoSpace {
         /// The migration it was for.
         version: u32,
         /// Where the copy goes: the journal's folder.
         folder: PathBuf,
-        /// The journal's size, about what the copy takes; 0 when it did not read.
-        bytes: u64,
+        /// The free bytes asked for: a margin, and the journal's size when it is still to be copied.
+        needed: u64,
+        /// The bytes that were free.
+        free: u64,
     },
     /// A connection thread could not be started.
     Thread,
@@ -142,17 +151,24 @@ impl fmt::Display for OpenError {
                 f,
                 "the copy before migration {version} failed, so it did not run: {error}"
             ),
+            Self::BackupUnread { version, error } => write!(
+                f,
+                "the journal could not be read before migration {version}, so nothing was changed: \
+                 {error}"
+            ),
             Self::BackupNoSpace {
                 version,
                 folder,
-                bytes,
+                needed,
+                free,
             } => write!(
                 f,
-                "not enough disk space in {} for the copy of the journal taken before migration \
-                 {version}, so it did not run and the journal is as it was: make about {} MiB \
-                 free there and start again",
+                "not enough disk space in {} for migration {version} of the journal and the copy \
+                 taken before it, so it did not run and the journal is as it was: {} MiB must be \
+                 free there and {} MiB are; make room and start again",
                 folder.display(),
-                bytes.div_ceil(1024 * 1024).max(1)
+                needed.div_ceil(1024 * 1024),
+                free / (1024 * 1024)
             ),
             Self::Thread => f.write_str("cannot start a journal connection thread"),
         }
@@ -638,10 +654,15 @@ mod tests {
                 version: 2,
                 error: StorageError::new("io_error"),
             },
+            OpenError::BackupUnread {
+                version: 2,
+                error: StorageError::new("store_corrupt"),
+            },
             OpenError::BackupNoSpace {
                 version: 2,
                 folder: PathBuf::from("/state"),
-                bytes: 3 * 1024 * 1024 + 1,
+                needed: 3 * 1024 * 1024 + 1,
+                free: 3 * 1024 * 1024,
             },
             OpenError::Thread,
         ];
@@ -658,7 +679,8 @@ mod tests {
                 "the journal's schema is version 3 and needs a build that knows version 2; this build knows up to 1",
                 "migration 1 failed and was rolled back: journal storage failed: disk_full",
                 "the copy before migration 2 failed, so it did not run: journal storage failed: io_error",
-                "not enough disk space in /state for the copy of the journal taken before migration 2, so it did not run and the journal is as it was: make about 4 MiB free there and start again",
+                "the journal could not be read before migration 2, so nothing was changed: journal storage failed: store_corrupt",
+                "not enough disk space in /state for migration 2 of the journal and the copy taken before it, so it did not run and the journal is as it was: 4 MiB must be free there and 3 MiB are; make room and start again",
                 "cannot start a journal connection thread",
             ]
         );

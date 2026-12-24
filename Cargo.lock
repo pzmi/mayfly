@@ -1144,6 +1144,7 @@ dependencies = [
  "mayfly-domain",
  "mayfly-testkit",
  "rusqlite",
+ "rustix",
  "serde_json",
  "tempfile",
  "tracing",

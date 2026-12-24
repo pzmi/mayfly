@@ -15,6 +15,7 @@ workspace = true
 mayfly-control = { version = "0.1.0", path = "../mayfly-control" }
 mayfly-domain = { version = "0.1.0", path = "../mayfly-domain" }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+rustix = { version = "1.1.6", features = ["fs"] }
 serde_json = "1.0.157"
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 
