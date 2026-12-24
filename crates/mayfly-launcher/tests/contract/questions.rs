@@ -125,7 +125,6 @@ fn should_export_the_runner_s_output_when_it_wrote_some() {
 fn should_export_the_end_from_a_line_start_when_the_log_is_long() {
     // given: a log over the limit whose cut falls inside a line
     let world = World::bare();
-    fs::create_dir_all(world.state("")).expect("the state directory");
     let mut log = fs::File::create(world.state("runner.log")).expect("a log");
     let line = "0123456789abcde\n";
     let limit = usize::try_from(LIMIT).expect("it fits");
@@ -179,11 +178,18 @@ fn should_name_its_own_file_when_asked_for_its_version() {
 fn should_exit_64_when_the_verb_or_its_arguments_are_unknown() {
     // given
     let world = World::bare();
-    let calls: [&[&str]; 4] = [&["nope"], &["status", "x"], &["verify", "x"], &["--help"]];
+    let calls: [&[&str]; 6] = [
+        &["nope"],
+        &["status", "x"],
+        &["verify", "x"],
+        &["install-runner", "2.330.0"],
+        &["setup", "0"],
+        &["--help"],
+    ];
 
     // when
     let codes = calls.map(|args| world.exec(args, b"").code);
 
     // then
-    assert_eq!(codes, [i32::from(exit::USAGE); 4]);
+    assert_eq!(codes, [i32::from(exit::USAGE); 6]);
 }

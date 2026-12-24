@@ -2,9 +2,9 @@
 //! exec, the daemon and a restart of the guest, and end with the clone. A fresh clone of a base
 //! holds none of them.
 
-use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind, Read as _, Seek as _, SeekFrom, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -65,22 +65,16 @@ pub struct State {
 }
 
 impl State {
-    /// Opens the guest's state directory: made here, or by `setup` when this user may not. Pinned
-    /// by `tests/contract/launch.rs::should_start_nothing_when_the_state_directory_is_not_private`.
+    /// Opens the guest's state directory, which `setup` made. Pinned by
+    /// `tests/contract/launch.rs::should_start_nothing_when_the_state_directory_is_not_private`.
     ///
     /// # Errors
-    /// [`exit::INTERNAL`] when it cannot be made, is no directory, or another user owns it or may
+    /// [`exit::INTERNAL`] when it is missing, is no directory, or another user owns it or may
     /// enter it: its files decide whether a runner may start.
     pub fn open(guest: &Guest) -> Result<Self, Failure> {
         let dir = guest.state();
-        match DirBuilder::new().mode(0o700).create(&dir) {
-            Err(e) if e.kind() != ErrorKind::AlreadyExists => {
-                return Err(Failure::io("the state directory", &e));
-            }
-            _ => {}
-        }
-        let meta =
-            fs::symlink_metadata(&dir).map_err(|e| Failure::io("the state directory", &e))?;
+        let meta = fs::symlink_metadata(&dir)
+            .map_err(|e| Failure::io("the state directory (made by `launcher setup`)", &e))?;
         let ours = meta.uid() == rustix::process::geteuid().as_raw();
         if !meta.is_dir() || !ours || meta.mode() & 0o077 != 0 {
             return Err(Failure::new(

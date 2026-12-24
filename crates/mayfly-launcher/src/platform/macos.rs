@@ -10,6 +10,9 @@ use crate::{Failure, exit};
 /// The name of this operating system in a claim.
 pub const OS: &str = "macos";
 
+/// The runner packages' name of this operating system.
+pub const RUNNER_OS: &str = "osx";
+
 /// `PATH` for a runner whose exec has none, Homebrew's directories on Apple silicon first.
 pub const PATH: &str =
     "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";

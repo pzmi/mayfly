@@ -9,6 +9,9 @@ use crate::{Failure, exit};
 /// The name of this operating system in a claim.
 pub const OS: &str = "linux";
 
+/// The runner packages' name of this operating system.
+pub const RUNNER_OS: &str = "linux";
+
 /// `PATH` for a runner whose exec has none.
 pub const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 

@@ -9,6 +9,15 @@ use crate::{Failure, exit};
 /// The launcher's place under the guest's root (ADR 0082).
 pub const LAUNCHER: &str = "usr/local/libexec/mayfly/launcher";
 
+/// The directory in `usr/local/var` that holds everything the launcher and the runner write.
+pub const HOME: &str = "mayfly";
+
+/// The runner's directory in [`HOME`].
+pub const RUNNER: &str = "runner";
+
+/// The state directory in [`HOME`].
+pub const STATE: &str = "state";
+
 /// How many components [`LAUNCHER`] has.
 const DEPTH: usize = 5;
 
@@ -65,16 +74,22 @@ impl Guest {
         self.at(LAUNCHER)
     }
 
+    /// The directory that holds the runner, the state and an install's work.
+    #[must_use]
+    pub fn home(&self) -> PathBuf {
+        self.at("usr/local/var").join(HOME)
+    }
+
     /// The runner's tree, holding `run.sh`.
     #[must_use]
     pub fn runner(&self) -> PathBuf {
-        self.at("usr/local/var/mayfly/runner")
+        self.home().join(RUNNER)
     }
 
     /// The directory of the launcher's own state, private to the user it runs as.
     #[must_use]
     pub fn state(&self) -> PathBuf {
-        self.at("usr/local/var/mayfly/state")
+        self.home().join(STATE)
     }
 }
 

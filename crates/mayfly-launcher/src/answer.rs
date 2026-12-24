@@ -54,7 +54,13 @@ pub fn status(status: Status) -> String {
     }
 }
 
-/// The answer to `version`: `sha256` is the launcher's own file.
+/// The answer to `install-runner`.
+#[must_use]
+pub fn installed(version: &str) -> String {
+    format!("{{\"v\":1,\"runner_version\":\"{version}\"}}\n")
+}
+
+/// The answer to `version` and `setup`: `sha256` is the launcher's own file.
 #[must_use]
 pub fn version(sha256: &str) -> String {
     format!(
@@ -82,6 +88,7 @@ mod tests {
             status(Status::Running { supervised: true }),
             status(Status::Running { supervised: false }),
             status(Status::Exited { code: 143 }),
+            installed("2.330.0"),
             version("ab"),
         ];
 
@@ -97,6 +104,7 @@ mod tests {
                 "{\"v\":1,\"state\":\"running\"}\n",
                 "{\"v\":1,\"state\":\"running\",\"supervisor\":\"gone\"}\n",
                 "{\"v\":1,\"state\":\"exited\",\"code\":143}\n",
+                "{\"v\":1,\"runner_version\":\"2.330.0\"}\n",
                 concat!(
                     "{\"v\":1,\"launcher\":\"",
                     env!("CARGO_PKG_VERSION"),

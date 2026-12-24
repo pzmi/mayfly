@@ -72,6 +72,22 @@ pub fn ifconfig_mac(output: &str) -> Option<String> {
         .find_map(mac)
 }
 
+/// Whether `text` is a version `X.Y.Z` of plain numbers. Pinned, with [`is_sha256`], by
+/// `tests::should_take_only_exact_pins_when_an_install_is_asked_for`.
+#[must_use]
+pub fn is_version(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('.').collect();
+    let number =
+        |part: &&str| (1..=9).contains(&part.len()) && part.bytes().all(|b: u8| b.is_ascii_digit());
+    parts.len() == 3 && parts.iter().all(number)
+}
+
+/// Whether `text` is a SHA-256 in 64 lowercase hex digits.
+#[must_use]
+pub fn is_sha256(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(is_lower_hex)
+}
+
 /// The milliseconds of `/proc/uptime`'s first number. Pinned by
 /// `tests::should_read_milliseconds_when_proc_uptime_is_given`.
 #[must_use]
@@ -167,6 +183,38 @@ mod tests {
             }))
         );
         assert_eq!(bad.map(hello), [None; 16]);
+    }
+
+    #[test]
+    fn should_take_only_exact_pins_when_an_install_is_asked_for() {
+        // given
+        let versions = [
+            "2.330.0",
+            "2.330",
+            "2.330.0.1",
+            "v2.330.0",
+            "2..0",
+            "2.330.0/../x",
+            "",
+        ];
+        let sums = [
+            "0a".repeat(32),
+            "0A".repeat(32),
+            "0a".repeat(31),
+            "0g".repeat(32),
+        ];
+
+        // when
+        let taken = (versions.map(is_version), sums.map(|sum| is_sha256(&sum)));
+
+        // then
+        assert_eq!(
+            taken,
+            (
+                [true, false, false, false, false, false, false],
+                [true, false, false, false]
+            )
+        );
     }
 
     #[test]

@@ -115,6 +115,10 @@ Decision 4 stands, with these refinements from building the program (ADR 0097):
 - `diagnostics` answers at most the log's last 4 MiB, from the start of a line, behind a line that
   says it was cut, so the host's bound never drops a log's end.
 - New verbs `version` and `setup` (ADR 0097 decision 7).
+- `install-runner` (ADR 0087 decision 10) says by its exit code what failed: 10 the fetch, 11 the
+  checksum, 12 the unpacking, 13 the runner's version or its running at all, 14 a guest whose
+  runner was launched, which `setup` refuses too, with the cause. A failed install leaves the runner that was there. Pinned by
+  `tests/contract/install.rs::should_leave_the_old_runner_when_an_install_fails`.
 - The config "never reaches an environment" means no host child's and none in the guest but the
   runner's own.
 

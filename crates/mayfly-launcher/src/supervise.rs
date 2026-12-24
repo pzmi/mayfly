@@ -14,6 +14,13 @@
 //! | supervisor, while the runner runs | the runner, its exit code lost | `running`, supervisor `gone` | `launched` |
 //! | the guest, after the marker | the marker, synced before the runner started | `running`, supervisor `gone` | `launched` |
 //!
+//! Pinned, row by row, by the tests in `tests/contract/launch.rs`:
+//! `should_let_the_next_launch_start_when_a_launcher_died_before_the_config`,
+//! `should_start_nothing_when_the_config_was_cut_short_on_its_way`,
+//! `should_see_the_runner_to_its_end_when_the_launcher_died_after_the_hand_over`,
+//! `should_never_start_a_runner_when_only_the_marker_is_there` (the fourth and the last row, staged
+//! by writing the marker) and `should_say_the_supervisor_is_gone_when_it_was_killed`.
+//!
 //! The kernel frees the locks of a process that dies. A launcher that read the config and then died,
 //! or whose supervisor died before it reported, does not exit 0, so the host calls that launch
 //! unknown and never failed (ADR 0082).

@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use mayfly_testkit_shared::poll::{try_wait_until, wait_until};
 use mayfly_testkit_shared::world::private_tempdir;
+use rustix::process::{getegid, geteuid};
 use tempfile::TempDir;
 
 /// The guest's own MAC as its system prints it, and as the launcher answers it.
@@ -57,8 +58,22 @@ impl World {
         world
     }
 
-    /// A guest with the launcher and its system files alone.
+    /// A guest with its system files and the launcher, set up for the user the test runs as.
     pub fn bare() -> Self {
+        let world = Self::unprepared();
+        let said = world.set_up();
+        assert_eq!(said.code, 0, "{}", said.stderr);
+        world
+    }
+
+    /// Runs `setup` for the user the test runs as, all another user than root may do.
+    pub fn set_up(&self) -> Said {
+        let (uid, gid) = (geteuid().as_raw(), getegid().as_raw());
+        self.exec(&["setup", &uid.to_string(), &gid.to_string()], b"")
+    }
+
+    /// A guest as it is right after the launcher was written into it.
+    pub fn unprepared() -> Self {
         let world = Self {
             dir: private_tempdir().expect("a directory"),
             gate: None,

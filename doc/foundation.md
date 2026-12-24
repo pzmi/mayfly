@@ -256,7 +256,7 @@ v0.x; a crate enters the policy only in the commit of the task that first uses i
 | `mayfly-adapter-link` | `tokio` (`net`, `io-util`, `sync`), `serde_json`, `tracing`, `thiserror` |
 | `mayfly-composition` | `tokio` (`rt-multi-thread`, `signal`, `net`, `time`, `process`), `tokio-util`, `tracing`, `tracing-subscriber` (`json`, `env-filter`), `toml`, `serde`, `thiserror` |
 | `mayfly-cli` | `clap` (`derive`), `serde_json`, `anyhow` |
-| `mayfly-launcher` | `rustix` (`event`, `process`, `time`), `sha2` (ADR 0097) |
+| `mayfly-launcher` | `rustix` (`event`, `fs`, `process`, `time`), `sha2` (ADR 0097) |
 | `mayfly-testkit` | `serde_json` (golden fixtures) |
 | `mayfly-testkit-shared` | `serde_json` (raw link frames), `tokio` (`rt`, `time`, `test-util`: the link suite's paused-clock runtime) |
 | `mayfly-testkit-data` | `tokio` (`sync`: shared fake state, held calls, the fake clock) |

@@ -52,7 +52,8 @@ program in clear.
    the runner is only freed.
 7. **The contract grows by addition.** ADR 0082's verbs stay. New are `version`, and `setup <uid>
    <gid>`, run once as root after the injection, which makes the two directories and answers with
-   the file's own SHA-256, so the host sees that the bytes arrived. `status` adds
+   the file's own SHA-256, so the host sees that the bytes arrived. It refuses a guest that a runner
+   was launched in: a clone of it would take that runner's end for its own. `status` adds
    `"supervisor":"gone"` when no exit will ever be recorded. Verbs, fields and exit codes are never
    renamed; 64 means "unknown to this launcher".
 8. **It ships in the release archive** under `libexec/mayfly/guest/`, with a list of the files'
@@ -67,11 +68,10 @@ decision 5; each carries its own proposed amendment.
 
 - An operator needs no registry and publishes nothing, mayfly redistributes no operating system,
   and the launcher always matches the mayfly that built the base.
-- Built so far (IMG-01, first part): the crate with the launch, `verify`, `status`, `diagnostics`
-  and `version`, the plane and the stage. Pinned by the tests in
+- Built so far (IMG-01): the crate with all its verbs, the plane and the stage. Pinned by the tests in
   `crates/mayfly-launcher/tests/contract/`, the fixture `guest-depends-on-domain` and
-  `tools/xtask/src/guest_launcher.rs`. `setup`, `install-runner`, the injection, the shipped
-  files and the rebuild of a stale base follow under the same card; until then nothing uses the
+  `tools/xtask/src/guest_launcher.rs`. The injection, the shipped files and the
+  rebuild of a stale base follow under the same card; until then nothing uses the
   launcher and `release-blockers.toml` keeps the card.
 - Only a real guest can show that the arm64 files run, that `tart exec -i` passes the config
   unchanged, that the supervisor outlives the exec on both systems, and that `en0` is the card Tart

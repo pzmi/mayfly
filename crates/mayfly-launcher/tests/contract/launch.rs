@@ -230,8 +230,6 @@ fn should_start_one_runner_when_many_launches_race() {
 fn should_start_one_runner_when_many_supervisors_race() {
     // given: supervisors started without the launch and its lock, so only their own guards hold
     let mut world = World::new();
-    fs::create_dir_all(world.state("")).expect("the state directory");
-    fs::set_permissions(world.state(""), fs::Permissions::from_mode(0o700)).expect("private");
     let mut execs: Vec<_> = (0..8).map(|_| world.start(&["supervise"])).collect();
 
     // when
@@ -314,11 +312,41 @@ fn should_say_the_supervisor_is_gone_when_it_was_killed() {
 }
 
 #[test]
+fn should_see_the_runner_to_its_end_when_the_launcher_died_after_the_hand_over() {
+    // given: a supervisor that nobody listens to any more
+    let mut world = World::new();
+    let (reader, writer) = std::io::pipe().expect("a pipe");
+    drop(reader);
+    let mut supervisor = world
+        .command(&["supervise"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(writer)
+        .spawn()
+        .expect("it runs");
+    let mut stdin = supervisor.stdin.take().expect("stdin");
+    std::io::Write::write_all(&mut stdin, b"6\nconfig").expect("sent");
+    drop(stdin);
+
+    // when
+    world.pid("runner.pid");
+    let next = world.launch("config");
+    world.finish(5);
+    let ended = supervisor.wait().expect("it ends");
+
+    // then
+    assert!(ended.success(), "{ended}");
+    assert_eq!(next.code, i32::from(exit::LAUNCHED));
+    assert_eq!(
+        world.status(),
+        "{\"v\":1,\"state\":\"exited\",\"code\":5}\n"
+    );
+    assert_eq!(world.starts(), 1);
+}
+
+#[test]
 fn should_never_start_a_runner_when_only_the_marker_is_there() {
     // given: a supervisor or a guest that died right after the marker was written
     let world = World::new();
-    fs::create_dir_all(world.state("")).expect("the state directory");
-    fs::set_permissions(world.state(""), fs::Permissions::from_mode(0o700)).expect("private");
     fs::write(world.state("launched"), "").expect("the marker");
 
     // when
@@ -356,7 +384,6 @@ fn should_record_127_and_say_why_when_the_runner_cannot_be_started() {
 fn should_answer_nothing_when_no_runner_is_installed() {
     // given
     let world = World::bare();
-    fs::create_dir_all(world.runner("")).expect("an empty runner directory");
 
     // when
     let said = world.launch("config");
@@ -532,7 +559,6 @@ fn should_start_nothing_when_the_state_directory_is_not_private() {
     };
 
     // when
-    fs::create_dir_all(&state).expect("a directory");
     fs::set_permissions(&state, fs::Permissions::from_mode(0o750)).expect("open");
     let open = refused();
     fs::remove_dir_all(&state).expect("removed");
@@ -541,10 +567,11 @@ fn should_start_nothing_when_the_state_directory_is_not_private() {
     fs::remove_file(&state).expect("removed");
     fs::write(&state, "").expect("a file");
     let file = refused();
+    fs::remove_file(&state).expect("removed");
+    let missing = world.launch("config");
 
     // only root can give it to another user
     if rustix::process::geteuid().is_root() {
-        fs::remove_file(&state).expect("removed");
         fs::create_dir(&state).expect("a directory");
         fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).expect("private");
         std::os::unix::fs::chown(&state, Some(4242), None).expect("given away");
@@ -558,6 +585,12 @@ fn should_start_nothing_when_the_state_directory_is_not_private() {
     // then: no answer, so the host sends no config
     let want = (i32::from(exit::INTERNAL), String::new(), true);
     assert_eq!([open, linked, file], [want.clone(), want.clone(), want]);
+    assert_eq!(missing.code, i32::from(exit::INTERNAL));
+    assert!(
+        missing.stderr.contains("launcher setup"),
+        "{}",
+        missing.stderr
+    );
     assert_eq!(world.starts(), 0);
 }
 

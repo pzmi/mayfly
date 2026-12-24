@@ -9,7 +9,9 @@
 //! | `verify` | a line: a nonce of 32 lowercase hex digits | `{"v":1,"nonce","os","uptime_ms","mac"}` | 0, 64, 70 |
 //! | `status` | none | `{"v":1,"state":"none"}`, `"running"`, or `"exited"` with `code` | 0, 70 |
 //! | `diagnostics` | none | the end of the runner's log | 0, 70 |
-//! | `version` | none | `{"v":1,"launcher","contract":1,"sha256"}` | 0, 70 |
+//! | `install-runner X.Y.Z <sha256>` | none | `{"v":1,"runner_version":"X.Y.Z"}` | 0, 10 to 14, 64, 70 |
+//! | `setup <uid> <gid>`, as root | none | `{"v":1,"launcher","contract":1,"sha256"}` | 0, 14, 64, 70 |
+//! | `version` | none | the same as `setup`'s | 0, 70 |
 //! | `supervise` | internal: the framed config on a pipe | `started` | n/a |
 //!
 //! `v` stays 1: fields are only added, verbs are never renamed, and exit 64 also means "a verb
@@ -32,9 +34,11 @@ pub mod child;
 pub mod diagnostics;
 pub mod digest;
 pub mod guest;
+pub mod install;
 pub mod launch;
 pub mod parse;
 pub mod platform;
+pub mod setup;
 pub mod state;
 pub mod supervise;
 
@@ -56,6 +60,16 @@ pub mod exit {
     pub const NO_CONFIG: u8 = 4;
     /// This guest is not the expected one; nothing was read.
     pub const MISMATCH: u8 = 5;
+    /// The runner's package could not be fetched.
+    pub const FETCH: u8 = 10;
+    /// The runner's package is not the pinned one.
+    pub const CHECKSUM: u8 = 11;
+    /// The runner's package could not be unpacked, or holds no runner.
+    pub const UNPACK: u8 = 12;
+    /// The unpacked runner does not run here, or is of another version.
+    pub const VERSION: u8 = 13;
+    /// A runner was launched in this guest, so none is installed and it is not set up as a base.
+    pub const USED: u8 = 14;
     /// Malformed input, or a verb this launcher does not know.
     pub const USAGE: u8 = 64;
     /// Something the launcher needs failed; its stderr says what.
@@ -103,7 +117,7 @@ impl std::error::Error for Failure {}
 /// How long the host may take to read the log.
 const EXPORT_DEADLINE: Duration = Duration::from_secs(90);
 
-const USAGE: &str = "usage: launcher [verify|status|diagnostics|version]";
+const USAGE: &str = "usage: launcher [verify|status|diagnostics|version|install-runner <X.Y.Z> <sha256>|setup <uid> <gid>]";
 
 /// Runs the launcher with this process's arguments and standard streams.
 #[must_use]
@@ -145,6 +159,14 @@ pub fn run(args: &[OsString]) -> Result<u8, Failure> {
             .and_then(|log| bounded::write(&io::stdout(), &log, Instant::now() + EXPORT_DEADLINE))
             .map(|()| exit::OK)
             .map_err(|e| Failure::io("the runner's log", &e)),
+        ["install-runner", pin, sha256] => {
+            install::install(&guest, pin, sha256)?;
+            say(&answer::installed(pin))
+        }
+        ["setup", uid, gid] => {
+            setup::setup(&guest, uid, gid)?;
+            version()
+        }
         ["supervise"] => supervise::supervise(&guest),
         _ => Err(Failure::new(exit::USAGE, USAGE)),
     }

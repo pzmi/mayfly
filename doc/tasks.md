@@ -4675,11 +4675,10 @@ change that lands it removes the `IMG-01` entry of `release-blockers.toml` and c
 `doc/runbook.md`'s "Before the first tag".
 
 As built so far (ADR 0097, Proposed; the card lands in several commits): `crates/mayfly-launcher`
-with the launch, `verify`, `status`, `diagnostics` and `version`, and the `guest-launcher` stage
-that builds it for Linux guests. The recipe is no image of mayfly's: mayfly will install the
-launcher into each base while it is materialised. Not built: `setup` and `install-runner`, the
-installation into a base, the shipped files, `GuestTransport` and `ImageStore` over the real
-launcher, the hardware checks.
+with every verb of the contract, `setup` and `version`, and the `guest-launcher` stage that builds
+it for Linux guests. The recipe is no image of mayfly's: mayfly will install the launcher into each
+base while it is materialised. Not built: the installation into a base, the shipped files,
+`GuestTransport` and `ImageStore` over the real launcher, the hardware checks.
 
 #### IMG-02 In-guest job-started hook: the hard trust boundary
 Cites: ADR 0090 (amended 2026-11-12, owner: accepted and required), ADRs 0030, 0082,
