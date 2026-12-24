@@ -448,7 +448,7 @@ mod tests {
     #[test]
     fn should_create_each_missing_level_private_when_preparing_a_place() {
         // given
-        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let dir = mayfly_testkit_shared::world::private_tempdir().unwrap_or_else(|e| panic!("{e}"));
         let place = dir.path().join("a").join("b").join("mayfly");
 
         // when
@@ -470,7 +470,7 @@ mod tests {
     #[test]
     fn should_refuse_and_create_nothing_when_an_ancestor_is_open_to_others() {
         // given
-        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let dir = mayfly_testkit_shared::world::private_tempdir().unwrap_or_else(|e| panic!("{e}"));
         let open = dir.path().join("open");
         std::fs::create_dir(&open).unwrap_or_else(|e| panic!("{e}"));
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777))
@@ -487,7 +487,7 @@ mod tests {
     #[test]
     fn should_refuse_when_the_place_is_a_symlink() {
         // given
-        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let dir = mayfly_testkit_shared::world::private_tempdir().unwrap_or_else(|e| panic!("{e}"));
         let target = dir.path().join("target");
         std::fs::create_dir(&target).unwrap_or_else(|e| panic!("{e}"));
         let link = dir.path().join("state");

@@ -82,7 +82,7 @@ impl Kit {
         )
         .unwrap_or_else(|e| panic!("{e}"))
         .with_projections(control().unwrap_or_else(|e| panic!("{e}")));
-        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let dir = mayfly_testkit_shared::world::private_tempdir().unwrap_or_else(|e| panic!("{e}"));
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
             .unwrap_or_else(|e| panic!("{e}"));
         Self {
@@ -619,7 +619,7 @@ fn should_refuse_a_request_when_it_does_not_arrive_in_time() {
 #[test]
 fn should_replace_a_stale_socket_and_refuse_anything_else_when_binding() {
     // given: a stale socket (its listener gone), a live one, a plain file and a link
-    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let dir = mayfly_testkit_shared::world::private_tempdir().unwrap_or_else(|e| panic!("{e}"));
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
         .unwrap_or_else(|e| panic!("{e}"));
     let at = |name: &str| dir.path().join(name);
@@ -654,7 +654,7 @@ fn should_replace_a_stale_socket_and_refuse_anything_else_when_binding() {
 #[test]
 fn should_refuse_a_socket_path_when_it_is_too_long() {
     // given
-    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let dir = mayfly_testkit_shared::world::private_tempdir().unwrap_or_else(|e| panic!("{e}"));
     let path = dir.path().join("s".repeat(SOCKET_PATH_MAX));
 
     // when

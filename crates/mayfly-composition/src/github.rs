@@ -1150,7 +1150,7 @@ mod tests {
     #[test]
     fn should_time_the_configured_grace_on_the_store_clock_when_a_run_is_built() {
         // given: what a daemon gives each run, its store clock anchored a second after 1970
-        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let dir = mayfly_testkit_shared::world::private_tempdir().unwrap_or_else(|e| panic!("{e}"));
         let journal = Journal::open(
             &dir.path().join("journal.sqlite3"),
             mayfly_adapter_sqlite::SqliteOptions::new(SystemClock.now()),

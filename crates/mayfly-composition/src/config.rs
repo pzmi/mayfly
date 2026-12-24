@@ -1995,7 +1995,7 @@ mod tests {
     #[test]
     fn should_parse_the_judged_file_when_another_has_taken_its_path() {
         // given: a valid private config, and an invalid one to take its path
-        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let dir = mayfly_testkit_shared::world::private_tempdir().unwrap_or_else(|e| panic!("{e}"));
         let [path, other] = ["config.toml", "other.toml"].map(|name| dir.path().join(name));
         let valid =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config/valid/minimal.toml");

@@ -2578,7 +2578,7 @@ mod tests {
     #[test]
     fn should_log_at_the_default_when_the_config_is_refused() {
         // given: a configuration that asks for debug, private, then writable by its group
-        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let dir = mayfly_testkit_shared::world::private_tempdir().unwrap_or_else(|e| panic!("{e}"));
         let path = dir.path().join("config.toml");
         let minimal =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config/valid/minimal.toml");

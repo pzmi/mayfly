@@ -171,7 +171,7 @@ mod tests {
     #[test]
     fn should_read_no_floor_when_the_file_is_missing() {
         // given
-        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let dir = mayfly_testkit_shared::world::private_tempdir().unwrap_or_else(|e| panic!("{e}"));
         let floor = FloorFile::in_home(dir.path());
 
         // when
@@ -185,7 +185,7 @@ mod tests {
     #[test]
     fn should_keep_the_raised_floor_when_the_file_is_read_again() {
         // given
-        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let dir = mayfly_testkit_shared::world::private_tempdir().unwrap_or_else(|e| panic!("{e}"));
         let floor = FloorFile::in_home(dir.path());
 
         // when
@@ -199,7 +199,7 @@ mod tests {
     #[test]
     fn should_refuse_to_lower_the_floor_when_a_lower_epoch_is_raised() {
         // given
-        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let dir = mayfly_testkit_shared::world::private_tempdir().unwrap_or_else(|e| panic!("{e}"));
         let floor = FloorFile::in_home(dir.path());
         let rt = runtime();
         assert_eq!(rt.block_on(floor.raise(Epoch::new(7))), Ok(()));
@@ -217,7 +217,7 @@ mod tests {
     #[test]
     fn should_refuse_the_floor_when_its_file_is_corrupt() {
         // given
-        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let dir = mayfly_testkit_shared::world::private_tempdir().unwrap_or_else(|e| panic!("{e}"));
         let floor = FloorFile::in_home(dir.path());
         std::fs::write(floor.path(), b"{\"v\":1,\"epo").unwrap_or_else(|e| panic!("{e}"));
 

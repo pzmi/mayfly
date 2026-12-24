@@ -35,7 +35,7 @@ fn value(got: Result<mayfly_domain::Secret<String>, SecretError>) -> Result<Stri
 fn should_resolve_each_scheme_with_its_backend_when_references_are_mixed() {
     // given
     let _spawning = spawn_lock();
-    let root = tempfile::tempdir().expect("tempdir");
+    let root = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).expect("chmod");
     let uid = fs::metadata(root.path()).expect("stat").uid();
     let file = root.path().join("key");
@@ -137,7 +137,7 @@ fn should_withhold_env_secrets_when_exec_runs_a_command() {
     let _spawning = spawn_lock();
     let home: Option<OsString> = std::env::var_os("HOME");
     assert!(home.is_some(), "the test needs HOME in its environment");
-    let root = tempfile::tempdir().expect("tempdir");
+    let root = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
     let script = root.path().join("home");
     fs::write(&script, "#!/bin/sh\nprintf '%s' \"${HOME-withheld}\"\n").expect("write");
     fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).expect("chmod");
@@ -171,7 +171,7 @@ fn should_withhold_env_secrets_when_exec_runs_a_command() {
 fn should_withhold_captured_names_when_exec_was_built_with_them() {
     // given: an exec provider handed a variable an env: reference reads
     let _spawning = spawn_lock();
-    let root = tempfile::tempdir().expect("tempdir");
+    let root = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
     let uid = fs::metadata(root.path()).expect("stat").uid();
     let script = root.path().join("token");
     fs::write(

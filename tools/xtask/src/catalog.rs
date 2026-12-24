@@ -89,6 +89,13 @@ pub const CATALOG: &[Check] = &[
         "E2E-01",
         true,
     ),
+    row(
+        crate::awkward::NAME,
+        "integration",
+        crate::awkward::DISPLAY,
+        "VER-12",
+        true,
+    ),
     row("fmt", "tooling", "cargo xtask fmt", "FND-02", false),
     row("quick", "gate", "cargo xtask quick", "FND-02", false),
     row(

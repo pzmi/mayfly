@@ -210,7 +210,7 @@ mod tests {
     #[test]
     fn should_read_never_started_when_the_directory_is_absent() {
         // given
-        let root = tempfile::tempdir().expect("tempdir");
+        let root = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
 
         // when
         let reading = read(&root.path().join("absent"));
@@ -222,7 +222,7 @@ mod tests {
     #[test]
     fn should_read_lost_when_the_lock_is_free_and_no_exit_was_written() {
         // given
-        let root = tempfile::tempdir().expect("tempdir");
+        let root = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
         File::create(root.path().join(LOCK)).expect("lock file");
 
         // when
@@ -235,7 +235,7 @@ mod tests {
     #[test]
     fn should_read_alive_when_another_description_holds_the_lock() {
         // given
-        let root = tempfile::tempdir().expect("tempdir");
+        let root = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
         let held = File::create(root.path().join(LOCK)).expect("lock file");
         flock(&held, FlockOperation::NonBlockingLockExclusive).expect("lock");
         write_atomically(&root.path().join(EXIT), &exit_record()).expect("exit");
@@ -250,7 +250,7 @@ mod tests {
     #[test]
     fn should_read_lost_when_the_shim_could_not_wait_for_its_child() {
         // given
-        let root = tempfile::tempdir().expect("tempdir");
+        let root = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
         File::create(root.path().join(LOCK)).expect("lock file");
         let mut exit = exit_record();
         exit.code = None;
@@ -267,7 +267,7 @@ mod tests {
     #[test]
     fn should_read_exited_with_its_record_when_exit_json_was_written() {
         // given
-        let root = tempfile::tempdir().expect("tempdir");
+        let root = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
         File::create(root.path().join(LOCK)).expect("lock file");
         write_atomically(&root.path().join(EXIT), &exit_record()).expect("exit");
 

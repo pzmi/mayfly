@@ -76,7 +76,7 @@ struct World {
 
 impl World {
     fn new() -> Self {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
         let home = dir.path().join("tart-home");
         std::fs::create_dir(&home).expect("tart home");
         std::fs::set_permissions(&home, std::os::unix::fs::PermissionsExt::from_mode(0o700))

@@ -4,7 +4,7 @@
 
 use std::process::ExitCode;
 
-use mayfly_fake_tart::{Invocation, Termination, run};
+use mayfly_fake_tart::{Invocation, Termination, run, wait_for_the_leash};
 
 fn main() -> ExitCode {
     let stdin = std::io::stdin();
@@ -21,9 +21,10 @@ fn main() -> ExitCode {
     });
     match termination {
         Termination::Exit(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
-        Termination::Hang => loop {
-            std::thread::park();
-        },
+        Termination::Hang => {
+            wait_for_the_leash();
+            ExitCode::FAILURE
+        }
         Termination::Abort => std::process::abort(),
     }
 }

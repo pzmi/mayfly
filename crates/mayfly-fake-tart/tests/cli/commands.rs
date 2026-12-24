@@ -414,6 +414,47 @@ fn should_end_a_foreground_run_when_the_vm_is_deleted_after_stopping() {
 }
 
 #[test]
+fn should_end_a_foreground_run_when_its_leash_is_let_go() {
+    // given: a VM that runs while the leash is held (`ip --wait` and `get` say so)
+    let fake = Fake::new();
+    let leash = fake.leash();
+    fake.with_vm("vm1");
+    let mut runner = fake.spawn(&["run", "vm1"]);
+    assert_eq!(fake.tart(&["ip", "vm1", "--wait", "30"]).code(), Some(0));
+    let held = fake.tart(&["get", "vm1", "--format", "json"]).stdout();
+
+    // when: what the kernel does for a holder that was killed
+    drop(leash);
+    let status = runner.wait().expect("run ends");
+
+    // then
+    assert!(held.contains("\"State\": \"running\""), "{held}");
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(fake.tart(&["stop", "vm1"]).code(), Some(2), "not running");
+}
+
+#[test]
+fn should_end_a_hung_run_when_its_leash_is_let_go() {
+    // given
+    let fake = Fake::new();
+    let leash = fake.leash();
+    fake.with_vm("vm1");
+    fake.faults("[[rule]]\ncommand = \"run\"\naction = \"hang\"\n");
+    let mut runner = fake.spawn(&["run", "vm1"]);
+    let mut stderr = BufReader::new(runner.stderr.take().expect("stderr"));
+    let mut line = String::new();
+    stderr.read_line(&mut line).expect("the hang line");
+    assert!(line.contains("hang fault"), "{line}");
+
+    // when
+    drop(leash);
+    let status = runner.wait().expect("run ends");
+
+    // then
+    assert_eq!(status.code(), Some(1));
+}
+
+#[test]
 fn should_wait_for_the_vm_to_start_when_ip_is_given_a_wait() {
     // given
     let fake = Fake::new();

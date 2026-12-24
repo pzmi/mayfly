@@ -744,7 +744,7 @@ mod tests {
     #[test]
     fn should_refuse_a_disk_when_a_chunk_does_not_hash_to_its_digest() {
         // given
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
         let disk = dir.path().join(DISK_FILE);
         fs::write(&disk, b"abcdefgh").expect("disk");
         let chunks = |second: &[u8]| {
@@ -772,7 +772,7 @@ mod tests {
     #[test]
     fn should_change_the_fingerprint_when_a_file_is_written_or_replaced() {
         // given
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
         for file in [CONFIG_FILE, NVRAM_FILE, DISK_FILE] {
             fs::write(dir.path().join(file), file).expect("file");
         }

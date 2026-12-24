@@ -175,7 +175,8 @@ mayfly-conformance = { serde_json = ["default"], toml = ["default"] }
 mayfly-adapter-link = { serde = ["default", "derive"], serde_json = ["default"], tokio = ["io-util", "net", "sync"] }
 # The link contract suite (DP-02) runs each case on its own current-thread runtime with a paused
 # clock (rt, time, test-util), and reads and writes raw JSON frames (ADR 0010).
-mayfly-testkit-shared = { serde_json = ["default"], tokio = ["rt", "time", "test-util"] }
+# tempfile makes the private temporary directory every plane's test worlds start from (VER-12).
+mayfly-testkit-shared = { serde_json = ["default"], tempfile = ["default"], tokio = ["rt", "time", "test-util"] }
 # The data plane's fakes share state between a test and the executor and wake waiters (a held
 # provider call, the fake clock) through Tokio's synchronisation primitives; the VmProvider
 # contract (DP-04) runs each case on its own current-thread runtime (rt), bounded by a timer
@@ -249,6 +250,8 @@ mayfly-control-domain = { proptest = ["std"] }
 # "Rebuild equals live" over random pool histories (ES-04, ES-I11).
 mayfly-control = { proptest = ["std"] }
 mayfly-adapter-sqlite = { tempfile = ["default"] }
+# The replay's exit-code test writes a manifest of its own, as whichever user runs it (VER-12).
+mayfly-conformance = { tempfile = ["default"] }
 # The secret-provider contract runs on a current-thread runtime over tempdir sources; a oneshot
 # cancels a call from another thread (SEC-02).
 mayfly-adapter-secrets = { tempfile = ["default"], tokio = ["rt", "process", "io-util", "time", "sync"] }

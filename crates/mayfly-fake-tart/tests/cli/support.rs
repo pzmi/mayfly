@@ -89,6 +89,13 @@ impl Fake {
             .expect("spawn tart")
     }
 
+    /// Puts the home's runs on a leash, let go when the returned file is dropped.
+    pub fn leash(&self) -> std::fs::File {
+        let leash = std::fs::File::create(self.home().join("fake-tart.leash")).expect("a leash");
+        leash.lock().expect("hold the leash");
+        leash
+    }
+
     /// Writes `faults.toml`.
     pub fn faults(&self, toml: &str) {
         std::fs::write(self.home().join("faults.toml"), toml).expect("write faults");

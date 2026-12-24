@@ -76,7 +76,8 @@ use wait::pause;
 pub enum Termination {
     /// Exit with this code.
     Exit(i32),
-    /// Block until killed (a `hang` fault); the caller parks the thread for ever.
+    /// Block until killed (a `hang` fault), or until the home's leash is let go: the caller calls
+    /// [`wait_for_the_leash`].
     Hang,
     /// Die by SIGABRT (a `crash_after_effect` fault); the caller calls `std::process::abort`.
     Abort,
@@ -100,6 +101,18 @@ pub struct Invocation<'a> {
     /// records). Only the binary sets it: a handler is process-wide, and an in-process caller's
     /// signals are its own.
     pub record_signals: bool,
+}
+
+/// Blocks until the leash of the `TART_HOME` in the environment is let go; for ever when the home
+/// has none. Pinned by
+/// `tests/cli/commands.rs::should_end_a_hung_run_when_its_leash_is_let_go`.
+pub fn wait_for_the_leash() {
+    if std::env::var_os("TART_HOME").is_some_and(|home| home::leash_ended(home.as_ref())) {
+        return;
+    }
+    loop {
+        std::thread::park();
+    }
 }
 
 /// Runs one invocation to its end.

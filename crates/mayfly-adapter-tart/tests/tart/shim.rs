@@ -12,9 +12,10 @@ use mayfly_adapter_tart::TartProvider;
 use mayfly_data::{Shim, VmError, VmProvider};
 use mayfly_domain::{Millis, ProviderInstanceId};
 use mayfly_testkit_data::provider_contract::{START_MEMORY, base, proof, vm};
-use mayfly_testkit_shared::poll::wait_until;
+use mayfly_testkit_shared::poll::{try_wait_until, wait_until};
+use mayfly_testkit_shared::world;
 
-use crate::support::Fake;
+use crate::support::{Fake, LinkedDir, sibling};
 
 /// The variable that makes [`should_start_a_vm_then_wait_to_be_killed_when_run_as_the_daemon`]
 /// act as the daemon: the shared directory of the parent test's fake.
@@ -306,4 +307,47 @@ fn should_readopt_a_running_vm_through_its_shim_when_the_daemon_is_killed_and_re
     assert_eq!(exit.run_id, adopted.run.expect("shim.json").run_id);
     assert_eq!((exit.code, exit.signal), (Some(0), None), "{exit:?}");
     assert!(fake.events("signal").is_empty());
+}
+
+/// The leash of the test worlds (`mayfly_testkit_shared::world::leash`) with the built fake: the
+/// name each side gives the file is written twice, because the fake imports no workspace crate.
+#[test]
+fn should_end_the_fake_vm_when_the_holder_of_its_leash_is_killed() {
+    // given: another process holds the leash (its stdin is the locked file), as a test process
+    // holds its world's, and a VM runs
+    let dir = LinkedDir::new();
+    let home = dir.path().join("tart-home");
+    std::fs::create_dir(&home).expect("tart home");
+    let leash = world::leash(&home).expect("the leash");
+    let mut holder = Daemon(
+        Command::new("sleep")
+            .arg("600")
+            .stdin(leash)
+            .spawn()
+            .expect("a process that holds the leash"),
+    );
+    let tart = |args: &[&str]| {
+        let mut command = Command::new(sibling("tart"));
+        command
+            .env_clear()
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
+            .env("TART_HOME", &home)
+            .args(args)
+            .stdin(Stdio::null());
+        command
+    };
+    assert!(tart(&["create", "vm1"]).status().expect("create").success());
+    let mut vm = Daemon(tart(&["run", "vm1"]).spawn().expect("run the VM"));
+    let up = tart(&["ip", "vm1", "--wait", "30"]).output().expect("ip");
+    assert!(up.status.success(), "{up:?}");
+    let held = vm.0.try_wait().expect("look at the VM");
+
+    // when: SIGKILL, so nothing of the holder runs any more
+    holder.kill();
+
+    // then
+    assert_eq!(held, None, "the VM runs while the leash is held");
+    let ended = || vm.0.try_wait().expect("look at the VM").is_some();
+    let ended = try_wait_until(SHIM_EXIT, "the fake VM to end with its leash", ended);
+    assert!(ended.is_ok(), "{ended:?}");
 }

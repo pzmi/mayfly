@@ -1342,7 +1342,7 @@ fn should_follow_only_trusted_links_when_checking_a_private_directory() {
 fn should_refuse_a_tart_home_owned_by_another_user_when_starting() {
     // given: as root, a private directory handed to another user; as any other user, the root
     // directory, which root owns
-    let root = tempfile::tempdir().expect("tempdir");
+    let root = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
     let foreign = root.path().join("foreign-home");
     private_dir(&foreign, 0o700);
     let owned_by_other = if rustix::process::geteuid().is_root() {

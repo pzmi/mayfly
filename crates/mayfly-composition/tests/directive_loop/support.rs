@@ -100,7 +100,7 @@ pub fn memory() -> Memory {
 }
 
 pub fn sqlite() -> Sqlite {
-    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let dir = mayfly_testkit_shared::world::private_tempdir().unwrap_or_else(|e| panic!("{e}"));
     let options = SqliteOptions {
         writers: NonZeroUsize::MIN,
         ..SqliteOptions::new(CP_NOW)

@@ -396,7 +396,7 @@ mod tests {
     #[test]
     fn should_read_back_the_record_when_it_was_written() {
         // given
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
         let records = BaseRecords::open(dir.path().join("state/bases.json"));
         let empty = records.read();
 
@@ -418,7 +418,7 @@ mod tests {
     #[test]
     fn should_refuse_a_record_when_it_does_not_parse_or_has_another_version() {
         // given
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
         let path = dir.path().join("bases.json");
         let records = BaseRecords::open(path.clone());
         let bodies: [&[u8]; 3] = [b"{not json", br#"{"v":2,"bases":{}}"#, b""];
@@ -440,7 +440,7 @@ mod tests {
     #[test]
     fn should_keep_a_manifest_only_when_it_matches_its_digest_when_kept_and_read() {
         // given
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
         let records = BaseRecords::open(dir.path().join("bases.json"));
         let raw = b"{}";
         let digest =

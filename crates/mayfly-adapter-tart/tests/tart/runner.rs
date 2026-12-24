@@ -63,7 +63,7 @@ fn read_pid(path: &Path) -> i32 {
 #[test]
 fn should_kill_the_whole_group_and_answer_timed_out_when_the_deadline_passes() {
     // given
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
     let pid_file = dir.path().join("pid");
     let script = format!("sleep 600 & echo $! > {}; wait", pid_file.display());
     let call = sh(&script, Duration::from_millis(500), 1024);
@@ -83,7 +83,7 @@ fn should_kill_the_whole_group_and_answer_timed_out_when_the_deadline_passes() {
 #[test]
 fn should_kill_the_group_when_the_call_is_dropped() {
     // given
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
     let pid_file = dir.path().join("pid");
     let script = format!("sleep 600 & echo $! > {}; wait", pid_file.display());
     let call = sh(&script, Duration::from_secs(600), 1024);

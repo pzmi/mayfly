@@ -64,7 +64,7 @@ struct World {
 impl World {
     fn new() -> Self {
         let world = Self {
-            dir: tempfile::tempdir().expect("tempdir"),
+            dir: mayfly_testkit_shared::world::private_tempdir().expect("tempdir"),
         };
         private_dir(&world.path("state"));
         private_dir(&world.path("state").join("tart"));

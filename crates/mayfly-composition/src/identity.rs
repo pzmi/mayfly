@@ -153,7 +153,7 @@ mod tests {
     #[test]
     fn should_keep_the_same_id_when_read_again() {
         // given
-        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let dir = mayfly_testkit_shared::world::private_tempdir().unwrap_or_else(|e| panic!("{e}"));
 
         // when
         let first =
@@ -173,7 +173,7 @@ mod tests {
     #[test]
     fn should_refuse_the_id_when_the_file_is_not_one() {
         // given
-        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let dir = mayfly_testkit_shared::world::private_tempdir().unwrap_or_else(|e| panic!("{e}"));
         std::fs::write(dir.path().join(HOST_ID_FILE), "Not A Host\n")
             .unwrap_or_else(|e| panic!("{e}"));
 
@@ -191,7 +191,7 @@ mod tests {
     #[test]
     fn should_know_no_id_when_the_control_plane_has_written_none() {
         // given: an id a crash left half written, which is no id
-        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let dir = mayfly_testkit_shared::world::private_tempdir().unwrap_or_else(|e| panic!("{e}"));
         std::fs::write(dir.path().join(HOST_ID_NEXT), "h0").unwrap_or_else(|e| panic!("{e}"));
 
         // when
@@ -209,7 +209,7 @@ mod tests {
     #[test]
     fn should_refuse_a_new_id_when_a_journal_exists() {
         // given
-        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let dir = mayfly_testkit_shared::world::private_tempdir().unwrap_or_else(|e| panic!("{e}"));
         std::fs::write(dir.path().join("journal.db"), b"").unwrap_or_else(|e| panic!("{e}"));
 
         // when
@@ -226,7 +226,7 @@ mod tests {
     #[test]
     fn should_refuse_a_new_id_when_the_file_is_a_dangling_link() {
         // given
-        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let dir = mayfly_testkit_shared::world::private_tempdir().unwrap_or_else(|e| panic!("{e}"));
         std::os::unix::fs::symlink(dir.path().join("gone"), dir.path().join(HOST_ID_FILE))
             .unwrap_or_else(|e| panic!("{e}"));
 

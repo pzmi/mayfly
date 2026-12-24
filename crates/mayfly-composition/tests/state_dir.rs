@@ -21,7 +21,7 @@ fn mode_of(path: &Path) -> u32 {
 }
 
 fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = mayfly_testkit_shared::world::private_tempdir().unwrap();
     set_mode(dir.path(), 0o700);
     dir
 }

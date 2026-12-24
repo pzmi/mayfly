@@ -717,7 +717,7 @@ mod tests {
     #[test]
     fn should_parse_the_opened_file_when_another_has_taken_its_path() {
         // given: a valid private manifest, opened, then an invalid file renamed over its path
-        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let dir = mayfly_testkit_shared::world::private_tempdir().unwrap_or_else(|e| panic!("{e}"));
         let [path, other] = ["mac.toml", "other.toml"].map(|name| dir.path().join(name));
         let valid =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/manifest/valid/macos.toml");

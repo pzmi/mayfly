@@ -139,8 +139,11 @@ pub struct LinkedDir {
 }
 
 impl LinkedDir {
+    /// This process takes umask 077, as `mayflyd` does before anything else, so the directories
+    /// the fake `tart` makes in here are private whatever umask the tests were started with.
     pub fn new() -> Self {
-        let dir = tempfile::tempdir().expect("tempdir");
+        rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+        let dir = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
         std::fs::create_dir(dir.path().join("r")).expect("the link's target");
         let path = dir.path().join("l");
         std::os::unix::fs::symlink("r", &path).expect("symlink");
@@ -157,6 +160,8 @@ impl LinkedDir {
 /// failed test or not.
 pub struct Fake {
     pub dir: LinkedDir,
+    /// Ends its VMs with this process, however it ends.
+    _leash: std::fs::File,
 }
 
 impl Fake {
@@ -166,7 +171,8 @@ impl Fake {
         std::fs::create_dir(&home).expect("tart home");
         std::fs::set_permissions(&home, std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .expect("a private tart home");
-        Self { dir }
+        let leash = mayfly_testkit_shared::world::leash(&home).expect("the leash");
+        Self { dir, _leash: leash }
     }
 
     pub fn home(&self) -> PathBuf {

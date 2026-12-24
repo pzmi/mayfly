@@ -67,7 +67,7 @@ struct RealTart {
 
 impl RealTart {
     fn new() -> Self {
-        let shims = tempfile::tempdir().expect("tempdir");
+        let shims = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
         let records = Arc::new(BaseRecords::open(shims.path().join("state/bases.json")));
         let provider = TartProvider::new(Self::config(shims.path()), Arc::clone(&records));
         Self {

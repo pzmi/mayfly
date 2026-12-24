@@ -8,10 +8,11 @@
 //! whole run in one pass: it runs the e2e binaries too, under instrumentation (the binaries
 //! they start write their profiles through `LLVM_PROFILE_FILE`), within the same `ci` profile's
 //! bound of four 30 s periods per test. The documentation examples stay on `cargo test --doc`,
-//! which nextest does not run.
+//! which nextest does not run. `awkward-tests` then repeats the tests that touch the operating
+//! system as another user, under another umask and behind a linked `TMPDIR` (see `awkward`).
 
 use crate::process::{Stage, finish, run_report};
-use crate::tools;
+use crate::{awkward, tools};
 
 /// Generated cases per property in the gate (foundation.md section 5): the floor.
 const PROPTEST_CASES_GATE: u32 = 1024;
@@ -93,6 +94,7 @@ fn stages_with(developer_cases: Option<&str>) -> Vec<Stage> {
             &["test", "--workspace", "--locked", "--doc"],
         ),
         nextest_stage("e2e-tests", Some(E2E_FILTER), developer_cases, &[]),
+        awkward::stage(),
     ]
 }
 
@@ -225,7 +227,7 @@ mod tests {
     }
 
     #[test]
-    fn should_run_unit_integration_doctests_and_e2e_when_test_is_built() {
+    fn should_run_every_level_once_and_the_awkward_run_when_test_is_built() {
         // given
         let stages = stages();
 
@@ -235,7 +237,13 @@ mod tests {
         // then
         assert_eq!(
             names,
-            ["unit-tests", "integration-tests", "doctests", "e2e-tests"]
+            [
+                "unit-tests",
+                "integration-tests",
+                "doctests",
+                "e2e-tests",
+                "awkward-tests"
+            ]
         );
         assert!(format!("{:?}", stages[0].action).contains("\"--locked\""));
         assert_eq!(stages[0].tool, Some("cargo-nextest"));

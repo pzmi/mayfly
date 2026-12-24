@@ -12,6 +12,7 @@ mod adr;
 mod adr_files;
 mod apalache;
 mod architecture;
+mod awkward;
 mod catalog;
 mod check;
 mod cli;

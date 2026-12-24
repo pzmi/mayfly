@@ -28,7 +28,7 @@ struct Kit {
 
 impl Kit {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let dir = mayfly_testkit_shared::world::private_tempdir().unwrap_or_else(|e| panic!("{e}"));
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
             .unwrap_or_else(|e| panic!("{e}"));
         Self { dir }

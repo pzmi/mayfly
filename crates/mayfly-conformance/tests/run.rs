@@ -34,10 +34,8 @@ fn report(paths: &[String]) -> (u8, String, String) {
     )
 }
 
-/// A manifest in this test's own scratch directory, naming traces of the regression directory.
-fn scratch_manifest(name: &str, entries: &[Entry]) -> String {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+/// Writes a manifest in `dir`, naming traces of the regression directory.
+fn scratch_manifest(dir: &Path, entries: &[Entry]) -> String {
     let regression = regression_path()
         .parent()
         .map(Path::to_path_buf)
@@ -119,8 +117,9 @@ fn should_fail_a_trace_when_it_cannot_be_read_decoded_or_replayed() {
 fn should_exit_by_verdict_when_manifests_are_replayed() {
     // given
     let passing = regression_path().display().to_string();
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
     let failing = scratch_manifest(
-        "failing",
+        dir.path(),
         &[entry("event_store-lostRace.itf.json", "lifecycle.qnt", 10)],
     );
 

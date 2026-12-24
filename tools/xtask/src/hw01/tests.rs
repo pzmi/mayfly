@@ -89,7 +89,13 @@ impl World {
         std::fs::create_dir(&caller_home).expect("caller home");
         let created = tart_in(&caller_home, &["create", "caller-vm", "--linux"]);
         assert!(created.status.success(), "{created:?}");
-        std::fs::create_dir(dir.path().join("tmp")).expect("tmp");
+        let tmp = dir.path().join("tmp");
+        std::fs::create_dir(&tmp).expect("tmp");
+        // `0700` whatever the umask: the run refuses a folder above its own that others may write in
+        for above in [dir.path(), &tmp] {
+            std::fs::set_permissions(above, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .expect("a private folder");
+        }
         Self {
             dir,
             caller_home,

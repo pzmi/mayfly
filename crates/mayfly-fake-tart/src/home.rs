@@ -4,6 +4,8 @@
 //! $TART_HOME/
 //!   fake-tart.marker     written on first use; proves the directory is the fake's
 //!   fake-tart.lock       flock target; held only for short read-modify-write sections
+//!   fake-tart.leash      written and `flock`ed by a test that wants its VMs to end with it: a
+//!                        foreground `run` ends once the lock is free (absent: no leash)
 //!   state.json           counters: invocation ids, MAC and address allocation, rule counters
 //!   faults.toml          the fault file (written by the lab, see `faults`)
 //!   invocations.jsonl    append-only record of every invocation (see `log`)
@@ -52,6 +54,7 @@ use crate::vm::VmRecord;
 
 const MARKER: &str = "fake-tart.marker";
 const LOCK: &str = "fake-tart.lock";
+const LEASH: &str = "fake-tart.leash";
 const STATE: &str = "state.json";
 const FAULTS: &str = "faults.toml";
 const LOG: &str = "invocations.jsonl";
@@ -79,6 +82,21 @@ pub(crate) struct State {
 /// An opened, guarded state directory.
 pub(crate) struct Home {
     pub dir: PathBuf,
+}
+
+/// Blocks until the leash of the home at `dir` is let go (`true`); `false` at once when it has
+/// none. The kernel wakes the wait, so nothing is polled.
+pub(crate) fn leash_ended(dir: &Path) -> bool {
+    let Ok(leash) = File::open(dir.join(LEASH)) else {
+        return false;
+    };
+    loop {
+        match leash.lock_shared() {
+            Ok(()) => return true,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
 }
 
 /// The exclusive lock on the state directory; released on drop.
@@ -131,6 +149,13 @@ impl Home {
             .map_err(|e| io("cannot open the lock file", &e))?;
         file.lock().map_err(|e| io("cannot take the lock", &e))?;
         Ok(Lock(file))
+    }
+
+    /// Whether the home has a leash that nobody holds any more: the process that made it is gone,
+    /// or let it go. Pinned by
+    /// `tests/cli/commands.rs::should_end_a_foreground_run_when_its_leash_is_let_go`.
+    pub fn leash_let_go(&self) -> bool {
+        File::open(self.dir.join(LEASH)).is_ok_and(|leash| leash.try_lock_shared().is_ok())
     }
 
     /// Reads `state.json` (defaults when absent).

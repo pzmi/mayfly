@@ -78,7 +78,7 @@ impl<P> FileFactory<P> {
     /// owner whoever runs the tests: root, trusted everywhere, or any other user, whose tempdir
     /// would otherwise be refused first as a foreign ancestor.
     fn new(make: impl Fn(u32, u32) -> P) -> Self {
-        let root = tempfile::tempdir().expect("tempdir");
+        let root = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
         let uid = fs::metadata(root.path()).expect("stat").uid();
         Self {
             root,
@@ -240,7 +240,7 @@ fn should_fail_permission_and_symlink_cases_when_file_provider_is_permissive() {
 fn should_refuse_without_blocking_when_the_path_is_a_fifo() {
     // given
     let _spawning = spawn_lock();
-    let root = tempfile::tempdir().expect("tempdir");
+    let root = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
     let uid = fs::metadata(root.path()).expect("stat").uid();
     set_mode(root.path(), 0o700);
     let fifo = root.path().join("secret");
@@ -263,7 +263,7 @@ fn should_refuse_without_blocking_when_the_path_is_a_fifo() {
 fn should_check_every_directory_a_trusted_link_leads_through_when_walking_to_a_secret() {
     // given: links the daemon's user owns in its own directory, so each is followed; what they
     // lead through decides
-    let root = tempfile::tempdir().expect("tempdir");
+    let root = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
     let base = root.path();
     let uid = fs::metadata(base).expect("stat").uid();
     set_mode(base, 0o700);
@@ -407,7 +407,7 @@ struct ExecFactory<P> {
 
 impl<P> ExecFactory<P> {
     fn new(make: fn(u32, Duration) -> P) -> Self {
-        let root = tempfile::tempdir().expect("tempdir");
+        let root = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
         let owner = fs::metadata(root.path()).expect("stat").uid();
         Self {
             root,
@@ -486,7 +486,7 @@ struct ShellExecProvider {
 impl ShellExecProvider {
     fn new(owner: u32, deadline: Duration) -> Self {
         Self {
-            wrappers: tempfile::tempdir().expect("tempdir"),
+            wrappers: mayfly_testkit_shared::world::private_tempdir().expect("tempdir"),
             calls: AtomicU32::new(0),
             runner: ExecProvider::new(owner, std::env::vars_os().collect(), deadline),
         }
@@ -662,7 +662,7 @@ struct KeychainFactory {
 
 impl KeychainFactory {
     fn new() -> Self {
-        let root = tempfile::tempdir().expect("tempdir");
+        let root = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
         let program = root.path().join("security");
         let items = root.path().join("items");
         fs::create_dir(&items).expect("mkdir");
@@ -738,7 +738,7 @@ fn should_pass_secret_contract_when_keychain_is_read_through_a_fake_security() {
 fn should_refuse_as_locked_when_security_reports_interaction_not_allowed() {
     // given
     let _spawning = spawn_lock();
-    let root = tempfile::tempdir().expect("tempdir");
+    let root = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
     let program = root.path().join("security");
     write_script(&program, "printf 'canary-locked'\nexit 36");
     let provider = KeychainProvider::with_program(program, Vec::new(), DEFAULT_DEADLINE);

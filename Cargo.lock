@@ -1223,6 +1223,7 @@ dependencies = [
  "mayfly-domain",
  "mayfly-testkit",
  "serde_json",
+ "tempfile",
  "toml",
 ]
 
@@ -1367,6 +1368,7 @@ dependencies = [
  "mayfly-domain",
  "mayfly-protocol",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

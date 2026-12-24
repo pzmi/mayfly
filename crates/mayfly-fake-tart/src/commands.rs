@@ -849,10 +849,12 @@ pub(crate) fn finish_wait(home: &Home, wait: &Wait) -> Result<(), Fail> {
     match wait {
         Wait::RunUntilStopped { name, run_id } => {
             poll(None, || {
-                home.read_vm(name)
-                    .ok()
-                    .flatten()
-                    .is_none_or(|vm| vm.run.as_ref().is_none_or(|run| run.id != *run_id))
+                home.leash_let_go()
+                    || home
+                        .read_vm(name)
+                        .ok()
+                        .flatten()
+                        .is_none_or(|vm| vm.run.as_ref().is_none_or(|run| run.id != *run_id))
             });
             Ok(())
         }

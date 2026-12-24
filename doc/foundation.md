@@ -752,7 +752,7 @@ boundaries), not as an object model.
 1. **Each job is `cargo xtask check --only <stages>`.** CI never re-implements a stage in YAML;
    local and CI run the same code. Jobs today: `architecture`; `static` (`doctor`, then
    fmt-check, clippy, docs); `tests` (unit, integration, doctests); `e2e` (`e2e-tests`, the
-   `tests/e2e_*` binaries, Linux; E2E-01); `formal` (the Quint stages and
+   `tests/e2e_*` binaries, Linux; E2E-01; and `awkward-tests`, VER-12); `formal` (the Quint stages and
    `conformance-replay`); `security` (deny, secrets,
    workflows, action-pins); `coverage` (`coverage`, `changed-lines`, full history); `macos` (native build and tests on arm64 with
    `RUSTFLAGS=-D warnings`, `test --only platform-tests`); `cross` (`check --only cross-check`:
@@ -889,7 +889,8 @@ steers the build (`CLIPPY_CONF_DIR`, `RUSTC_WRAPPER`, `RUSTFLAGS` other than `-D
 Stages of `check` in order (each a catalog row): `fmt-check`, `architecture`, `clippy`,
 `cross-check` (Clippy for `aarch64-apple-darwin`, every target, warnings denied), `docs` (the
 ADR index matches the ADR files, the same code as `cargo xtask adr index`), `unit-tests`,
-`integration-tests`, `doctests`, `e2e-tests`, `formal-typecheck`, `formal-test`,
+`integration-tests`, `doctests`, `e2e-tests`,
+`awkward-tests` (ver §2 rule 6), `formal-typecheck`, `formal-test`,
 `formal-freshness`, `conformance-replay` (VER-01: generation is part of the replay stage, and
 the negative controls and field sensitivity run in `integration-tests`), `coverage`,
 `changed-lines`, `deny`, `deny-fuzz`, `secrets`, `workflows`, `action-pins`. A stage enters `check` in the commit of the task that

@@ -287,6 +287,8 @@ pub struct Setup {
 /// the fake GitHub the config points at.
 pub struct World {
     pub budget: Budget,
+    /// Ends the world's fake VMs with this process, however it ends.
+    leash: Option<std::fs::File>,
     dir: tempfile::TempDir,
     registry: FakeRegistry,
     pub github: Github,
@@ -305,14 +307,17 @@ impl World {
         let image = TartImage::synthetic(b"e2e-runner-image", GuestOs::Linux);
         let registry =
             FakeRegistry::start(Images::new().publish(IMAGE_NAME, &image)).expect("a registry");
-        let world = Self {
+        let mut world = Self {
             budget,
-            dir: tempfile::tempdir().expect("tempdir"),
+            leash: None,
+            dir: mayfly_testkit_shared::world::private_tempdir().expect("tempdir"),
             registry,
             github: Github::start(setup.flow),
         };
         private_dir(&world.state());
         private_dir(&world.tart_home());
+        world.leash =
+            Some(mayfly_testkit_shared::world::leash(&world.tart_home()).expect("the leash"));
         private_dir(&world.path("bin"));
         std::os::unix::fs::symlink(sibling("tart"), world.path("bin").join("tart"))
             .expect("the fake tart on PATH");

@@ -28,7 +28,7 @@ struct Canned {
 
 impl Canned {
     fn new(answers: Vec<Vec<String>>) -> Self {
-        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let dir = mayfly_testkit_shared::world::private_tempdir().unwrap_or_else(|e| panic!("{e}"));
         let socket = dir.path().join("mayfly.sock");
         let listener = UnixListener::bind(&socket).unwrap_or_else(|e| panic!("{e}"));
         let thread = std::thread::spawn(move || {
@@ -421,7 +421,7 @@ fn should_report_each_check_when_doctor_meets_a_daemon_in_trouble() {
         vec![failed("unauthorised")],
     ]);
     let named = canned.target();
-    let bin = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let bin = mayfly_testkit_shared::world::private_tempdir().unwrap_or_else(|e| panic!("{e}"));
     let tart = bin.path().join("tart");
     std::fs::write(&tart, "#!/bin/sh\n").unwrap_or_else(|e| panic!("{e}"));
     {

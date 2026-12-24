@@ -276,7 +276,7 @@ mod tests {
     /// A private directory by its resolved path, so that the machine's own links (macOS's
     /// `/tmp`) are not part of what a test sees.
     fn private_dir() -> (tempfile::TempDir, PathBuf) {
-        let dir = or_panic(tempfile::tempdir());
+        let dir = or_panic(mayfly_testkit_shared::world::private_tempdir());
         set_mode(dir.path(), 0o700);
         let real = or_panic(fs::canonicalize(dir.path()));
         (dir, real)
@@ -435,6 +435,7 @@ mod tests {
         let _ = file_in(&dir, "private", 0o700);
         let shared = dir.join("shared");
         or_panic(fs::create_dir_all(dir.join("real/inner")));
+        set_mode(&dir.join("real"), 0o755);
         or_panic(fs::write(dir.join("real/config.toml"), ""));
         or_panic(fs::create_dir(&shared));
         or_panic(symlink(dir.join("real/inner"), shared.join("l")));
@@ -454,6 +455,7 @@ mod tests {
         let (_keep, dir) = private_dir();
         let real = dir.join("real");
         or_panic(fs::create_dir(&real));
+        set_mode(&real, 0o755);
         let (_, file) = file_in(&real, "shared", 0o770);
         let alias = dir.join("alias");
         or_panic(symlink(&real, &alias));

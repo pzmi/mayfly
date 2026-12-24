@@ -843,6 +843,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let manifest = dir.path().join("lin.toml");
         std::fs::write(&manifest, "").unwrap_or_else(|e| panic!("{e}"));
+        // whatever the umask: a file others may write is refused before its owner is judged
+        std::fs::set_permissions(
+            &manifest,
+            std::os::unix::fs::PermissionsExt::from_mode(0o644),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
         let me = trusted_file::effective_uid();
         let owner = if me == 0 {
             std::os::unix::fs::chown(&manifest, Some(65534), None)

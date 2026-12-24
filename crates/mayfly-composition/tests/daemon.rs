@@ -100,6 +100,8 @@ fn private_dir(path: &Path) {
 /// A state directory, a `TART_HOME` in it, a `bin` with the fake `tart`, and a config file.
 struct World {
     dir: tempfile::TempDir,
+    /// Ends the world's fake VMs with this process, however it ends.
+    leash: Option<std::fs::File>,
     /// The environment the in-process daemon reads its default places from: `HOME` in the
     /// tempdir, no XDG variables.
     env: PlatformEnv,
@@ -162,9 +164,8 @@ impl World {
     /// A world whose config has `[images]` and `[host]`'s sizing when `complete`, and names
     /// its state directory and `TART_HOME`, made `0700` here.
     fn new(complete: bool) -> Self {
-        let world = Self::build(complete, true, None);
-        private_dir(&world.state());
-        private_dir(&world.tart_home());
+        let mut world = Self::build(complete, true, None);
+        world.make_places();
         world
     }
 
@@ -176,8 +177,13 @@ impl World {
 
     /// `served` replaces a complete world's repository and `[host]` table: `(repository,
     /// host)`.
+    ///
+    /// This process takes umask 077, as `mayflyd` does before anything else: a daemon run in it,
+    /// and the fake `tart` it or the test runs, then make their directories as they do under the
+    /// binary, whatever umask the tests were started with.
     fn build(complete: bool, explicit: bool, served: Option<(&str, &str)>) -> Self {
-        let dir = tempfile::tempdir().expect("tempdir");
+        rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+        let dir = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
         // `TMPDIR` is a private dir of the world's, `tmp`, made `0700` below: on macOS, where
         // the tempdir's long path pushes the default socket under `HOME` past the socket-address
         // limit, the daemon falls back to it (RT-03F), as it does on an owner's Mac with a long
@@ -199,6 +205,7 @@ impl World {
         };
         let world = Self {
             dir,
+            leash: None,
             env,
             places,
             trust: None,
@@ -259,6 +266,14 @@ max_running = 2
         std::fs::write(world.config(), config).expect("the config");
         world.config_mode(0o644);
         world
+    }
+
+    /// The state directory and the `TART_HOME` in it, `0700`, its VMs leashed to this process.
+    fn make_places(&mut self) {
+        private_dir(&self.state());
+        private_dir(&self.tart_home());
+        self.leash =
+            Some(mayfly_testkit_shared::world::leash(&self.tart_home()).expect("the leash"));
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -2764,8 +2779,7 @@ mod placement {
             config.replace("memory_mib = 4096", "memory_mib = 1024"),
         )
         .expect("the config");
-        private_dir(&world.state());
-        private_dir(&world.tart_home());
+        world.make_places();
         world.write_manifest(&format!("{repository}@{}", image.digest()));
         seed_tart_home(&world.tart_home(), &repository, image).expect("fake-tart's registry");
         if trusted {

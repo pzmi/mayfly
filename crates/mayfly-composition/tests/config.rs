@@ -826,7 +826,7 @@ fn should_say_error_in_the_singular_when_one_problem_exists() {
 #[test]
 fn should_load_a_file_when_it_is_valid_and_refuse_it_when_it_is_not() {
     // given
-    let dir = tempfile::tempdir().unwrap();
+    let dir = mayfly_testkit_shared::world::private_tempdir().unwrap();
     let good = dir.path().join("good.toml");
     let bad = dir.path().join("bad.toml");
     let missing = dir.path().join("missing.toml");
@@ -1005,7 +1005,7 @@ fn config_file(dir: &std::path::Path, name: &str, mode: u32) -> PathBuf {
 #[test]
 fn should_refuse_the_config_when_group_or_others_can_write_it() {
     // given: each way group or others may write, the group's and others' bits alone and both
-    let dir = tempfile::tempdir().unwrap();
+    let dir = mayfly_testkit_shared::world::private_tempdir().unwrap();
 
     for mode in [0o620, 0o602, 0o664, 0o646, 0o666] {
         let path = config_file(dir.path(), "config.toml", mode);
@@ -1029,7 +1029,7 @@ fn should_refuse_the_config_when_group_or_others_can_write_it() {
 #[test]
 fn should_read_the_config_when_only_its_owner_can_write_it() {
     // given
-    let dir = tempfile::tempdir().unwrap();
+    let dir = mayfly_testkit_shared::world::private_tempdir().unwrap();
 
     for mode in [0o644, 0o600, 0o400] {
         let path = config_file(dir.path(), &format!("{mode:o}.toml"), mode);
@@ -1045,7 +1045,7 @@ fn should_read_the_config_when_only_its_owner_can_write_it() {
 #[test]
 fn should_suggest_no_command_when_the_config_is_not_a_regular_file() {
     // given: a directory anyone may write, as `/tmp` is
-    let dir = tempfile::tempdir().unwrap();
+    let dir = mayfly_testkit_shared::world::private_tempdir().unwrap();
     let path = dir.path().join("shared");
     fs::create_dir(&path).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o1777)).unwrap();
@@ -1067,7 +1067,7 @@ fn should_suggest_no_command_when_the_config_is_not_a_regular_file() {
 #[test]
 fn should_refuse_the_config_when_a_third_user_owns_it() {
     // given: only root can give a file away; anyone else asks as a user that does not own it
-    let dir = tempfile::tempdir().unwrap();
+    let dir = mayfly_testkit_shared::world::private_tempdir().unwrap();
     let path = config_file(dir.path(), "config.toml", 0o600);
     let me = effective_uid();
     let (owner, mayfly) = if me == 0 {
