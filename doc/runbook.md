@@ -121,8 +121,18 @@ directory records bases. `mayflyd` then ends saying `the epoch floor ... is miss
 `service install --replace` refuses the same before it touches the running daemon. The same
 message with no edit means the disk holding the folder is not mounted: mount it.
 
-Do not create the floor file by hand. If the old folder is gone for good, restore its floor from
-a backup; with none, this release has no way out.
+Do not create the floor file by hand. If the old folder is gone for good, it depends on its VMs:
+
+- **Every VM of it was finished and deleted before it went** (`mayfly vm list` was empty while
+  `mayflyd` still ran, and `tart list` showed nothing running): restore its floor file from a
+  backup, or from a copy of the folder, into a new empty folder (`mkdir -m 0700`). Remove a
+  service with `mayfly service uninstall`; a stopped one cannot be asked for its VMs and needs
+  `--leave-vms`, in this case only. Point `tart_home` at the new folder and start `mayflyd`, a
+  service with `mayfly --config <config> service install`. With no floor file anywhere, this
+  release has no way out.
+- **Otherwise, or if you cannot be sure:** do not. A new empty folder would read as proof that
+  the old VMs are gone, and they may still exist, on a disk that is only away. Bring the folder or
+  its disk back. If it is really lost, this release has no way out; a command for that is planned.
 
 **Before either move**, with the config unchanged:
 
@@ -132,9 +142,10 @@ a backup; with none, this release has no way out.
   `mayfly vm list`: wait for it.
 - **Never skip this.** `mayflyd` looks only in the folder it is configured with: a VM left in the
   old one is managed and removed by nothing, and may be recorded as gone while it still runs.
-- A VM that vanished may stay in `vm list` with no way to resolve it. Once `tart list` shows it
-  is gone, a service is stopped with `mayfly service uninstall --leave-vms`, which only skips
-  asking for VMs; go on with the stopped daemon, using `service install` to start it.
+- A VM that vanished may stay in `vm list` with no way to resolve it. Once `tart list` shows no
+  `mf-*` VM at all (the flag skips the question for every VM), a service is stopped with
+  `mayfly service uninstall --leave-vms`, which only skips asking for VMs; go on with the stopped
+  daemon, using `service install` to start it.
 
 **Edit `tart_home` last.** A restart that meets the edit before the move is done does not start:
 a service stays stopped, with its VMs unmanaged.
@@ -171,6 +182,19 @@ and copy the newer floor over the one there.
 4. Edit `tart_home` in the config.
 5. Start it: from a terminal as before; as a service, `mayfly --config <config> service install`.
 6. `mayfly host resume`.
+
+If you renamed a service's folder and edited `tart_home` before stopping anything, `service
+install --replace` accepts it although the stopped daemon cannot be asked: the folder has the id,
+device and inode recorded for the old path, and nothing else is there. Do not rely on it for a
+planned move: an external disk can come back with another device number. A `tart_home` that is
+the root of a volume is never taken as renamed.
+
+<!-- Pinned by crates/mayfly-composition/tests/service.rs
+     should_replace_without_asking_when_the_tart_home_was_renamed,
+     should_refuse_and_name_no_way_around_when_the_folder_is_not_the_same_one and
+     should_say_which_folder_to_move_away_when_an_empty_one_took_the_old_name; the root of a
+     volume by crates/mayfly-composition/src/service/places.rs
+     should_call_a_folder_mounted_when_its_parent_is_on_another_device. -->
 
 **Never copy the folder to another volume**: mayfly knows its base by the MAC and by the
 directory's device and inode, so a copy is refused and quarantined
@@ -435,7 +459,8 @@ To have a base of an old recipe built again, delete it, with mayfly's `TART_HOME
 1. `TART_HOME='<tart_home>' tart delete <the name from the line, mfb-...>`. `mayflyd` records the
    base lost (`image_base_lost`) and builds it again, from a pull of the image if that is needed.
    No restart and no second image are needed.
-2. If `mayfly doctor` says that a pool's breaker is tripped, run `mayfly pool reset-breaker <pool>`:
+2. Once the base is built again (`tart list` shows it), if `mayfly doctor` says that a pool's
+   breaker is tripped, run `mayfly pool reset-breaker <pool>`:
    the clones refused before count as the image's failures, and building the base again does not
    clear them.
 

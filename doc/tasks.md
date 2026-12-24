@@ -4975,7 +4975,8 @@ Eight commits, each safe alone:
    directory; shims stay where they are and are searched. A target holding another host's journal
    is a proven refusal.
 8. Abandonment: `install --replace --leave-vms` marks the old home (and refuses when the old
-   home's id and file identity are those of the new one: a renamed folder is not abandoned); the next recovery records each
+   home's id and file identity are those of the new one: a renamed folder is not abandoned;
+   today's `uninstall --leave-vms` abandons nothing, it only skips the question); the next recovery records each
    attempt whose VM no remaining home lists with a new `Abandon` command
    (`AttemptLost{HomeAbandoned}`), **before** the inventory is recorded, else it reads as
    `VmVanished`. Until this lands, a home gone for good keeps admission closed, which is safe.

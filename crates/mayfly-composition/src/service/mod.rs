@@ -329,6 +329,16 @@ pub enum ServiceError {
         /// The `tart_home` installed now.
         home: PathBuf,
     },
+    /// `tart_home` names a folder with the id of the one in use that is not it, or cannot be
+    /// told to be it.
+    NotRenamed {
+        /// The `tart_home` installed.
+        old: PathBuf,
+        /// The one configured.
+        new: PathBuf,
+        /// Which of the cases.
+        how: places::Renamed,
+    },
     /// A daemon could not be asked about its VMs.
     VmsUnknown {
         /// Why.
@@ -423,6 +433,9 @@ pub enum ServiceError {
     },
 }
 
+/// Where the refusals send their reader.
+const RUNBOOK: &str = "https://github.com/pzmi/mayfly/blob/main/doc/runbook.md";
+
 impl ServiceError {
     /// The exit code: the configuration's for a configuration refusal, else 1.
     #[must_use]
@@ -515,9 +528,34 @@ impl std::fmt::Display for ServiceError {
             Self::FloorUnreadable(e) => write!(f, "{e}. Nothing was changed"),
             Self::BaseBeingBuilt { name, home } => write!(
                 f,
-                "the base {name} is being built in {}, and its VM may run: wait until `TART_HOME='<that folder>' tart list` shows nothing running and mayfly has finished the base, then install. Nothing was changed",
+                "the base {name} is being built in {}, and its VM may run: wait until `TART_HOME='<that folder>' tart list` shows nothing running and mayfly has finished the base, then install. If mayflyd is not running, put `tart_home` back and start it: it settles the base. Nothing was changed",
                 home.display()
             ),
+            Self::NotRenamed { old, new, how } => {
+                let (old, new) = (old.display(), new.display());
+                match how {
+                    places::Renamed::Moved => write!(
+                        f,
+                        "{new} is the folder mayflyd used; another folder is at {old}: move that one away"
+                    )?,
+                    places::Renamed::CopyBeside => write!(
+                        f,
+                        "{new} is a copy; the folder mayflyd used is still at {old}"
+                    )?,
+                    places::Renamed::BothUnknown => f.write_str(
+                        "the configured `tart_home` and the one installed hold one home id, and it cannot be told which folder mayflyd used",
+                    )?,
+                    places::Renamed::OtherDevice => write!(
+                        f,
+                        "{new} has the id and inode of the folder used at {old} on another device number, as a disk may after a restart or a new mount: move it back to {old}, put `tart_home` back, run `service install` (mayflyd starts there and records the number), then follow \"Moving the Tart folder\" in {RUNBOOK}"
+                    )?,
+                    _ => write!(
+                        f,
+                        "{new} is a copy of the folder mayflyd used at {old}, not that folder renamed: move the folder itself, or if it is deleted for good see \"Moving the Tart folder\" in {RUNBOOK}"
+                    )?,
+                }
+                f.write_str(". Nothing was changed")
+            }
             Self::AlreadyRuns(state) => write!(
                 f,
                 "{}: a mayflyd already runs on this state directory and is not this service: stop it, then install",
@@ -728,9 +766,9 @@ fn usable(dir: &Path) -> Result<(), ServiceError> {
         why,
     };
     if fs::symlink_metadata(dir).is_ok() {
-        return check_private(dir).map_err(|e| refused(format!("{e:?}")));
+        return check_private(dir).map_err(|e| refused(paths::layout_advice(&e)));
     }
-    check_path(dir).map_err(|e| refused(format!("{e:?}")))?;
+    check_path(dir).map_err(|e| refused(paths::layout_advice(&e)))?;
     let above = dir
         .ancestors()
         .find(|a| a.exists())
@@ -869,6 +907,7 @@ fn none_abandoned(
     configured: Option<&Whereabouts>,
     config: &Path,
     vms: Vms,
+    excuse: &dyn Fn(&Whereabouts, ServiceError) -> Result<(), ServiceError>,
 ) -> Result<(), ServiceError> {
     daemons
         .iter()
@@ -888,7 +927,7 @@ fn none_abandoned(
             let named = configured
                 .filter(|at| same_places(at, daemon))
                 .unwrap_or(daemon);
-            nothing_left_behind(named, &sockets, config, vms)
+            nothing_left_behind(named, &sockets, config, vms).or_else(|error| excuse(daemon, error))
         })
 }
 
@@ -1127,7 +1166,39 @@ pub fn install(
     if let Some(record) = &old
         && !request.leave_vms
     {
-        none_abandoned(&record.daemons, Some(&new), None, &record.config, vms)?;
+        let history = places::read(home, request.uid).ok().flatten();
+        // a daemon that cannot be asked leaves nothing behind when its `TART_HOME` is the new
+        // one, renamed
+        let excuse = |old: &Whereabouts, error: ServiceError| {
+            let moved = old.state_dir == new.state_dir && old.tart_home != new.tart_home;
+            let how = match (&error, &history) {
+                (ServiceError::VmsUnknown { .. }, Some(history)) if moved => places::renamed(
+                    history,
+                    request.uid,
+                    &old.state_dir,
+                    &old.tart_home,
+                    &new.tart_home,
+                ),
+                _ => places::Renamed::Unrelated,
+            };
+            match how {
+                places::Renamed::Same => Ok(()),
+                places::Renamed::Unrelated => Err(error),
+                how => Err(ServiceError::NotRenamed {
+                    old: old.tart_home.clone(),
+                    new: new.tart_home.clone(),
+                    how,
+                }),
+            }
+        };
+        none_abandoned(
+            &record.daemons,
+            Some(&new),
+            None,
+            &record.config,
+            vms,
+            &excuse,
+        )?;
     }
     has_floor(&new, old.as_ref())?;
     none_being_built(&new, old.as_ref())?;
@@ -1271,6 +1342,7 @@ pub fn uninstall(
             configured.as_ref(),
             &record.config,
             vms,
+            &|_, error| Err(error),
         )
     };
     match found(plist)? {

@@ -383,6 +383,77 @@ fn mint(tart_home: &Path) -> Result<(), HistoryError> {
     replace(&path, format!("{id}\n").as_bytes())
 }
 
+/// What the folder at another `tart_home` is to the one the history has at `old`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Renamed {
+    /// That folder itself, under another name: its id, device and inode, and `old` is gone or
+    /// leads to it.
+    Same,
+    /// That folder itself under another name, and another folder is at `old`.
+    Moved,
+    /// A copy of it, and the folder used is still at `old`.
+    CopyBeside,
+    /// Its id, another folder is at `old`, and neither is the folder on record.
+    BothUnknown,
+    /// Its id in another file, with nothing at `old`: a copy of it.
+    Copy,
+    /// Its id and inode on another device number, which is given at mount.
+    OtherDevice,
+    /// Nothing says the two are one: no identity on record for `old`, or another id.
+    Unrelated,
+}
+
+/// How the folder at `new` stands to the home the daemon of `state_dir` used at `old`, by
+/// `history`. Only [`Renamed::Same`] says nothing is left behind at `old`, and the root of a
+/// volume is never it. Pinned by
+/// `tests/service.rs::should_replace_without_asking_when_the_tart_home_was_renamed` and
+/// `should_refuse_and_name_no_way_around_when_the_folder_is_not_the_same_one`.
+#[must_use]
+pub fn renamed(history: &History, uid: u32, state_dir: &Path, old: &Path, new: &Path) -> Renamed {
+    let recorded = history
+        .places
+        .iter()
+        .rev()
+        .filter(|used| used.state_dir == state_dir && used.tart_home == old)
+        .find_map(|used| used.home.as_ref());
+    let (Some(recorded), Ok(Some(here))) = (recorded, found(new, uid)) else {
+        return Renamed::Unrelated;
+    };
+    if here.id != recorded.id {
+        return Renamed::Unrelated;
+    }
+    // the root of a volume has a fixed inode, and its device number is given again: a copy on
+    // another disk there would pass for the folder
+    let parent = new.parent().and_then(|parent| fs::metadata(parent).ok());
+    if parent.is_none_or(|parent| mounted(here.dev, parent.dev())) {
+        return Renamed::Unrelated;
+    }
+    let is_recorded = |dev: u64, ino: u64| (dev, ino) == (recorded.dev, recorded.ino);
+    match fs::metadata(old) {
+        Ok(there) if (there.dev(), there.ino()) != (here.dev, here.ino) => {
+            let stayed = is_recorded(there.dev(), there.ino())
+                && matches!(found(old, uid), Ok(Some(there)) if there.id == recorded.id);
+            if is_recorded(here.dev, here.ino) {
+                Renamed::Moved
+            } else if stayed {
+                Renamed::CopyBeside
+            } else {
+                Renamed::BothUnknown
+            }
+        }
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Renamed::Unrelated,
+        _ if here.ino != recorded.ino => Renamed::Copy,
+        _ if here.dev != recorded.dev => Renamed::OtherDevice,
+        _ => Renamed::Same,
+    }
+}
+
+/// Whether a folder on the device `dev`, in one on `parent`, is where a volume is mounted.
+/// Pinned by `tests::should_call_a_folder_mounted_when_its_parent_is_on_another_device`.
+fn mounted(dev: u64, parent: u64) -> bool {
+    dev != parent
+}
+
 /// Raises `used`'s floor to the one its home holds. A floor that does not read is left to the
 /// daemon, which fails closed on it. Pinned by
 /// `tests::should_keep_the_highest_floor_of_each_host_when_places_are_used`.
@@ -522,6 +593,18 @@ mod tests {
 
     fn uid() -> u32 {
         trusted_file::effective_uid()
+    }
+
+    #[test]
+    fn should_call_a_folder_mounted_when_its_parent_is_on_another_device() {
+        // given
+        let (volume, root) = (7, 1);
+
+        // when
+        let judged = [mounted(volume, root), mounted(root, root)];
+
+        // then
+        assert_eq!(judged, [true, false]);
     }
 
     struct World(tempfile::TempDir);

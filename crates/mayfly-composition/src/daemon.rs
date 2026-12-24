@@ -1586,8 +1586,12 @@ async fn run_control_plane(
                 return;
             },
         }
-        if let Err(error) = note_places(&options, &loaded, &noted).await {
-            tracing::warn!(error = %error, "places_not_recorded");
+        // a `service` command may hold the records' lock: an ending run does not wait for it
+        tokio::select! {
+            () = done.cancelled() => {}
+            noted = note_places(&options, &loaded, &noted) => if let Err(error) = noted {
+                tracing::warn!(error = %error, "places_not_recorded");
+            },
         }
     };
     let runs = async {

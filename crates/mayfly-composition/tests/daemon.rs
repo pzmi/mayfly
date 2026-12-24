@@ -1499,7 +1499,7 @@ fn should_refuse_before_writing_when_an_ancestor_is_open_to_others() {
     // then
     assert_eq!(started.status.code(), Some(73));
     let report = String::from_utf8_lossy(&started.stderr);
-    assert!(report.contains("UnsafeAncestor"), "{report}");
+    assert!(report.contains("chmod go-w"), "{report}");
     assert_eq!(
         std::fs::read_dir(&open).expect("open").count(),
         0,

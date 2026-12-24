@@ -36,6 +36,8 @@ use std::path::{Component, Path, PathBuf};
 
 use mayfly_adapter_tart::verify::{UnsafeLayout, check_path, check_private};
 
+use crate::trusted_file;
+
 /// The application's directory name.
 const APP: &str = "mayfly";
 
@@ -287,10 +289,12 @@ fn runtime_socket(env: &PlatformEnv) -> Option<PathBuf> {
     absolute(env.xdg_runtime_dir.as_ref()).map(|dir| dir.join(SOCKET))
 }
 
-/// What an unsafe layout means and what to do, for the daemon's refusal and `doctor`. Pinned by
-/// `tests::should_say_what_to_do_when_a_folder_is_a_link`.
+/// What an unsafe layout means and what to do, for the daemon's refusal, `doctor` and
+/// `service install`. Pinned by `tests::should_say_what_to_do_when_a_folder_is_a_link` and
+/// `should_name_the_command_that_mends_a_folder_when_its_mode_or_owner_is_refused`.
 #[must_use]
 pub fn layout_advice(layout: &UnsafeLayout) -> String {
+    let quoted = |path: &Path| trusted_file::shell_quoted(path);
     match layout {
         UnsafeLayout::Symlink(path) => format!(
             "{} is a link that mayfly does not follow: the state directory, `tart_home` and its \
@@ -299,13 +303,34 @@ pub fn layout_advice(layout: &UnsafeLayout) -> String {
              user's",
             path.display()
         ),
-        UnsafeLayout::NotADirectory(_)
-        | UnsafeLayout::Unreadable(_)
-        | UnsafeLayout::OwnedByOther(_)
-        | UnsafeLayout::OpenToOthers(_)
-        | UnsafeLayout::UnsafeAncestor(_) => format!(
-            "{layout:?}; every ancestor must be owned by root or this user and not writable by \
-             others unless sticky"
+        UnsafeLayout::NotADirectory(path) => format!(
+            "{} is not a folder: mayfly needs a real folder there, at an absolute path without \
+             `.` or `..`",
+            path.display()
+        ),
+        UnsafeLayout::Unreadable(path) => format!(
+            "{} could not be read or made: a disk that is not mounted, a permission or an I/O \
+             error",
+            path.display()
+        ),
+        UnsafeLayout::OwnedByOther(path) => format!(
+            "{} belongs to another user: `sudo chown \"$USER\" {}` mends it",
+            path.display(),
+            quoted(path)
+        ),
+        UnsafeLayout::OpenToOthers(path) => format!(
+            "{} is open to its group or others, and mayfly uses no folder they can get into (nor \
+             a `vms` or `cache` they can write in): `chmod go-rwx {}` mends it",
+            path.display(),
+            quoted(path)
+        ),
+        UnsafeLayout::UnsafeAncestor(path) => format!(
+            "{}, above a folder mayfly uses, lets someone else replace what is in it: every \
+             folder above must be root's or this user's, and not writable by its group or others \
+             unless sticky. `chmod go-w {}` mends the mode; if another user owns it, choose \
+             another folder",
+            path.display(),
+            quoted(path)
         ),
     }
 }
@@ -650,6 +675,30 @@ mod tests {
         // then
         assert!(of_link.starts_with("/t/vms is a link"), "{of_link}");
         assert!(of_link.contains("set `tart_home` to a folder"), "{of_link}");
-        assert!(of_open.contains("OpenToOthers"), "{of_open}");
+        assert!(of_open.contains("`chmod go-rwx '/t'`"), "{of_open}");
+    }
+
+    #[test]
+    fn should_name_the_command_that_mends_a_folder_when_its_mode_or_owner_is_refused() {
+        // given
+        let at = || PathBuf::from("/a b");
+
+        // when
+        let advice = [
+            UnsafeLayout::OpenToOthers(at()),
+            UnsafeLayout::OwnedByOther(at()),
+            UnsafeLayout::UnsafeAncestor(at()),
+        ]
+        .map(|layout| layout_advice(&layout));
+
+        // then
+        let commands = [
+            "`chmod go-rwx '/a b'`",
+            "`sudo chown \"$USER\" '/a b'`",
+            "`chmod go-w '/a b'`",
+        ];
+        for (advice, command) in advice.iter().zip(commands) {
+            assert!(advice.contains(command), "{advice}");
+        }
     }
 }

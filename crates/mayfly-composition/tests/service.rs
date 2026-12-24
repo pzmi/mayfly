@@ -4,8 +4,9 @@
 use std::path::{Path, PathBuf};
 
 use mayfly_composition::paths;
-use mayfly_composition::paths::PlatformEnv;
+use mayfly_composition::paths::{PlatformEnv, Whereabouts};
 use mayfly_composition::service::launchctl::{Launchctl, LaunchctlError, Launchd};
+use mayfly_composition::service::places;
 use mayfly_composition::service::plist::{EXIT_TIMEOUT, LABEL, Plist};
 use mayfly_composition::service::{
     self, Done, Installed, NextStart, Request, ServiceError, State, Told, Uninstalled, log_path,
@@ -608,6 +609,176 @@ fn should_leave_the_daemon_running_when_the_new_tart_home_has_no_floor() {
     assert_eq!(kept, first);
     assert_eq!(calls, ["bootstrap"]);
     assert_eq!(replaced, Installed::Replaced);
+}
+
+/// Installed, with `TART_HOME` at `state/tart` holding one base, and the service's daemon
+/// recorded to have used it; then stopped, so that nothing answers for it.
+fn installed_and_used(world: &mut World, launchd: &mut Fake) -> PathBuf {
+    ok(world.install(launchd));
+    let old = world.state().join("tart");
+    ok(std::fs::create_dir_all(old.join("vms").join("mfb-1")));
+    // whatever the umask: a group-writable `vms` is refused
+    set_mode(&old.join("vms"), 0o700);
+    set_mode(&old, 0o700);
+    write(
+        &old.join("mayfly-epoch-floor.json"),
+        r#"{"v":1,"epoch":1}"#,
+        0o600,
+    );
+    used(world, &old);
+    world.vms = Err("no daemon answers".to_owned());
+    world.request.replace = true;
+    old
+}
+
+/// What a start of the service's daemon records for `tart_home`.
+fn used(world: &World, tart_home: &Path) {
+    let at = Whereabouts {
+        state_dir: world.state(),
+        tart_home: tart_home.to_path_buf(),
+        socket: world.state().join("mayfly.sock"),
+    };
+    let runtime = ok(tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build());
+    let writing = ok(runtime.block_on(places::lock(&world.request.home)));
+    ok(places::record(
+        &writing,
+        &world.request.home,
+        world.request.uid,
+        &at,
+        &at,
+        &ok(HOST.parse()),
+    ));
+}
+
+/// Points `[provider] tart_home` at `home`.
+fn configure_tart_home(world: &World, home: &Path) {
+    let text = ok(std::fs::read_to_string(&world.request.config));
+    let text = text
+        .split("\n[provider]")
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    write(
+        &world.request.config,
+        &format!("{text}\n[provider]\ntart_home = \"{}\"\n", home.display()),
+        0o644,
+    );
+}
+
+#[test]
+fn should_replace_without_asking_when_the_tart_home_was_renamed() {
+    // given: installed and used, the daemon stopped, the folder renamed and the config edited
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let old = installed_and_used(&mut world, &mut launchd);
+    let new = world.state().join("renamed");
+    ok(std::fs::rename(&old, &new));
+    configure_tart_home(&world, &new);
+
+    // when: installed again, and the new daemon records where it is
+    let replaced = ok(world.install(&mut launchd));
+    used(&world, &new);
+
+    // then: accepted, the VMs still in the folder, and the history follows it
+    assert_eq!(replaced, Installed::Replaced);
+    assert!(new.join("vms").join("mfb-1").is_dir());
+    let history = ok(places::read(&world.request.home, world.request.uid)).map(|h| h.places);
+    let homes: Vec<_> = history
+        .into_iter()
+        .flatten()
+        .map(|used| (used.tart_home, used.floor.map(|floor| floor.get())))
+        .collect();
+    assert_eq!(homes, [(new, Some(1))]);
+}
+
+#[test]
+fn should_refuse_and_name_no_way_around_when_the_folder_is_not_the_same_one() {
+    // given: a copy of the home's id in another folder, the config pointing at it
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let old = installed_and_used(&mut world, &mut launchd);
+    let copy = world.state().join("copy");
+    ok(std::fs::create_dir(&copy));
+    set_mode(&copy, 0o700);
+    for file in ["mayfly-home-id", "mayfly-epoch-floor.json"] {
+        ok(std::fs::copy(old.join(file), copy.join(file)));
+    }
+    configure_tart_home(&world, &copy);
+    let why = |world: &World, launchd: &mut Fake| match world.install(launchd) {
+        Err(error @ ServiceError::NotRenamed { .. }) => error.to_string(),
+        other => format!("not refused as renamed: {other:?}"),
+    };
+
+    // when: with the original there, without it, as a renamed folder on another device, and
+    // with another folder in the original's place then
+    let beside = why(&world, &mut launchd);
+    let aside = world.state().join("aside");
+    ok(std::fs::rename(&old, &aside));
+    let copied = why(&world, &mut launchd);
+    configure_tart_home(&world, &aside);
+    let path = places::history_path(&world.request.home);
+    let mut history: serde_json::Value = ok(serde_json::from_slice(&ok(std::fs::read(&path))));
+    history["places"][0]["home"]["dev"] = 0.into();
+    write(&path, &history.to_string(), 0o600);
+    let device = why(&world, &mut launchd);
+    ok(std::fs::create_dir(&old));
+    let unknown = why(&world, &mut launchd);
+
+    // then
+    assert!(
+        beside.contains("is a copy; the folder mayflyd used is still at")
+            && beside.contains(&old.display().to_string())
+            && beside.contains(&copy.display().to_string()),
+        "{beside}"
+    );
+    assert!(copied.contains("is a copy of the folder"), "{copied}");
+    assert!(
+        device.contains("another device number") && device.contains("Moving the Tart folder"),
+        "{device}"
+    );
+    assert!(
+        unknown.contains("cannot be told") && !unknown.contains(&old.display().to_string()),
+        "{unknown}"
+    );
+    assert!(
+        ![beside, copied, device, unknown]
+            .iter()
+            .any(|m| m.contains("leave-vms"))
+    );
+    assert_eq!(launchd.calls, ["bootstrap"]);
+}
+
+#[test]
+fn should_say_which_folder_to_move_away_when_an_empty_one_took_the_old_name() {
+    // given: renamed under the service, which started again before the config was edited
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let old = installed_and_used(&mut world, &mut launchd);
+    let new = world.state().join("renamed");
+    ok(std::fs::rename(&old, &new));
+    ok(std::fs::create_dir(&old));
+    set_mode(&old, 0o700);
+    used(&world, &old);
+    configure_tart_home(&world, &new);
+
+    // when
+    let refused = world.install(&mut launchd);
+    let why = match &refused {
+        Err(error) => error.to_string(),
+        Ok(installed) => format!("{installed:?}"),
+    };
+    ok(std::fs::remove_dir(&old));
+    let after = world.install(&mut launchd);
+
+    // then
+    let used_one = format!("{} is the folder mayflyd used", new.display());
+    assert!(
+        why.contains(&used_one) && why.contains("move that one away"),
+        "{why}"
+    );
+    assert!(matches!(after, Ok(Installed::Replaced)), "{after:?}");
 }
 
 #[test]
