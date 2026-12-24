@@ -118,7 +118,9 @@ fn should_export_the_runner_s_output_when_it_wrote_some() {
     // then
     assert_eq!(launched.code, 0, "{}", launched.stderr);
     assert_eq!((none.code, none.stdout.as_str()), (0, ""));
-    assert_eq!((some.code, some.stdout.as_str()), (0, "runner output\n"));
+    // a line about descriptors that whoever runs the tests leaked may come first
+    assert_eq!(some.code, 0);
+    assert!(some.stdout.ends_with("runner output\n"), "{}", some.stdout);
 }
 
 #[test]

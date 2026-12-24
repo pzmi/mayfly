@@ -4,4 +4,5 @@
 mod install;
 mod launch;
 mod questions;
+mod rules;
 mod support;

@@ -30,6 +30,9 @@ read -r code < gate || exit 99
 exit \"$code\"
 ";
 
+/// A runner that notes its start and ends.
+pub const SHORT_RUNNER: &str = "#!/bin/sh\necho started >> starts\n";
+
 pub struct World {
     dir: TempDir,
     gate: Option<File>,
@@ -55,6 +58,15 @@ impl World {
                 .open(&gate)
                 .expect("the gate opens"),
         );
+        world
+    }
+
+    /// A guest whose launcher is the shell script `launcher`, and whose `run.sh` notes its start and
+    /// ends.
+    pub fn with_launcher(launcher: &str) -> Self {
+        let world = Self::unprepared();
+        world.program("usr/local/libexec/mayfly/launcher", launcher);
+        world.program("usr/local/var/mayfly/runner/run.sh", SHORT_RUNNER);
         world
     }
 

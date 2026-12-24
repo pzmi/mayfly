@@ -58,14 +58,14 @@ fn should_answer_the_launcher_contract_when_the_guest_is_verified_launched_and_r
     running(&fake, &["vm1"]);
     let mac = json(&fake.tart(&["get", "vm1", "--format", "json"]).stdout())["MACAddress"].clone();
     let mac_text = mac.as_str().expect("a MAC").to_ascii_lowercase();
-    let hello = format!("n1 {mac_text}\ncfg");
+    let hello = format!("n1 {mac_text} 3\ncfg");
     let launch = |stdin: &[u8]| fake.tart_with_stdin(&["exec", "-i", "vm1", LAUNCHER], stdin);
 
     // when
     let verified = fake.tart_with_stdin(&["exec", "-i", "vm1", LAUNCHER, "verify"], b"00ff\n");
     let before = fake.tart(&["exec", "vm1", LAUNCHER, "status"]);
-    let wrong = launch(b"n0 0a:0b:0c:0d:0e:0f\ncfg");
-    let empty = launch(format!("n2 {mac_text}\n").as_bytes());
+    let wrong = launch(b"n0 0a:0b:0c:0d:0e:0f 3\ncfg");
+    let empty = launch(format!("n2 {mac_text} 3\n").as_bytes());
     let launched = launch(hello.as_bytes());
     let again = launch(hello.as_bytes());
     let after = fake.tart(&["exec", "vm1", LAUNCHER, "status"]);
@@ -104,6 +104,30 @@ fn should_answer_the_launcher_contract_when_the_guest_is_verified_launched_and_r
 }
 
 #[test]
+fn should_start_nothing_when_the_config_is_not_as_long_as_announced() {
+    // given
+    let fake = Fake::new();
+    running(&fake, &["vm1"]);
+    let mac = json(&fake.tart(&["get", "vm1", "--format", "json"]).stdout())["MACAddress"].clone();
+    let mac = mac.as_str().expect("a MAC").to_owned();
+    let launch = |length: &str, config: &str| {
+        let stdin = format!("n1 {mac} {length}\n{config}");
+        let ran = fake.tart_with_stdin(&["exec", "-i", "vm1", LAUNCHER], stdin.as_bytes());
+        (ran.code(), ran.stdout().starts_with("ok "))
+    };
+
+    // when
+    let cut_off = launch("3", "cf");
+    let impossible = ["0", "65537", "03", "-1", "x", "", "3 3"].map(|length| launch(length, "cfg"));
+    let status = fake.tart(&["exec", "vm1", LAUNCHER, "status"]);
+
+    // then: an impossible length is refused before any answer
+    assert_eq!(cut_off, (Some(4), true));
+    assert_eq!(impossible, [(Some(64), false); 7]);
+    assert_eq!(json(&status.stdout())["state"], "none");
+}
+
+#[test]
 fn should_end_the_runner_with_its_rule_exit_code_when_the_launch_rule_sets_a_job() {
     // given
     let fake = Fake::new();
@@ -112,7 +136,7 @@ fn should_end_the_runner_with_its_rule_exit_code_when_the_launch_rule_sets_a_job
         "run_mode = \"detached\"\n[[rule]]\ncommand = \"exec\"\narg0 = \"{LAUNCHER}\"\njob_exit_code = 5\n"
     ));
     let mac = json(&fake.tart(&["get", "vm1", "--format", "json"]).stdout())["MACAddress"].clone();
-    let hello = format!("n1 {}\ncfg", mac.as_str().expect("a MAC"));
+    let hello = format!("n1 {} 3\ncfg", mac.as_str().expect("a MAC"));
 
     // when
     let launched = fake.tart_with_stdin(&["exec", "-i", "vm1", LAUNCHER], hello.as_bytes());
@@ -137,7 +161,7 @@ fn should_take_the_config_and_launch_nothing_when_the_rule_breaks_the_launcher()
     ));
     let mac = json(&fake.tart(&["get", "vm1", "--format", "json"]).stdout())["MACAddress"].clone();
     let mac = mac.as_str().expect("a MAC").to_owned();
-    let hello = format!("n1 {mac}\ncfg");
+    let hello = format!("n1 {mac} 3\ncfg");
 
     // when
     let launched = fake.tart_with_stdin(&["exec", "-i", "vm1", LAUNCHER], hello.as_bytes());
@@ -162,7 +186,7 @@ fn should_echo_the_config_on_stderr_when_the_launch_rule_asks_for_it() {
         "run_mode = \"detached\"\n[[rule]]\ncommand = \"exec\"\narg0 = \"{LAUNCHER}\"\necho_stdin = true\naction = \"fail_after_effect\"\n"
     ));
     let mac = json(&fake.tart(&["get", "vm1", "--format", "json"]).stdout())["MACAddress"].clone();
-    let hello = format!("n1 {}\nsecret-cfg", mac.as_str().expect("a MAC"));
+    let hello = format!("n1 {} 10\nsecret-cfg", mac.as_str().expect("a MAC"));
 
     // when
     let launched = fake.tart_with_stdin(&["exec", "-i", "vm1", LAUNCHER], hello.as_bytes());

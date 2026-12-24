@@ -102,6 +102,36 @@ fn should_give_the_runner_only_files_and_dev_null_when_it_was_started() {
 }
 
 #[test]
+fn should_name_a_leaked_descriptor_in_the_log_when_the_exec_was_given_one() {
+    // given: an exec whose agent left descriptor 9 open
+    let mut world = World::new();
+    let mut leaking = std::process::Command::new("/bin/sh");
+    leaking
+        .args(["-c", "exec \"$0\" 9< /dev/null"])
+        .arg(world.launcher())
+        .env_clear()
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null());
+
+    // when
+    let mut child = leaking.spawn().expect("it runs");
+    let mut stdin = child.stdin.take().expect("stdin");
+    std::io::Write::write_all(&mut stdin, format!("n {MAC} 6\nconfig").as_bytes()).expect("sent");
+    drop(stdin);
+    let status = child.wait().expect("it ends");
+    world.finish(0);
+
+    // then
+    let log = world.exec(&["diagnostics"], b"").stdout;
+    let named = log
+        .lines()
+        .find_map(|line| line.strip_prefix("launcher: inherited descriptors: ["))
+        .is_some_and(|list| list.trim_end_matches(']').split(", ").any(|fd| fd == "9"));
+    assert_eq!(status.code(), Some(0));
+    assert!(named, "{log}");
+}
+
+#[test]
 fn should_read_and_start_nothing_when_the_expected_guest_is_another() {
     // given
     let world = World::new();
@@ -375,7 +405,7 @@ fn should_record_127_and_say_why_when_the_runner_cannot_be_started() {
         "{\"v\":1,\"state\":\"exited\",\"code\":127}\n"
     );
     assert!(
-        log.starts_with("launcher: run.sh could not be started: "),
+        log.contains("launcher: run.sh could not be started: "),
         "{log}"
     );
 }

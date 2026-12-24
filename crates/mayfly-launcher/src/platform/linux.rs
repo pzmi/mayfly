@@ -12,6 +12,9 @@ pub const OS: &str = "linux";
 /// The runner packages' name of this operating system.
 pub const RUNNER_OS: &str = "linux";
 
+/// Where the kernel lists this process's open descriptors.
+pub const DESCRIPTORS: &str = "/proc/self/fd";
+
 /// `PATH` for a runner whose exec has none.
 pub const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 

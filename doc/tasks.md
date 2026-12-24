@@ -328,6 +328,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | IMG-01 | The product in-guest launcher and a reproducible image recipe | DP-05, DP-07 | opus | |
 | IMG-02 | In-guest job-started hook: the hard trust boundary (ADR 0090) | DP-05, GH-08, IMG-01 | opus | |
 | IMG-03 | Refusal sink: a disposable Linux runner VM whose hook fails its job | IMG-02, GH-10, KER-06G | opus | |
+| IMG-04 | Variables for the runner's environment, `runner.env`, if HW-02 shows the need | IMG-01, HW-02 | sonnet | |
 | OPS-03 | Release workflow: macOS binaries, checksums, provenance, SBOM | FND-04, OPS-01, CP-11 | sonnet | ⛳ |
 | OPS-04 | Runbooks and operator docs | OPS-01, VER-04 | haiku | |
 | OPS-05 | Watchdog, heartbeat metric, distinct exit codes | RT-02, RT-04 | sonnet | |
@@ -4643,11 +4644,11 @@ holding it. An image holds:
 - the Tart guest agent (ADR 0038: an image without it is refused);
 - the launcher at `/usr/local/libexec/mayfly/launcher`, runnable by the user `tart exec` runs as,
   with these verbs:
-  - the launch handshake, with no verb under `exec -i`: read `<nonce> <mac>`; with the guest's
+  - the launch handshake, with no verb under `exec -i`: read `<nonce> <mac> <length>`; with the guest's
     own MAC and no runner yet, answer exactly `ok <nonce> <mac>\n` with the MAC in lower case,
     flushed before the config is read (the launch nonce is the secret handle's id, not the
-    32-hex form of `verify`'s), read the JIT config to end of file
-    (nothing: exit 4), start the runner with it in `ACTIONS_RUNNER_INPUT_JITCONFIG` and exit 0.
+    32-hex form of `verify`'s), read the `length` bytes of the JIT config
+    (fewer: exit 4), start the runner with it in `ACTIONS_RUNNER_INPUT_JITCONFIG` and exit 0.
     Another MAC: `mismatch …`, exit 5. A runner already launched: `launched …`, exit 3. The guard
     against a second launch is atomic. The config reaches no argv, file or log (ADR 0014);
   - `verify`: read a nonce, print one line `{"v":1,"nonce","os":"linux"|"macos","uptime_ms","mac"}`;
@@ -4677,8 +4678,12 @@ change that lands it removes the `IMG-01` entry of `release-blockers.toml` and c
 As built so far (ADR 0097, Proposed; the card lands in several commits): `crates/mayfly-launcher`
 with every verb of the contract, `setup` and `version`, and the `guest-launcher` stage that builds
 it for Linux guests. The recipe is no image of mayfly's: mayfly will install the launcher into each
-base while it is materialised. Not built: the installation into a base, the shipped files,
-`GuestTransport` and `ImageStore` over the real launcher, the hardware checks.
+base while it is materialised. `mayfly-fake-tart` can hold guests that have no launcher until one is
+written into them, answer the commands that do it, copy a guest's files with a clone and run the
+launcher it finds there (`crates/mayfly-fake-tart/src/inside.rs`); no other test asks for that yet.
+The launch's first line names the config's length, in the launcher, the transport and the fake. Not
+built: the installation into a base, the shipped files, `GuestTransport` and `ImageStore` over the
+real launcher, the hardware checks.
 
 #### IMG-02 In-guest job-started hook: the hard trust boundary
 Cites: ADR 0090 (amended 2026-11-12, owner: accepted and required), ADRs 0030, 0082,
@@ -4723,6 +4728,19 @@ Until this lands, a public repository requires `cancel_refused_runs = true` (own
 0090); OPS-03 and HW-03 do not wait for it. This card lifts that rule where it is written: ADR 0090,
 plan §7.2 and its configuration paragraph, `doc/github-scaleset.md` §6.2, `doc/security.md`,
 `PoolConfig::cancel_refused_runs`'s doc, and the OPS-03, OPS-04 and HW-03 cards.
+
+#### IMG-04 Variables for the runner's environment
+Cites: ADR 0082 decision 4, ADR 0097 decision 6, philosophy §8. The launcher starts the runner with a
+login's few variables and nothing else, so a job sees none that an image's own login scripts set: a
+tool outside the default `PATH`, a `JAVA_HOME`, a proxy. Only HW-02 can show whether jobs miss one;
+if none does, this card is closed without a change. Otherwise: a file `runner.env` in the image,
+beside the launcher, `NAME=value` a line, read as text and never by a shell, whose variables the
+launcher adds to the runner's environment and to nothing else. It is used only when it and its
+directory are root's and nobody else may write them; a malformed line, or a name mayfly sets itself
+(`ACTIONS_RUNNER_INPUT_JITCONFIG`), refuses the launch before its answer, so no config is sent. It
+holds no secrets: every job of the image can read it, and the runbook says so.
+Accept: contract tests of the launcher for an absent file, each variable delivered to the runner
+alone, and each refusal; an ADR amendment; the runbook's image section.
 
 #### OPS-02 Image manifest
 Cites: plan §8, OPS. Manifest schema (`schema`, provider, OS, arch, digest-pinned source, runner
@@ -5088,6 +5106,11 @@ registry once cached and leaves the base's files' change times alone; `tart exec
 and the launcher's `install-runner`, on a macOS image and on an arm64 Linux image (for example a
 Cirrus Ubuntu image with the Tart guest agent); and, for service mode, whether Tart runs VMs under a
 launchd daemon of a dedicated user without a GUI session.
+IMG-01: whether `tart exec` leaks descriptors above 2 into the guest's process: one that stays open in
+the runner would keep the exec from ending until the job ends. The launcher names those it was given
+in the runner's log (`launcher: inherited descriptors: […]`, in `diagnostics`); the check launches
+a runner, wants no such line on Linux and macOS, and wants the exec to end while the runner runs. The
+config's bytes arrive unchanged through `tart exec -i`.
 TART-01: everything above on Tart 2.41.1, capturing the fixtures of
 `tests/fixtures/tart-2.41.1/` (derived from the source until then), and in particular: `tart
 --version` prints `2.41.1`; `get --format json` prints `MACAddress`, `Memory` in MiB and `Disk`

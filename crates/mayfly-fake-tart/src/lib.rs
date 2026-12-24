@@ -26,7 +26,8 @@
 //! fake's own code). See `home` for the layout and `faults` for the fault file. Every invocation
 //! and fault hit is appended to `invocations.jsonl` (see `log`), and so is every catchable signal
 //! a foreground `run` receives (see `signals`): mayfly never signals `tart run` (ADR 0037), and
-//! the log is how a test proves it.
+//! the log is how a test proves it. What a guest is, a launcher it has from the start or one that
+//! must be put into it first, is in `inside`.
 //!
 //! # Process model of `run` (owner decision OD1, domain-model §9.2)
 //!
@@ -52,6 +53,7 @@ mod fail;
 mod faults;
 mod guest;
 mod home;
+mod inside;
 mod log;
 mod signals;
 mod timefmt;

@@ -180,7 +180,7 @@ fn octet(counter: u64) -> u8 {
 }
 
 fn create(ctx: &Ctx<'_>, name: &str, linux: bool, asif: bool) -> Result<Done, Fail> {
-    let _lock = ctx.home.lock()?;
+    let lock = ctx.home.lock()?;
     if ctx.home.read_vm(name)?.is_some() {
         return Err(Fail::runtime(
             "VM directory is already initialized, preventing overwrite",
@@ -198,6 +198,7 @@ fn create(ctx: &Ctx<'_>, name: &str, linux: bool, asif: bool) -> Result<Done, Fa
         "linux".clone_into(&mut vm.os);
     }
     vm.disk_format = asif.then(|| "asif".to_owned());
+    crate::inside::plant(ctx.home, &lock, name, None)?;
     ctx.home.write_vm(&vm)?;
     // A macOS platform carries its machine identifier (`ecid`), which `set --random-serial`
     // replaces; a Linux one has none.
@@ -400,7 +401,7 @@ fn lay_out(
 /// fresh MAC when a local VM already has the source's (`Clone.swift`'s `generateMAC`): always for a
 /// local source, and for an OCI image only from its second clone on.
 fn clone_vm(ctx: &Ctx<'_>, source: &str, name: &str, overwrite: bool) -> Result<Done, Fail> {
-    let _lock = ctx.home.lock()?;
+    let lock = ctx.home.lock()?;
     let src = ctx
         .home
         .read_vm(source)?
@@ -441,6 +442,8 @@ fn clone_vm(ctx: &Ctx<'_>, source: &str, name: &str, overwrite: bool) -> Result<
     vm.installed_runner.clone_from(&src.installed_runner);
     vm.disk_format.clone_from(&src.disk_format);
     (vm.cpu, vm.memory_mb, vm.disk_gb) = (src.cpu, src.memory_mb, src.disk_gb);
+    let local = (src.source == Source::Local).then_some(source);
+    crate::inside::plant(ctx.home, &lock, name, local)?;
     ctx.home.write_vm(&vm)?;
     ctx.effect("vm_cloned", name)?;
     Ok(Done::quiet())
@@ -455,6 +458,8 @@ fn run(ctx: &mut Ctx<'_>, name: &str) -> Result<Done, Fail> {
     if vm.running() {
         return Err(Fail::already_running(name));
     }
+    // a killed `run` left its guest's processes behind; a boot starts with none
+    crate::inside::end(ctx.home, name);
     let detached = ctx.run_mode == RunMode::Detached;
     vm.run = Some(Run {
         id: ctx.inv,
@@ -645,6 +650,7 @@ fn stop(ctx: &Ctx<'_>, name: &str, timeout: u64) -> Result<Done, Fail> {
         }
         let run = vm.run.take();
         ctx.home.write_vm(&vm)?;
+        crate::inside::end(ctx.home, name);
         ctx.effect("vm_stopped", name)?;
         run
     };
@@ -723,6 +729,7 @@ fn delete(ctx: &Ctx<'_>, names: &[String]) -> Result<Done, Fail> {
         if vm.running() {
             return Err(Fail::is_running(name));
         }
+        crate::inside::end(ctx.home, name);
         ctx.home.remove_vm(name)?;
         if vm.source == Source::Oci {
             ctx.home.remove_oci(name)?;
@@ -767,7 +774,8 @@ fn collect_oci(ctx: &Ctx<'_>) -> Result<(), Fail> {
 /// SHA-256 (in the VM record and as a `stdin` log event); without `-i` stdin is not read, as in
 /// real Tart. The guest does not interpret the command: the matching rule's `job_*` fields decide
 /// how long the "job" runs, what it prints and its exit code. A VM that stops during the job
-/// fails the exec the way a lost control socket does.
+/// fails the exec the way a lost control socket does. A guest that `guest.toml` gives files also
+/// runs the commands that change them (`inside`).
 fn exec(ctx: &mut Ctx<'_>, name: &str, interactive: bool, argv: &[String]) -> Result<Done, Fail> {
     let vm = local_vm(ctx.home, name)?;
     if !vm.running() {
@@ -777,7 +785,12 @@ fn exec(ctx: &mut Ctx<'_>, name: &str, interactive: bool, argv: &[String]) -> Re
         .rule
         .and_then(|r| r.route_to.clone())
         .unwrap_or_else(|| name.to_owned());
-    if argv.first().map(String::as_str) == Some(crate::guest::LAUNCHER) {
+    let inside = ctx.home.read_inside()?;
+    if inside.launcher != crate::inside::Launcher::Baked {
+        if let Some(done) = crate::inside::exec(ctx, &inside, &guest, interactive, argv)? {
+            return Ok(done);
+        }
+    } else if argv.first().map(String::as_str) == Some(crate::guest::LAUNCHER) {
         return crate::guest::launcher(ctx, &guest, interactive, &argv[1..]);
     }
     let stdin = if interactive {
@@ -856,6 +869,9 @@ pub(crate) fn finish_wait(home: &Home, wait: &Wait) -> Result<(), Fail> {
                         .flatten()
                         .is_none_or(|vm| vm.run.as_ref().is_none_or(|run| run.id != *run_id))
             });
+            if home.leash_let_go() {
+                crate::inside::end(home, name);
+            }
             Ok(())
         }
         Wait::GuestJob { name, ms } => {
@@ -879,7 +895,7 @@ pub(crate) fn finish_wait(home: &Home, wait: &Wait) -> Result<(), Fail> {
 
 /// Polls `condition` every 20 ms until it holds (`true`) or `limit` passes (`false`); no limit
 /// waits for ever. This is the fake's own waiting, not a test's.
-fn poll(limit: Option<Duration>, mut condition: impl FnMut() -> bool) -> bool {
+pub(crate) fn poll(limit: Option<Duration>, mut condition: impl FnMut() -> bool) -> bool {
     let started = Instant::now();
     loop {
         if condition() {

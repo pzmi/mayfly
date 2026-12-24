@@ -105,8 +105,8 @@ Decision 4 stands, with these refinements from building the program (ADR 0097):
   Another length is refused before any answer, so no secret is sent. After `ok` the launcher reads
   exactly that many bytes and waits for no end of file. Fewer start nothing, exit 4: a config cut
   off on its way no longer spends the VM. Pinned by `tests/contract/launch.rs::should_start_nothing_when_the_config_is_missing_or_malformed`
-  and `should_start_the_runner_when_the_host_keeps_stdin_open_after_the_config`. Nothing speaks the
-  older line outside this repository; the transport and the fake change with IMG-01's third part.
+  and `should_start_the_runner_when_the_host_keeps_stdin_open_after_the_config`. No
+  release speaks the older line.
 - More exit codes: 4, stdin ended before the whole config; 64, a malformed first line or config; 70,
   a failure of the launcher, also, before any answer, a guest in which no runner is installed; 78, a
   launcher outside its place.

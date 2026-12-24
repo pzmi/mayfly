@@ -13,6 +13,9 @@ pub const OS: &str = "macos";
 /// The runner packages' name of this operating system.
 pub const RUNNER_OS: &str = "osx";
 
+/// Where the kernel lists this process's open descriptors.
+pub const DESCRIPTORS: &str = "/dev/fd";
+
 /// `PATH` for a runner whose exec has none, Homebrew's directories on Apple silicon first.
 pub const PATH: &str =
     "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";

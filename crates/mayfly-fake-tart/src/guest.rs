@@ -5,10 +5,11 @@
 //!
 //! ```text
 //! exec -i <vm> <launcher>              launch: a handshake, then the JIT config. stdin's first
-//!                                      line is `<nonce> <expected mac>`; the launcher answers one
-//!                                      line `ok <nonce> <its mac>` and reads the config to end of
-//!                                      file, then starts the runner (exit 0; an empty config,
-//!                                      stdin closed after the answer, exits 4 and starts nothing);
+//!                                      line is `<nonce> <expected mac> <length>`, the config's bytes,
+//!                                      1 to 65536 (anything else exits 64 with no answer); the
+//!                                      launcher answers one line `ok <nonce> <its mac>`, reads
+//!                                      exactly `length` bytes, waits for no end of file and
+//!                                      starts the runner (exit 0; fewer exit 4 and start nothing);
 //!                                      a guest whose MAC is not the expected one answers
 //!                                      `mismatch <nonce> <its mac>` and exits 5, one that already
 //!                                      launched a runner `launched <nonce> <its mac>`, exit 3
@@ -17,6 +18,12 @@
 //! exec <vm> <launcher> status          stdout {"v":1,"state":"none"|"running"} or
 //!                                      {"v":1,"state":"exited","code":N}: the launcher's status file
 //! exec <vm> <launcher> diagnostics     stdout the runner's log (`$TART_HOME/guest-logs/<vm>.log`)
+//! exec <vm> <launcher> setup <uid> <gid>, exec <vm> <launcher> version
+//!                                      only where the launcher had to be put into the guest first
+//!                                      (`inside`): stdout {"v":1,"launcher":..,"contract":1,
+//!                                      "sha256":..}, the SHA-256 of its file. `setup` takes root,
+//!                                      and until it ran a launch and an install exit 70; it exits 14
+//!                                      in a guest whose runner was launched
 //! exec <vm> <launcher> install-runner <version> <sha256>
 //!                                      installs the runner `<version>` (`X.Y.Z`) whose package
 //!                                      hashes to `<sha256>` (64 hex digits) into the image, once
@@ -36,12 +43,14 @@
 //! The status lives in the guest's record, so a restarted daemon reads it as it was. Pinned by
 //! `tests/cli/guest.rs`.
 
+use std::fs;
 use std::io::Read;
+use std::path::Path;
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::commands::{Ctx, Done, digest_stdin, local_vm};
+use crate::commands::{Ctx, Done, local_vm};
 use crate::fail::Fail;
 use crate::log::{Event, Record};
 use crate::timefmt::now_ms;
@@ -59,8 +68,20 @@ const NONCE_LIMIT: u64 = 128;
 /// The exit code of a launch whose expected MAC is not this guest's.
 pub(crate) const MISMATCH: i32 = 5;
 
-/// The exit code of a launch whose stdin ended before any config.
+/// The most bytes of a config.
+const CONFIG_LIMIT: u64 = 64 * 1024;
+
+/// The exit code of a launch whose stdin ended before the whole config.
 pub(crate) const NO_CONFIG: i32 = 4;
+
+/// The exit code of a launcher that failed; here, one that was not set up.
+pub(crate) const NOT_SET_UP: i32 = 70;
+
+/// The exit code of `setup` in a guest whose runner was launched.
+pub(crate) const USED: i32 = 14;
+
+/// The launcher's state directory in a guest that has files.
+const STATE: &str = "usr/local/var/mayfly/state";
 
 #[derive(Serialize)]
 struct Claims {
@@ -123,6 +144,56 @@ pub(crate) fn launcher(
             wait: None,
         }),
     }
+}
+
+#[derive(Serialize)]
+struct Version {
+    v: u32,
+    launcher: &'static str,
+    contract: u32,
+    sha256: String,
+}
+
+/// The launcher whose `file` was written into `guest`: [`launcher`], with what depends on that.
+pub(crate) fn installed_launcher(
+    ctx: &mut Ctx<'_>,
+    guest: &str,
+    interactive: bool,
+    args: &[String],
+    root: bool,
+    file: &Path,
+) -> Result<Done, Fail> {
+    let state = ctx.home.guest_dir(guest).join(STATE);
+    let id = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["setup", uid, gid] if id(uid) && id(gid) => {
+            if !root {
+                return Ok(refused(NOT_SET_UP, "setup must run as root"));
+            }
+            if local_vm(ctx.home, guest)?.runner.is_some() {
+                return Ok(refused(USED, "a runner was launched in this guest before"));
+            }
+            fs::create_dir_all(&state)
+                .map_err(|e| Fail::fake(&format!("cannot create a guest's state: {e}")))?;
+        }
+        ["version"] => {}
+        [] | ["install-runner", ..] if !state.is_dir() => {
+            return Ok(refused(
+                NOT_SET_UP,
+                "no state directory; run `launcher setup`",
+            ));
+        }
+        _ => return launcher(ctx, guest, interactive, args),
+    }
+    let bytes =
+        fs::read(file).map_err(|e| Fail::fake(&format!("cannot read the launcher: {e}")))?;
+    Ok(Done::out(json(&Version {
+        v: 1,
+        launcher: "0.0.0",
+        contract: 1,
+        sha256: hex(Sha256::digest(&bytes).as_ref()),
+    })?))
 }
 
 /// Whether `version` is `X.Y.Z` and `sha256` 64 lowercase hex digits.
@@ -191,31 +262,54 @@ fn refused(code: i32, message: &str) -> Done {
 
 fn launch(ctx: &mut Ctx<'_>, guest: &str) -> Result<Done, Fail> {
     let hello = line(ctx)?;
-    let (nonce, expected) = hello.split_once(' ').unwrap_or((hello.as_str(), ""));
+    let words: Vec<&str> = hello.split(' ').collect();
+    let length = |text: &str| {
+        let plain = text.bytes().all(|b| b.is_ascii_digit()) && !text.starts_with('0');
+        plain
+            .then(|| text.parse::<u64>().ok())
+            .flatten()
+            .filter(|length| (1..=CONFIG_LIMIT).contains(length))
+    };
+    let (nonce, expected, length) = match words.as_slice() {
+        [nonce, expected, text] => match length(text) {
+            Some(length) => (*nonce, *expected, length),
+            None => return Ok(refused(64, "the config's length")),
+        },
+        _ => {
+            return Ok(refused(
+                64,
+                "the first line must be `<nonce> <mac> <length>`",
+            ));
+        }
+    };
     let vm = local_vm(ctx.home, guest)?;
     if vm.runner.is_some() {
-        answer(ctx, &format!("launched {nonce} {}", vm.mac))?;
+        answer(
+            ctx,
+            &format!("launched {nonce} {}", vm.mac.to_ascii_lowercase()),
+        )?;
         return Ok(refused(ALREADY_LAUNCHED, "a runner was already launched"));
     }
     if !expected.eq_ignore_ascii_case(&vm.mac) {
-        answer(ctx, &format!("mismatch {nonce} {}", vm.mac))?;
+        answer(
+            ctx,
+            &format!("mismatch {nonce} {}", vm.mac.to_ascii_lowercase()),
+        )?;
         return Ok(refused(MISMATCH, "this guest is not the expected one"));
     }
     answer(ctx, &format!("ok {nonce} {}", vm.mac.to_ascii_lowercase()))?;
-    let echo = ctx.rule.is_some_and(|r| r.echo_stdin);
-    let (len, digest) = if echo {
-        let mut config = Vec::new();
-        ctx.stdin
-            .read_to_end(&mut config)
-            .map_err(|e| Fail::fake(&format!("cannot read stdin: {e}")))?;
+    let mut config = Vec::new();
+    (&mut ctx.stdin)
+        .take(length)
+        .read_to_end(&mut config)
+        .map_err(|e| Fail::fake(&format!("cannot read stdin: {e}")))?;
+    if ctx.rule.is_some_and(|r| r.echo_stdin) {
         drop(ctx.stderr.write_all(&config));
         drop(ctx.stderr.flush());
-        digest_bytes(ctx, &config)?
-    } else {
-        digest_stdin(ctx)?
-    };
-    if len == 0 {
-        return Ok(refused(NO_CONFIG, "no config on stdin"));
+    }
+    let (len, digest) = digest_bytes(ctx, &config)?;
+    if len < length {
+        return Ok(refused(NO_CONFIG, "stdin ended before the whole config"));
     }
     if let Some(code) = ctx.rule.and_then(|r| r.launch_exit_code) {
         return Ok(refused(code, "broken after the config"));
@@ -239,8 +333,8 @@ fn launch(ctx: &mut Ctx<'_>, guest: &str) -> Result<Done, Fail> {
     Ok(Done::out(String::new()))
 }
 
-/// Logs `bytes`' length and digest as [`digest_stdin`] does for a stream.
-fn digest_bytes(ctx: &Ctx<'_>, bytes: &[u8]) -> Result<(u64, String), Fail> {
+/// Logs `bytes`' length and digest, as `exec -i` of any other program does for a stream.
+pub(crate) fn digest_bytes(ctx: &Ctx<'_>, bytes: &[u8]) -> Result<(u64, String), Fail> {
     let digest = hex(Sha256::digest(bytes).as_ref());
     let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     let event = Event::Stdin {

@@ -18,6 +18,10 @@
 //!                        APFS clone has), so a caller can fingerprint and hash them
 //!   guest-logs/<name>.log   the guest's runner log, written by the lab; the launcher's
 //!                        `diagnostics` prints it (see `guest`)
+//!   guest.toml           what the guests are (written by the lab, see `inside`)
+//!   image-root/          the files an image brings, copied into its guests (see `inside`)
+//!   guests/<name>/       a guest's files, when `guest.toml` gives it any (name encoded); apart from
+//!                        `vms/<name>/`, whose files are Tart's
 //!   registry/<reference> the registry the lab seeds: one manifest per reference
 //!                        (`<repo>@sha256:<hex>` or `<repo>:<tag>`, name encoded), served by `pull`
 //!   registry/blobs/<digest>  the blobs its layers name (encoded), served as they are
@@ -49,6 +53,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::fail::Fail;
 use crate::faults::{Counters, FaultFile};
+use crate::inside::Inside;
 use crate::log::Record;
 use crate::vm::VmRecord;
 
@@ -57,6 +62,9 @@ const LOCK: &str = "fake-tart.lock";
 const LEASH: &str = "fake-tart.leash";
 const STATE: &str = "state.json";
 const FAULTS: &str = "faults.toml";
+const INSIDE: &str = "guest.toml";
+const IMAGE_ROOT: &str = "image-root";
+const GUESTS: &str = "guests";
 const LOG: &str = "invocations.jsonl";
 const VMS: &str = "vms";
 const REGISTRY: &str = "registry";
@@ -177,6 +185,49 @@ impl Home {
         }
     }
 
+    /// Reads and validates `guest.toml` (the defaults when absent).
+    pub fn read_inside(&self) -> Result<Inside, Fail> {
+        match fs::read_to_string(self.dir.join(INSIDE)) {
+            Ok(text) => Inside::parse(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Inside::default()),
+            Err(e) => Err(io("cannot read guest.toml", &e)),
+        }
+    }
+
+    /// The files an image brings.
+    pub fn image_root(&self) -> PathBuf {
+        self.dir.join(IMAGE_ROOT)
+    }
+
+    /// A guest's files, `guests/<name>/`.
+    pub fn guest_dir(&self, name: &str) -> PathBuf {
+        self.dir.join(GUESTS).join(encode_name(name))
+    }
+
+    /// Removes a guest's files, if it has any.
+    pub fn remove_guest(&self, name: &str) -> Result<(), Fail> {
+        match fs::remove_dir_all(self.guest_dir(name)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(io("cannot remove a guest's files", &e))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Writes what a Linux kernel says of the guest where its programs read it: one network card
+    /// with `mac`, and the uptime.
+    pub fn write_guest_facts(&self, name: &str, mac: &str, up_ms: u64) -> Result<(), Fail> {
+        let tree = self.guest_dir(name);
+        let card = tree.join("sys/class/net/eth0");
+        let uptime = format!("{}.{:02} 0.00\n", up_ms / 1000, up_ms % 1000 / 10);
+        fs::create_dir_all(card.join("device"))
+            .and_then(|()| fs::create_dir_all(tree.join("proc")))
+            .map_err(|e| io("cannot create a guest's files", &e))?;
+        write_atomic(&card.join("address"), format!("{mac}\n").as_bytes())?;
+        write_atomic(&card.join("ifindex"), b"2\n")?;
+        write_atomic(&tree.join("proc/uptime"), uptime.as_bytes())
+    }
+
     fn vm_path(&self, name: &str) -> PathBuf {
         self.dir
             .join(VMS)
@@ -193,8 +244,9 @@ impl Home {
         write_json(&self.vm_path(&vm.name), vm)
     }
 
-    /// Removes one VM record and its run-lock directory.
+    /// Removes one VM record, its run-lock directory and its guest's files.
     pub fn remove_vm(&self, name: &str) -> Result<(), Fail> {
+        self.remove_guest(name)?;
         fs::remove_file(self.vm_path(name)).map_err(|e| io("cannot remove a VM record", &e))?;
         match fs::remove_dir_all(self.dir.join(VMS).join(encode_name(name))) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {

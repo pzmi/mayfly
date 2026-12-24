@@ -3,6 +3,10 @@
 //! so the exec ends while the runner runs (pinned by
 //! `tests/contract/launch.rs::should_end_the_exec_while_the_runner_runs_when_it_was_started`).
 //!
+//! Descriptors above 2 that the guest agent leaked into the exec would reach the runner too and
+//! could keep the exec open. They cannot be closed without `unsafe`, so the log names them. Pinned by
+//! `tests/contract/launch.rs::should_name_a_leaked_descriptor_in_the_log_when_the_exec_was_given_one`.
+//!
 //! What a crash leaves behind, step by step; no row starts a second runner:
 //!
 //! | The process dies | Left behind | `status` | The next launch |
@@ -26,7 +30,7 @@
 //! unknown and never failed (ADR 0082).
 
 use std::ffi::OsStr;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
@@ -38,7 +42,7 @@ use crate::bounded::{self, Config};
 use crate::guest::Guest;
 use crate::launch::CONFIG_LIMIT;
 use crate::state::{SUPERVISOR_LOCK, State};
-use crate::{Failure, child, exit, say};
+use crate::{Failure, child, exit, platform, say};
 
 /// The supervisor's report: the marker is written and the runner started, or its failure to start
 /// recorded as an exit.
@@ -69,9 +73,14 @@ const LENGTH_LIMIT: usize = 6;
 /// # Errors
 /// Any failure before the runner was started; none of them leaves a runner behind.
 pub fn supervise(guest: &Guest) -> Result<u8, Failure> {
+    // before this process opens a file of its own
+    let leaked = leaked();
     let (state, _alive, log, config) = prepare(guest).inspect_err(|failure| {
         let _unread = say(&format!("{}\n", failure.message));
     })?;
+    if !leaked.is_empty() {
+        let _logged = writeln!(&log, "launcher: inherited descriptors: {leaked:?}");
+    }
     let started = start(guest, &config, &log);
     drop(config);
     // the launcher may be gone: the runner runs all the same
@@ -147,6 +156,23 @@ fn record(state: &State, log: &File, code: i32) {
         }
         thread::sleep(RECORD_RETRY);
     }
+}
+
+/// The open descriptors above 2. The listing's own is closed again when each is looked at. None
+/// where the kernel gives no list.
+fn leaked() -> Vec<u32> {
+    let listed: Vec<u32> = fs::read_dir(platform::DESCRIPTORS)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .collect();
+    let mut open: Vec<u32> = listed
+        .into_iter()
+        .filter(|fd| *fd > 2 && fs::metadata(format!("{}/{fd}", platform::DESCRIPTORS)).is_ok())
+        .collect();
+    open.sort_unstable();
+    open
 }
 
 fn report() -> Result<u8, Failure> {

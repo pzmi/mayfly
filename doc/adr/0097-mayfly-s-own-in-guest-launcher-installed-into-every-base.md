@@ -68,7 +68,8 @@ decision 5; each carries its own proposed amendment.
 
 - An operator needs no registry and publishes nothing, mayfly redistributes no operating system,
   and the launcher always matches the mayfly that built the base.
-- Built so far (IMG-01): the crate with all its verbs, the plane and the stage. Pinned by the tests in
+- Built so far (IMG-01): the crate with all its verbs, the plane, the stage, and a fake Tart whose
+  guests can lack a launcher and run the real one. Pinned by the tests in
   `crates/mayfly-launcher/tests/contract/`, the fixture `guest-depends-on-domain` and
   `tools/xtask/src/guest_launcher.rs`. The injection, the shipped files and the
   rebuild of a stale base follow under the same card; until then nothing uses the
@@ -79,6 +80,9 @@ decision 5; each carries its own proposed amendment.
 - The host names the config's length in its first line (ADR 0082, amended with this record), so a
   config cut off on its way starts nothing, and the launcher does not depend on `tart exec -i`
   passing an end of file.
+- A descriptor the guest agent leaks into the exec stays open in the runner: closing one that a
+  program did not open takes `unsafe`. The supervisor names those it was given in the runner's log
+  (`should_name_a_leaked_descriptor_in_the_log_when_the_exec_was_given_one`); HW-01 looks for it.
 
 ## Alternatives considered
 
