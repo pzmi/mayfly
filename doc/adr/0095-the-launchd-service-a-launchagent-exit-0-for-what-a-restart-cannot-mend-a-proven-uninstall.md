@@ -123,6 +123,19 @@ process group. A VM's `tart run` runs under its shim in the shim's own session (
     lists refuses, and an empty list counts only from the host of the state directory
     (decision 4; `service::nothing_left_behind`).
 
+    **Built (OPS-01C): the history of places.** The service's daemon notes each state directory
+    and `TART_HOME` it uses, after it holds the state directory's lock and before its data plane
+    starts, in `places.json` beside the install record: one entry per host id and places, with
+    the highest epoch floor seen in that home. Each `TART_HOME` gets a random id in
+    `mayfly-home-id`, kept there with the folder's file identity (`service::places`). A host
+    makes no id for a folder it recorded that lost its own; a host new to the places, as after
+    the state directory was removed, does, and neither takes the other's entry or floor. Nothing
+    reads the history yet, and `uninstall` leaves it. A history that cannot be read or written is
+    retried, except that a full disk is warned about and the start goes on, since nothing yet
+    depends on the write; one of another owner, writable by others, unreadable as a history or of
+    a newer format is a proven refusal that says what ends it. So the record of decision 8 is no
+    longer the only file of the service there.
+
     **Until each other case lands, what OPS-01 built stands:** the plist names the places. Install writes
     the state directory, `TART_HOME` and operator socket it resolved into the job's arguments:
     `--installed-state-dir`, `--installed-tart-home`, `--installed-socket`. A `mayflyd` given

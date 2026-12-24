@@ -4660,9 +4660,30 @@ Eight commits, each safe alone:
    place.
 3. History and home ids: `service/places.rs`, `places.json` under its own lock (never the
    `service` commands' lock), seeded from `--installed-*`; a random `mayfly-home-id` in each home,
-   recorded with the home directory's file identity before first use; never run `tart` on a home
-   whose id file is missing. The history carries the highest epoch floor seen from the start.
-   Unwritable is retried; foreign-owned or unparsable is a proven refusal. No behaviour change.
+   recorded with the home directory's file identity before first use. One entry per host id and
+   places, each carrying the highest epoch floor seen in its home, read at each start. Unwritable
+   is retried (a full disk only warns: nothing reads the history yet); foreign-owned or
+   unparsable is a proven refusal that names the way out. Nothing reads it yet, so no behaviour
+   change. **What the later commits must hold:**
+   - 5: once the history is acted on, a full disk is no longer passed over: before `tart` runs on
+     a home, its entry and id file are written, and a failure holds effects (retried), never a
+     run without them. A home's floor is the highest over the entries of this host and that
+     folder; another host's entries do not bind it. A new host's id may sit in an empty mount
+     point whose disk is mounted later: a folder whose id any entry records is that folder. A
+     disk mounted later that carries no id is never used: `doctor` says so, and the explicit
+     command (8) releases it.
+   - 6: an entry's "drained" mark names the run epoch it was made in, and counts only if that
+     home's own `mayfly-epoch-floor.json` is readable and not above that epoch; otherwise the home
+     is listed again. The history alone cannot tell: an entry never shows its own run's epoch, so
+     a run of an older build, which keeps the mark as an unknown field, or one with a full disk
+     leaves no trace in it.
+   - 6 and 7: an entry seeded from `--installed-*` takes `known_host_id` of the installed state
+     directory. Before following a rename, look at the old path for a folder with the same id
+     and another device or inode (a copy, not a rename). A rename after the device number changed
+     is not followed: it needs a way out.
+   - In the default layout `places.json`, the journal and the Tart folder are all below the state
+     directory: a backup of it restores history and floor together with the journal, so the
+     history's floor covers an old journal restored alone, not the whole directory.
 4. `BaseLost`: an `ImagePlacement` command and event (event additive, new golden,
    `DETERMINISM_CASES`), recorded by the inbox from a complete image listing of a later run epoch
    than the materialising send that shows neither the base nor a VM under its name, nothing
@@ -4691,7 +4712,8 @@ Eight commits, each safe alone:
    back), an epoch floor per home (all raised before an effect). The highest floor in the places
    history counts beside the homes' floor files: a journal below it is never trusted, so a home
    that is unmounted while an old journal is restored does not lower it, and a home that returns
-   with a higher floor ends the session. Wired with one home: no behaviour change. Tested on
+   with a higher floor ends the session. The history's floor is raised before each effect, not
+   only read at a start, and `tart` is never run on a home whose id file is missing. Wired with one home: no behaviour change. Tested on
    `mayfly-fake-tart` with two homes, the routing rule included (a clone only to the current home
    and only when no home lists the name), which the model states but does not record per home.
    Tested there too: homes are listed one after another, so a VM moved between two listings is

@@ -216,6 +216,7 @@ use crate::manifest::{self, Manifest};
 use crate::operator;
 use crate::operator::server::{BindError, Listener, Operators, Service};
 use crate::paths::{self, Places, PlatformEnv, Whereabouts};
+use crate::service::places::{self, HistoryError};
 use crate::service::plist::LABEL;
 use crate::state_dir::{StateDirError, StateDirLock};
 use crate::supervise::{Cuttable, Notifier, Seams, SessionCut, Shutdown, ShutdownSignal, Stops};
@@ -356,6 +357,8 @@ pub enum DaemonError {
     Places(mayfly_adapter_tart::verify::UnsafeLayout),
     /// The host's identity could not be had.
     Identity(IdentityError),
+    /// The service's history of the places it used could not be had.
+    History(HistoryError),
     /// The journal did not open.
     Journal(OpenError),
     /// The epoch floor exists and does not read.
@@ -399,6 +402,7 @@ impl DaemonError {
                 exit_code::STATE_DIR_UNUSABLE
             }
             Self::Identity(_)
+            | Self::History(_)
             | Self::Journal(_)
             | Self::Floor(_)
             | Self::FloorMissing { .. }
@@ -429,6 +433,7 @@ impl DaemonError {
             Self::StateDir(e) => matches!(e, StateDirError::Io { .. }),
             Self::Places(e) => layout(e),
             Self::Identity(e) => !matches!(e, IdentityError::Invalid(_)),
+            Self::History(e) => matches!(e, HistoryError::Io(..)),
             Self::Journal(e) => !matches!(e, OpenError::SchemaAboveBuild { .. }),
             Self::Floor(e) => e.unread,
             Self::Images(e) => matches!(e, Images::UnsafeLayout(l) if layout(l)),
@@ -474,6 +479,7 @@ impl std::fmt::Display for DaemonError {
                  root or this user and not writable by others unless sticky"
             ),
             Self::Identity(e) => e.fmt(f),
+            Self::History(e) => e.fmt(f),
             Self::Journal(e) => e.fmt(f),
             Self::Floor(e) => e.fmt(f),
             Self::FloorMissing { path, evidence } => write!(
@@ -1300,6 +1306,30 @@ async fn run_control_plane(
     };
     let journal_path = state_dir.join("journal.db");
     let host = host_id(state_dir, &journal_path).map_err(DaemonError::Identity)?;
+    // the service's run notes where it is before its data plane makes anything there
+    if let Some(installed) = &options.installed {
+        let home = options
+            .env
+            .home
+            .as_deref()
+            .ok_or(DaemonError::Start("HOME, where the service's records are"))?;
+        let current = paths::whereabouts(config.state_dir.as_deref(), &loaded.places, &options.env);
+        let writing = places::lock(home).await.map_err(DaemonError::History)?;
+        let recorded = places::record(
+            &writing,
+            home,
+            crate::trusted_file::effective_uid(),
+            installed,
+            &current,
+            &host,
+        );
+        match recorded {
+            Err(error) if error.may_go_on() => {
+                tracing::warn!(error = %error, "places_not_recorded");
+            }
+            recorded => recorded.map_err(DaemonError::History)?,
+        }
+    }
     let secrets = UriSecretProvider::from_process(
         std::slice::from_ref(&config.github.private_key),
         mayfly_adapter_secrets::DEFAULT_DEADLINE,
@@ -2912,6 +2942,17 @@ mod tests {
             (
                 DaemonError::Identity(IdentityError::Io(at(), io(ErrorKind::Other))),
                 true,
+            ),
+            (
+                DaemonError::History(HistoryError::Io(at(), io(ErrorKind::Other))),
+                true,
+            ),
+            (
+                DaemonError::History(HistoryError::Refused {
+                    why: "w".to_owned(),
+                    way_out: "w".to_owned(),
+                }),
+                false,
             ),
             (
                 DaemonError::Journal(OpenError::SchemaAboveBuild {

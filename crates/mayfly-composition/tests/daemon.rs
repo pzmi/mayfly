@@ -52,6 +52,7 @@ use mayfly_composition::daemon::{
 };
 use mayfly_composition::manifest::{Manifest, resolve};
 use mayfly_composition::paths::{self, Places, PlatformEnv, Whereabouts};
+use mayfly_composition::service::places;
 use mayfly_composition::supervise::{Seams, SessionCut, Shutdown, Stops};
 use mayfly_composition::trusted_file::effective_uid;
 use mayfly_control::journal::Journal as _;
@@ -1240,6 +1241,44 @@ fn should_serve_the_configured_socket_when_only_the_socket_differs_from_the_inst
     assert!(ran.is_ok(), "{ran:?}");
     assert!(answered);
     assert!(!world.path("installed.sock").exists());
+    // and the service's run notes the places it used, by the home's own id
+    let history = places::read(&world.path("home"), effective_uid())
+        .expect("a history that reads")
+        .expect("a history");
+    let used = history.places.last().expect("an entry");
+    assert_eq!(used.tart_home, world.tart_home());
+    assert_eq!(used.socket, world.state().join("mayfly.sock"));
+    assert!(used.host_id.is_some() && used.home.is_some());
+}
+
+#[test]
+fn should_start_no_data_plane_when_the_history_cannot_be_trusted() {
+    // given: the service's run, with a history that does not read
+    let world = World::with_default_places();
+    let installed = Whereabouts {
+        state_dir: world.state(),
+        tart_home: world.tart_home(),
+        socket: world.state().join("mayfly.sock"),
+    };
+    let history = places::history_path(&world.path("home"));
+    std::fs::create_dir_all(history.parent().expect("a folder")).expect("its folder");
+    std::fs::write(&history, "{").expect("a history");
+    let shutdown = Shutdown::new();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // when
+    let ran = in_process_installed(
+        &world,
+        Some(installed),
+        &Seams::default(),
+        &shutdown,
+        async {},
+        tx,
+    );
+
+    // then: refused before `tart` is run at all
+    assert!(matches!(ran, Err(DaemonError::History(_))), "{ran:?}");
+    assert!(!world.tart_home().join("invocations.jsonl").exists());
 }
 
 #[test]

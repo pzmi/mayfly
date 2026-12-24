@@ -2342,6 +2342,10 @@ fn should_believe_an_empty_list_only_when_it_is_from_the_host_of_the_state_direc
     let held = ok(StateDirLock::acquire(&world.state()));
     let another = uninstall(&mut launchd, "h2");
     drop(held);
+    let host_id = world.state().join("host-id");
+    ok(std::fs::remove_file(&host_id));
+    let unnamed = uninstall(&mut launchd, HOST);
+    write(&host_id, "h1\n", 0o600);
     let own = uninstall(&mut launchd, HOST);
 
     // then
@@ -2350,6 +2354,12 @@ fn should_believe_an_empty_list_only_when_it_is_from_the_host_of_the_state_direc
     };
     let drain = format!("`mayfly --socket '{}' host drain`", now.display());
     assert!(refused.to_string().contains(&drain), "{refused}");
+    let said = unnamed.map_err(|e| e.to_string());
+    let missing = format!("{} is missing", host_id.display());
+    assert!(
+        matches!(&said, Err(said) if said.contains(&missing)),
+        "{said:?}"
+    );
     assert_eq!(ok(own), Uninstalled::Removed { left: None });
 }
 
@@ -2389,4 +2399,21 @@ fn should_ask_every_recorded_socket_when_records_differ_only_by_socket() {
         "{removed:?}"
     );
     assert!(world.plist().exists() && launchd.loaded);
+}
+
+#[test]
+fn should_keep_the_daemons_history_when_the_service_is_uninstalled() {
+    // given: installed, and the history the service's daemon keeps beside the record
+    let world = World::new();
+    let mut launchd = Fake::default();
+    ok(world.install(&mut launchd));
+    let history = service::places::history_path(&world.request.home);
+    write(&history, "{}", 0o600);
+
+    // when
+    let removed = world.uninstall(&mut launchd);
+
+    // then
+    assert_eq!(ok(removed), Uninstalled::Removed { left: None });
+    assert!(history.exists());
 }

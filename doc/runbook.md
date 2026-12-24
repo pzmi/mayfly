@@ -74,6 +74,16 @@ move with a drain: old values back, kickstart, drain, edit again, and install wi
 A link pointed elsewhere above either directory is not seen. A change of the operator socket
 alone stops nothing: the daemon serves the configured one.
 
+**A start refused for the history of places** (`places.json`, or `mayfly-home-id` in
+`tart_home`): the log names the file and what ends it; then `launchctl kickstart`. For a wrong
+owner or mode it prints the command; after a downgrade, run the newer mayfly again. No drain is
+possible here: the daemon that refused is not running. For a `places.json` that does not read,
+restore it from a backup; an older backup forgets the places used since it was made. With no
+backup, move the file aside, do not delete it, look in it for each `tart_home`, and run
+`TART_HOME='<folder>' tart list` for each: `mf-*` VMs in a folder no longer used are managed by
+nothing. Then kickstart. A `mayfly-home-id` that does not read takes back the 32 hex digits of
+the last entry for that folder in `places.json`.
+
 **With Homebrew:** run `mayfly service uninstall` *before* `brew uninstall`, and
 `launchctl kickstart -k gui/$(id -u)/io.github.pzmi.mayfly` after `brew upgrade`. If `mayfly` is
 already gone: `launchctl bootout gui/$(id -u)/io.github.pzmi.mayfly`, then remove
@@ -86,7 +96,8 @@ seen on a Mac).
 to the file (not verified on a Mac).
 
 **Remove** with `mayfly service uninstall`: it unloads the service and removes the plist and the
-install record it wrote. It keeps the configuration, state, logs, VMs and images. A plist that
+install record it wrote. It keeps the configuration, state, logs, VMs and images, and
+`places.json` beside the record, the daemon's history of the folders it used. A plist that
 was edited is left where it is, and named. It refuses while `mayflyd` answers that VMs may run, or
 cannot be asked: run the `mayfly --socket '<its socket>' host drain` the refusal prints, wait for
 `vm list` there to be empty, try again. It asks also when the plist is already gone. A

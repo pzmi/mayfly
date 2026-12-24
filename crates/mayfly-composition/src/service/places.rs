@@ -1,0 +1,1005 @@
+//! The history of the places the service's daemon has used (ADR 0095 decision 10, OPS-01C):
+//! `places.json`, beside the install record, and a random id in each `TART_HOME`.
+//!
+//! The record of an install holds where the service was installed; this holds where its daemon
+//! has been. Nothing reads it yet: the commits that let a moved `TART_HOME` or state directory
+//! start will. `service uninstall` leaves it, as it leaves the state it speaks of.
+//!
+//! **One entry** is what one host did in one state directory and `TART_HOME`. Another host id at
+//! the same places (the state directory removed and installed again) is a new entry, and the old
+//! one stays: its folder and its floor are not the new host's.
+//!
+//! **Home identity.** The file [`HOME_ID_FILE`] in a `TART_HOME`, with the folder's file
+//! identity (device and inode), both written here before the home is first used. A host makes an
+//! id for a folder that has none only when it records no home at that path itself: a folder it
+//! recorded that has lost its id is not the one recorded, and stays without. A host new to the
+//! path does: it has recorded no home at this path, so there is none here to mistake. The same id and file identity at another path is
+//! the same folder, renamed or reached by another name, and its entries follow; the same id in
+//! another file is a copy, and both stay recorded. A device number alone that changed, at the
+//! same path, is taken over: it is assigned at mount.
+//!
+//! **Epoch floor.** Each entry keeps the highest floor it has seen in its home, so that a home
+//! which is not there cannot lower it. It is read when the places are recorded, so a floor
+//! raised during a run is taken at the next start; nothing is judged against it yet.
+//!
+//! **Writers** take the lock `places.lock` beside the file, never the `service` commands' own,
+//! and replace the file whole. Fields a newer build added to the history, an entry or a home's
+//! identity are kept.
+
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read as _, Write as _};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use mayfly_adapter_tart::FloorFile;
+use mayfly_domain::{Epoch, HostId};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::identity::random_bytes;
+use crate::paths::{Whereabouts, same_places};
+use crate::service::plist::LABEL;
+use crate::trusted_file;
+
+/// The file in a `TART_HOME` that says which one it is: 32 hex digits.
+pub const HOME_ID_FILE: &str = "mayfly-home-id";
+
+/// The history's format. A higher one is a newer build's and is refused.
+const VERSION: u32 = 1;
+
+/// How many times, [`LOCK_PAUSE`] apart, a held lock is looked at before giving up.
+const LOCK_LOOKS: u32 = 50;
+const LOCK_PAUSE: Duration = Duration::from_millis(100);
+
+/// The history under `home`.
+#[must_use]
+pub fn history_path(home: &Path) -> PathBuf {
+    super::record_path(home).with_file_name("places.json")
+}
+
+/// Which folder a `TART_HOME` is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomeId {
+    /// What [`HOME_ID_FILE`] holds.
+    pub id: String,
+    /// The folder's device.
+    pub dev: u64,
+    /// The folder's inode.
+    pub ino: u64,
+    /// What a newer build added.
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
+}
+
+impl HomeId {
+    /// Whether both name one folder: its id and its file.
+    fn is(&self, other: &Self) -> bool {
+        self.id == other.id && self.dev == other.dev && self.ino == other.ino
+    }
+}
+
+/// One state directory and `TART_HOME` the daemon has used.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Used {
+    /// The state directory.
+    pub state_dir: PathBuf,
+    /// The `TART_HOME`.
+    pub tart_home: PathBuf,
+    /// The operator socket it last had there.
+    pub socket: PathBuf,
+    /// The host id of the state directory, once a daemon has run there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    /// The home's identity; `None` when it could not be told, never for one a daemon used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<HomeId>,
+    /// The highest epoch floor seen in this home.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor: Option<Epoch>,
+    /// What a newer build added.
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
+}
+
+/// The places used, the current one last.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct History {
+    /// The format's version.
+    pub v: u32,
+    /// The places.
+    pub places: Vec<Used>,
+    /// What a newer build added.
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
+}
+
+/// Why the history could not be had.
+#[derive(Debug)]
+pub enum HistoryError {
+    /// A file could not be read or written: it may pass.
+    Io(PathBuf, io::Error),
+    /// A file was read, or looked at, and is refused: only someone's change ends it.
+    Refused {
+        /// What is wrong, naming the file.
+        why: String,
+        /// What ends it.
+        way_out: String,
+    },
+}
+
+impl HistoryError {
+    /// Whether a start may go on although the history was not written: the disk is full, which
+    /// someone has to see to while the daemon runs, and nothing yet acts on the history. Pinned
+    /// by `tests::should_let_a_start_go_on_when_only_the_disk_is_full`.
+    #[must_use]
+    pub fn may_go_on(&self) -> bool {
+        matches!(self, Self::Io(_, error) if matches!(
+            error.kind(),
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+        ))
+    }
+}
+
+impl std::fmt::Display for HistoryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(path, error) => write!(f, "cannot use {}: {error}", path.display()),
+            Self::Refused { why, way_out } => write!(
+                f,
+                "{why}. {way_out}, then `launchctl kickstart gui/$(id -u)/{LABEL}`"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for HistoryError {}
+
+fn io_at(path: &Path) -> impl FnOnce(io::Error) -> HistoryError + '_ {
+    |error| HistoryError::Io(path.to_path_buf(), error)
+}
+
+fn refused(path: &Path, what: &str, way_out: String) -> HistoryError {
+    HistoryError::Refused {
+        why: format!("{}: {what}", path.display()),
+        way_out,
+    }
+}
+
+/// The way out of a history that does not read. No drain can be asked for: the daemon that
+/// refuses the start is not running.
+const RESTORE: &str = "Restore it from a backup, which forgets the places used since it was made. \
+    With none, move it aside, do not delete it, and run `TART_HOME='<folder>' tart list` for \
+    each tart_home it names: `mf-*` VMs in a folder no longer used are managed by nothing";
+
+/// The text of a file only `uid` or root could have written; `None` when it is not there. The
+/// owner and mode are judged before the file is opened, so that another user's file, which may
+/// not be opened at all, is refused and not retried. Pinned by
+/// `tests::should_name_the_way_out_when_a_file_cannot_be_trusted`.
+fn trusted_text(path: &Path, uid: u32) -> Result<Option<String>, HistoryError> {
+    let faulty = |fault: trusted_file::Fault| HistoryError::Refused {
+        why: fault.problem(path, "chooses where mayflyd looks for its VMs"),
+        way_out: format!("Run `{}`", fault.fix(path)),
+    };
+    let irregular = || {
+        refused(
+            path,
+            "not a regular file",
+            "Move it aside and restore the file from a backup".to_owned(),
+        )
+    };
+    // a link to nothing is something: taken for no file, it would be written over
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_at(path)(e)),
+    }
+    let facts = match fs::metadata(path) {
+        Ok(facts) => facts,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(refused(
+                path,
+                "a link that leads to nothing",
+                "Restore what it leads to, or move the link aside".to_owned(),
+            ));
+        }
+        Err(e) => return Err(io_at(path)(e)),
+    };
+    if !facts.is_file() {
+        return Err(irregular());
+    }
+    if let Some(fault) = trusted_file::judge(facts.uid(), facts.mode(), uid) {
+        return Err(faulty(fault));
+    }
+    let (mut file, fault) = match trusted_file::open(path, uid) {
+        Ok(opened) => opened,
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => return Err(irregular()),
+        Err(e) => return Err(io_at(path)(e)),
+    };
+    // judged again on the file that is read
+    if let Some(fault) = fault {
+        return Err(faulty(fault));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(io_at(path))?;
+    // what is not text reads as corrupt where it is parsed
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+/// The history under `home`; `None` when there is none. Pinned by
+/// `tests::should_name_the_way_out_when_the_history_does_not_read`.
+///
+/// # Errors
+/// [`HistoryError`].
+pub fn read(home: &Path, uid: u32) -> Result<Option<History>, HistoryError> {
+    let path = history_path(home);
+    let Some(text) = trusted_text(&path, uid)? else {
+        return Ok(None);
+    };
+    let corrupt = || refused(&path, "does not read as a history", RESTORE.to_owned());
+    let value: Value = serde_json::from_str(&text).map_err(|_| corrupt())?;
+    if value
+        .get("v")
+        .and_then(Value::as_u64)
+        .is_some_and(|v| v > u64::from(VERSION))
+    {
+        return Err(refused(
+            &path,
+            "a newer mayfly wrote it",
+            "Run that newer mayfly again".to_owned(),
+        ));
+    }
+    serde_json::from_value::<History>(value)
+        .ok()
+        .filter(|history| history.v == VERSION)
+        .map(Some)
+        .ok_or_else(corrupt)
+}
+
+/// Writes `bytes` whole at `path`, mode `0600`: staged beside it, synced, then renamed.
+fn replace(path: &Path, bytes: &[u8]) -> Result<(), HistoryError> {
+    let staged = path.with_extension("mayfly-new");
+    match fs::remove_file(&staged) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(io_at(&staged)(e)),
+        _ => {}
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staged)
+        .map_err(io_at(&staged))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(io_at(&staged))?;
+    fs::rename(&staged, path).map_err(io_at(path))?;
+    // the name is on disk before anything that relies on it is written
+    if let Some(dir) = path.parent() {
+        File::open(dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(io_at(dir))?;
+    }
+    Ok(())
+}
+
+/// Holds off every other writer of the history until it is dropped.
+#[derive(Debug)]
+pub struct Writing(File);
+
+impl Writing {
+    /// The lock of the history under `home`; `None` while another holds it.
+    fn take(home: &Path) -> Result<Option<Self>, HistoryError> {
+        let history = history_path(home);
+        if let Some(dir) = history.parent() {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(io_at(dir))?;
+        }
+        let path = history.with_extension("lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(io_at(&path))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self(file))),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(io_at(&path)(e)),
+        }
+    }
+}
+
+impl Drop for Writing {
+    /// By name, as a child being started holds the file open until its `exec`.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Waits for the lock of the history under `home`: five seconds, without blocking the runtime.
+/// Pinned by `tests::should_wait_no_longer_when_the_lock_stays_held`.
+///
+/// # Errors
+/// [`HistoryError::Io`] when it stays held or cannot be had.
+pub async fn lock(home: &Path) -> Result<Writing, HistoryError> {
+    lock_within(home, LOCK_LOOKS).await
+}
+
+async fn lock_within(home: &Path, looks: u32) -> Result<Writing, HistoryError> {
+    for look in 0..looks {
+        if look > 0 {
+            tokio::time::sleep(LOCK_PAUSE).await;
+        }
+        if let Some(writing) = Writing::take(home)? {
+            return Ok(writing);
+        }
+    }
+    let path = history_path(home).with_extension("lock");
+    Err(io_at(&path)(io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "another process holds this lock",
+    )))
+}
+
+/// The id in the `TART_HOME` at `tart_home`, with the folder's file identity; `None` when the
+/// folder or its id is not there.
+fn found(tart_home: &Path, uid: u32) -> Result<Option<HomeId>, HistoryError> {
+    let path = tart_home.join(HOME_ID_FILE);
+    let Some(text) = trusted_text(&path, uid)? else {
+        return Ok(None);
+    };
+    let id = text.trim_end_matches('\n');
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(refused(
+            &path,
+            "does not hold a home id",
+            "Write into it the 32 hex digits of the last entry for this folder in places.json, \
+             beside the install record; delete it if no entry names the folder"
+                .to_owned(),
+        ));
+    }
+    let folder = fs::metadata(tart_home).map_err(io_at(tart_home))?;
+    Ok(Some(HomeId {
+        id: id.to_owned(),
+        dev: folder.dev(),
+        ino: folder.ino(),
+        more: Map::new(),
+    }))
+}
+
+/// Gives the `TART_HOME` at `tart_home` a new id.
+fn mint(tart_home: &Path) -> Result<(), HistoryError> {
+    use std::fmt::Write as _;
+    let path = tart_home.join(HOME_ID_FILE);
+    let bytes: [u8; 16] = random_bytes().map_err(io_at(&path))?;
+    let id = bytes.iter().fold(String::new(), |mut id, byte| {
+        let _ = write!(id, "{byte:02x}");
+        id
+    });
+    replace(&path, format!("{id}\n").as_bytes())
+}
+
+/// Raises `used`'s floor to the one its home holds. A floor that does not read is left to the
+/// daemon, which fails closed on it. Pinned by
+/// `tests::should_keep_the_highest_floor_of_each_host_when_places_are_used`.
+fn see_floor(used: &mut Used) {
+    let seen = FloorFile::in_home(&used.tart_home).stored().ok().flatten();
+    used.floor = used.floor.max(seen);
+}
+
+/// Whether `used` is `host`'s: its own, or one seeded before any daemon ran there.
+fn of_host(used: &Used, host: &str) -> bool {
+    used.host_id.as_deref().is_none_or(|own| own == host)
+}
+
+/// Takes what is found at `tart_home` into the entries that know the folder: a device number
+/// that changed at this path, and this path for a folder recorded at another.
+fn follow(history: &mut History, tart_home: &Path, here: &HomeId) {
+    for used in &mut history.places {
+        if used.tart_home == tart_home
+            && let Some(home) = &mut used.home
+            && home.id == here.id
+            && home.ino == here.ino
+        {
+            home.dev = here.dev;
+        }
+        if used.home.as_ref().is_some_and(|home| home.is(here)) {
+            used.tart_home = tart_home.to_path_buf();
+        }
+    }
+}
+
+/// Puts the entry of `host` at `at` last in `history`, made if there is none. Of several, the one
+/// that recorded `home` is taken.
+fn enter(history: &mut History, at: &Whereabouts, home: Option<HomeId>, host: &str) -> Used {
+    let there = |used: &Used| {
+        used.state_dir == at.state_dir && used.tart_home == at.tart_home && of_host(used, host)
+    };
+    let same =
+        |used: &Used| matches!((&used.home, &home), (Some(one), Some(other)) if one.is(other));
+    let known = history
+        .places
+        .iter()
+        .rposition(|used| there(used) && same(used))
+        .or_else(|| history.places.iter().rposition(there))
+        .map(|known| history.places.remove(known));
+    let mut used = known.unwrap_or_else(|| Used {
+        state_dir: at.state_dir.clone(),
+        tart_home: at.tart_home.clone(),
+        socket: at.socket.clone(),
+        host_id: None,
+        home: None,
+        floor: None,
+        more: Map::new(),
+    });
+    // one folder once recorded under two names is one entry from here on
+    history.places.retain(|other| {
+        let doubled = there(other)
+            && matches!((&other.home, &used.home), (Some(one), Some(two)) if one.is(two));
+        if doubled {
+            used.floor = used.floor.max(other.floor);
+            for (key, value) in &other.more {
+                used.more
+                    .entry(key.clone())
+                    .or_insert_with(|| value.clone());
+            }
+        }
+        !doubled
+    });
+    used.socket.clone_from(&at.socket);
+    // the identity first recorded stands: a folder that differs is for the reader to judge
+    used.home = used.home.take().or(home);
+    used
+}
+
+/// Records that the daemon of the service is about to use `current`, on host `host`, and gives
+/// its `TART_HOME` an id if this host records none for that path. With no history yet, the
+/// `installed` places are recorded first. The caller holds the state directory's lock and the
+/// history's ([`lock`]), and has made both folders. Pinned by the tests of this module and
+/// `tests/daemon.rs::should_serve_the_configured_socket_when_only_the_socket_differs_from_the_installed_one`.
+///
+/// # Errors
+/// [`HistoryError`].
+pub fn record(
+    _writing: &Writing,
+    home: &Path,
+    uid: u32,
+    installed: &Whereabouts,
+    current: &Whereabouts,
+    host: &HostId,
+) -> Result<(), HistoryError> {
+    let path = history_path(home);
+    let known = read(home, uid)?;
+    let first = known.is_none();
+    let mut history = known.unwrap_or_else(|| History {
+        v: VERSION,
+        ..History::default()
+    });
+    let unchanged = history.clone();
+    let host = host.to_string();
+    if first && !same_places(installed, current) {
+        // not used by this run: its home is read, never written
+        let seen = found(&installed.tart_home, uid)?;
+        let mut used = enter(&mut history, installed, seen, &host);
+        see_floor(&mut used);
+        history.places.push(used);
+    }
+    let recorded = history.places.iter().any(|used| {
+        used.tart_home == current.tart_home && of_host(used, &host) && used.home.is_some()
+    });
+    if !recorded && found(&current.tart_home, uid)?.is_none() {
+        mint(&current.tart_home)?;
+    }
+    let here = found(&current.tart_home, uid)?;
+    if let Some(here) = &here {
+        follow(&mut history, &current.tart_home, here);
+    }
+    let mut used = enter(&mut history, current, here, &host);
+    used.host_id = Some(host);
+    see_floor(&mut used);
+    history.places.push(used);
+    if !first && history == unchanged {
+        return Ok(());
+    }
+    let bytes =
+        serde_json::to_vec_pretty(&history).map_err(|e| io_at(&path)(io::Error::other(e)))?;
+    replace(&path, &bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
+        result.unwrap_or_else(|e| panic!("{e:?}"))
+    }
+
+    fn uid() -> u32 {
+        trusted_file::effective_uid()
+    }
+
+    struct World(tempfile::TempDir);
+
+    impl World {
+        fn new() -> Self {
+            Self(ok(tempfile::tempdir()))
+        }
+
+        /// The places with the `TART_HOME` named `tart_home`, which is made.
+        fn at(&self, tart_home: &str) -> Whereabouts {
+            let at = self.named(tart_home);
+            ok(fs::create_dir_all(&at.tart_home));
+            at
+        }
+
+        fn named(&self, tart_home: &str) -> Whereabouts {
+            let state_dir = self.0.path().join("state");
+            Whereabouts {
+                socket: state_dir.join("mayfly.sock"),
+                tart_home: self.0.path().join(tart_home),
+                state_dir,
+            }
+        }
+
+        fn writing(&self) -> Writing {
+            ok(Writing::take(self.0.path())).unwrap_or_else(|| panic!("the lock is held"))
+        }
+
+        fn record(&self, installed: &Whereabouts, current: &Whereabouts) -> History {
+            self.record_as("h1", installed, current)
+        }
+
+        fn record_as(&self, host: &str, installed: &Whereabouts, current: &Whereabouts) -> History {
+            let host = ok(HostId::new(host));
+            ok(record(
+                &self.writing(),
+                self.0.path(),
+                uid(),
+                installed,
+                current,
+                &host,
+            ));
+            ok(read(self.0.path(), uid())).unwrap_or_else(|| panic!("no history"))
+        }
+
+        fn used(&self, at: &Whereabouts) -> History {
+            self.record(at, at)
+        }
+    }
+
+    fn id_of(at: &Whereabouts) -> Option<String> {
+        fs::read_to_string(at.tart_home.join(HOME_ID_FILE)).ok()
+    }
+
+    #[test]
+    fn should_record_the_places_and_an_id_for_the_home_when_they_are_first_used() {
+        // given
+        let world = World::new();
+        let at = world.at("tart");
+
+        // when
+        let history = world.used(&at);
+
+        // then
+        let home = history.places[0].home.clone().map(|home| home.id);
+        assert_eq!(history.places.len(), 1);
+        assert_eq!(history.places[0].host_id.as_deref(), Some("h1"));
+        assert_eq!(home.map(|id| format!("{id}\n")), id_of(&at));
+    }
+
+    #[test]
+    fn should_change_nothing_when_the_same_places_are_used_again() {
+        // given
+        let world = World::new();
+        let at = world.at("tart");
+        let first = world.used(&at);
+
+        // when
+        let second = world.used(&at);
+
+        // then
+        assert_eq!(second, first);
+    }
+
+    #[test]
+    fn should_put_the_current_places_last_when_they_were_used_before() {
+        // given
+        let world = World::new();
+        let (one, two) = (world.at("tart"), world.at("tart2"));
+        world.used(&one);
+        world.used(&two);
+
+        // when
+        let history = world.used(&one);
+
+        // then
+        let homes: Vec<_> = history.places.iter().map(|used| &used.tart_home).collect();
+        assert_eq!(homes, [&two.tart_home, &one.tart_home]);
+    }
+
+    #[test]
+    fn should_give_no_new_id_when_a_recorded_home_has_lost_its_own() {
+        // given: the folder removed and made again, as a disk not mounted leaves it
+        let world = World::new();
+        let at = world.at("tart");
+        let first = world.used(&at);
+        ok(fs::remove_dir_all(&at.tart_home));
+        ok(fs::create_dir(&at.tart_home));
+
+        // when
+        let second = world.used(&at);
+
+        // then: the evidence stays
+        assert_eq!(id_of(&at), None);
+        assert_eq!(second, first);
+    }
+
+    #[test]
+    fn should_follow_a_home_when_it_was_renamed() {
+        // given
+        let world = World::new();
+        let old = world.at("tart");
+        let first = world.used(&old);
+        let new = world.named("renamed");
+        ok(fs::rename(&old.tart_home, &new.tart_home));
+
+        // when
+        let history = world.used(&new);
+
+        // then
+        assert_eq!(history.places.len(), 1);
+        assert_eq!(history.places[0].tart_home, new.tart_home);
+        assert_eq!(history.places[0].home, first.places[0].home);
+    }
+
+    #[test]
+    fn should_keep_both_when_a_home_was_copied() {
+        // given
+        let world = World::new();
+        let one = world.at("tart");
+        world.used(&one);
+        let copy = world.at("copy");
+        ok(fs::copy(
+            one.tart_home.join(HOME_ID_FILE),
+            copy.tart_home.join(HOME_ID_FILE),
+        ));
+
+        // when
+        let history = world.used(&copy);
+
+        // then
+        let ids: Vec<_> = history
+            .places
+            .iter()
+            .filter_map(|used| used.home.as_ref().map(|home| &home.id))
+            .collect();
+        assert_eq!(history.places.len(), 2);
+        assert_eq!(ids[0], ids[1]);
+    }
+
+    #[test]
+    fn should_record_the_installed_places_first_when_there_is_no_history() {
+        // given: installed for one home, about to use another
+        let world = World::new();
+        let (installed, current) = (world.at("tart"), world.at("tart2"));
+
+        // when
+        let history = world.record(&installed, &current);
+
+        // then: the home not used is recorded and not written to
+        let homes: Vec<_> = history.places.iter().map(|used| &used.tart_home).collect();
+        assert_eq!(homes, [&installed.tart_home, &current.tart_home]);
+        assert_eq!(history.places[0].home, None);
+        assert_eq!(id_of(&installed), None);
+    }
+
+    #[test]
+    fn should_keep_what_a_newer_build_added_when_the_history_is_rewritten() {
+        // given
+        let world = World::new();
+        let (one, two) = (world.at("tart"), world.at("tart2"));
+        let mut history = world.used(&one);
+        history.more.insert("later".to_owned(), Value::Bool(true));
+        history.places[0]
+            .more
+            .insert("drained".to_owned(), Value::Bool(true));
+        let path = history_path(world.0.path());
+        ok(replace(&path, &ok(serde_json::to_vec(&history))));
+
+        // when
+        let rewritten = world.used(&two);
+
+        // then
+        assert_eq!(rewritten.more.get("later"), Some(&Value::Bool(true)));
+        assert_eq!(
+            rewritten.places[0].more.get("drained"),
+            Some(&Value::Bool(true))
+        );
+    }
+
+    fn floor(at: &Whereabouts, epoch: u64) {
+        let path = FloorFile::in_home(&at.tart_home).path().to_path_buf();
+        ok(fs::write(path, format!(r#"{{"v":1,"epoch":{epoch}}}"#)));
+    }
+
+    fn floors(history: &History) -> Vec<Option<u64>> {
+        history
+            .places
+            .iter()
+            .map(|used| used.floor.map(Epoch::get))
+            .collect()
+    }
+
+    #[test]
+    fn should_keep_the_highest_floor_of_each_host_when_places_are_used() {
+        // given: the installed home holds a floor, and the run is in another
+        let world = World::new();
+        let (installed, current) = (world.at("tart"), world.at("tart2"));
+        floor(&installed, 5);
+        floor(&current, 2);
+        let first = world.record(&installed, &current);
+        floor(&current, 1);
+
+        // when
+        let again = world.used(&current);
+
+        // then: the seeded home's floor is kept, and a lowered one is not taken
+        assert_eq!(floors(&first), [Some(5), Some(2)]);
+        assert_eq!(floors(&again), [Some(5), Some(2)]);
+    }
+
+    #[test]
+    fn should_start_a_new_entry_when_another_host_uses_the_same_places() {
+        // given: the state directory and the home removed, and installed again
+        let world = World::new();
+        let at = world.at("tart");
+        floor(&at, 9);
+        let first = world.used(&at);
+        ok(fs::remove_dir_all(&at.tart_home));
+        ok(fs::create_dir(&at.tart_home));
+
+        // when
+        let history = world.record_as("h2", &at, &at);
+
+        // then: the new host has an id in the folder and no floor of the old one
+        assert_eq!(history.places[0], first.places[0]);
+        assert_eq!(history.places.len(), 2);
+        assert_eq!(history.places[1].host_id.as_deref(), Some("h2"));
+        assert_eq!(floors(&history), [Some(9), None]);
+        let id = history.places[1].home.clone().map(|home| home.id);
+        assert_eq!(id.map(|id| format!("{id}\n")), id_of(&at));
+    }
+
+    #[test]
+    fn should_keep_the_first_identity_when_the_folder_at_the_path_holds_another_id() {
+        // given
+        let world = World::new();
+        let at = world.at("tart");
+        let first = world.used(&at);
+        ok(fs::write(
+            at.tart_home.join(HOME_ID_FILE),
+            "0".repeat(32) + "\n",
+        ));
+
+        // when
+        let second = world.used(&at);
+
+        // then
+        assert_eq!(second, first);
+    }
+
+    #[test]
+    fn should_take_the_new_device_number_when_only_it_changed() {
+        // given: as a volume mounted again gives it
+        let world = World::new();
+        let at = world.at("tart");
+        let first = world.used(&at);
+        let mut mounted = first.clone();
+        if let Some(home) = &mut mounted.places[0].home {
+            home.dev = home.dev.wrapping_add(1);
+        }
+        let path = history_path(world.0.path());
+        ok(replace(&path, &ok(serde_json::to_vec(&mounted))));
+
+        // when
+        let history = world.used(&at);
+
+        // then
+        assert_eq!(history, first);
+    }
+
+    #[test]
+    fn should_record_one_folder_once_when_it_is_reached_by_another_name() {
+        // given: renamed, with a link left where it was
+        let world = World::new();
+        let old = world.at("tart");
+        world.used(&old);
+        let new = world.named("renamed");
+        ok(fs::rename(&old.tart_home, &new.tart_home));
+        ok(std::os::unix::fs::symlink(&new.tart_home, &old.tart_home));
+
+        // when
+        let history = world.used(&new);
+
+        // then
+        let homes: Vec<_> = history.places.iter().map(|used| &used.tart_home).collect();
+        assert_eq!(homes, [&new.tart_home]);
+    }
+
+    #[test]
+    fn should_take_the_entry_of_the_folder_when_it_moved_onto_a_used_path() {
+        // given: two homes used, the second removed and the first renamed to its path
+        let world = World::new();
+        let (one, two) = (world.at("tart"), world.at("tart2"));
+        let first = world.used(&one);
+        world.used(&two);
+        ok(fs::remove_dir_all(&two.tart_home));
+        ok(fs::rename(&one.tart_home, &two.tart_home));
+
+        // when
+        let history = world.used(&two);
+
+        // then: the current entry has the folder's id, and the other folder stays on record
+        assert_eq!(history.places.len(), 2);
+        assert_eq!(history.places[1].home, first.places[0].home);
+        assert_eq!(history.places[1].tart_home, two.tart_home);
+        assert_ne!(history.places[0].home, history.places[1].home);
+    }
+
+    #[test]
+    fn should_wait_no_longer_when_the_lock_stays_held() {
+        // given
+        let world = World::new();
+        let held = world.writing();
+        let runtime = ok(tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build());
+
+        // when
+        let second = runtime.block_on(lock_within(world.0.path(), 2));
+
+        // then
+        assert!(matches!(second, Err(HistoryError::Io(..))), "{second:?}");
+        drop(held);
+        assert!(runtime.block_on(lock_within(world.0.path(), 1)).is_ok());
+    }
+
+    #[test]
+    fn should_let_a_start_go_on_when_only_the_disk_is_full() {
+        // given
+        let at = || PathBuf::from("/p");
+        let failed = |kind| HistoryError::Io(at(), io::Error::from(kind));
+
+        // when
+        let went_on = [
+            failed(io::ErrorKind::StorageFull),
+            failed(io::ErrorKind::QuotaExceeded),
+            failed(io::ErrorKind::PermissionDenied),
+            refused(&at(), "does not read", RESTORE.to_owned()),
+        ]
+        .map(|error| error.may_go_on());
+
+        // then
+        assert_eq!(went_on, [true, true, false, false]);
+    }
+
+    /// The refusal `record` gives for what is at `places`, which is left as it was.
+    fn refusal(world: &World, at: &Whereabouts, file: &Path) -> String {
+        let before = fs::read(file).ok();
+        let host = ok(HostId::new("h1"));
+        match record(&world.writing(), world.0.path(), uid(), at, at, &host) {
+            Err(refused @ HistoryError::Refused { .. }) => {
+                assert_eq!(fs::read(file).ok(), before);
+                refused.to_string()
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn should_name_the_way_out_when_the_history_does_not_read() {
+        // given
+        let world = World::new();
+        let at = world.at("tart");
+        world.used(&at);
+        let path = history_path(world.0.path());
+        let cases: [(&[u8], &str); 4] = [
+            (
+                b"{",
+                "Restore it from a backup, which forgets the places used since it was made. With none",
+            ),
+            (b"\xff\xfe", "Restore it from a backup"),
+            (br#"{"v":1,"places":7}"#, "Restore it from a backup"),
+            (br#"{"v":2,"places":7}"#, "Run that newer mayfly again"),
+        ];
+        for (bytes, way_out) in cases {
+            ok(fs::write(&path, bytes));
+
+            // when
+            let said = refusal(&world, &at, &path);
+
+            // then
+            assert!(said.contains(way_out), "{said}");
+            assert!(said.contains("launchctl kickstart"), "{said}");
+        }
+    }
+
+    #[test]
+    fn should_name_the_way_out_when_a_file_cannot_be_trusted() {
+        // given: write bits for others and, for anyone but root, no leave to read
+        let world = World::new();
+        let at = world.at("tart");
+        world.used(&at);
+        let path = history_path(world.0.path());
+        ok(fs::set_permissions(
+            &path,
+            fs::Permissions::from_mode(0o222),
+        ));
+
+        // when
+        let host = ok(HostId::new("h1"));
+        let tried = record(&world.writing(), world.0.path(), uid(), &at, &at, &host);
+        let writable = match tried {
+            Err(refused @ HistoryError::Refused { .. }) => refused.to_string(),
+            other => panic!("{other:?}"),
+        };
+        ok(fs::remove_file(&path));
+        ok(fs::create_dir(&path));
+        let folder = refusal(&world, &at, &path);
+        ok(fs::remove_dir(&path));
+        let id = at.tart_home.join(HOME_ID_FILE);
+        ok(fs::write(&id, "not an id\n"));
+        let no_id = refusal(&world, &at, &id);
+
+        // then
+        let fix = format!("Run `chmod go-w {}`", trusted_file::shell_quoted(&path));
+        assert!(writable.contains(&fix), "{writable}");
+        assert!(folder.contains("not a regular file"), "{folder}");
+        assert!(
+            no_id.contains("does not hold a home id. Write into it"),
+            "{no_id}"
+        );
+    }
+
+    #[test]
+    fn should_refuse_a_link_that_leads_to_nothing_when_a_file_is_one() {
+        // given
+        let world = World::new();
+        let at = world.at("tart");
+        world.used(&at);
+        let history = history_path(world.0.path());
+        let id = at.tart_home.join(HOME_ID_FILE);
+        for path in [history, id] {
+            let kept = ok(fs::read(&path));
+            ok(fs::remove_file(&path));
+            ok(std::os::unix::fs::symlink(
+                world.0.path().join("gone"),
+                &path,
+            ));
+            let host = ok(HostId::new("h1"));
+
+            // when
+            let recorded = record(&world.writing(), world.0.path(), uid(), &at, &at, &host);
+
+            // then: refused, and the link left
+            let said = recorded.map_err(|e| e.to_string());
+            assert!(
+                matches!(&said, Err(said) if said.contains("leads to nothing")),
+                "{said:?}"
+            );
+            assert!(ok(fs::symlink_metadata(&path)).file_type().is_symlink());
+            ok(fs::remove_file(&path));
+            ok(fs::write(&path, kept));
+            ok(fs::set_permissions(
+                &path,
+                fs::Permissions::from_mode(0o600),
+            ));
+        }
+    }
+}

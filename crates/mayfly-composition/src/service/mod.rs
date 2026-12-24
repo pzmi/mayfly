@@ -16,10 +16,12 @@
 //! hash to what the record holds, never for its name; a modified or foreign plist is left and
 //! said so. The record also names the label and the plist, and is followed only when both are
 //! mayfly's own: a renamed label or path brings its own migration. A directory is removed only when the record says install made it and it is empty.
-//! State, VMs, images and logs are never touched (the purge is OPS-08's). Pinned by
+//! State, VMs, images and logs are never touched (the purge is OPS-08's), nor is the daemon's
+//! history of the places it used ([`places`]). Pinned by
 //! `tests/service.rs`.
 
 pub mod launchctl;
+pub mod places;
 pub mod plist;
 
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -35,7 +37,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::config::LoadError;
 use crate::daemon;
-use crate::identity::known_host_id;
+use crate::identity::{HOST_ID_FILE, known_host_id};
 use crate::operator::{client, wire};
 pub use crate::paths::Whereabouts;
 use crate::paths::{self, PlatformEnv, same_places};
@@ -227,13 +229,18 @@ fn nothing_left_behind(
     {
         return Ok(());
     }
+    let answered = answers.iter().any(|(_, told)| told.is_ok());
+    let why = match (host, answered) {
+        (None, true) => Some(format!(
+            "{} is missing or does not read, so what answered cannot be told to be this daemon",
+            daemon.state_dir.join(HOST_ID_FILE).display()
+        )),
+        _ => answers.into_iter().find_map(|(_, told)| told.err()),
+    };
     Err(ServiceError::VmsUnknown {
-        why: answers
-            .into_iter()
-            .find_map(|(_, told)| told.err())
-            .unwrap_or_else(|| {
-                "what answered is not the host of the state directory, by its host-id".to_owned()
-            }),
+        why: why.unwrap_or_else(|| {
+            "what answered is not the host of the state directory, by its host-id".to_owned()
+        }),
         at: Box::new(daemon.clone()),
         config: config.to_path_buf(),
     })
