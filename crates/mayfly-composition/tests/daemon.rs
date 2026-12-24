@@ -4529,10 +4529,34 @@ mod placement {
         .expect("the rule");
         let (daemon, host) = pinned_run(&world);
 
-        // when: a bounded poll of `mayfly status --json` for the pool's tripped breaker
+        // when
+        let at_the_trip = reserved_once_tripped(&world, &host, BOUND);
+        let exit = daemon.terminate();
+
+        // then: the threshold's three attempts counted, once each, and no VM reserved after them
+        let journal = open_journal(&world);
+        let (counted, tripped) = failures(&journal);
+        assert_eq!(exit, Some(0));
+        assert!(tripped);
+        assert_eq!(counted.len(), 3, "{counted:?}");
+        assert_eq!(reserved_attempts(&journal, &host), at_the_trip);
+    }
+
+    /// Waits until `mayfly status` shows the pool's breaker tripped and returns the attempts
+    /// reserved by then, once every counted attempt gave its slot back and the
+    /// host's terms closed: so a pass had room for another attempt. No reservation commits after
+    /// the trip (I27, CP-06d), so none may join the ones returned, however fast attempts fail;
+    /// what forces the moment between the trip and the terms is `mayfly-control`'s
+    /// `tests/store/reconciler.rs::should_reserve_nothing_when_the_breaker_tripped_before_the_terms_pass`.
+    fn reserved_once_tripped(
+        world: &World,
+        host: &HostId,
+        bound: std::time::Duration,
+    ) -> Vec<AttemptId> {
+        let started = std::time::Instant::now();
         let mut last = Value::Null;
         let waited = mayfly_testkit_shared::poll::try_wait_until(
-            BOUND,
+            bound,
             "the pool's breaker tripped, in mayfly status",
             || {
                 last = world.try_status();
@@ -4541,23 +4565,24 @@ mod placement {
                     .is_some_and(|b| !b.is_empty())
             },
         );
-        let exit = daemon.terminate();
-
-        // then: the threshold's three attempts counted, once each, and none started after them
-        let journal = open_journal(&world);
-        let (counted, tripped) = failures(&journal);
+        let journal = open_journal(world);
+        let reserved = reserved_attempts(&journal, host);
+        let counted = failures(&journal).0;
         assert!(
             waited.is_ok(),
             "{waited:?}; status: {last}; counted: {counted:?}"
         );
-        assert_eq!(exit, Some(0));
-        assert!(tripped);
-        assert_eq!(counted.len(), 3, "{counted:?}");
-        let started = reserved_attempts(&journal, &host)
-            .into_iter()
-            .filter(|a| !attempt_events(&journal, *a).is_empty())
-            .count();
-        assert!(started <= 4, "{started}: the last pass may race the trip");
+        let settled = mayfly_testkit_shared::poll::try_wait_until(
+            bound.saturating_sub(started.elapsed()),
+            "the counted attempts' slots released and the pool's terms closed",
+            || {
+                let journal = open_journal(world);
+                counted.iter().all(|a| released(&journal, host, *a))
+                    && world.pool_on(host.as_str())["terms_open"] == Value::Bool(false)
+            },
+        );
+        assert!(settled.is_ok(), "{settled:?}; counted: {counted:?}");
+        reserved
     }
 
     /// Lets the world's pool hold one VM, so its attempts come one after another.
@@ -4591,47 +4616,14 @@ mod placement {
         github.fake.queue_job(pool_job(9));
         let (daemon, host) = pinned_run(&world);
 
-        // when: the pool's terms closed on the host, which refuses every reservation from then
-        // on; then every attempt deleted and its slot released, the job still queued. One more
-        // attempt may have been reserved between the trip and the terms pass that closed the
-        // host (up to a second), and runs its course: its VM may then stay prepared
-        let mut last = Value::Null;
-        let closed = mayfly_testkit_shared::poll::try_wait_until(
-            left(started),
-            "the pool's breaker tripped and its terms closed, in mayfly status",
-            || {
-                last = world.try_status();
-                last["pools"][0]["tripped"]
-                    .as_array()
-                    .is_some_and(|b| !b.is_empty())
-                    && world.pool_on(host.as_str())["terms_open"] == Value::Bool(false)
-            },
-        );
-        let at_the_trip = reserved_attempts(&open_journal(&world), &host);
-        let idle = mayfly_testkit_shared::poll::try_wait_until(
-            left(started),
-            "every attempt released, or prepared",
-            || {
-                let journal = open_journal(&world);
-                reserved_attempts(&journal, &host).into_iter().all(|a| {
-                    released(&journal, &host, a)
-                        || attempt_events(&journal, a)
-                            .iter()
-                            .any(|e| matches!(e, AttemptEvent::AttemptPrepared(_)))
-                            && !failures(&journal).0.contains(&a)
-                })
-            },
-        );
+        // when: tripped, and every counted attempt's VM deleted, the job still queued
+        let at_the_trip = reserved_once_tripped(&world, &host, left(started));
         let exit = daemon.terminate();
 
         // then: three attempts counted, once each, every one retired with its launch still
-        // recorded unknown, and no VM reserved once the terms had closed
+        // recorded unknown, and no VM reserved once the breaker had tripped
         let journal = open_journal(&world);
         let (counted, tripped) = failures(&journal);
-        assert!(
-            closed.is_ok() && idle.is_ok(),
-            "{closed:?} {idle:?}; status: {last}; counted: {counted:?}"
-        );
         assert_eq!(exit, Some(0));
         assert!(tripped);
         assert_eq!(counted.len(), 3, "{counted:?}");
@@ -4647,10 +4639,6 @@ mod placement {
             assert!(unknown && leaked, "{events:?}");
         }
         assert_eq!(reserved_attempts(&journal, &host), at_the_trip);
-        assert!(
-            at_the_trip.len() <= 4,
-            "{at_the_trip:?}: one may race the trip"
-        );
     }
 
     #[test]

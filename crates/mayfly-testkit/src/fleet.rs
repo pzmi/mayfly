@@ -24,7 +24,8 @@
 //! ([`World::drift`], reported later or never), its `insufficient_resources` refusal of a clone
 //! that does not fit that capacity, `target_absent` answers that record a vanished VM (ADR
 //! 0066's replacement path), pool drains and resumes, image pin changes, host drains, the gate,
-//! the breaker and quarantines. It also plays P17's placement of each pin on every host
+//! the breaker (whose trip the hosts learn only some steps later, [`World::tell_hosts`]) and
+//! quarantines. It also plays P17's placement of each pin on every host
 //! ([`World::place`]: the placement stream driven to `Materialised` as the placement manager and
 //! the data plane's answers would), so the reconciler's placement check admits the pool (CP-07);
 //! a pin change is placed at once. [`SimOptions::lag`] makes the reconciler read the projections
@@ -162,7 +163,13 @@ pub struct World<'s> {
     started: Vec<AttemptId>,
     /// The hosts whose data plane refused a clone `insufficient_resources`, since last taken.
     refused_on: Vec<HostId>,
+    /// The pools whose breaker tripped and whose hosts still hold the terms from before: P4's
+    /// pass comes after the trip, not with it ([`World::tell_hosts`]).
+    untold: BTreeSet<PoolName>,
 }
+
+/// How many steps of the simulation pass between two rounds of P4 for tripped pools.
+const TERMS_EVERY: usize = 25;
 
 fn pool_name(name: &str) -> PoolName {
     PoolName::new(name).unwrap_or_else(|e| panic!("{e}"))
@@ -187,6 +194,7 @@ impl<'s> World<'s> {
             truth: BTreeMap::new(),
             started: Vec::new(),
             refused_on: Vec::new(),
+            untold: BTreeSet::new(),
         }
     }
 
@@ -393,6 +401,14 @@ impl<'s> World<'s> {
         );
         self.pools.push(spec);
         self.apply_terms(&pool);
+    }
+
+    /// P4 for every pool whose breaker tripped since the last call: until then its hosts hold
+    /// open terms, and only the pass's own read of the breaker keeps I27 (CP-06d).
+    pub fn tell_hosts(&mut self) {
+        for pool in std::mem::take(&mut self.untold) {
+            self.apply_terms(&pool);
+        }
     }
 
     /// P4: the pool's current terms on every host.
@@ -868,7 +884,7 @@ impl<'s> World<'s> {
                     at: self.store.clock().now(),
                 },
             );
-            self.apply_terms(&identity.pool);
+            self.untold.insert(identity.pool);
         }
     }
 
@@ -1689,6 +1705,9 @@ pub fn simulate_with(seed: u64, steps: usize, options: SimOptions) -> Simulation
     let pick = |n: usize| -> usize { usize::try_from(rng.below(n as u64)).unwrap_or(0) };
     for step in 0..steps {
         let roll = pick(100);
+        if step % TERMS_EVERY == 0 {
+            world.tell_hosts();
+        }
         let mut pass = None;
         match roll {
             0..=19 => {

@@ -77,7 +77,11 @@
 //! Another pass's reservation, on the same host or another one, and a change of the pool refuse it
 //! the same way (`should_reserve_no_second_vm_when_a_racing_pass_reserved_on_the_same_host`,
 //! `should_reserve_no_second_vm_when_a_racing_pass_reserved_on_another_host`,
-//! `should_reserve_nothing_when_the_pool_changed_after_the_read`).
+//! `should_reserve_nothing_when_the_pool_changed_after_the_read`). So once a trip of the breaker
+//! commits no reservation does (I27): a pass that read the pool before it is refused, and one that
+//! read it after plans none, whatever terms the host still holds (CP-06d; pinned by
+//! `should_reserve_nothing_when_the_breaker_tripped_before_the_terms_pass` and
+//! `should_reserve_nothing_when_the_breaker_trips_between_the_read_and_the_reservation`).
 //! A retirement withdrawn after the read (a busy answer) is not read: the pool may then hold one
 //! VM too many, which the surplus rule retires.
 //!
@@ -1166,6 +1170,10 @@ pub fn inputs_of(
                 vm: row.vm_resources?,
                 min_prepared: row.min_prepared?,
                 mode: pool_mode(&row.mode),
+                tripped: row
+                    .image_pin
+                    .as_ref()
+                    .is_some_and(|pin| row.tripped.iter().any(|b| b.digest == *pin)),
                 image_pin: row.image_pin.clone(),
                 policy: policies.get(&pool).copied().unwrap_or(exact),
                 scale_set,

@@ -14,7 +14,12 @@
 //!
 //! - **Capacity** from each host's latest *applied* report only (ADR 0024), through
 //!   [`capacity::plan`]: never more than reported (I03), carve-outs that fit the host together
-//!   (I24), nothing while the gate or the pool's terms are closed (I08, I26, I27).
+//!   (I24), nothing while the gate or the pool's terms are closed (I08, I26, I27). The host learns
+//!   of a tripped breaker only with the next terms pass, up to its floor later, so the breaker is
+//!   read from the pool itself ([`PoolView::tripped`]): from the trip on, nothing is reserved,
+//!   started or granted for the pool, as for a paused one (CP-06d; `formal/scheduling.qnt`'s
+//!   `tripStopsAdmissionBeforeTheTermsTest`; pinned by
+//!   `tests/reconcile.rs::should_admit_nothing_when_the_breaker_tripped_and_the_hosts_terms_are_still_open`).
 //! - **Demand** from the pool's scale set: the jobs it classified trusted that wait for a runner
 //!   ([`demand::jobs_waiting`], CP-11), the shortfall over its activating and listening runners
 //!   ([`demand::shortfall`]), served first by prepared and preparing VMs, plus the `min_prepared`
@@ -323,6 +328,8 @@ pub struct PoolView {
     pub mode: PoolMode,
     /// Its pinned image.
     pub image_pin: Option<ImageDigest>,
+    /// The breaker of its pinned image has tripped (I27).
+    pub tripped: bool,
     /// Its capacity policy.
     pub policy: PolicyOf,
     /// Its scale set, once ensured.
@@ -645,7 +652,7 @@ pub fn plan_pass(inputs: &PassInputs) -> Pass {
                         pool: p.pool.clone(),
                         os: p.os,
                         vm: vm_on(p, host),
-                        open: terms.is_some_and(|t| t.open) && placed_on(p, host),
+                        open: terms_open(host, p) && placed_on(p, host),
                         max_running: terms.map_or(0, |t| t.max_running),
                         wanted,
                         policy: (p.policy)(wanted),
@@ -1102,16 +1109,20 @@ fn trusted_room(pool: &PoolView, need: &PoolNeed) -> u32 {
     room
 }
 
+/// Whether `pool`'s terms are open on `host`: as the host applied them, and its breaker not
+/// tripped since (CP-06d).
+fn terms_open(host: &HostView, pool: &PoolView) -> bool {
+    !pool.tripped && host.terms.get(&pool.pool).is_some_and(|t| t.open)
+}
+
 /// Whether `host` would grant a lease of `pool` now, as `Host` decides it (I08, I26): its gate
-/// open (no drain, no closing cause) and the pool's terms open there, and the pool admitting.
+/// open (no drain, no closing cause) and the pool's terms open there ([`terms_open`]), and the
+/// pool admitting.
 /// The pass plans no grant the host would refuse; a grant the host refuses after all (its
 /// read was behind) leaves the attempt Prepared for the next pass. A reservation is started
 /// only where this holds too (CP-10): a VM is not cloned where nothing new would be admitted.
 fn grantable(host: &HostView, pool: &PoolView) -> bool {
-    !host.draining
-        && host.admission_open
-        && host.terms.get(&pool.pool).is_some_and(|t| t.open)
-        && admits(pool.mode)
+    !host.draining && host.admission_open && terms_open(host, pool) && admits(pool.mode)
 }
 
 /// P2's driver (CP-10): every lease with no `AttemptStarted` yet whose host would admit for its

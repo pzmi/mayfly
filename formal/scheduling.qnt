@@ -165,7 +165,7 @@ module scheduling_machine {
     createdUnleased: bool,
     // an older report replaced a newer one
     staleApplied: bool,
-    // a reservation for a pool whose breaker was tripped at the terms the host holds
+    // a reservation or a grant for a pool whose breaker was tripped at the commit (CP-06d)
     trippedAdmitted: bool,
     // a grant that left its pool with more idle runners than jobs at the commit (CP-09)
     grantedBeyondDemand: bool,
@@ -681,9 +681,13 @@ module scheduling_machine {
 
   /// `ReserveSlot`, planned by the pass for a job no VM serves (`needsVm`): the lowest free slot,
   /// its next generation, within the last report. The Rust save carries the revisions the pass
-  /// read (every host stream and the pool's scale set), so a job that left since refuses it.
+  /// read (every host stream, the pool's and its scale set), so a job that left since refuses it.
+  /// The pass reads the pool's breaker too, not only the terms the host holds, which follow a trip
+  /// by up to the terms policy's floor: a tripped pool reserves nothing from the trip on (CP-06d,
+  /// `tripStopsAdmissionBeforeTheTermsTest`).
   action reserve(a: int, pool: str): bool = all {
     needsVm(leases, pool),
+    not(pools.get(pool).tripped),
     reserveSlot(a, pool),
   }
 
@@ -717,8 +721,7 @@ module scheduling_machine {
           or (pool == MACOS and allocMacosOf(after) + r.foreignMacos > MACOS_GUESTS),
         reservedClosed: g.reservedClosed or not(gateOpen(host)) or not(terms.get(pool).open),
         afterDrain: g.afterDrain or host.drain != NO_DRAIN,
-        trippedAdmitted: g.trippedAdmitted
-          or (pools.get(pool).tripped and terms.get(pool).rev == pools.get(pool).rev),
+        trippedAdmitted: g.trippedAdmitted or pools.get(pool).tripped,
         // counted on the leases the step leaves, not by its guard
         reservedBeyondDemand: g.reservedBeyondDemand
           or servingOf(after, pool) > host.jobs.get(pool),
@@ -741,23 +744,27 @@ module scheduling_machine {
   }
 
   /// The ghost after granting `a`: a grant beyond the pool's jobs at the commit, counted on the
-  /// leases the step leaves, or while the gate, the drain or the terms were closed.
+  /// leases the step leaves, or while the gate, the drain or the terms were closed, or the
+  /// breaker tripped.
   def grantGhost(a: int): Ghost = {
     val l = leases.get(a)
     val after = leases.set(a, { ...l, phase: ACTIVATED })
     { ...g,
       grantedClosed: g.grantedClosed or not(gateOpen(host)) or not(terms.get(l.pool).open),
       afterDrain: g.afterDrain or host.drain != NO_DRAIN,
+      trippedAdmitted: g.trippedAdmitted or pools.get(l.pool).tripped,
       grantedBeyondDemand: g.grantedBeyondDemand
         or idleOf(after, l.pool) > host.jobs.get(l.pool) }
   }
 
   /// `GrantActivation`: only with the gate and the pool's terms open (I26), never after drain
-  /// start (I08); planned by the pass within its pool's jobs (`canGrant`, CP-09).
+  /// start (I08); planned by the pass within its pool's jobs (`canGrant`, CP-09), and never once
+  /// the pool's breaker tripped, as `reserve` (CP-06d).
   action grant(a: int): bool = {
     val l = leases.get(a)
     all {
       canGrant(leases, a),
+      not(pools.get(l.pool).tripped),
       gateOpen(host),
       terms.get(l.pool).open,
       commit("command", host, leases.set(a, { ...l, phase: ACTIVATED }), grantGhost(a)),
@@ -1195,7 +1202,7 @@ module scheduling_machine {
   val noGrantWhileClosed = not(g.grantedClosed)
 
   /// I27: failures are bounded by the threshold, a tripped breaker is published closed, and no
-  /// reservation is made under terms that show it tripped.
+  /// reservation or grant commits once it tripped, whether or not the host has the terms.
   val i27BreakerBounded = POOLS.forall(pool => and {
     pools.get(pool).failures <= BREAKER_N,
     pools.get(pool).tripped iff pools.get(pool).failures >= BREAKER_N,
@@ -1874,6 +1881,38 @@ module scheduling {
       .expect(not(terms.get(LINUX).open) and not(canReserve(host, leases, terms, 1, LINUX)))
       .then(resetBreaker(LINUX)).then(applyTerms(LINUX))
       .expect(canReserve(host, leases, terms, 1, LINUX) and allInvariants)
+  }
+
+  // CP-06d: between the trip and the terms pass the host still holds open terms, and would
+  // admit; the pass reserves and grants nothing for the pool all the same.
+  run tripStopsAdmissionBeforeTheTermsTest = {
+    initJobs(0, 0, ALL_EXACT, NO_WAITING, JOBS_FOR_THREE).then(ready)
+      .then(reserve(1, LINUX)).then(startAttempt(1))
+      .then(countFailure(LINUX)).then(countFailure(LINUX))
+      .expect(terms.get(LINUX).open and canReserve(host, leases, terms, 2, LINUX))
+      .expect(needsVm(leases, LINUX) and canGrant(leases, 1))
+      // stated on the guard `reserve` and `grant` share (see `termsFollowEveryBumpTest`)
+      .expect(pools.get(LINUX).tripped and allInvariants)
+      .then(resetBreaker(LINUX))
+      .then(reserve(2, LINUX)).then(grant(1))
+      .expect(allInvariants)
+  }
+
+  // The negative controls: a pass that reads only the terms the host holds, as before CP-06d,
+  // reserves and grants after the trip, and I27 fails.
+  run reserveOnTheHostsTermsAloneViolatesTest = {
+    initJobs(0, 0, ALL_EXACT, NO_WAITING, JOBS_FOR_THREE).then(ready)
+      .then(countFailure(LINUX)).then(countFailure(LINUX))
+      .then(all { needsVm(leases, LINUX), reserveSlot(1, LINUX) })
+      .expect(not(i27BreakerBounded))
+  }
+
+  run grantOnTheHostsTermsAloneViolatesTest = {
+    initJobs(0, 0, ALL_EXACT, NO_WAITING, JOBS_FOR_THREE).then(ready)
+      .then(reserve(1, LINUX)).then(startAttempt(1))
+      .then(countFailure(LINUX)).then(countFailure(LINUX))
+      .then(all { canGrant(leases, 1), grantOnStaleRead(1) })
+      .expect(not(i27BreakerBounded))
   }
 
   // P4 (CP-08): every change that bumps the pool's terms revision reaches the host as the

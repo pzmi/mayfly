@@ -1488,6 +1488,17 @@ plane older than this answers an ask with the listing it is already running, whi
 ask, and this control plane cannot tell; a case whose VM an observation ended stops escalating and stays open until an operator
 releases it; a wall clock set back between an ask and an opening can make the age check wrong, and
 the VM must still be missing from the listing.
+As built (CP-06d): a trip stops new VMs at once. The terms policy tells the host of a trip on its
+next pass, up to its floor of a second later, and until then the reconciler kept reserving under
+the open terms the host held: a job whose attempts fail fast got one or more VMs after the trip.
+The pass now reads the breaker of the pool's pin from the pool itself, as it read a pause already,
+and a reservation or a grant was saved with a read of the pool's stream before, so none commits
+once the trip has. A trip closes sooner by that second; opening after a reset still waits for the
+terms. An attempt reserved before the trip runs its course, or, if not started yet, is released
+after the start grace, as before. Model first: `formal/scheduling.qnt`'s `reserve` and `grant`, and
+I27 without the terms the host holds. Pinned by `mayfly-control`'s
+`tests/store/reconciler.rs::should_reserve_nothing_when_the_breaker_tripped_before_the_terms_pass`
+and `should_reserve_nothing_when_the_breaker_trips_between_the_read_and_the_reservation`.
 As built (CP-06c): `mayfly quarantine list [--json]`, `inspect <attempt> [--json]` (which records who
 looked at an open case) and `resolve <attempt> --delete|--release|--keep`, named by the attempt, as
 the case is. A release that no listing proves yet asks for one and says to try again

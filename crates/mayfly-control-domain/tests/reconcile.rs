@@ -80,6 +80,7 @@ fn linux(name: &str, assigned: Option<u32>) -> PoolView {
         min_prepared: 0,
         mode: PoolMode::Active,
         image_pin: Some(ImageDigest::sample()),
+        tripped: false,
         policy: exact,
         scale_set: Some(ScaleSetView {
             assigned,
@@ -921,6 +922,46 @@ fn should_start_a_reserved_lease_only_when_its_host_admits_and_its_pin_is_placed
         attempt_id: AttemptId::from_u128(1),
         evidence: ReleaseEvidence::AttemptNeverStarted,
     }));
+}
+
+#[test]
+fn should_admit_nothing_when_the_breaker_tripped_and_the_hosts_terms_are_still_open() {
+    // given: three trusted jobs, a prepared VM and a reservation not started, on a host whose
+    // applied terms are open; the breaker then trips, the terms pass still to come
+    let mut h = host("h1", &[("lin", 8)]);
+    h.leases = vec![
+        lease(1, "lin", RunnerStage::Prepared),
+        lease(2, "lin", RunnerStage::NotStarted),
+    ];
+    let open = inputs(vec![h], vec![linux("lin", Some(3))]);
+    let mut tripped = open.clone();
+    tripped.pools[0].tripped = true;
+    let mut applied = tripped.clone();
+    for terms in applied.hosts[0].terms.values_mut() {
+        terms.open = false;
+    }
+
+    // when
+    let (before, after, later) = (plan_pass(&open), plan_pass(&tripped), plan_pass(&applied));
+
+    // then: one reserved, one started and one granted before; none after, and the pass plans
+    // what it does once the host has the closed terms
+    let admits = |pass: &Pass| {
+        pass.commands
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    PassCommand::ReserveSlot { .. }
+                        | PassCommand::Start { .. }
+                        | PassCommand::Activate { .. }
+                )
+            })
+            .count()
+    };
+    assert_eq!(admits(&before), 3, "{:?}", before.commands);
+    assert_eq!(admits(&after), 0, "{:?}", after.commands);
+    assert_eq!(after.commands, later.commands);
 }
 
 #[test]
