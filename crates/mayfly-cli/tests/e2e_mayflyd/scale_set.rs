@@ -38,14 +38,15 @@ const BACKLOG: usize = 100;
 const RUN: usize = 4;
 
 /// The pool's trust settings on github.com: two repositories of the organisation allowed.
-const ALLOWED: &str = "allowed_repositories = [\"example-org/app\", \"example-org/site\"]";
+pub(crate) const ALLOWED: &str =
+    "allowed_repositories = [\"example-org/app\", \"example-org/site\"]";
 
 /// One repository allowed, and each refused job's run cancelled.
 const ALLOWED_CANCELLING: &str =
     "allowed_repositories = [\"example-org/app\"]\ncancel_refused_runs = true";
 
 /// A pool of `slots` VMs at most and none ahead of demand, its runners ended by the test.
-fn setup(flow: Flow, slots: u32, pool: &'static str) -> Setup {
+pub(crate) fn setup(flow: Flow, slots: u32, pool: &'static str) -> Setup {
     Setup {
         demand: Demand {
             vm_slots: slots,
@@ -60,15 +61,15 @@ fn setup(flow: Flow, slots: u32, pool: &'static str) -> Setup {
 }
 
 /// A launched runner waiting for a job: its attempt, its VM and its id at GitHub.
-struct Waiting {
-    attempt: String,
-    vm: String,
-    runner: u64,
+pub(crate) struct Waiting {
+    pub(crate) attempt: String,
+    pub(crate) vm: String,
+    pub(crate) runner: u64,
 }
 
 /// Waits until a runner's launch is recorded, and marks it online at GitHub, as a real one
 /// reports in once it started.
-fn await_runner(world: &World) -> Waiting {
+pub(crate) fn await_runner(world: &World) -> Waiting {
     let events = world.await_events(
         world.budget.waits(),
         "a runner launched, in mayfly events",
@@ -95,7 +96,7 @@ fn await_runner(world: &World) -> Waiting {
 
 /// Runs `job`, already taken by `waiting`'s runner, to its end: bound to the attempt, completed
 /// at GitHub, the runner exited; then waits for the VM's deletion and the slot's release.
-fn finish(world: &World, waiting: &Waiting, job: u64) -> Events {
+pub(crate) fn finish(world: &World, waiting: &Waiting, job: u64) -> Events {
     let _bound = world.await_events(
         world.budget.waits(),
         "the job bound to its runner's attempt, in mayfly events",

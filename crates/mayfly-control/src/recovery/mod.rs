@@ -104,8 +104,8 @@ use mayfly_domain::{
     VmNameClass, classify_vm_name,
 };
 use mayfly_protocol::{
-    HandshakeRefusal, HandshakeRefused, HandshakeResponder, LinkError, Mode, Observation,
-    ObservationKind, ProtocolVersion, SUPPORTED, VmObservation, Welcome, negotiate,
+    HandshakeRefusal, HandshakeRefused, HandshakeResponder, IMAGE_LISTING, LinkError, Mode,
+    Observation, ObservationKind, ProtocolVersion, SUPPORTED, VmObservation, Welcome, negotiate,
 };
 
 use crate::ids::derive;
@@ -275,8 +275,10 @@ pub enum Recovery {
         /// Attempts the inventory says nothing of.
         waiting: Vec<AttemptId>,
         /// The inventory carries no image listing while the host has a materialised placement:
-        /// whether its base is still there is not known. Pinned by
-        /// `tests/store/placement/restart/lost.rs::should_wait_when_the_recovery_listing_carries_no_image_store`.
+        /// whether its base is still there is not known. A session older than the listing
+        /// ([`IMAGE_LISTING`]) is not waited for. Pinned by
+        /// `tests/store/placement/restart/lost.rs::should_wait_when_the_recovery_listing_carries_no_image_store`
+        /// and `should_not_wait_for_an_image_listing_when_the_session_is_older_than_it`.
         images: bool,
     },
     /// Safe mode: each name's proposal, for a plan; nothing written.
@@ -323,6 +325,8 @@ pub struct Startup<'s, J, C, R, N> {
     /// The placement directives pending, shared with the run's placement manager, relay and
     /// inbox ([`Startup::with_placements`]).
     placements: PlacementIndex,
+    /// The version of the session [`Startup::open`] welcomed.
+    accepted: Mutex<Option<ProtocolVersion>>,
 }
 
 impl<J, C, R, N> std::fmt::Debug for Startup<'_, J, C, R, N> {
@@ -346,6 +350,7 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Startup<'s, J, C, R, N>
             config,
             progress: Mutex::new(Recovered::default()),
             placements: PlacementIndex::default(),
+            accepted: Mutex::new(None),
         }
     }
 
@@ -483,6 +488,7 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Startup<'s, J, C, R, N>
         .map_err(StartupError::Link)?;
         self.sessions
             .open(self.config.host.clone(), HostSession { epoch, mode });
+        *self.accepted.lock().unwrap_or_else(PoisonError::into_inner) = Some(accepted_version);
         Ok(Opened {
             epoch,
             mode,
@@ -587,13 +593,20 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Startup<'s, J, C, R, N>
         recovered.counts.reported = count(recovered.reported.len());
         recovered.decisions = decisions.into_iter().map(|(id, _, d)| (id, d)).collect();
         *self.lock() = recovered.clone();
-        let unlisted = matches!(
-            inventory.kind,
-            ObservationKind::Inventory {
-                image_store: None,
-                ..
-            }
-        );
+        // a session too old to carry the listing is not waited for: it never answers one
+        let lists_images = self
+            .accepted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none_or(|version| version >= IMAGE_LISTING);
+        let unlisted = lists_images
+            && matches!(
+                inventory.kind,
+                ObservationKind::Inventory {
+                    image_store: None,
+                    ..
+                }
+            );
         let images = unlisted
             && self
                 .placements

@@ -36,6 +36,11 @@
       "detail": "not in safe mode"
     },
     {
+      "name": "listing",
+      "verdict": "ok",
+      "detail": "no listing keeps failing"
+    },
+    {
       "name": "breakers",
       "verdict": "ok",
       "detail": "no breaker tripped"

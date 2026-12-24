@@ -196,8 +196,8 @@ use mayfly_domain::{
     ProviderInstanceId, Resources, Secret,
 };
 use mayfly_protocol::{
-    Directive, DirectiveKind, LaunchConfigSink, LaunchTarget, Mode, ObservationKind, PutRefused,
-    SUPPORTED, SecretHandle,
+    Directive, DirectiveKind, LaunchConfigSink, LaunchTarget, Mode, ObservationKind,
+    ProtocolVersion, PutRefused, SUPPORTED, SecretHandle,
 };
 use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
@@ -212,6 +212,7 @@ use crate::exit_code;
 use crate::github::{GithubRun, GithubSide, JobEndPace, RunInputs};
 use crate::identity::{IdentityError, host_id, random_bytes};
 use crate::link_socket::{Greeted, LinkListener};
+use crate::listings::Listings;
 use crate::manifest::{self, Manifest};
 use crate::observe::Kept;
 use crate::operator;
@@ -1174,6 +1175,8 @@ struct Daemon<'a> {
     inventories: Inventories,
     /// The operator's wish for a listing, which [`Attention`] asks for (CP-06).
     listing_wanted: tokio::sync::Notify,
+    /// Which of the data plane's listings keeps failing, for `status` (OPS-01C).
+    listings: Listings,
 }
 
 /// The opened session one run's control plane serves.
@@ -1184,6 +1187,8 @@ struct Session<'r, 's, D, O> {
     placements: PlacementIndex,
     epoch: Epoch,
     mode: Mode,
+    /// The version the session was welcomed with.
+    version: ProtocolVersion,
     directives: D,
     observations: O,
 }
@@ -1427,6 +1432,7 @@ async fn run_control_plane(
         broker: Arc::new(JitBroker::new()),
         inventories,
         listing_wanted: tokio::sync::Notify::new(),
+        listings: Listings::default(),
     };
     let service = Service {
         store: &daemon.store,
@@ -1440,6 +1446,7 @@ async fn run_control_plane(
         trust: &daemon.github.trust,
         inventories: &daemon.inventories,
         listing_wanted: &daemon.listing_wanted,
+        listings: &daemon.listings,
         metrics: endpoint.as_ref().map(crate::metrics::Endpoint::address),
     };
     // the socket stops with the root (its post-stop wait is bounded like the runs', in
@@ -1693,6 +1700,7 @@ impl Daemon<'_> {
                 placements: state.placements.clone(),
                 epoch: opened.epoch,
                 mode: opened.mode,
+                version: opened.accepted_version,
                 directives,
                 observations,
             },
@@ -1761,6 +1769,7 @@ impl Daemon<'_> {
                 placements: state.placements.clone(),
                 epoch: opened.epoch,
                 mode: opened.mode,
+                version: opened.accepted_version,
                 directives: cp_directives,
                 observations: cp_observations,
             },
@@ -1964,6 +1973,7 @@ impl Daemon<'_> {
             placements: index,
             epoch,
             mode,
+            version,
             directives,
             mut observations,
         } = session;
@@ -2042,6 +2052,7 @@ impl Daemon<'_> {
         // the stop found the host empty
         let (planned_tx, planned) = watch::channel(false);
         let losses = index.clone();
+        self.listings.new_run(version);
         let inbox = Inbox::new(&self.store, self.host.clone(), epoch)
             .with_placements(index)
             .with_inventories(&self.inventories);
@@ -2093,7 +2104,6 @@ impl Daemon<'_> {
                 let mut done = false;
                 let mut held = false;
                 let mut hypervisor_refuses = false;
-                let mut unlisted = false;
                 loop {
                     let observation = tokio::select! {
                         biased;
@@ -2114,10 +2124,12 @@ impl Daemon<'_> {
                             | ObservationKind::InventoryIncomplete { .. }
                     );
                     if is_inventory && !done {
+                        let mut waits = None;
                         match startup.recover(&observation, empty, saga).await {
                             Ok(Recovery::Waiting { images, .. }) => {
-                                // said once: every inventory asks again
-                                if images && !std::mem::replace(&mut unlisted, true) {
+                                waits = Some(images);
+                                // every inventory asks again
+                                if images && self.listings.say_waiting(self.store.clock().now()) {
                                     tracing::warn!("recovery_waits_for_image_listing");
                                 }
                             }
@@ -2141,7 +2153,13 @@ impl Daemon<'_> {
                                 return Err(DaemonError::Startup(error));
                             }
                         }
+                        let now = self.store.clock().now();
+                        self.listings.observed(&observation.kind, now, waits);
                         continue;
+                    }
+                    if is_inventory {
+                        let now = self.store.clock().now();
+                        self.listings.observed(&observation.kind, now, None);
                     }
                     if let ObservationKind::CapacityReported(report) = &observation.kind {
                         let refuses = mayfly_control::inbox::hypervisor_refuses(report);

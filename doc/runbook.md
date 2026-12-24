@@ -296,10 +296,18 @@ warning (`drain`). `clock` sends one request without a credential to
 the configured `api_url` and compares its `Date`. Not checked: Softnet.
 
 A base that is gone, deleted by hand or left in another Tart folder, is pulled and built again
-(`image_base_lost`). `recovery_waits_for_image_listing` means the data plane could not list its
-image store, so admission stays closed: see the `tart_home` row. A refresh's previous base,
-kept beside a lost one, is forgotten with it: if `tart list` still shows it
-(`mfb-<digest>-r<version>`), delete it by hand.
+(`image_base_lost`). `recovery_waits_for_image_listing`, said again every five minutes, means no
+listing of the image store has arrived while a base is placed: nothing is admitted and nothing is
+cleaned up until one does. `mayfly status` and the `listing` row of `doctor` name the host and
+since when. The causes: `tart list --source oci` failing for `mayflyd`'s user and `[provider]
+tart_home` (an unmounted disk, permissions); the base registry file not reading; a listing that
+does not finish within 30 s. A data plane of its own process older than protocol 1.5 sends no
+listing at all: recovery does not wait for it, and it never records a base as lost, so upgrade it.
+A refresh's previous base,
+kept beside a lost one, is forgotten with it. If `tart list` still shows two `mfb-<digest>-r*` of
+one digest, delete by hand the one that is not in use: the one mayfly has just built again is in
+use; the other is the previous one (the older runner version, unless a rollback made the older
+one current).
 
 ## The log says `image_bases_stale`
 

@@ -117,6 +117,18 @@ fn status(s: &Status, out: &mut dyn Write) {
             "host {}: admission {admission}, drain {}, leases {}{unknown}",
             host.host, host.drain, host.leases
         );
+        if let Some(failing) = &host.failing_listing {
+            let waits = if failing.recovery_waits {
+                "; recovery waits for it"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "host {}: {} listing failing for {} s{waits}: see `mayfly doctor`",
+                host.host, failing.listing, failing.failing_for_secs
+            );
+        }
     }
     let phases: Vec<String> = s
         .attempts

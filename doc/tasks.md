@@ -4929,8 +4929,11 @@ Eight commits, each safe alone:
    not in safe mode: from a later run than the send at once; within a run for a materialised base
    only, once the listing answering a later ask still lacks it. An image alone is lost only to a
    later run, as the model has it. Recovery waits while the inventory has no image listing and the
-   host has a materialised placement. Not built: `status` and `doctor` naming that wait; it is one
-   WARNING (`recovery_waits_for_image_listing`).
+   host has a materialised placement, unless its session is older than the listing (1.5). While it
+   waits it says so (`recovery_waits_for_image_listing`) every five minutes, and `status`
+   (`failing_listing`) and `doctor` (`listing`) name the host, the listing and since when, after
+   recovery too. A digest no pool pins is neither pulled nor built. Open: while recovery waits, no
+   consumer runs, so finished VMs are not cleaned up either.
 5. Adapter: a composite over one `TartProvider` and guest transport per home (clones to the
    current home; an operation acts only where exactly one home lists the name, every home
    readable), an ordered list of shim directories, a base registry per home (restored on a move

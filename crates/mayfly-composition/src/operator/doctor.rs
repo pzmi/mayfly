@@ -201,6 +201,7 @@ pub fn run(
             format!("in safe mode ({reason}): nothing is created or destroyed"),
         ),
     });
+    checks.push(listing_check(&status.hosts));
     checks.extend(drain_check(&status.hosts));
     let tripped: Vec<&str> = status
         .pools
@@ -318,6 +319,53 @@ fn service_hint(
     };
     let log = log.map_or_else(|| "its log".to_owned(), |path| path.display().to_string());
     format!("{why}; the service is installed: read {log}, then `{command}`")
+}
+
+/// `listing`: which host's listing keeps failing, since when, and what to look at. A failure
+/// recovery waits for is a `fail`: nothing is admitted until it ends. Pinned by
+/// `tests::should_name_the_host_the_time_and_what_to_check_when_a_listing_keeps_failing`.
+fn listing_check(hosts: &[HostStatus]) -> Check {
+    let mut verdict = Verdict::Ok;
+    let mut found = Vec::new();
+    for host in hosts {
+        let Some(failing) = &host.failing_listing else {
+            continue;
+        };
+        let (what, look) = if failing.listing == "vms" {
+            (
+                "VM",
+                "that `tart list` answers for mayflyd's user with [provider] tart_home as TART_HOME",
+            )
+        } else {
+            (
+                "image",
+                "that `tart list --source oci` and `tart get <base>` answer for mayflyd's user with \
+                 [provider] tart_home as TART_HOME, within 30 s, that \
+                 <state_dir>/images/bases.json reads",
+            )
+        };
+        let (waits, severity) = if failing.recovery_waits {
+            ("; recovery waits for it, so no job starts", Verdict::Fail)
+        } else {
+            (
+                "; a lost base is not noticed until it answers",
+                Verdict::Warn,
+            )
+        };
+        if verdict != Verdict::Fail {
+            verdict = severity;
+        }
+        found.push(format!(
+            "the {what} listing of host {} has failed for {} s (since {} ms Unix time){waits}: \
+             check {look}, and that its disk is mounted",
+            host.host, failing.failing_for_secs, failing.since
+        ));
+    }
+    if found.is_empty() {
+        check("listing", verdict, "no listing keeps failing")
+    } else {
+        check("listing", verdict, found.join("; "))
+    }
 }
 
 /// A warning for a host that takes no new job, only when there is one.
@@ -764,6 +812,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+    use crate::operator::wire::FailingListing;
 
     #[test]
     fn should_warn_of_a_drain_only_when_a_host_takes_no_new_job() {
@@ -774,6 +823,7 @@ mod tests {
             drain: drain.to_owned(),
             leases: 0,
             unknown_placements: 0,
+            failing_listing: None,
         };
 
         // when
@@ -785,6 +835,46 @@ mod tests {
         assert!(drained.is_some_and(|c| {
             c.verdict == Verdict::Warn && c.detail.contains("mayfly host resume")
         }));
+    }
+
+    #[test]
+    fn should_name_the_host_the_time_and_what_to_check_when_a_listing_keeps_failing() {
+        // given: a host whose VM listing fails after recovery, and one with no failure
+        let host = |failing_listing| HostStatus {
+            host: "mac-1".to_owned(),
+            admission_open: true,
+            drain: "open".to_owned(),
+            leases: 0,
+            unknown_placements: 0,
+            failing_listing,
+        };
+        let failing = |recovery_waits| {
+            Some(FailingListing {
+                listing: "vms".to_owned(),
+                since: 5_000,
+                failing_for_secs: 90,
+                recovery_waits,
+            })
+        };
+
+        // when
+        let none = listing_check(&[host(None)]);
+        let after = listing_check(&[host(failing(false))]);
+        let held = listing_check(&[host(failing(true))]);
+
+        // then: ok, a warning, and a failure while recovery waits
+        assert_eq!(none.verdict, Verdict::Ok);
+        assert_eq!(after.verdict, Verdict::Warn);
+        assert_eq!(held.verdict, Verdict::Fail);
+        for part in [
+            "mac-1",
+            "90 s",
+            "since 5000 ms",
+            "tart list",
+            "recovery waits",
+        ] {
+            assert!(held.detail.contains(part), "{part}: {}", held.detail);
+        }
     }
 
     #[test]

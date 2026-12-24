@@ -157,6 +157,7 @@ pub fn hosts(view: &FleetView) -> Vec<HostStatus> {
                 drain: row.drain.clone(),
                 leases: u32::try_from(view.leases.get(key).map_or(0, Vec::len)).unwrap_or(u32::MAX),
                 unknown_placements: u32::try_from(unknown).unwrap_or(u32::MAX),
+                failing_listing: None,
             })
         })
         .collect();

@@ -37,6 +37,7 @@ pub mod exit_code;
 pub mod github;
 pub mod identity;
 pub mod link_socket;
+pub mod listings;
 pub mod logging;
 pub mod manifest;
 pub mod metrics;

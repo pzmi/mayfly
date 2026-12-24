@@ -7,6 +7,8 @@
 //! - `walking_skeleton` (E2E-01): a static demand, two slots under a demand of three, a crash.
 //! - `scale_set` (E2E-02): demand from the scale set alone: one job, a backlog, cancelled and
 //!   reassigned jobs, declined offers, refused assignments.
+//! - `lost_base` (OPS-01C): a base deleted by hand under a running daemon, and a listing that
+//!   keeps failing across a restart.
 //! - `terminal_stop` (RT-05b): Ctrl-C over an idle runner, a prepared VM and a busy runner.
 //!
 //! One binary, so its modules share one `harness`.
@@ -34,6 +36,7 @@
 #![cfg(target_os = "linux")]
 
 mod harness;
+mod lost_base;
 mod scale_set;
 mod terminal_stop;
 mod walking_skeleton;

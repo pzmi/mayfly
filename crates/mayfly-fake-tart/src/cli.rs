@@ -108,10 +108,12 @@ impl Command {
         }
     }
 
-    /// The program an `exec` runs inside the guest, what a fault rule's `arg0` matches.
+    /// What a fault rule's `arg0` matches: the program an `exec` runs inside the guest, or the
+    /// `--source` a `list` asks for.
     pub fn arg0(&self) -> Option<&str> {
         match self {
             Self::Exec { argv, .. } => argv.first().map(String::as_str),
+            Self::List { source, .. } => source.as_deref(),
             _ => None,
         }
     }
@@ -729,8 +731,11 @@ mod tests {
         // when
         let exec_view = (exec.name(), exec.targets(), exec.arg0());
 
+        let oci = parse_command(&args(&["list", "--source", "oci"])).unwrap();
+
         // then
         assert_eq!(exec_view, ("exec", vec!["vm1"], Some("launcher")));
+        assert_eq!(oci.arg0(), Some("oci"));
         assert_eq!(delete.targets(), vec!["a", "b"]);
         assert_eq!((clone.targets(), clone.arg0()), (vec!["vm1"], None));
         assert_eq!(list.targets(), Vec::<&str>::new());

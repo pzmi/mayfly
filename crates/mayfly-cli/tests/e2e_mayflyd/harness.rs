@@ -433,6 +433,28 @@ max_running = {max_running}
         daemon
     }
 
+    /// [`World::start`] without the wait for the ready line: for a run whose recovery is held,
+    /// which answers its operator meanwhile.
+    pub fn start_unready(&self) -> Daemon {
+        self.launch(&self.log(), |command| {
+            command
+                .env("MAYFLY_APP_KEY", &self.github.private_pem)
+                .env("SSL_CERT_FILE", self.path("registry-ca.pem"));
+        })
+    }
+
+    /// The fake `tart` over the world's `TART_HOME`, as an operator's own would be run.
+    pub fn tart(&self, args: &[&str]) {
+        let ran = Command::new(sibling("tart"))
+            .env_clear()
+            .env("TART_HOME", self.tart_home())
+            .envs(profile_env())
+            .args(args)
+            .output()
+            .expect("run the fake tart");
+        assert!(ran.status.success(), "tart {args:?}: {ran:?}");
+    }
+
     /// Starts `mayflyd --role control` (LNK-01): the App key, and no registry trust, since it
     /// pulls nothing. Its first ready line follows only once a data plane joined.
     pub fn start_control(&self) -> Daemon {

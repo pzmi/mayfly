@@ -463,6 +463,11 @@ fn base_cases() -> Vec<DeterminismCase<ImagePlacement>> {
             Expect::Accepted,
         ),
         accepted(
+            "base_lost_once_confirmed",
+            materialised(),
+            lost(LossEvidence::Confirmed),
+        ),
+        accepted(
             "record_evicted",
             evicting(),
             PlacementCommand::RecordEvicted {

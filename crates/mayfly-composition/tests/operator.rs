@@ -6,6 +6,7 @@ use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use mayfly_composition::github::{DOCTOR_WAIT, ReaperDesk, TrustDesk};
+use mayfly_composition::listings::Listings;
 use mayfly_composition::operator::server::{
     BindError, Listener, MAX_CONNECTIONS, MAX_REQUEST, Operators, REQUEST_DEADLINE,
     SOCKET_PATH_MAX, Service, serve,
@@ -55,6 +56,7 @@ struct Kit {
     trust: TrustDesk,
     inventories: Inventories,
     listing_wanted: Notify,
+    listings: Listings,
     dir: tempfile::TempDir,
     next: std::cell::Cell<u128>,
 }
@@ -98,6 +100,7 @@ impl Kit {
             trust: TrustDesk::default(),
             inventories: Inventories::new(HostId::sample()),
             listing_wanted: Notify::new(),
+            listings: Listings::default(),
             dir,
             next: std::cell::Cell::new(1),
         }
@@ -204,6 +207,7 @@ impl Kit {
                 trust: &self.trust,
                 inventories: &self.inventories,
                 listing_wanted: &self.listing_wanted,
+                listings: &self.listings,
                 metrics: None,
             };
             let stop = Shutdown::new();

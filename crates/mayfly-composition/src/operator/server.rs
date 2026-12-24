@@ -61,6 +61,7 @@ use super::wire::{
     PoolList, QuarantineList, QuarantineResolution, Request, Reset, Status, VmList,
 };
 use crate::github::{DOCTOR_WAIT, ReaperDesk, TrustDesk};
+use crate::listings::Listings;
 use crate::sizing::SizingReport;
 use crate::supervise::ShutdownSignal;
 
@@ -321,6 +322,8 @@ pub struct Service<'a, J, C, R, N> {
     pub inventories: &'a Inventories,
     /// Asks the run for a new listing (CP-06).
     pub listing_wanted: &'a Notify,
+    /// Which of the data plane's listings keeps failing: `status` shows it on this host.
+    pub listings: &'a Listings,
     /// The metrics endpoint's bound address, when one serves (RT-04): `status` shows it.
     pub metrics: Option<std::net::SocketAddr>,
 }
@@ -589,6 +592,13 @@ where
                 return Answer::failed("query_failed", e.to_string());
             }
         };
+        let mut hosts = status::hosts(&view);
+        let failing = self.listings.failing(self.store.clock().now());
+        for host in &mut hosts {
+            if host.host == self.host.as_str() {
+                host.failing_listing.clone_from(&failing);
+            }
+        }
         Answer::served(&Status {
             host: self.host.as_str().to_owned(),
             version: self.version.to_owned(),
@@ -596,7 +606,7 @@ where
             sizing: status::sizing(self.sizing),
             unmeasured_images: self.sizing.unmeasured_images.clone(),
             pools: status::pools(&view),
-            hosts: status::hosts(&view),
+            hosts,
             attempts: status::attempts(&view, &effects, &cases, self.store.clock().now()),
             metrics: self.metrics.map(|address| address.to_string()),
         })

@@ -10,10 +10,10 @@ use std::path::PathBuf;
 
 use mayfly_composition::operator::host_checks::SystemHost;
 use mayfly_composition::operator::wire::{
-    self, Answer, AttemptStatus, Desync, EventLine, Following, HostStatus, Lagged, OpenCase,
-    PoolList, PoolOnHost, PoolStatus, ProviderLimited, QuarantineList, QuarantineResolution,
-    QuarantinedVm, Reaper, Request, Reset, RunStatus, SizingValue, Status, Sweep, Tripped, Trust,
-    UnrecognisedRunner, Value, Vm, VmList,
+    self, Answer, AttemptStatus, Desync, EventLine, FailingListing, Following, HostStatus, Lagged,
+    OpenCase, PoolList, PoolOnHost, PoolStatus, ProviderLimited, QuarantineList,
+    QuarantineResolution, QuarantinedVm, Reaper, Request, Reset, RunStatus, SizingValue, Status,
+    Sweep, Tripped, Trust, UnrecognisedRunner, Value, Vm, VmList,
 };
 use mayfly_composition::paths::PlatformEnv;
 
@@ -137,6 +137,12 @@ fn status() -> Status {
             drain: "draining".to_owned(),
             leases: 1,
             unknown_placements: 1,
+            failing_listing: Some(FailingListing {
+                listing: "images".to_owned(),
+                since: 5,
+                failing_for_secs: 90,
+                recovery_waits: true,
+            }),
         }],
         attempts: AttemptStatus {
             by_phase: BTreeMap::new(),
@@ -256,6 +262,7 @@ fn should_print_each_answer_for_a_person_when_the_daemon_serves_it() {
         "pool mac: active, image none, breaker tripped for sha256:cd\n",
         "  on host h1: terms closed, placement none, leases 0\n",
         "host h1: admission closed, drain draining, leases 1, unknown placements 1\n",
+        "host h1: images listing failing for 90 s; recovery waits for it: see `mayfly doctor`\n",
         "attempts: none; unknown effects 1\n",
         "desync: attempt a1 (pool mac, vm mf-1): vanished\n",
         "sizing: vm_slots=unknown (measured, cpus_unreadable), macos_guests=2 (apple_limit)\n",
@@ -466,6 +473,10 @@ fn should_report_each_check_when_doctor_meets_a_daemon_in_trouble() {
          ok   daemon: mayflyd 9.9.9 answers: run 2, epoch 3, operating\n\
          warn ready: the run has not reported ready yet\n\
          FAIL safe_mode: in safe mode (epoch_below_floor): nothing is created or destroyed\n\
+         FAIL listing: the image listing of host h1 has failed for 90 s (since 5 ms Unix time); \
+         recovery waits for it, so no job starts: check that `tart list --source oci` and \
+         `tart get <base>` answer for mayflyd's user with [provider] tart_home as TART_HOME, within \
+         30 s, that <state_dir>/images/bases.json reads, and that its disk is mounted\n\
          warn drain: h1 is draining: no new job runs until `mayfly host resume`\n\
          warn breakers: tripped in mac: `mayfly pool reset-breaker <pool>` once fixed\n\
          warn desync: 1 VM(s) vanished outside mayfly: a desync; send the diagnostics bundle\n\

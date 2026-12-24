@@ -15,6 +15,7 @@ use mayfly_control::saga::{AttemptSaga, SagaConfig};
 use mayfly_control::store::{NoNotifier, decode_event};
 use mayfly_control_domain::placement::{PlacementDirective, PlacementEvent};
 use mayfly_domain::Epoch;
+use mayfly_protocol::Hello;
 
 use super::*;
 use crate::recovery_kit::{Responder, Structure, build, hello, projections};
@@ -114,6 +115,18 @@ fn opened<'s>(
     sessions: &HostSessions,
     floor: u64,
 ) -> (FleetStartup<'s>, Epoch) {
+    opened_with(store, journal, index, sessions, hello(floor))
+}
+
+/// [`opened`] for a data plane saying `hello`.
+fn opened_with<'s>(
+    store: &'s FleetStore,
+    journal: &MemoryJournal,
+    index: &PlacementIndex,
+    sessions: &HostSessions,
+    hello: Hello,
+) -> (FleetStartup<'s>, Epoch) {
+    let floor = hello.epoch_floor.get();
     let startup = Startup::new(
         store,
         sessions.clone(),
@@ -126,7 +139,7 @@ fn opened<'s>(
         },
     )
     .with_placements(index.clone());
-    let mut link = Responder::new(hello(floor));
+    let mut link = Responder::new(hello);
     let opened = block_on(startup.open(
         &mut link,
         &Structure(true),

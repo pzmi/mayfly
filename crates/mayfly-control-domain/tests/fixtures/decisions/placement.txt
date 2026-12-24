@@ -18,6 +18,8 @@ code stale_run
 case base_lost_at_a_later_run accepted
   placement_epoch_advanced/v1 {"epoch":2}
   base_lost/v1 {}
+case base_lost_once_confirmed accepted
+  base_lost/v1 {}
 case base_referenced refused base_referenced
 case deadline_not_passed refused deadline_not_passed
 case directive_pending refused directive_pending

@@ -343,6 +343,24 @@ pub struct HostStatus {
     /// (`tests::should_read_no_unknown_placements_when_an_older_daemon_omits_the_field`).
     #[serde(default)]
     pub unknown_placements: u32,
+    /// The listing of this host's data plane that failed on its last pass, when one did: what
+    /// recovery, and recording a base as lost, wait for. Absent when none fails, and from a
+    /// daemon older than this field; an older client ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing_listing: Option<FailingListing>,
+}
+
+/// A listing that keeps failing, in [`HostStatus::failing_listing`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailingListing {
+    /// `vms` (`tart list` of the VMs) or `images` (the image store: pulled images and bases).
+    pub listing: String,
+    /// When the first pass that failed in a row ran, Unix-epoch milliseconds.
+    pub since: u64,
+    /// How long ago that was when `status` was answered, in seconds.
+    pub failing_for_secs: u64,
+    /// The run's recovery has not completed and waits for this listing.
+    pub recovery_waits: bool,
 }
 
 /// The attempts of a [`Status`].
@@ -663,6 +681,7 @@ mod tests {
 
         // then
         assert_eq!(host.unknown_placements, 0);
+        assert_eq!(host.failing_listing, None);
         assert_eq!(host.leases, 1);
     }
 }

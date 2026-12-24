@@ -5,7 +5,7 @@
 use mayfly_control::inventories::Inventories;
 use mayfly_control::recovery::enter_safe_mode;
 use mayfly_control_domain::operations::hostrun::SafeModeReason;
-use mayfly_protocol::DirectiveRef;
+use mayfly_protocol::{DirectiveRef, Hello, ProtocolVersion};
 
 use super::*;
 
@@ -92,6 +92,28 @@ fn should_wait_when_the_recovery_listing_carries_no_image_store() {
 }
 
 #[test]
+fn should_not_wait_for_an_image_listing_when_the_session_is_older_than_it() {
+    // given: a base the first run built, and a data plane of protocol 1.4, which lists no image
+    let journal = MemoryJournal::new();
+    let clock = FakeClock::at(T0);
+    let store = first_run_store(&journal, &clock);
+    let _world = world(&store);
+    built(&first_run(&store, &journal));
+    let (index, sessions) = (PlacementIndex::default(), HostSessions::new());
+    let older = Hello {
+        supported: vec![ProtocolVersion::new(1, 4)],
+        ..hello(EPOCH.get())
+    };
+
+    // when: the restart's inventory carries no image store, as none of that session can
+    let startup = opened_with(&store, &journal, &index, &sessions, older);
+    recover(&startup.0, &store, &sessions, &[], None);
+
+    // then: recovery completed, and nothing is said of the base
+    assert_eq!(phase(&store), PlacementPhase::Materialised);
+}
+
+#[test]
 fn should_record_a_base_lost_when_an_asked_listing_confirms_it() {
     // given: a run that recovered and then built the base
     let journal = MemoryJournal::new();
@@ -133,6 +155,82 @@ fn should_record_a_base_lost_when_an_asked_listing_confirms_it() {
     assert_eq!(unasked, (PlacementPhase::Materialised, true));
     assert_eq!(too_early, (PlacementPhase::Materialised, true));
     assert_eq!(confirmed, (PlacementPhase::Wanted, false));
+}
+
+#[test]
+fn should_record_a_second_loss_when_the_base_built_again_goes_in_the_same_run() {
+    // given: a run that recovered, built the base, lost it and recorded that
+    let journal = MemoryJournal::new();
+    let clock = FakeClock::at(T0);
+    let store = store(&journal, &clock);
+    let (index, sessions) = (PlacementIndex::default(), HostSessions::new());
+    let (startup, _) = opened(&store, &journal, &index, &sessions, 0);
+    let saga = AttemptSaga::new(&store, sessions.clone(), SagaConfig::default());
+    let _ = block_on(startup.recover(&inventory(0x4f, &[], None), &BTreeMap::new(), &saga))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let _world = world(&store);
+    let first = first_run_with(&store, &journal, index.clone());
+    built(&first);
+    let inventories = Inventories::new(HostId::sample());
+    let inbox = Inbox::new(&store, HostId::sample(), EPOCH)
+        .with_placements(index.clone())
+        .with_inventories(&inventories);
+    let asked = std::cell::Cell::new(T0.get());
+    // one listing nobody asked for, then the answer to an ask made after it
+    let lose = |n: u128| {
+        asked.set(asked.get() + 1);
+        for (seed, answers) in [
+            (n, None),
+            (
+                n + 1,
+                Some(inventories.ask(Millis::new(asked.get()), EPOCH)),
+            ),
+        ] {
+            let listing = Observation {
+                answers: answers.map(|ask| DirectiveRef {
+                    directive_id: ask.directive_id,
+                    attempt: None,
+                }),
+                ..inventory(seed, &[], without_the_base())
+            };
+            block_on(inbox.record(&listing)).unwrap_or_else(|e| panic!("{e}"));
+        }
+        phase(&store)
+    };
+    assert_eq!(lose(11), PlacementPhase::Wanted);
+
+    // when: it is pulled and built again, and goes again
+    let sent = |n: u128, kind: fn() -> ObservationKind| {
+        let _ = block_on(first.manager.run_pass());
+        block_on(first.worker.catch_up(&first.relay)).unwrap_or_else(|e| panic!("{e:?}"));
+        let directive = first
+            .link
+            .take()
+            .first()
+            .map_or(DirectiveId::from_u128(0), |d| d.directive_id);
+        block_on(first.inbox.record(&answer(n, directive, kind())))
+            .unwrap_or_else(|e| panic!("{e}"));
+    };
+    sent(21, || ObservationKind::ImagePulled {
+        digest: ImageDigest::sample(),
+    });
+    sent(22, || ObservationKind::ImageMaterialised {
+        digest: ImageDigest::sample(),
+        base_name: BaseName::new(BASE).unwrap_or_else(|e| panic!("{e}")),
+        disk_bytes: None,
+    });
+    let _ = block_on(first.manager.run_pass());
+    let rebuilt = phase(&store);
+    let again = lose(31);
+
+    // then
+    assert_eq!(rebuilt, PlacementPhase::Materialised);
+    assert_eq!(again, PlacementPhase::Wanted);
+    let losses = events(&journal)
+        .iter()
+        .filter(|e| matches!(e, PlacementEvent::BaseLost(_)))
+        .count();
+    assert_eq!(losses, 2);
 }
 
 #[test]

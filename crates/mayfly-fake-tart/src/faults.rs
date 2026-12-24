@@ -8,7 +8,8 @@
 //! command = "stop"               # optional: "--version", create, pull, clone, run, ip, list, get,
 //!                                #   stop, set, delete or exec; absent matches every command
 //! vm = "mf-demo-1"               # optional: exact VM name the command acts on (see Command::targets)
-//! arg0 = "/usr/local/bin/x"      # optional, exec only: the program the guest is asked to run
+//! arg0 = "/usr/local/bin/x"      # optional: exec, the program the guest is asked to run; list,
+//!                                #   its `--source` ("oci" or "local")
 //! skip = 0                       # optional: matching invocations that pass before the rule may fire
 //! times = 1                      # optional: fire at most this often; absent = sticky
 //! delay_ms = 250                 # optional: sleep this long before anything else happens
@@ -222,8 +223,10 @@ impl FaultFile {
                 return Err(bad("unknown command"));
             }
             let command = rule.command.as_deref();
-            if (rule.arg0.is_some()
-                || rule.job_ms > 0
+            if rule.arg0.is_some() && !matches!(command, Some("exec" | "list")) {
+                return Err(bad("arg0 needs command = \"exec\" or \"list\""));
+            }
+            if (rule.job_ms > 0
                 || rule.job_stdout.is_some()
                 || rule.job_exit_code != 0
                 || rule.route_to.is_some()
@@ -231,7 +234,7 @@ impl FaultFile {
                 && command != Some("exec")
             {
                 return Err(bad(
-                    "arg0, job_*, route_to and echo_stdin need command = \"exec\"",
+                    "job_*, route_to and echo_stdin need command = \"exec\"",
                 ));
             }
             if rule.version.is_some() && command != Some("--version") {
