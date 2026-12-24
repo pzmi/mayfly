@@ -843,7 +843,7 @@ model = "image_store.qnt"
 main = "image_store_traces"
 init = "tinit"
 step = "sentAtRestartListedResolves"
-max_steps = 11
+max_steps = 12
 seed = "0x5ce1"
 invariant = "allInvariants"
 
@@ -863,7 +863,7 @@ model = "image_store.qnt"
 main = "image_store_traces"
 init = "tinit"
 step = "heldAtRestartSentUnderNewRun"
-max_steps = 11
+max_steps = 12
 seed = "0x5ce1"
 invariant = "allInvariants"
 

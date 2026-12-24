@@ -41,9 +41,9 @@ use crate::verify::{FileStamp, Fingerprint, Identity, MANIFEST_LIMIT};
 /// The record's schema version.
 pub const VERSION: u32 = 1;
 
-/// The version of the build recipe (clone, own MAC, verify, boot once, install, stop,
-/// fingerprint) a base was made by; a base of another recipe is never cloned from.
-pub const RECIPE_VERSION: u32 = 1;
+/// The version of the build recipe (clone, own MAC, verify, boot once, the launcher, the runner,
+/// stop, fingerprint) a base was made by; a base of another recipe is never cloned from.
+pub const RECIPE_VERSION: u32 = 2;
 
 /// The most bytes the record may have; more is [`Unreadable`].
 const LIMIT: u64 = 4 << 20;
@@ -121,6 +121,15 @@ pub struct BaseEntry {
     pub runner_version: String,
     /// The pinned SHA-256 of that runner's package.
     pub runner_sha256: String,
+    /// The revision of mayfly's launcher in it, recorded once the runner that launcher installed
+    /// was there; `None` for a base that holds the image's own, one still being built, and one an
+    /// older mayfly recorded (ADR 0097). It says whether the base is stale; the SHA-256 beside it
+    /// cannot, since a rebuild of the same launcher may differ.
+    #[serde(default)]
+    pub launcher_revision: Option<u32>,
+    /// The SHA-256 of that launcher's file, as sent and as the guest answered.
+    #[serde(default)]
+    pub launcher_sha256: Option<String>,
     /// [`RECIPE_VERSION`] when it was built.
     pub build_recipe_version: u32,
     /// Where it is.
@@ -404,6 +413,8 @@ mod tests {
             tart_version: "2.41.1".to_owned(),
             runner_version: "2.330.0".to_owned(),
             runner_sha256: "5a".repeat(32),
+            launcher_revision: None,
+            launcher_sha256: None,
             build_recipe_version: RECIPE_VERSION,
             state: BaseState::Ready,
             quarantine: None,

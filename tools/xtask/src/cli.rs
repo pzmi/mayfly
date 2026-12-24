@@ -184,6 +184,13 @@ pub enum Command {
         /// Tools to install; all when empty.
         tools: Vec<String>,
     },
+    /// Say whether the in-guest launcher is another one since it changed (the `guest-launcher`
+    /// stage asks).
+    LauncherRevision {
+        /// Which it is.
+        #[command(subcommand)]
+        action: RevisionAction,
+    },
     /// Architecture decision records: allocate a new one, or check and fix the index.
     Adr {
         /// What to do.
@@ -213,6 +220,18 @@ pub enum Command {
         /// Write the output of `cargo xtask check` to this file instead of the terminal.
         #[arg(long, value_name = "PATH")]
         log: Option<PathBuf>,
+    },
+}
+
+/// `cargo xtask launcher-revision` actions.
+#[derive(Debug, Subcommand)]
+pub enum RevisionAction {
+    /// Another launcher: every base with the old one becomes stale.
+    New,
+    /// The same launcher to a guest: bases stay as they are.
+    Keep {
+        /// Why no base needs it.
+        reason: String,
     },
 }
 
@@ -261,6 +280,7 @@ impl Command {
             Self::Conformance { .. } => "conformance",
             Self::Hw01 { .. } => "hw01",
             Self::InstallTools { .. } => "install-tools",
+            Self::LauncherRevision { .. } => "launcher-revision",
             Self::Adr { .. } => "adr",
             Self::Land { .. } => "land",
             Self::ReleaseVerify { .. } => "release-verify",

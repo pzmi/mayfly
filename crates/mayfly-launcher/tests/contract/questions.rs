@@ -3,6 +3,7 @@
 use std::fs;
 use std::io::Write as _;
 
+use mayfly_launcher::answer::REVISION;
 use mayfly_launcher::diagnostics::LIMIT;
 use mayfly_launcher::{digest, exit};
 
@@ -166,10 +167,7 @@ fn should_name_its_own_file_when_asked_for_its_version() {
     // then
     assert_eq!(
         String::from_utf8_lossy(&version.stdout),
-        format!(
-            "{{\"v\":1,\"launcher\":\"{}\",\"contract\":1,\"sha256\":\"{sha256}\"}}\n",
-            env!("CARGO_PKG_VERSION")
-        )
+        format!("{{\"v\":1,\"launcher\":{REVISION},\"contract\":1,\"sha256\":\"{sha256}\"}}\n")
     );
     assert_eq!(status.status.code(), Some(i32::from(exit::MISPLACED)));
 }

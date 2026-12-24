@@ -239,9 +239,12 @@ Decision 4's `Customizing` gains a step between the boot and the runner: mayfly 
 launcher into the base through `tart exec`, has it make its directories (`setup`) and compares the
 SHA-256 it answers with the file that was sent. Decision 10's `<launcher>` is that one, not one the
 image brought. The step is inside `Customizing`, so the crash table is unchanged: a base that died
-in it is never cloned from. A base records its launcher's SHA-256, and a Ready base that holds
-another than mayfly ships is retired and rebuilt under decision 6's rules. The reason is ADR 0097:
-an operator needs no image, registry or credentials of their own. Planned under IMG-01, not built.
+in it is never cloned from. The build recipe's version becomes 2, so a base of the first recipe is no
+longer cloned from. A base records its launcher's revision and SHA-256. A Ready base with another
+revision than mayfly ships still passes the clone proof; the listing names it as stale, and it is
+replaced by a second base built beside it (ADR 0097 decision 9, IMG-05), never in its place. The
+reason is ADR 0097: an operator needs no image, registry or credentials of their own. Built under
+IMG-01, but for the launcher files a release ships: without them the step is left out.
 
 ## Amended 2026-12-24 (planner, OPS-01C): a Ready base whose VM is gone is built again (proposed)
 

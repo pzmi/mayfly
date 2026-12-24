@@ -123,7 +123,7 @@ pub fn stages() -> Vec<Stage> {
     ));
     stages.push(Stage::in_process(
         "guest-launcher",
-        "cargo build --locked --release -p mayfly-launcher --target aarch64-unknown-linux-musl (after a rustup target preflight; then the file must be a static aarch64 program)",
+        "cargo build --locked --release -p mayfly-launcher --target aarch64-unknown-linux-musl (after a rustup target preflight; then the file must be a static aarch64 program, and revision.toml must match what it is built from)",
         guest_launcher::run,
     ));
     stages.push(Stage::in_process("docs", "cargo xtask adr index", run_docs));

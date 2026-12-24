@@ -4,6 +4,13 @@
 
 use crate::state::Status;
 
+/// Which launcher this is. A base records the revision it was given, and one with another than
+/// mayfly ships is stale, which in time costs its host a rebuild; so it is a number of its own,
+/// not mayfly's version, and changes only by `cargo xtask launcher-revision`. The
+/// `guest-launcher` stage fails when what the launcher is built from changed and nobody said
+/// whether that makes another launcher.
+pub const REVISION: u32 = 1;
+
 /// The version of the contract this launcher speaks.
 pub const CONTRACT: u32 = 1;
 
@@ -63,10 +70,7 @@ pub fn installed(version: &str) -> String {
 /// The answer to `version` and `setup`: `sha256` is the launcher's own file.
 #[must_use]
 pub fn version(sha256: &str) -> String {
-    format!(
-        "{{\"v\":1,\"launcher\":\"{}\",\"contract\":{CONTRACT},\"sha256\":\"{sha256}\"}}\n",
-        env!("CARGO_PKG_VERSION")
-    )
+    format!("{{\"v\":1,\"launcher\":{REVISION},\"contract\":{CONTRACT},\"sha256\":\"{sha256}\"}}\n")
 }
 
 #[cfg(test)]
@@ -105,11 +109,7 @@ mod tests {
                 "{\"v\":1,\"state\":\"running\",\"supervisor\":\"gone\"}\n",
                 "{\"v\":1,\"state\":\"exited\",\"code\":143}\n",
                 "{\"v\":1,\"runner_version\":\"2.330.0\"}\n",
-                concat!(
-                    "{\"v\":1,\"launcher\":\"",
-                    env!("CARGO_PKG_VERSION"),
-                    "\",\"contract\":1,\"sha256\":\"ab\"}\n"
-                ),
+                &format!("{{\"v\":1,\"launcher\":{REVISION},\"contract\":1,\"sha256\":\"ab\"}}\n"),
             ]
         );
     }

@@ -243,6 +243,7 @@ fn should_measure_the_manifest_before_admitting_a_pull_when_no_ceiling_is_config
                 bases: BTreeMap::from([(base(), 20 * GIB)]),
                 base_images: BTreeMap::from([(base(), digest())]),
             },
+            ..ImageListing::default()
         });
         let fresh = ImageDigest::new(&format!("sha256:{}", "c".repeat(64))).expect("a digest");
         let unmeasurable =
@@ -317,6 +318,7 @@ fn should_measure_a_listed_image_again_when_its_size_did_not_read() {
                 base_images: BTreeMap::from([(base(), digest())]),
                 ..MeasuredDisks::default()
             },
+            ..ImageListing::default()
         });
         let mut exec = fakes.open_with(measured_config()).await;
         let unknown_at_start = exec.ledger().unmeasured_listed();
@@ -529,6 +531,7 @@ fn should_send_the_image_listing_beside_the_inventory_when_a_pass_is_clean() {
                 base_images: BTreeMap::from([(base(), digest())]),
                 ..MeasuredDisks::default()
             },
+            ..ImageListing::default()
         });
 
         // when

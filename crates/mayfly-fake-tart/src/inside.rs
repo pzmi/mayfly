@@ -21,14 +21,17 @@
 //! /usr/bin/id -u | -g
 //! /bin/mkdir -p <path>
 //! /bin/dd of=<path>            stdin becomes the file, under `exec -i`
-//! /bin/chmod <octal> <path>
+//! /bin/rm -f <path>
+//! /bin/test | /usr/bin/test ! -d <path>        on macOS | Linux
+//! /usr/sbin/chown | /bin/chown 0:0 <path>…     on macOS | Linux; every file is root's already
+//! /bin/chmod <octal> <path>…
 //! /bin/mv -f <from> <to>
 //! /usr/bin/sudo -n <one of the above, or the launcher>
 //! ```
 //!
 //! Paths are absolute, hold no `..` and go through no link: one could lead out of the tree, to a file
 //! of the host's, so the fake fails (exit 99) at a link instead of following it. `mv` moves a link
-//! itself. The tree is root's, so a change takes uid 0 or `sudo`. A program that is not one of them
+//! itself and `rm` removes it. The tree is root's, so a change takes uid 0 or `sudo`. A program that is not one of them
 //! is recorded, as by default.
 //!
 //! The launcher answers only once its file is there and executable; before that the exec fails as
@@ -167,9 +170,29 @@ pub(crate) fn exec(
             call.change("mkdir", &[path], |paths| fs::create_dir_all(&paths[0]))?
         }
         ["/bin/dd", target] if target.starts_with("of=") => call.dd(ctx, &target[3..])?,
-        ["/bin/chmod", mode, path] => match u32::from_str_radix(mode, 8) {
-            Ok(mode) => call.change("chmod", &[path], |paths| {
-                fs::set_permissions(&paths[0], Permissions::from_mode(mode))
+        ["/bin/rm", "-f", path] => {
+            call.change("rm", &[path], |paths| match fs::remove_file(&paths[0]) {
+                Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            })?
+        }
+        ["/bin/test" | "/usr/bin/test", "!", "-d", path] => match call.at(path, false)? {
+            Some(path) if !path.is_dir() => Done::out(String::new()),
+            _ => failed(1, ""),
+        },
+        ["/usr/sbin/chown" | "/bin/chown", "0:0", paths @ ..] if !paths.is_empty() => {
+            call.change("chown", paths, |paths| {
+                paths
+                    .iter()
+                    .try_for_each(|path| fs::metadata(path).map(drop))
+            })?
+        }
+        ["/bin/chmod", mode, paths @ ..] if !paths.is_empty() => match u32::from_str_radix(mode, 8)
+        {
+            Ok(mode) => call.change("chmod", paths, |paths| {
+                paths
+                    .iter()
+                    .try_for_each(|path| fs::set_permissions(path, Permissions::from_mode(mode)))
             })?,
             Err(_) => failed(1, &format!("chmod: invalid mode: '{mode}'")),
         },
@@ -221,7 +244,7 @@ impl Call<'_> {
         let named = paths.join(" ");
         let mut found = Vec::new();
         for path in paths {
-            let Some(path) = self.at(path, program == "mv")? else {
+            let Some(path) = self.at(path, matches!(program, "mv" | "rm"))? else {
                 let why = format!("{program}: {named}: not a path the fake takes");
                 return Ok(failed(1, &why));
             };

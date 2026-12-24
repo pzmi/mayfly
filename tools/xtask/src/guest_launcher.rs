@@ -1,11 +1,13 @@
 //! The `guest-launcher` stage: the program mayfly runs inside a Linux guest links as one static
 //! aarch64 file, from any host, with the linker that comes with the toolchain (ADR 0097). A guest's
 //! C library, or the lack of one, is then never a reason for a launch to fail.
+//! Before that it checks that the launcher's revision was looked at since what it is built from
+//! changed ([`launcher_revision`]).
 
 use std::fs;
 use std::process::{Command, Stdio};
 
-use crate::{check, repo};
+use crate::{check, launcher_revision, repo};
 
 /// The Linux guest's target: Tart runs arm64 guests, and musl links statically.
 pub const LINUX_GUEST: &str = "aarch64-unknown-linux-musl";
@@ -25,7 +27,8 @@ const BUILD_ARGS: &[&str] = &[
 /// The stage body. Pinned by `should_run_the_listed_build_when_the_stage_runs` for the command and
 /// by [`static_aarch64`]'s tests for the check of the file.
 pub fn run() -> i32 {
-    match built().and_then(|path| {
+    let revision = launcher_revision::check(&repo::root());
+    match revision.and_then(|()| built()).and_then(|path| {
         let bytes = fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
         static_aarch64(&bytes).map_err(|why| format!("{path}: {why}"))
     }) {

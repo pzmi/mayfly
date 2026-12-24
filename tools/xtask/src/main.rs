@@ -24,6 +24,7 @@ mod formal_verify;
 mod guest_launcher;
 mod hw01;
 mod land;
+mod launcher_revision;
 mod process;
 mod quick;
 mod release;
@@ -35,7 +36,7 @@ mod tools;
 use std::process::{Command as Proc, ExitCode};
 
 use clap::Parser;
-use cli::{AdrAction, Cli, Command};
+use cli::{AdrAction, Cli, Command, RevisionAction};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -118,6 +119,13 @@ fn main() -> ExitCode {
         } => release::report(
             "release-assemble",
             release::assemble(from, dir, *without_macos),
+        ),
+        Command::LauncherRevision { action } => launcher_revision::run(
+            &repo::root(),
+            match action {
+                RevisionAction::New => launcher_revision::Said::New,
+                RevisionAction::Keep { reason } => launcher_revision::Said::Keep(reason),
+            },
         ),
         Command::Adr { action } => match action {
             AdrAction::New {

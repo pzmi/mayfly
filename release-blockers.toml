@@ -6,5 +6,6 @@
 
 blocker = [
   { card = "IMG-01", reason = "mayfly ships no product in-guest launcher or image recipe, so no job can start" },
+  { card = "IMG-05", reason = "a base keeps the launcher it was built with, so an upgrade would leave old launchers on every host" },
   { card = "IMG-02", reason = "no job-started hook in the guest: a runner started for a trusted job can be handed a fork's job" },
 ]

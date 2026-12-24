@@ -63,7 +63,7 @@ pub const CATALOG: &[Check] = &[
     row(
         "guest-launcher",
         "static",
-        "cargo build --locked --release -p mayfly-launcher --target aarch64-unknown-linux-musl (after a rustup target preflight; then the file must be a static aarch64 program)",
+        "cargo build --locked --release -p mayfly-launcher --target aarch64-unknown-linux-musl (after a rustup target preflight; then the file must be a static aarch64 program, and revision.toml must match what it is built from)",
         "IMG-01",
         true,
     ),
@@ -122,6 +122,13 @@ pub const CATALOG: &[Check] = &[
         "tooling",
         "cargo xtask set-version <X.Y.Z>",
         "OPS-03",
+        false,
+    ),
+    row(
+        "launcher-revision",
+        "tooling",
+        "cargo xtask launcher-revision new | keep <reason>",
+        "IMG-01",
         false,
     ),
     row(

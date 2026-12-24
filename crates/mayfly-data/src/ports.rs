@@ -136,11 +136,24 @@ pub struct ImageListing {
     /// manifest (ADR 0052's amendment of 2026-11-12); one the store could not measure is left
     /// out and counted unknown, never at a default.
     pub disks: MeasuredDisks,
+    /// The Ready bases that are not what this mayfly would build now, and why. One stale by its
+    /// launcher is in [`ImageListing::bases`] too, and serves clones until a refresh replaces it
+    /// (IMG-05); one of another recipe is not.
+    pub stale: BTreeMap<BaseName, StaleReason>,
+}
+
+/// Why a Ready base is not what this mayfly would build now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaleReason {
+    /// It holds another launcher than the one mayfly ships, or one nobody recorded (ADR 0097).
+    Launcher,
+    /// It was built by another recipe: no clone is made from it.
+    Recipe,
 }
 
 /// The local image cache and the bases made from it (plan §8.1, domain-model §9.3, ADR 0039,
 /// ADR 0087). Every promise below is a case of the `ImageStore` contract
-/// (`mayfly-testkit-data`'s `image_contract`, IC-01..IC-14), run on the in-memory store and on
+/// (`mayfly-testkit-data`'s `image_contract`, IC-01..IC-18), run on the in-memory store and on
 /// the Tart adapter over `mayfly-fake-tart`; the adapter's own fault cases pin the rest.
 pub trait ImageStore: Send + Sync {
     /// What is held now.

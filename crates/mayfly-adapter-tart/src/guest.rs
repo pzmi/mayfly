@@ -52,7 +52,7 @@ use sha2::{Digest, Sha256};
 use crate::config::TartConfig;
 use crate::process::runner::{self, Call, Exited, Fed, Handshake, Ran, Stdin};
 use crate::shim;
-use crate::tart::TartCli;
+use crate::tart::{CallError, TartCli};
 
 pub mod claims;
 
@@ -248,6 +248,11 @@ impl<S: LaunchSecrets> TartGuestTransport<S> {
 /// Whether Tart could not reach the guest's agent: its runtime-error exit and its message.
 fn no_agent(exited: &Exited) -> bool {
     exited.code == Some(TART_RUNTIME_ERROR) && exited.stderr.contains(NO_AGENT)
+}
+
+/// [`no_agent`] for a call of [`TartCli`].
+pub(crate) fn agent_unreachable(err: &CallError) -> bool {
+    matches!(err, CallError::Refused { code: TART_RUNTIME_ERROR, stderr } if stderr.contains(NO_AGENT))
 }
 
 /// Discards a launch's handle however the launch ends (ADR 0082).

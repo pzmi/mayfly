@@ -884,10 +884,15 @@ pub(crate) async fn data_plane(
         ImageConfig {
             repository: images.repository.clone(),
             runners: RunnerPlatform::pin_table(&images.runners),
+            // The files mayfly ships are read here once the release holds them (ADR 0097 decision
+            // 8); until then a base keeps its image's own launcher.
+            launchers: BTreeMap::new(),
+            agent_poll: Duration::from_secs(1),
             deployment_id: host.to_string(),
             signature: SignaturePolicy::DigestOnly,
             deadlines: ImageDeadlines {
                 pull: Duration::from_secs(3600),
+                launcher: Duration::from_secs(600),
                 install: Duration::from_secs(900),
                 halt: Duration::from_secs(120),
             },

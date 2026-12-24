@@ -1,4 +1,4 @@
-//! The `ImageStore` contract (IC-01..IC-16) against real Tart (DP-07, HW-01): macOS only, with
+//! The `ImageStore` contract (IC-01..IC-18) against real Tart (DP-07, HW-01): macOS only, with
 //! the `real-tart` feature, run by `cargo xtask hw01` after it has built the contract image (the
 //! pinned Linux image with the test launcher, `tools/hw01/launcher`) and pushed it to the
 //! loopback registry it serves for the run. It names, through the environment:
@@ -29,6 +29,9 @@
 //! to a pull, because the loopback registry speaks plain HTTP. The store's own manifest source
 //! reads the registry's directory: `RegistryManifests` speaks HTTPS only, so it is checked
 //! against the public registry instead (`public-manifest-fetch`).
+//!
+//! IC-17 and IC-18 need the launchers mayfly ships, which no build of this test has yet (IMG-01):
+//! they are reported `not_run`.
 //!
 //! The test prints one line per case, `hw01-case <id> <pass|fail|not_run> <detail>`, which
 //! `hw01` turns into its report, and fails unless every case it ran passed.
@@ -251,10 +254,14 @@ impl RealImageWorld {
         let images = ImageConfig {
             repository: format!("{}/{CONTRACT_PATH}", var("MAYFLY_HW01_REGISTRY")),
             runners: BTreeMap::from([(var("MAYFLY_HW01_RUNNER"), runner_pins())]),
+            // The contract image brings the test launcher.
+            launchers: BTreeMap::new(),
+            agent_poll: Duration::from_secs(1),
             deployment_id: "hw01-contract".to_owned(),
             signature: SignaturePolicy::DigestOnly,
             deadlines: ImageDeadlines {
                 pull: Duration::from_secs(3600),
+                launcher: Duration::from_secs(600),
                 install: Duration::from_secs(1800),
                 halt: Duration::from_secs(120),
             },
@@ -412,6 +419,17 @@ impl ImageWorld for RealImageWorld {
             .collect()
     }
 
+    // IC-17 and IC-18 are `not_run` here, so nothing asks these.
+    fn shipped_launcher(&self) -> String {
+        String::new()
+    }
+
+    fn launcher_in(&self, _base: &BaseName) -> Option<String> {
+        None
+    }
+
+    fn ship_another_launcher(&mut self) {}
+
     fn exists(&self, name: &str) -> Option<bool> {
         let out = self.tart(&["get", name, "--format", "json"]);
         out.status.success().then(|| {
@@ -464,6 +482,17 @@ fn should_pass_the_image_store_contract_when_tart_is_real() {
                 "not_run",
                 "needs --macos (a macOS contract image beside the Linux one) and the osx-arm64 \
                  runner pin",
+            );
+            continue;
+        }
+        if matches!(
+            case,
+            ImageCase::HoldsShippedLauncher | ImageCase::OlderLauncherStillServes
+        ) {
+            verdict(
+                case.id(),
+                "not_run",
+                "needs the launchers mayfly ships; the contract image brings a test launcher",
             );
             continue;
         }

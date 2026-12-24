@@ -4,6 +4,7 @@
 use mayfly_control_domain::pool::{
     ConfigurePool, MIN_PREPARED_DEFAULT, PoolCommand, PoolEvent, TripReason, terms,
 };
+use mayfly_domain::{EventId, ImageDigest};
 
 use super::support::{
     OPERATOR, POLICY, apply, at, auto, auto_at, configure, digest, failure, outcome, pin, reach,
@@ -247,6 +248,36 @@ fn should_close_the_terms_when_the_breaker_of_the_pin_trips() {
     assert!(open.is_some_and(|t| t.open));
     assert!(closed.is_some_and(|t| !t.open));
     assert!(closed.map(|t| t.revision) > open.map(|t| t.revision));
+}
+
+#[test]
+fn should_stay_closed_when_a_tripped_image_is_pinned_again() {
+    // given: the image's breaker tripped, then the pool pinned to another image
+    let tripped = reach([
+        configure(1, None),
+        pin(),
+        failure(1, 1_000),
+        failure(2, 2_000),
+        failure(3, 3_000),
+    ]);
+    let other = ImageDigest::new(&format!("sha256:{}", "b".repeat(64)));
+    let other = PoolCommand::PinImage {
+        digest: other.unwrap_or_else(|e| panic!("{e}")),
+        verified_ref: Some(EventId::from_u128(0xE2)),
+    };
+    let (moved, _) = apply(&tripped, auto(other)).unwrap_or_else(|r| panic!("{r:?}"));
+
+    // when
+    let (back, _) = apply(&moved, auto(pin())).unwrap_or_else(|r| panic!("{r:?}"));
+    let (reset, _) = apply(
+        &back,
+        at(1, OPERATOR, PoolCommand::ResetBreaker { digest: digest() }),
+    )
+    .unwrap_or_else(|r| panic!("{r:?}"));
+
+    // then: the trip is the image's, whatever is pinned meanwhile; only the reset ends it
+    let open = [&moved, &back, &reset].map(|state| terms(state).map(|t| t.open));
+    assert_eq!(open, [Some(true), Some(false), Some(true)]);
 }
 
 #[test]

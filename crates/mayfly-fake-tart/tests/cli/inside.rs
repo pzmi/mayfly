@@ -272,6 +272,40 @@ fn should_follow_no_link_when_a_path_goes_through_one() {
 }
 
 #[test]
+fn should_remove_a_file_or_a_link_and_tell_a_directory_when_asked() {
+    // given: a link out of the guest and a directory
+    let fake = Fake::new();
+    fake.detached();
+    let settings = "launcher = \"absent\"\nuid = 0\n";
+    fs::write(fake.home().join("guest.toml"), settings).expect("guest.toml");
+    let host = tempfile::tempdir().expect("a directory");
+    let kept = host.path().join("file");
+    fs::write(&kept, "the host's").expect("a file");
+    let image = fake.home().join("image-root");
+    fs::create_dir_all(image.join("opt")).expect("a directory");
+    symlink(&kept, image.join("opt/link")).expect("a link");
+    fake.tart(&["create", "base"]);
+    fake.tart(&["run", "base"]);
+    let run = |argv: &[&str]| exec(&fake, "base", &[argv]).code();
+
+    // when
+    let removed = run(&["/bin/rm", "-f", "/opt/link"]);
+    let absent = run(&["/bin/rm", "-f", "/opt/link"]);
+    let directory = run(&["/bin/rm", "-f", "/opt"]);
+    let tested = ["/bin/test", "/usr/bin/test"]
+        .map(|test| ["/opt", "/opt/none"].map(|path| run(&[test, "!", "-d", path])));
+    let owned = ["/usr/sbin/chown", "/bin/chown"].map(|chown| run(&[chown, "0:0", "/opt"]));
+    let none = run(&["/bin/chown", "0:0", "/opt", "/opt/none"]);
+
+    // then
+    assert_eq!([removed, absent, directory], [Some(0), Some(0), Some(1)]);
+    assert_eq!(tested, [[Some(1), Some(0)]; 2]);
+    assert_eq!((owned, none), ([Some(0); 2], Some(1)));
+    assert!(!tree(&fake, "base").join("opt/link").is_symlink());
+    assert_eq!(fs::read_to_string(kept).expect("the file"), "the host's");
+}
+
+#[test]
 fn should_put_the_state_nowhere_else_when_a_link_is_in_its_place() {
     // given: the launcher's file is in place, the directory above its state is a link
     let fake = Fake::new();

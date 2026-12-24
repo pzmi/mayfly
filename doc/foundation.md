@@ -895,6 +895,7 @@ steers the build (`CLIPPY_CONF_DIR`, `RUSTC_WRAPPER`, `RUSTFLAGS` other than `-D
 | `cargo xtask faultlab check <run-dir>` | re-run the checker over a saved history | VER-03 |
 | `cargo xtask faultlab replay <run-dir>` | re-run the saved scenario and seed on fresh state; succeed only if the verdict reproduces | VER-03 |
 | `cargo xtask release-check --target T [--out D]` | build the host's own target, package, extract and run the archive, write its SBOM | OPS-03 |
+| `cargo xtask launcher-revision new` / `keep "<reason>"` | say whether a changed in-guest launcher is another one, which makes every base with the old one stale (ADR 0097 decision 9) | IMG-01 |
 | `cargo xtask sbom --target T --out F` | the CycloneDX SBOM of one target | OPS-03 |
 | `cargo xtask release-assemble --from D --dir D [--without-macos]` | check a release's files; write `SHA256SUMS` and the formula | OPS-03 |
 | `cargo xtask release-verify --tag T --sha S --repository R --actor A --owner O` | whether a pushed tag may be released (needs `gh`) | OPS-03 |
@@ -903,7 +904,8 @@ steers the build (`CLIPPY_CONF_DIR`, `RUSTC_WRAPPER`, `RUSTFLAGS` other than `-D
 
 Stages of `check` in order (each a catalog row): `fmt-check`, `architecture`, `clippy`,
 `cross-check` (Clippy for `aarch64-apple-darwin`, every target, warnings denied), `guest-launcher` (the launcher
-for Linux guests builds as one static `aarch64-unknown-linux-musl` file, IMG-01), `docs` (the
+for Linux guests builds as one static `aarch64-unknown-linux-musl` file, and its revision was looked
+at since what it is built from changed, IMG-01), `docs` (the
 ADR index matches the ADR files, the same code as `cargo xtask adr index`), `unit-tests`,
 `integration-tests`, `doctests`, `e2e-tests`,
 `awkward-tests` (ver §2 rule 6), `formal-typecheck`, `formal-test`,

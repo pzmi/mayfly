@@ -24,7 +24,9 @@ program in clear.
    the Tart guest agent, and root or passwordless `sudo` for the user the agent runs as; a base
    with neither is refused with that reason. A job's VM is never written to. The file is written
    beside its place and renamed, never overwritten: macOS kills a program whose signed file changed
-   under it.
+   under it. What the image left in its way is not written through: `launcher.new` is removed first,
+   a directory in the launcher's place refuses the base, and the directory and the file are root's
+   with mode `0755`. The agent is asked for its user until it answers, whatever refuses meanwhile.
 2. **It is a Rust program of its own crate, `mayfly-launcher`**, with no workspace dependency and
    two external ones (`rustix`, `sha2`). A script would need `perl` to detach a process on macOS,
    has no atomic guard against a second start, and is outside the gate. For Linux guests it is one
@@ -52,14 +54,27 @@ program in clear.
    the runner is only freed.
 7. **The contract grows by addition.** ADR 0082's verbs stay. New are `version`, and `setup <uid>
    <gid>`, run once as root after the injection, which makes the two directories and answers with
-   the file's own SHA-256, so the host sees that the bytes arrived. It refuses a guest that a runner
+   the file's own SHA-256, which shows the host that the copy is whole. It detects a broken copy, not
+   a hostile image, which answers for itself; an image is trusted by the operator's digest pin. It
+   refuses a guest that a runner
    was launched in: a clone of it would take that runner's end for its own. `status` adds
    `"supervisor":"gone"` when no exit will ever be recorded. Verbs, fields and exit codes are never
    renamed; 64 means "unknown to this launcher".
 8. **It ships in the release archive** under `libexec/mayfly/guest/`, with a list of the files'
    SHA-256, checked when `mayflyd` starts. It is not embedded in `mayflyd` (every development build
-   would need the guests' builds) and not downloaded (philosophy §4). A base records the launcher
-   it holds, and one with another than the shipped is rebuilt.
+   would need the guests' builds) and not downloaded (philosophy §4).
+9. **A launcher has a revision, a number of its own.** A base records the revision it holds, beside
+   the SHA-256 of the file. One with another revision than the shipped, or none, is **stale**: it is
+   replaced by a refresh (IMG-05), a new base built beside it while it serves; until then it serves
+   and `doctor` says so. The data plane reports a stale base and never removes one on its own
+   judgement: retiring it first would leave the pool with nothing if the build failed. The SHA-256
+   cannot decide it, since it changes with every build that is not bit for bit the same, nor can
+   mayfly's version, which changes with every release: each upgrade would then rebuild every base.
+   So that the number is not forgotten, `crates/mayfly-launcher/revision.toml` holds a digest of
+   what the launcher is built from (its sources and manifest, its locked dependencies, the
+   toolchain, the profile, cargo's configuration), and the gate fails when that changed until someone says whether guests must get the
+   new one (`cargo xtask launcher-revision new`) or need not (`keep "<reason>"`). It cannot see the
+   Mac's linker and SDK, which the macOS guest's launcher is built with.
 
 It amends ADR 0082 decision 4, ADR 0087 decisions 4 and 10, ADR 0091 decision 6 and ADR 0096
 decision 5; each carries its own proposed amendment.
@@ -68,12 +83,23 @@ decision 5; each carries its own proposed amendment.
 
 - An operator needs no registry and publishes nothing, mayfly redistributes no operating system,
   and the launcher always matches the mayfly that built the base.
-- Built so far (IMG-01): the crate with all its verbs, the plane, the stage, and a fake Tart whose
-  guests can lack a launcher and run the real one. Pinned by the tests in
+- Built so far (IMG-01): the crate with all its verbs, the plane, the stage, a fake Tart whose
+  guests can lack a launcher and run the real one, the injection
+  (`crates/mayfly-adapter-tart/src/inject.rs`) and the report of stale bases (`ImageListing::stale`
+  and one warning at start-up). Pinned by the tests in
   `crates/mayfly-launcher/tests/contract/`, the fixture `guest-depends-on-domain` and
-  `tools/xtask/src/guest_launcher.rs`. The injection, the shipped files and the
-  rebuild of a stale base follow under the same card; until then nothing uses the
-  launcher and `release-blockers.toml` keeps the card.
+  `tools/xtask/src/guest_launcher.rs`, `tools/xtask/src/launcher_revision.rs`,
+  `crates/mayfly-adapter-tart/tests/tart/images/inject.rs` and the `ImageStore` contract's IC-17 and
+  IC-18. The shipped files follow under the same card: until they do the daemon has no launcher to
+  put in, a base keeps its image's own, and `release-blockers.toml` keeps the card. The refresh and
+  what `doctor` says are IMG-05, a blocker too.
+- Nothing here holds against a hostile image. The launcher's answer detects a broken copy; the image's
+  own programs give it, and they could do anything else to a job's VM as well. An image is trusted by
+  the operator's digest pin.
+- A base of an old build recipe is not cloned from and, until IMG-05, not replaced by itself: the
+  image is unpinned until its base is evicted, then pinned again (`doc/runbook.md`).
+- A base that is refused for its guest is logged with the reason (`base_launcher_refused`); the
+  control plane sees only a failed materialisation.
 - Only a real guest can show that the arm64 files run, that `tart exec -i` passes the config
   unchanged, that the supervisor outlives the exec on both systems, and that `en0` is the card Tart
   names (HW-01, HW-02).
@@ -92,5 +118,7 @@ decision 5; each carries its own proposed amendment.
 - A shell or Python launcher: see decision 2.
 - Putting the crate in the `shared` plane: host types could then become part of the guest contract
   unnoticed.
+- Rebuilding a stale base in its place, or retiring it and building it again: while it is built, or
+  if that fails, nothing serves, and on a busy host the moment without a job may never come.
 - Polling for the marker instead of a report from the supervisor: a delay on every launch, and no
   difference seen between a slow supervisor and a dead one.

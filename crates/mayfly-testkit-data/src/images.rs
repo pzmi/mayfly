@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use mayfly_data::{ImageListing, ImageStore, VmError};
+use mayfly_data::{ImageListing, ImageStore, StaleReason, VmError};
 use mayfly_data_domain::MeasuredDisks;
 use mayfly_domain::{ImageDigest, OwnedVmName};
 use mayfly_protocol::{BaseName, GuestOs};
@@ -85,6 +85,7 @@ struct Recorded {
     digest: ImageDigest,
     runner: String,
     instance: String,
+    launcher: Option<u32>,
     clones: BTreeSet<String>,
 }
 
@@ -97,6 +98,9 @@ struct World {
     vms: BTreeMap<String, LocalVm>,
     record: BTreeMap<String, Recorded>,
     installs: BTreeMap<String, Vec<String>>,
+    /// The launcher in each VM, by the revision it stands for here.
+    launchers: BTreeMap<String, u32>,
+    shipped: u32,
     minted: u32,
 }
 
@@ -167,6 +171,24 @@ impl MemoryImages {
     /// The next fetch yields to the runtime before it answers.
     pub fn slow_next_fetch(&self) {
         self.world().slow = true;
+    }
+
+    /// The digest of the launcher this mayfly ships: its revision, made up to a digest's length.
+    #[must_use]
+    pub fn shipped_launcher(&self) -> String {
+        format!("{:064x}", self.world().shipped)
+    }
+
+    /// The digest of the launcher in `name`, if it holds one.
+    #[must_use]
+    pub fn launcher_in(&self, name: &str) -> Option<String> {
+        let revision = self.world().launchers.get(name).copied()?;
+        Some(format!("{revision:064x}"))
+    }
+
+    /// From now on this mayfly ships another launcher.
+    pub fn ship_another_launcher(&self) {
+        self.world().shipped += 1;
     }
 
     /// The runner versions installed into `name`.
@@ -346,6 +368,15 @@ impl ImageStore for MemoryImages {
                 Some((BaseName::new(name).ok()?, vm.guest))
             })
             .collect();
+        let stale = world
+            .record
+            .iter()
+            .filter(|(name, r)| {
+                let vm = world.vms.get(*name);
+                vm.is_some_and(|vm| vm.instance == r.instance) && r.launcher != Some(world.shipped)
+            })
+            .filter_map(|(name, _)| Some((BaseName::new(name).ok()?, StaleReason::Launcher)))
+            .collect();
         let size = |digest: &ImageDigest| {
             world
                 .registry
@@ -374,6 +405,7 @@ impl ImageStore for MemoryImages {
             images: world.cache.keys().cloned().collect(),
             bases,
             disks,
+            stale,
         })
     }
 
@@ -429,12 +461,15 @@ impl ImageStore for MemoryImages {
             .entry(name.to_owned())
             .or_default()
             .push(runner_version.to_owned());
+        let shipped = world.shipped;
+        world.launchers.insert(name.to_owned(), shipped);
         world.record.insert(
             name.to_owned(),
             Recorded {
                 digest: digest.clone(),
                 runner: runner_version.to_owned(),
                 instance,
+                launcher: Some(shipped),
                 clones: BTreeSet::new(),
             },
         );
@@ -540,6 +575,74 @@ impl ImageStore for StickyBaseStore {
         };
         if gone {
             return Err(VmError::Definite);
+        }
+        self.0.materialise(digest, base, runner_version).await
+    }
+
+    async fn evict(&self, base: &BaseName) -> Result<(), VmError> {
+        self.0.evict(base).await
+    }
+}
+
+/// Broken (ver §5): records mayfly's launcher in a base without putting it there.
+#[derive(Debug, Clone)]
+pub struct NoLauncherStore(pub MemoryImages);
+
+impl ImageStore for NoLauncherStore {
+    async fn list(&self) -> Result<ImageListing, VmError> {
+        self.0.list().await
+    }
+
+    async fn measure(&self, digest: &ImageDigest) -> Result<u64, VmError> {
+        self.0.measure(digest).await
+    }
+
+    async fn pull(&self, digest: &ImageDigest) -> Result<(), VmError> {
+        self.0.pull(digest).await
+    }
+
+    async fn materialise(
+        &self,
+        digest: &ImageDigest,
+        base: &BaseName,
+        runner_version: &str,
+    ) -> Result<(), VmError> {
+        self.0.materialise(digest, base, runner_version).await?;
+        self.0.world().launchers.remove(base.as_str());
+        Ok(())
+    }
+
+    async fn evict(&self, base: &BaseName) -> Result<(), VmError> {
+        self.0.evict(base).await
+    }
+}
+
+/// Broken (ver §5): builds a base with an older launcher again in its place, so nothing serves
+/// while it does, or if it fails.
+#[derive(Debug, Clone)]
+pub struct InPlaceStore(pub MemoryImages);
+
+impl ImageStore for InPlaceStore {
+    async fn list(&self) -> Result<ImageListing, VmError> {
+        self.0.list().await
+    }
+
+    async fn measure(&self, digest: &ImageDigest) -> Result<u64, VmError> {
+        self.0.measure(digest).await
+    }
+
+    async fn pull(&self, digest: &ImageDigest) -> Result<(), VmError> {
+        self.0.pull(digest).await
+    }
+
+    async fn materialise(
+        &self,
+        digest: &ImageDigest,
+        base: &BaseName,
+        runner_version: &str,
+    ) -> Result<(), VmError> {
+        if self.0.list().await?.stale.contains_key(base) {
+            self.0.evict(base).await?;
         }
         self.0.materialise(digest, base, runner_version).await
     }

@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 
 use mayfly_testkit_data::image_contract::{ImageCase, MemoryWorld, check_image_store_contract};
 use mayfly_testkit_data::{
-    BaseEvictingStore, GuessingSizeStore, NameEvictingStore, StickyBaseStore, TagPullStore,
-    TrustingMeasureStore,
+    BaseEvictingStore, GuessingSizeStore, InPlaceStore, NameEvictingStore, NoLauncherStore,
+    StickyBaseStore, TagPullStore, TrustingMeasureStore,
 };
 
 #[test]
@@ -116,6 +116,38 @@ fn should_fail_the_rebuild_case_when_a_store_keeps_a_gone_base_on_record() {
     assert_eq!(
         report.failed_cases(),
         BTreeSet::from([ImageCase::RebuildsGoneBase]),
+        "{report}"
+    );
+}
+
+#[test]
+fn should_fail_the_launcher_case_when_a_store_records_a_launcher_it_did_not_put_in() {
+    // given
+    let make = || MemoryWorld::wrapped(NoLauncherStore);
+
+    // when
+    let report = check_image_store_contract(&make);
+
+    // then
+    assert_eq!(
+        report.failed_cases(),
+        BTreeSet::from([ImageCase::HoldsShippedLauncher]),
+        "{report}"
+    );
+}
+
+#[test]
+fn should_fail_the_upgrade_case_when_a_store_rebuilds_a_stale_base_in_place() {
+    // given
+    let make = || MemoryWorld::wrapped(InPlaceStore);
+
+    // when
+    let report = check_image_store_contract(&make);
+
+    // then
+    assert_eq!(
+        report.failed_cases(),
+        BTreeSet::from([ImageCase::OlderLauncherStillServes]),
         "{report}"
     );
 }

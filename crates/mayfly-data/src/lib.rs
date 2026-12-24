@@ -35,5 +35,5 @@ pub use mayfly_protocol::{
 pub use ports::{
     Ambiguity, Diagnostics, FloorFailed, FloorStore, GuestAnswer, GuestTransport, HostProbe,
     ImageListing, ImageStore, LaunchAnswer, LaunchSecrets, ObservationIds, ProbeFailed,
-    ProcessClock, RunnerStatus, VmError, VmProvider,
+    ProcessClock, RunnerStatus, StaleReason, VmError, VmProvider,
 };

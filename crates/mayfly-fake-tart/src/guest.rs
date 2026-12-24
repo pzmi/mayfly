@@ -170,7 +170,7 @@ pub(crate) fn launcher(
 #[derive(Serialize)]
 struct Version {
     v: u32,
-    launcher: &'static str,
+    launcher: u32,
     contract: u32,
     sha256: String,
 }
@@ -214,7 +214,7 @@ pub(crate) fn installed_launcher(
         fs::read(file).map_err(|e| Fail::fake(&format!("cannot read the launcher: {e}")))?;
     Ok(Done::out(json(&Version {
         v: 1,
-        launcher: "0.0.0",
+        launcher: 1,
         contract: 1,
         sha256: hex(Sha256::digest(&bytes).as_ref()),
     })?))

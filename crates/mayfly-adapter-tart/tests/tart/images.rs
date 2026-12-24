@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use mayfly_adapter_tart::bases::{BaseEntry, BaseState};
+use mayfly_adapter_tart::bases::{BaseEntry, BaseState, RECIPE_VERSION};
 use mayfly_adapter_tart::floor::FLOOR_FILE_NAME;
 use mayfly_adapter_tart::guest::LAUNCHER;
 use mayfly_adapter_tart::images::base_name;
@@ -22,8 +22,8 @@ use mayfly_adapter_tart::verify::{
     UNCOMPRESSED_SIZE, UnsafeLayout, sha256_hex,
 };
 use mayfly_adapter_tart::{
-    ConfigError, FetchError, ImageConfig, ImageDeadlines, ManifestSource, RunnerPlatform,
-    TartImageStore, TartProvider,
+    ConfigError, FetchError, GuestLauncher, ImageConfig, ImageDeadlines, ManifestSource,
+    RunnerPlatform, TartImageStore, TartProvider,
 };
 use mayfly_data::{BaseName, GuestOs, ImageStore, VmError, VmProvider};
 use mayfly_domain::{ImageDigest, OwnedVmName};
@@ -33,6 +33,8 @@ use mayfly_testkit_data::provider_contract::vm;
 use serde_json::{Value, json};
 
 use crate::support::{Fake, LinkedDir};
+
+mod inject;
 
 /// The pinned checksum of [`RUNNER`]'s linux-arm64 package (synthetic); [`RUNNER_SHA256`] is
 /// its osx-arm64 one.
@@ -51,14 +53,27 @@ fn image_config() -> ImageConfig {
     image_config_with(both_platforms())
 }
 
+/// The launchers of `revision`, one per platform.
+fn launchers(revision: u32) -> BTreeMap<RunnerPlatform, GuestLauncher> {
+    [RunnerPlatform::OsxArm64, RunnerPlatform::LinuxArm64]
+        .map(|platform| {
+            let file = format!("launcher {revision} for {}", platform.as_str());
+            (platform, GuestLauncher::new(revision, file.as_bytes()))
+        })
+        .into()
+}
+
 fn image_config_with(pins: BTreeMap<RunnerPlatform, String>) -> ImageConfig {
     ImageConfig {
         repository: REPOSITORY.to_owned(),
         runners: BTreeMap::from([(RUNNER.to_owned(), pins)]),
+        launchers: launchers(1),
+        agent_poll: Duration::from_millis(20),
         deployment_id: "deployment-under-test".to_owned(),
         signature: mayfly_adapter_tart::bases::SignaturePolicy::DigestOnly,
         deadlines: ImageDeadlines {
             pull: Duration::from_secs(5),
+            launcher: Duration::from_secs(20),
             install: Duration::from_secs(5),
             halt: Duration::from_secs(2),
         },
@@ -125,6 +140,7 @@ type Store = TartImageStore<RegistryDir>;
 /// The contract's world over the fake binary: a store and a provider sharing one registry.
 pub struct ImageTartWorld {
     fake: Fake,
+    images: ImageConfig,
     store: Store,
     provider: TartProvider,
 }
@@ -136,17 +152,20 @@ impl ImageTartWorld {
 
     /// A world whose store pins [`RUNNER`] for `pins` only.
     fn pinned(pins: BTreeMap<RunnerPlatform, String>) -> Self {
+        Self::configured(image_config_with(pins), "launcher = \"absent\"\n")
+    }
+
+    /// A world over `images`, its guests as `guests` (`guest.toml`) says.
+    fn configured(images: ImageConfig, guests: &str) -> Self {
         let fake = Fake::new();
-        let (store, provider) = Self::build_with(&fake, image_config_with(pins));
+        std::fs::write(fake.home().join("guest.toml"), guests).expect("guest.toml");
+        let (store, provider) = Self::build_with(&fake, images.clone());
         Self {
             fake,
+            images,
             store,
             provider,
         }
-    }
-
-    fn build(fake: &Fake) -> (Store, TartProvider) {
-        Self::build_with(fake, image_config())
     }
 
     fn build_with(fake: &Fake, images: ImageConfig) -> (Store, TartProvider) {
@@ -321,7 +340,7 @@ impl ImageWorld for ImageTartWorld {
     }
 
     fn restart(&mut self) {
-        (self.store, self.provider) = Self::build(&self.fake);
+        (self.store, self.provider) = Self::build_with(&self.fake, self.images.clone());
     }
 
     fn repository(&self) -> String {
@@ -369,6 +388,23 @@ impl ImageWorld for ImageTartWorld {
             })
             .map(|args| args[4].clone())
             .collect()
+    }
+
+    fn shipped_launcher(&self) -> String {
+        self.images.launchers[&RunnerPlatform::OsxArm64]
+            .sha256()
+            .to_owned()
+    }
+
+    fn launcher_in(&self, base: &BaseName) -> Option<String> {
+        let guest = self.fake.home().join("guests").join(base.as_str());
+        let file = std::fs::read(guest.join(&LAUNCHER[1..])).ok()?;
+        Some(sha256_hex(&file))
+    }
+
+    fn ship_another_launcher(&mut self) {
+        self.images.launchers = launchers(2);
+        self.restart();
     }
 
     fn exists(&self, name: &str) -> Option<bool> {
@@ -725,6 +761,8 @@ fn should_clone_set_its_mac_boot_once_install_and_stop_when_materialising() {
         .into_iter()
         .skip(before)
         .filter(|args| !matches!(args[0].as_str(), "get" | "list" | "--version"))
+        // the launcher's own commands are `inject`'s
+        .filter(|args| args[0] != "exec" || args.contains(&"install-runner".to_owned()))
         .collect();
     let expected: Vec<Vec<String>> = [
         vec!["clone", reference.as_str(), name],
@@ -1743,6 +1781,9 @@ fn should_build_the_base_again_when_the_home_moved_to_an_empty_folder() {
     private_dir(&new_home, 0o700);
     let _leash = mayfly_testkit_shared::world::leash(&new_home).expect("the leash");
     copy_tree(&world.registry(), &new_home.join("registry"));
+    // the fake's guests there are what they were in the old home: they have no launcher yet
+    let guests = "guest.toml";
+    std::fs::copy(world.fake.home().join(guests), new_home.join(guests)).expect(guests);
     let store = store_over(&new_home, &dir.join("state")).expect("a store");
 
     // when: the image is pulled, which makes no `vms`, and the base is materialised

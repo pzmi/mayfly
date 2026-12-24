@@ -1,0 +1,5 @@
+# Which launcher the source here is, and of what. Written by `cargo xtask launcher-revision`
+# (tools/xtask/src/launcher_revision.rs says when it asks).
+revision = 1
+inputs = "f5485b02e31e4151c1068161e19e76efcc0cb5ca7cca3ebc925b66eacbf5e3d7"
+reason = "the first revision"

@@ -16,15 +16,16 @@
 //! report of failed cases: the suite's own tests show the broken stores of ver §5 failing exactly
 //! the cases that exist to catch them (`TagPullStore`: IC-01, IC-02; `BaseEvictingStore`: IC-10;
 //! `NameEvictingStore`: IC-11, IC-12; `GuessingSizeStore` and
-//! `TrustingMeasureStore`: IC-15; `StickyBaseStore`: IC-16; `tests/image_contract.rs`). A world that cannot build what
+//! `TrustingMeasureStore`: IC-15; `StickyBaseStore`: IC-16; `NoLauncherStore`: IC-17;
+//! `InPlaceStore`: IC-18; `tests/image_contract.rs`). A world that cannot build what
 //! a case needs fails it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Debug, Display};
 use std::future::Future;
 use std::time::Duration;
 
-use mayfly_data::{ImageStore, VmError};
+use mayfly_data::{ImageStore, StaleReason, VmError};
 use mayfly_domain::{ImageDigest, OwnedVmName};
 use mayfly_protocol::{BaseName, GuestOs};
 use mayfly_testkit_shared::poll::within;
@@ -73,6 +74,16 @@ pub trait ImageWorld {
 
     /// The runner versions installed into `base`, one per install.
     fn installs(&self, base: &BaseName) -> Vec<String>;
+
+    /// The SHA-256 of the launcher the store ships for the guest of the images the cases publish.
+    fn shipped_launcher(&self) -> String;
+
+    /// The SHA-256 of the launcher file in `base`, read independently of the store; `None`
+    /// without one.
+    fn launcher_in(&self, base: &BaseName) -> Option<String>;
+
+    /// Restarts the store as an upgraded mayfly that ships another launcher.
+    fn ship_another_launcher(&mut self);
 
     /// Whether a local VM `name` exists, and whether it runs: the oracle.
     fn exists(&self, name: &str) -> Option<bool>;
@@ -146,11 +157,18 @@ pub enum ImageCase {
     /// IC-16: a base whose VM is gone (deleted by hand, or left in another home) is no longer
     /// listed, and materialising it again builds it again.
     RebuildsGoneBase,
+    /// IC-17: a base holds the launcher this mayfly ships, whatever its image brought, and is
+    /// not listed stale (ADR 0097).
+    HoldsShippedLauncher,
+    /// IC-18: once mayfly ships another launcher, a base with the older one is listed with the
+    /// reason, still serves clones, and materialising it is done and changes nothing: only another
+    /// base replaces it (IMG-05).
+    OlderLauncherStillServes,
 }
 
 impl ImageCase {
     /// Every case, in id order.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 18] = [
         Self::PullByDigest,
         Self::PullRefusesDrift,
         Self::PullUnknownRefused,
@@ -167,6 +185,8 @@ impl ImageCase {
         Self::LinuxBaseListedAsLinux,
         Self::MeasureFromManifest,
         Self::RebuildsGoneBase,
+        Self::HoldsShippedLauncher,
+        Self::OlderLauncherStillServes,
     ];
 
     /// The case's id, `IC-01` …
@@ -189,6 +209,8 @@ impl ImageCase {
             Self::LinuxBaseListedAsLinux => "IC-14",
             Self::MeasureFromManifest => "IC-15",
             Self::RebuildsGoneBase => "IC-16",
+            Self::HoldsShippedLauncher => "IC-17",
+            Self::OlderLauncherStillServes => "IC-18",
         }
     }
 }
@@ -305,6 +327,8 @@ async fn run_case<W: ImageWorld>(w: &mut W, case: ImageCase) -> Check {
         ImageCase::LinuxBaseListedAsLinux => linux_base_listed_as_linux(w).await,
         ImageCase::MeasureFromManifest => measure_from_manifest(w).await,
         ImageCase::RebuildsGoneBase => rebuilds_gone_base(w).await,
+        ImageCase::HoldsShippedLauncher => holds_shipped_launcher(w).await,
+        ImageCase::OlderLauncherStillServes => older_launcher_still_serves(w).await,
     }
 }
 
@@ -532,6 +556,45 @@ async fn rebuilds_gone_base<W: ImageWorld>(w: &mut W) -> Check {
         "the rebuilt base is not listed",
         listed_bases(w).await?.contains(&base),
     )
+}
+
+async fn holds_shipped_launcher<W: ImageWorld>(w: &mut W) -> Check {
+    let base = materialised(w).await?;
+    eq(
+        "the launcher in the base",
+        &w.launcher_in(&base),
+        &Some(w.shipped_launcher()),
+    )?;
+    let listing = step("list", w.store().list()).await?;
+    eq("the stale bases", &listing.stale, &BTreeMap::new())
+}
+
+async fn older_launcher_still_serves<W: ImageWorld>(w: &mut W) -> Check {
+    let digest = pulled(w).await?;
+    let base = base_of(w, &digest)?;
+    let runner = w.runner();
+    step(
+        "materialise",
+        w.store().materialise(&digest, &base, &runner),
+    )
+    .await?;
+    let held = w.launcher_in(&base);
+    w.ship_another_launcher();
+    let stale = BTreeMap::from([(base.clone(), StaleReason::Launcher)]);
+    step(
+        "materialise after the upgrade",
+        w.store().materialise(&digest, &base, &runner),
+    )
+    .await?;
+    let listing = step("list", w.store().list()).await?;
+    eq("the stale bases", &listing.stale, &stale)?;
+    ensure(
+        "the stale base is not listed as a base",
+        listing.bases.contains_key(&base),
+    )?;
+    eq("the launcher in the base", &w.launcher_in(&base), &held)?;
+    eq("installed runners", &w.installs(&base), &vec![runner])?;
+    step("clone", w.clone_from(&base, &vm(1))).await
 }
 
 async fn evict_unreferenced<W: ImageWorld>(w: &mut W) -> Check {
@@ -767,6 +830,19 @@ impl<S: ImageStore> ImageWorld for MemoryWorld<S> {
 
     fn installs(&self, base: &BaseName) -> Vec<String> {
         self.images.installs(base.as_str())
+    }
+
+    fn shipped_launcher(&self) -> String {
+        self.images.shipped_launcher()
+    }
+
+    fn launcher_in(&self, base: &BaseName) -> Option<String> {
+        self.images.launcher_in(base.as_str())
+    }
+
+    fn ship_another_launcher(&mut self) {
+        self.images.ship_another_launcher();
+        self.restart();
     }
 
     fn exists(&self, name: &str) -> Option<bool> {

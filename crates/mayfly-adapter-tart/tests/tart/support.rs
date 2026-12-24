@@ -101,6 +101,8 @@ pub fn ready_entry(home: &Path, name: &str, mac: &str) -> BaseEntry {
         tart_version: "2.41.1".to_owned(),
         runner_version: "2.330.0".to_owned(),
         runner_sha256: "5a".repeat(32),
+        launcher_revision: None,
+        launcher_sha256: None,
         build_recipe_version: RECIPE_VERSION,
         state: BaseState::Ready,
         quarantine: None,

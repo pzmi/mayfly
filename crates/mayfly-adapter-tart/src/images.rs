@@ -22,7 +22,8 @@
 //!   not list the name (a complete listing). Then the registry ([`crate::bases`]) takes each
 //!   state before its step: `Reserved`, `Cloning` (`tart clone <reference> <base>`), `Customizing`
 //!   (its own MAC by `tart set --random-mac` and its file identity; the fresh clone's files
-//!   verified again before the first boot; one boot under the shim, ADR 0037; the runner
+//!   verified again before the first boot; one boot under the shim, ADR 0037; mayfly's
+//!   launcher put in, [`crate::inject`]; the runner
 //!   installed and checked through `tart exec <base> <launcher> install-runner <version>
 //!   <sha256>`, ADR 0038, ADR 0082; `tart stop`), `Verifying` (stopped), `Ready` (with its final
 //!   fingerprint). A failure with the identity proven retires and deletes the base and answers
@@ -62,7 +63,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use mayfly_data::{Ambiguity, BaseName, GuestOs, ImageListing, ImageStore, MeasuredDisks, VmError};
+use mayfly_data::{
+    Ambiguity, BaseName, GuestOs, ImageListing, ImageStore, MeasuredDisks, StaleReason, VmError,
+};
 use mayfly_domain::ImageDigest;
 use serde::Deserialize;
 use tokio::sync::Mutex as AsyncMutex;
@@ -74,8 +77,10 @@ use crate::bases::{
 use crate::config::TartConfig;
 use crate::floor::FloorFile;
 use crate::guest::LAUNCHER;
+use crate::inject::{GuestLauncher, install_launcher};
 use crate::oci::{ManifestSource, RegistryManifests, matches};
 use crate::process::blocking::blocking;
+use crate::process::runner::Stdin;
 use crate::process::vm_shim::ShimTarget;
 use crate::proof::{self, NotCloneable, identity_holds, ready_for_clone, vm_dir};
 use crate::provider::{TartProvider, after_effect, before_effect, effect_failed};
@@ -94,6 +99,9 @@ const PULL_TRIES: usize = 2;
 pub struct ImageDeadlines {
     /// One `tart pull`.
     pub pull: Duration,
+    /// mayfly's launcher put into a booted base: from the boot until it answers, the wait for the
+    /// guest's agent included.
+    pub launcher: Duration,
     /// The launcher's `install-runner` in a booted base.
     pub install: Duration,
     /// The grace a booted base's guest gets from `tart stop`.
@@ -113,6 +121,13 @@ pub struct ImageConfig {
     /// or a platform of it, not here is never installed (HW-01X). Pinned by
     /// `tests/tart/images.rs::should_pick_the_pin_of_the_image_guest_when_a_version_has_one_per_platform`.
     pub runners: BTreeMap<String, BTreeMap<RunnerPlatform, String>>,
+    /// The launcher mayfly ships for each guest OS, put into every base of that guest (ADR 0097). A
+    /// guest without an entry keeps the launcher its image brought, and its base records none.
+    /// Pinned by
+    /// `tests/tart/images/inject.rs::should_keep_the_images_own_launcher_when_none_is_shipped_for_its_guest`.
+    pub launchers: BTreeMap<RunnerPlatform, GuestLauncher>,
+    /// The time between two tries to reach the guest's agent of a base that boots.
+    pub agent_poll: Duration,
     /// This deployment's id, recorded on every base it makes.
     pub deployment_id: String,
     /// The repository's signature policy (the pools' strictest, composed by RT-02).
@@ -504,6 +519,7 @@ impl<M: ManifestSource> TartImageStore<M> {
             .exec(
                 base,
                 &[LAUNCHER, "install-runner", version, sha256],
+                Stdin::Null,
                 self.images.deadlines.install,
                 ANSWER_LIMIT,
             )
@@ -512,6 +528,45 @@ impl<M: ManifestSource> TartImageStore<M> {
         match serde_json::from_slice::<Installed>(&answer) {
             Ok(installed) if installed.v == 1 && installed.runner_version == version => Ok(()),
             _ => Err(VmError::Definite),
+        }
+    }
+
+    /// Why the Ready base `entry` is not what this mayfly would build now, if it is not. A guest
+    /// mayfly ships no launcher for cannot be stale by one: there is nothing to replace it with.
+    fn stale(&self, name: &str, entry: &BaseEntry) -> Option<StaleReason> {
+        if entry.build_recipe_version != RECIPE_VERSION {
+            return Some(StaleReason::Recipe);
+        }
+        let config = vm_dir(self.home(), name).join(verify::CONFIG_FILE);
+        let guest = config_guest(&std::fs::read(config).ok()?)?;
+        let shipped = self
+            .images
+            .launchers
+            .get(&RunnerPlatform::for_guest(guest))?;
+        (entry.launcher_revision != Some(shipped.revision())).then_some(StaleReason::Launcher)
+    }
+
+    /// Says once, at start-up, which Ready bases are stale, by reason.
+    fn warn_of_stale_bases(&self) {
+        let Ok(record) = self.bases.read() else {
+            return;
+        };
+        let stale: Vec<(&str, StaleReason)> = record
+            .bases
+            .iter()
+            .filter(|(_, entry)| entry.state == BaseState::Ready)
+            .filter_map(|(name, entry)| Some((name.as_str(), self.stale(name, entry)?)))
+            .collect();
+        let named = |reason| -> String {
+            let of = stale.iter().filter(|(_, r)| *r == reason);
+            of.map(|(name, _)| *name).collect::<Vec<_>>().join(" ")
+        };
+        if !stale.is_empty() {
+            tracing::warn!(
+                launcher = named(StaleReason::Launcher),
+                recipe = named(StaleReason::Recipe),
+                "image_bases_stale"
+            );
         }
     }
 
@@ -547,7 +602,7 @@ impl<M: ManifestSource> TartImageStore<M> {
     }
 
     /// From a proven clone to `Ready`: its content verified before the first boot, one boot, the
-    /// install, the stop, `Verifying`, the final fingerprint, `Ready`.
+    /// launcher, the runner, the stop, `Verifying`, the final fingerprint, `Ready`.
     async fn build(
         &self,
         base: &BaseName,
@@ -555,6 +610,7 @@ impl<M: ManifestSource> TartImageStore<M> {
         digest: &ImageDigest,
         version: &str,
         sha256: &str,
+        launcher: Option<(RunnerPlatform, &GuestLauncher)>,
     ) -> Result<(), VmError> {
         let name = base.as_str();
         let dir = vm_dir(self.home(), name);
@@ -563,7 +619,19 @@ impl<M: ManifestSource> TartImageStore<M> {
             .await
             .map_err(|_| VmError::Definite)?;
         let run_id = self.booter.boot(ShimTarget::Base(base.clone())).await?;
-        let installed = self.install(name, version, sha256).await;
+        let within = self.images.deadlines.launcher;
+        let poll = self.images.agent_poll;
+        let launchable = match launcher {
+            Some((platform, launcher)) => {
+                install_launcher(&self.tart, name, platform, launcher, within, poll).await
+            }
+            None => Ok(()),
+        };
+        let launcher = launcher.map(|(_, launcher)| launcher);
+        let installed = match launchable {
+            Ok(()) => self.install(name, version, sha256).await,
+            Err(err) => Err(err),
+        };
         let halted = self
             .booter
             .halt(name, &run_id, self.images.deadlines.halt)
@@ -571,7 +639,11 @@ impl<M: ManifestSource> TartImageStore<M> {
         installed?;
         halted?;
         self.booter.forget_shim(name);
-        self.set_state(name, |entry| entry.state = BaseState::Verifying)?;
+        self.set_state(name, |entry| {
+            entry.state = BaseState::Verifying;
+            entry.launcher_revision = launcher.map(GuestLauncher::revision);
+            entry.launcher_sha256 = launcher.map(|l| l.sha256().to_owned());
+        })?;
         let record = self.bases.read().map_err(|_| VmError::Definite)?;
         let entry = record.bases.get(name).ok_or(VmError::Definite)?;
         match self.tart.get(name).await {
@@ -689,7 +761,8 @@ impl<M: ManifestSource> TartImageStore<M> {
     }
 
     /// Recovers every base the registry names (composition runs it at start-up, before the
-    /// first directive).
+    /// first directive), and names the stale ones in `image_bases_stale`. It removes none of
+    /// those: they serve until the control plane replaces them (ADR 0097 decision 9).
     ///
     /// # Errors
     /// [`VmError`]: the first base that could not be settled; the others are still tried.
@@ -709,6 +782,7 @@ impl<M: ManifestSource> TartImageStore<M> {
                 first = settled;
             }
         }
+        self.warn_of_stale_bases();
         first
     }
 }
@@ -739,6 +813,7 @@ impl<M: ManifestSource> ImageStore for TartImageStore<M> {
             }
         }
         let mut bases = BTreeMap::new();
+        let mut stale = BTreeMap::new();
         for (name, entry) in &record.bases {
             let Ok(base) = BaseName::new(name) else {
                 continue;
@@ -751,9 +826,16 @@ impl<M: ManifestSource> ImageStore for TartImageStore<M> {
                 .get(name)
                 .await
                 .map_err(|err| effect_failed(&err))?;
+            let present = info.is_some();
             let guest: Option<GuestOs> = info
                 .filter(|info| ready_for_clone(entry, info, self.home(), name).is_ok())
                 .and_then(|info| info.guest());
+            let reason = self.stale(name, entry);
+            if let Some(reason) = reason
+                && (guest.is_some() || (present && reason == StaleReason::Recipe))
+            {
+                stale.insert(base.clone(), reason);
+            }
             if let Some(guest) = guest {
                 bases.insert(base.clone(), guest);
                 disks
@@ -768,6 +850,7 @@ impl<M: ManifestSource> ImageStore for TartImageStore<M> {
             images,
             bases,
             disks,
+            stale,
         })
     }
 
@@ -912,6 +995,9 @@ impl<M: ManifestSource> ImageStore for TartImageStore<M> {
             .get(&RunnerPlatform::for_guest(guest))
             .ok_or(VmError::Definite)?
             .clone();
+        let platform = RunnerPlatform::for_guest(guest);
+        let launcher = self.images.launchers.get(&platform);
+        let launcher = launcher.map(|launcher| (platform, launcher));
         let tart_version = self.tart.version().await.map_err(|_| VmError::Definite)?;
         let base_id = random_id().map_err(|_| VmError::Definite)?;
         let signature = record
@@ -927,6 +1013,8 @@ impl<M: ManifestSource> ImageStore for TartImageStore<M> {
             tart_version,
             runner_version: runner_version.to_owned(),
             runner_sha256: sha256.clone(),
+            launcher_revision: None,
+            launcher_sha256: None,
             build_recipe_version: RECIPE_VERSION,
             state: BaseState::Reserved,
             quarantine: None,
@@ -962,7 +1050,7 @@ impl<M: ManifestSource> ImageStore for TartImageStore<M> {
             return Err(err);
         }
         match self
-            .build(base, &layout, digest, runner_version, &sha256)
+            .build(base, &layout, digest, runner_version, &sha256, launcher)
             .await
         {
             Ok(()) => Ok(()),
@@ -1083,10 +1171,13 @@ mod tests {
                     )
                 })
                 .collect(),
+            launchers: BTreeMap::new(),
+            agent_poll: Duration::from_millis(10),
             deployment_id: "deployment".to_owned(),
             signature: SignaturePolicy::DigestOnly,
             deadlines: ImageDeadlines {
                 pull: Duration::from_secs(1),
+                launcher: Duration::from_secs(1),
                 install: Duration::from_secs(1),
                 halt: Duration::from_secs(1),
             },

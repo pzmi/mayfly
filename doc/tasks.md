@@ -334,6 +334,8 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | IMG-02 | In-guest job-started hook: the hard trust boundary (ADR 0090) | DP-05, GH-08, IMG-01 | opus | |
 | IMG-03 | Refusal sink: a disposable Linux runner VM whose hook fails its job | IMG-02, GH-10, KER-06G | opus | |
 | IMG-04 | Variables for the runner's environment, `runner.env`, if HW-02 shows the need | IMG-01, HW-02 | sonnet | |
+| IMG-05 | A stale base is replaced by one built beside it | IMG-01, OPS-01C | opus | |
+| IMG-06 | The launcher closes descriptors the guest's agent leaks, if HW-01 finds any | IMG-01, HW-01 | opus | |
 | OPS-03 | Release workflow: macOS binaries, checksums, provenance, SBOM | FND-04, OPS-01, CP-11 | sonnet | ⛳ |
 | OPS-04 | Runbooks and operator docs | OPS-01, VER-04 | haiku | |
 | OPS-05 | Watchdog, heartbeat metric, distinct exit codes | RT-02, RT-04 | sonnet | |
@@ -5016,9 +5018,17 @@ it for Linux guests. The recipe is no image of mayfly's: mayfly will install the
 base while it is materialised. `mayfly-fake-tart` can hold guests that have no launcher until one is
 written into them, answer the commands that do it, copy a guest's files with a clone and run the
 launcher it finds there (`crates/mayfly-fake-tart/src/inside.rs`); no other test asks for that yet.
-The launch's first line names the config's length, in the launcher, the transport and the fake. Not
-built: the installation into a base, the shipped files, `GuestTransport` and `ImageStore` over the
-real launcher, the hardware checks.
+The launch's first line names the config's length, in the launcher, the transport and the fake. The
+image store puts the launcher it is given into each base before the runner
+(`crates/mayfly-adapter-tart/src/inject.rs`), refuses a base whose guest does not answer with that
+file's SHA-256 and revision, records both, and lists a base with another revision as stale while it
+serves on (contract cases IC-17, IC-18); the build recipe is version 2. The revision is the launcher's
+own number, kept by `cargo xtask launcher-revision`. The daemon gives the store no launcher yet, so
+its bases keep the image's own. Not built: the shipped files, `GuestTransport` and `ImageStore` over
+the real launcher, the hardware checks.
+With the shipped files (commit 5) the daemon refuses to start when it has no launcher for a platform
+the configuration pins a runner for, naming the platform and the file. The store's mode without a
+launcher, where a base keeps its image's own, then goes away, or stays for tests alone.
 No committed test runs the real launcher inside the fake yet: neither crate may depend on the other,
 and until the sixth part the fake has only run scripts for it. That part's tests use
 `launcher = "real"` and hold at least:
@@ -5084,6 +5094,76 @@ directory are root's and nobody else may write them; a malformed line, or a name
 holds no secrets: every job of the image can read it, and the runbook says so.
 Accept: contract tests of the launcher for an absent file, each variable delivered to the runner
 alone, and each refusal; an ADR amendment; the runbook's image section.
+
+#### IMG-05 A stale base is replaced by one built beside it
+Cites: ADR 0097 decision 9, ADR 0087 decisions 4 and 6, ADRs 0024, 0025, 0026, 0039; dm §6.7, §9.3;
+plan §9. Decided by the orchestrator with an advisor, 2026-12-24; the ADR is Proposed. A base with
+another launcher than mayfly ships (`ImageListing::stale`, IMG-01) serves on while the control plane
+has a second one built through the placement's refresh path. Once that is Ready new clones use it, and
+the old one is evicted after its last clone is gone. The data plane only reports; it never retires a
+base on its own judgement. A **release blocker** at least up to and including commit 5: after a first
+tag the new fields would need two releases, prepare then activate, and every upgrade would leave old
+launchers behind.
+Eight commits, each safe alone, after OPS-01C's fourth (both edit the model and the listing's
+handling):
+1. Model first, `formal/image_store.qnt`: a second base, clones tagged by base, the shipped launcher
+   changed by an upgrade, the control plane's pointer and previous base, and `requestRefresh`,
+   `switch`, `rollBack` and `evictPrevious`. Invariants: `oldServesUntilNewReady` (the pointed base's
+   entry and VM do not change while a refresh is pending, failed or crashed),
+   `pointerOnlyAtReadyIntact`, `atMostTwoBases`, `atMostOneBaseBooted`,
+   `deleteAllowedOnlyWhenOwnedStoppedFree` per base, `refreshOnlyFromCurrentRunListing`,
+   `noCloneOutsideRecipeFloor`. Scenarios: an upgrade with a clone alive throughout still switches; a
+   refused refresh keeps serving; a downgrade rolls back.
+2. A base's `revision` (its generation under one digest and runner version, not the launcher's): 0
+   keeps today's name, n ≥ 1 appends `-g<n>`. `BaseRef { runner_version, revision }` in the
+   placement's state; optional fields, left out when 0, on `BaseRefreshRequested`,
+   `ImageMaterialised`, `ImageEvicted`, `BaseRolledBack` and the two placement directives, with new
+   goldens beside the old; the store's name check takes the new form.
+3. `ListedBase.stale` (`launcher` or `recipe`), optional, in the next protocol minor, through the
+   inbox to the view; and the policy, from a listing of the current run only: a stale pointed base
+   with no previous one and nothing pending asks for a refresh with the next revision; a stale one
+   whose previous base is listed and current rolls back, with no build; a refused refresh is tried
+   again after a fixed backoff; one refresh at a time per host.
+4. Capacity: a build takes a VM slot and its memory in the ledger as well as its disk, and the
+   reconciler keeps that free of new prepares while a refresh is wanted, so a full host starts it at
+   the next job's end. One that does not fit is refused and the old base serves.
+5. References counted per base; a stale previous base evicted at zero by `EvictImage` and its proof
+   (one that is not stale stays for a rollback); prepared, unassigned attempts on the old base
+   retired.
+6. `mayfly status` per image: `base current`, `refreshing (launcher)`, `waiting: macOS slot`,
+   `waiting: disk, needs N GiB`, `refresh refused: <reason>, retry <time>`. `doctor`'s `image_bases`
+   warns of a base stale for over 24 hours, with the reason. INFO `base_refreshed`, WARN
+   `base_refresh_refused`, metric `bases_stale{reason}`. No setting.
+7. Ready bases of another recipe: listed as unusable, their placement not admissible, refreshed;
+   nothing serves from them, so in place is acceptable. **An upgrade by itself must never close a
+   pool:** a clone refused because its base is of another recipe does not count for the pool's
+   breaker, as it does today (`EffectFailed`), and a trip such refusals caused before is cleared, or
+   never comes about because nothing asks for the clone.
+8. A host whose disk never holds two bases: stop admitting, wait for the last clone, evict, build.
+Limits to write down: on a full host the new launcher waits for the next job's end and the build;
+running jobs end on the old one; small disks wait for commit 8 with the reason shown.
+Accept: the model's invariants and scenarios; `DETERMINISM_CASES` and the placement matrix over
+`BaseRef`; an end-to-end upgrade over fake-tart with a clone alive throughout, a build that fails, and
+a restart at each step; ADR amendments; commit 5 removes the `IMG-05` entry of
+`release-blockers.toml`.
+
+#### IMG-06 The launcher closes descriptors the guest's agent leaks
+Cites: ADR 0097 (its consequence on leaked descriptors), ADR 0014, `supervise` in
+`crates/mayfly-launcher`. A descriptor the guest's agent leaves open in what `tart exec` starts stays
+open in the runner and its job. The supervisor names such descriptors in the runner's log and cannot
+close them: closing one the program did not open takes `unsafe`. HW-01 shows whether Tart's agent
+leaks any, on macOS and on Linux; if it leaks none, this card is closed without a change. Otherwise,
+as proposed: `supervise`, which lists the leaked ones first, replaces itself (same process id, the
+config still unread in its pipe) with `/bin/bash` running a fixed script that closes every descriptor
+over 2 and starts `supervise` again. A fixed marker argument on the second start stops a loop; that
+start logs what was closed and anything still open. Without `/bin/bash` it carries on and logs as it
+does now. When nothing leaked nothing changes. In a trial on Linux the script closed descriptors 9,
+142 and 1000, and 301 of them in about 20 ms; macOS's bash 3.2 is to be checked. Rejected so far:
+`rustix`, whose `close` is `unsafe` and whose `fcntl_setfd` needs a borrowed descriptor; `nix`, a new
+dependency whose `close` is safe to call but sound only before the program opens anything.
+Accept: contract tests with low, high and many leaked descriptors, none of them open in the runner; no
+second replacement; no bash; the config nowhere but in the pipe and the runner; an amendment of ADR
+0097 for the owner.
 
 #### OPS-02 Image manifest
 Cites: plan §8, OPS. Manifest schema (`schema`, provider, OS, arch, digest-pinned source, runner
@@ -5459,7 +5539,9 @@ IMG-01: whether `tart exec` leaks descriptors above 2 into the guest's process: 
 the runner would keep the exec from ending until the job ends. The launcher names those it was given
 in the runner's log (`launcher: inherited descriptors: […]`, in `diagnostics`); the check launches
 a runner, wants no such line on Linux and macOS, and wants the exec to end while the runner runs. The
-config's bytes arrive unchanged through `tart exec -i`.
+config's bytes arrive unchanged through `tart exec -i`. What `tart exec` says and how it exits while
+a guest boots and its agent is not up, on Linux and macOS: mayfly assumes exit 1 with "Guest Agent" in
+the text and has never recorded it. The report holds the real text and code.
 TART-01: everything above on Tart 2.41.1, capturing the fixtures of
 `tests/fixtures/tart-2.41.1/` (derived from the source until then), and in particular: `tart
 --version` prints `2.41.1`; `get --format json` prints `MACAddress`, `Memory` in MiB and `Disk`

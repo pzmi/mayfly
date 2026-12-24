@@ -35,8 +35,8 @@ pub use clock::{FakeClock, SequentialIds};
 pub use guest::{MemoryGuests, MemorySecrets, UncheckedLockTransport};
 pub use host::{FakeGuest, FakeHostProbe, FakeImageStore, GuestScript, MemoryFloor};
 pub use images::{
-    BaseEvictingStore, GuessingSizeStore, MemoryImages, NameEvictingStore, StickyBaseStore,
-    TagPullStore, TrustingMeasureStore,
+    BaseEvictingStore, GuessingSizeStore, InPlaceStore, MemoryImages, NameEvictingStore,
+    NoLauncherStore, StickyBaseStore, TagPullStore, TrustingMeasureStore,
 };
 pub use link::{DirectiveFeed, FeedSource, StaticWelcome, Tap, TapSink, directives, observations};
 pub use provider::{FakeVm, FakeVmProvider, Fault, Held, Op};

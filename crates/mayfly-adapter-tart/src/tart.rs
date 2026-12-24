@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use crate::config::TartConfig;
 use crate::parse::{self, ListEntry, VmInfo};
-use crate::process::runner::{self, Call, Exited, Ran, Stdin};
+use crate::process::runner::{self, Call, Exited, Fed, Ran, Stdin};
 
 /// Why a call did not give an answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,19 +149,25 @@ impl TartCli {
             .map(drop)
     }
 
-    /// `tart exec <name> <argv>…` without stdin, bounded by `deadline`, its stdout kept up to
-    /// `limit` bytes.
+    /// `tart exec <name> <argv>…`, with `-i` when `stdin` is given, bounded by `deadline`, its
+    /// stdout kept up to `limit` bytes.
     ///
     /// # Errors
-    /// [`CallError`]; output past `limit` is [`CallError::Unparseable`].
+    /// [`CallError`]; output past `limit` is [`CallError::Unparseable`], and a success that did not
+    /// take all of `stdin` is [`CallError::Lost`].
     pub async fn exec(
         &self,
         name: &str,
         argv: &[&str],
+        stdin: Stdin<'_>,
         deadline: Duration,
         limit: usize,
     ) -> Result<Vec<u8>, CallError> {
-        let mut all = vec![OsString::from("exec"), OsString::from(name)];
+        let mut all = args(&["exec"]);
+        if !matches!(stdin, Stdin::Null) {
+            all.push("-i".into());
+        }
+        all.push(name.into());
         all.extend(argv.iter().map(OsString::from));
         let ran = runner::run(Call {
             program: &self.config.tart,
@@ -170,10 +176,13 @@ impl TartCli {
             deadline,
             output_limit: limit,
             redact: &self.config.redact,
-            stdin: Stdin::Null,
+            stdin,
         })
         .await;
         match ran {
+            Ran::Exited(exited) if exited.success() && exited.fed == Fed::Broken => {
+                Err(CallError::Lost)
+            }
             Ran::Exited(exited) if exited.success() && !exited.truncated => Ok(exited.stdout),
             Ran::Exited(exited) if exited.success() => Err(CallError::Unparseable),
             Ran::Exited(Exited {

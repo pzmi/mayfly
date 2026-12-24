@@ -75,6 +75,14 @@
  * (`g.nameTaken`), and a quarantined entry, which stays in the registry across the move, refuses
  * the materialisation although the name is free (`answerRefusedQuarantined`).
  *
+ * The model describes a store with a launcher configured for the image's guest. Without one, as the
+ * daemon runs until a release ships the files, a base keeps the launcher its image brought and
+ * records none: `installLauncher` and `clonedOnlyWithItsLauncher` do not describe such a store.
+ *
+ * Every base gets mayfly's launcher in the one boot it has (`installLauncher`, ADR 0097), and its
+ * record names it once the runner is installed too. That a later mayfly ships another launcher, and
+ * the second base that then replaces this one while it serves, are not modelled yet (IMG-05).
+ *
  * Not modelled: the disks recorded for a gone base's clones (the adapter's tests alone cover
  * them). Old clones stay listed here after a move, where the data plane of one home would not
  * see them, so the model's eviction is stricter than the code. A move back to a home that has
@@ -109,10 +117,13 @@ module image_store {
 
   // ---- state --------------------------------------------------------------------------------
 
-  type Entry = { state: str, identity: bool }
-  type Vm = { exists: bool, ours: bool, running: bool, intact: bool }
+  /// `launcher`: the record names the launcher that was installed and answered for (ADR 0097).
+  type Entry = { state: str, identity: bool, launcher: bool }
+  /// `launcher`: mayfly's launcher is in the guest. The image never brings it.
+  type Vm = { exists: bool, ours: bool, running: bool, intact: bool, launcher: bool }
   type Facts = {
     owned: bool, ready: bool, integrity: bool, stopped: bool, noDeps: bool, quarantined: bool,
+    launcher: bool,
   }
   type Ghost = {
     clonedWith: Set[Facts], deletedWith: Set[Facts],
@@ -153,10 +164,11 @@ module image_store {
   var seen: Listing
   var link: Link
 
-  pure val NO_VM = { exists: false, ours: false, running: false, intact: false }
+  pure val NO_VM = { exists: false, ours: false, running: false, intact: false, launcher: false }
   /// The facts of a listing never taken: it lists nothing, so they are never read.
   pure val NO_FACTS: Facts = {
     owned: false, ready: false, integrity: false, stopped: true, noDeps: true, quarantined: false,
+    launcher: false,
   }
 
   // ---- observations (what the implementation can check) -------------------------------------
@@ -173,10 +185,11 @@ module image_store {
     stopped: not(vm.running),
     noDeps: clones == Set(),
     quarantined: rec.state == QUARANTINED,
+    launcher: rec.launcher and vm.launcher,
   }
 
   action init = all {
-    rec' = { state: ABSENT, identity: false },
+    rec' = { state: ABSENT, identity: false, launcher: false },
     vm' = NO_VM,
     clones' = Set(),
     intents' = Set(),
@@ -216,7 +229,7 @@ module image_store {
   action reserve = all {
     cp' = cp, seen' = seen, link' = link,
     canReserve,
-    rec' = { state: RESERVED, identity: false },
+    rec' = { state: RESERVED, identity: false, launcher: false },
     vm' = vm, unchangedClones, g' = g,
   }
 
@@ -232,7 +245,7 @@ module image_store {
   action cloneEffect = all {
     cp' = cp, seen' = seen, link' = link,
     rec.state == CLONING, not(vm.exists), link.cached,
-    vm' = { exists: true, ours: true, running: false, intact: true },
+    vm' = { exists: true, ours: true, running: false, intact: true, launcher: false },
     rec' = rec, unchangedClones, g' = g,
   }
 
@@ -240,7 +253,7 @@ module image_store {
   action prove = all {
     cp' = cp, seen' = seen, link' = link,
     rec.state == CLONING, vm.exists, vm.ours,
-    rec' = { state: CUSTOMIZING, identity: true },
+    rec' = { state: CUSTOMIZING, identity: true, launcher: false },
     vm' = vm, unchangedClones, g' = g,
   }
 
@@ -252,12 +265,23 @@ module image_store {
     rec' = rec, unchangedClones, g' = g,
   }
 
-  /// The runner installed and checked, then `tart stop`, then `Verifying` written.
+  /// mayfly's launcher written into the booted base, `setup` run, and the digest it answers with
+  /// the one that was sent (ADR 0097 decision 1). Nothing is recorded yet: a crash after this step
+  /// leaves a `Customizing` base, which is retired like any other.
+  action installLauncher = all {
+    cp' = cp, seen' = seen, link' = link,
+    rec.state == CUSTOMIZING, vm.running, vm.ours, not(vm.launcher),
+    vm' = { ...vm, launcher: true },
+    rec' = rec, unchangedClones, g' = g,
+  }
+
+  /// The runner installed by that launcher and checked, then `tart stop`, then `Verifying` written
+  /// with the launcher's digest.
   action installAndStop = all {
     cp' = cp, seen' = seen, link' = link,
-    rec.state == CUSTOMIZING, vm.running,
+    rec.state == CUSTOMIZING, vm.running, vm.launcher,
     vm' = { ...vm, running: false },
-    rec' = { ...rec, state: VERIFYING },
+    rec' = { ...rec, state: VERIFYING, launcher: true },
     unchangedClones, g' = g,
   }
 
@@ -351,7 +375,7 @@ module image_store {
     intents.intersect(clones) == Set(),
     g' = { ...g, deletedWith: g.deletedWith.union(Set(facts)) },
     vm' = NO_VM,
-    rec' = { state: ABSENT, identity: false },
+    rec' = { state: ABSENT, identity: false, launcher: false },
     unchangedClones,
   }
 
@@ -361,7 +385,7 @@ module image_store {
   action recoverAbsent = all {
     cp' = cp, seen' = seen, link' = link,
     rec.state.in(Set(CUSTOMIZING, VERIFYING, RETIRING, READY)), not(vm.exists),
-    rec' = { state: ABSENT, identity: false },
+    rec' = { state: ABSENT, identity: false, launcher: false },
     vm' = vm, clones' = Set(), intents' = Set(), g' = g,
   }
 
@@ -504,7 +528,7 @@ module image_store {
   action foreignCreate = all {
     cp' = cp, seen' = seen, link' = link,
     not(vm.exists),
-    vm' = { exists: true, ours: false, running: false, intact: false },
+    vm' = { exists: true, ours: false, running: false, intact: false, launcher: false },
     rec' = rec, unchangedClones, g' = { ...g, nameTaken: true },
   }
 
@@ -512,7 +536,7 @@ module image_store {
   action replace = all {
     cp' = cp, seen' = seen, link' = link,
     vm.exists, vm.ours, not(vm.running),
-    vm' = { exists: true, ours: false, running: false, intact: false },
+    vm' = { exists: true, ours: false, running: false, intact: false, launcher: false },
     rec' = rec, unchangedClones, g' = { ...g, nameTaken: true },
   }
 
@@ -536,7 +560,7 @@ module image_store {
   action operatorResolves = all {
     cp' = cp, seen' = seen, link' = link,
     rec.state == QUARANTINED,
-    rec' = { state: ABSENT, identity: false },
+    rec' = { state: ABSENT, identity: false, launcher: false },
     vm' = { ...vm, ours: false },
     clones' = Set(), intents' = Set(), g' = g,
   }
@@ -664,7 +688,8 @@ module image_store {
   action step = {
     nondet j = JOBS.oneOf()
     any {
-      reserve, beginClone, cloneEffect, prove, boot, installAndStop, markReady,
+      reserve, beginClone, cloneEffect, prove, boot, installLauncher, installAndStop,
+      markReady,
       jobClone(j), jobCloneIntentOnly(j), jobGone(j),
       evict,
       recoverUnproven, recoverRetry, recoverStop, retire, recoverAbsent, recoverChanged,
@@ -681,14 +706,14 @@ module image_store {
   action prepareMaterialised = all {
     link.cached, not(link.recovering),
     link.issues == 0, rec.state == ABSENT, not(vm.exists),
-    rec' = { state: READY, identity: true },
-    vm' = { exists: true, ours: true, running: false, intact: true },
+    rec' = { state: READY, identity: true, launcher: true },
+    vm' = { exists: true, ours: true, running: false, intact: true, launcher: true },
     unchangedClones,
     cp' = CP_MATERIALISED,
     link' = { ...link, sent: true, sentIn: link.session, pulledIn: link.session, issues: 1 },
     g' = { ...g, materialisedWith: g.materialisedWith.union(Set({
       at: { owned: true, ready: true, integrity: true, stopped: true, noDeps: true,
-            quarantined: false },
+            quarantined: false, launcher: true },
       fresh: true,
     })) },
     seen' = seen,
@@ -714,6 +739,10 @@ module image_store {
   /// CloneAllowed(b) ⇒ Owned ∧ Ready ∧ IntegrityValid: every job clone was made under those.
   val cloneAllowedOnlyWhenOwnedReadyIntact =
     g.clonedWith.forall(f => f.owned and f.ready and f.integrity and f.stopped)
+
+  /// Every job clone was made from a base that holds the launcher its record names, so the host
+  /// speaks to a launcher of its own in every guest it starts (ADR 0097).
+  val clonedOnlyWithItsLauncher = g.clonedWith.forall(f => f.launcher)
 
   /// DeleteAllowed(b) ⇒ Owned ∧ Stopped ∧ NoUnresolvedDependents, and never a quarantined
   /// base: every deletion of the base.
@@ -752,6 +781,7 @@ module image_store {
   // Every invariant of the model, so a new one cannot be left out of a stage.
   val allInvariants = and {
     cloneAllowedOnlyWhenOwnedReadyIntact,
+    clonedOnlyWithItsLauncher,
     deleteAllowedOnlyWhenOwnedStoppedFree,
     clonesRecorded,
     materialisedOnlyFromReady,
@@ -764,7 +794,7 @@ module image_store {
   // ---- scenarios ----------------------------------------------------------------------------
 
   action toReady = reserve.then(beginClone).then(cloneEffect).then(prove).then(boot)
-    .then(installAndStop).then(markReady)
+    .then(installLauncher).then(installAndStop).then(markReady)
 
   // The build reaches Ready, a job clone is made from it, and once the job's VM is gone the
   // base is evicted.
@@ -791,6 +821,21 @@ module image_store {
       .expect(vm.running)
       .then(recoverStop).then(retire)
       .expect(rec.state == ABSENT and not(vm.exists) and allInvariants)
+  }
+
+  // A crash after the launcher was installed and before anything recorded it: the base is retired,
+  // and the next build installs it again.
+  run crashAfterTheLauncherRetiresTest = {
+    init.then(reserve).then(beginClone).then(cloneEffect).then(prove).then(boot)
+      .then(installLauncher).expect(vm.launcher and not(rec.launcher))
+      .then(recoverStop).then(retire).expect(rec.state == ABSENT and not(vm.exists))
+      .then(toReady).expect(rec.launcher and vm.launcher and allInvariants)
+  }
+
+  // The runner is never installed before the launcher that installs it.
+  run noRunnerWithoutTheLauncherTest = {
+    init.then(reserve).then(beginClone).then(cloneEffect).then(prove).then(boot)
+      .then(installAndStop.fail())
   }
 
   // A crash between `Retiring` and the delete: recovery deletes it; one whose VM a complete
@@ -883,7 +928,7 @@ module image_store {
   // A base still Verifying when the listing is taken resolves nothing either.
   run verifyingResolvesNothingTest = {
     init.then(issue).then(reserve).then(beginClone).then(cloneEffect).then(prove).then(boot)
-      .then(installAndStop).then(answerLost).then(observe)
+      .then(installLauncher).then(installAndStop).then(answerLost).then(observe)
       .expect(rec.state == VERIFYING and seen.vmListed and not(seen.listed))
       .then(resolve.fail())
   }
@@ -1089,8 +1134,23 @@ module image_store {
     cp' = cp, seen' = seen, link' = link,
     identityHolds, not(vm.running),
     g' = { ...g, deletedWith: g.deletedWith.union(Set(facts)) },
-    vm' = NO_VM, rec' = { state: ABSENT, identity: false },
+    vm' = NO_VM, rec' = { state: ABSENT, identity: false, launcher: false },
     clones' = clones, intents' = intents,
+  }
+
+  /// A build that skips the launcher and says it is there.
+  action installWithoutLauncher = all {
+    cp' = cp, seen' = seen, link' = link,
+    rec.state == CUSTOMIZING, vm.running,
+    vm' = { ...vm, running: false },
+    rec' = { ...rec, state: VERIFYING, launcher: true },
+    unchangedClones, g' = g,
+  }
+
+  run installWithoutLauncherIsFlaggedTest = {
+    init.then(reserve).then(beginClone).then(cloneEffect).then(prove).then(boot)
+      .then(installWithoutLauncher).then(markReady).then(jobClone(1))
+      .expect(not(clonedOnlyWithItsLauncher))
   }
 
   /// A clone that skips the fingerprint.
@@ -1107,7 +1167,7 @@ module image_store {
     cp' = cp, seen' = seen, link' = link,
     identityHolds, not(vm.running), intents.intersect(clones) == Set(),
     g' = { ...g, deletedWith: g.deletedWith.union(Set(facts)) },
-    vm' = NO_VM, rec' = { state: ABSENT, identity: false },
+    vm' = NO_VM, rec' = { state: ABSENT, identity: false, launcher: false },
     clones' = Set(), intents' = Set(),
   }
 
@@ -1116,7 +1176,7 @@ module image_store {
     cp' = cp, seen' = seen, link' = link,
     vm.exists, not(vm.running), intents.intersect(clones) == Set(),
     g' = { ...g, deletedWith: g.deletedWith.union(Set(facts)) },
-    vm' = NO_VM, rec' = { state: ABSENT, identity: false },
+    vm' = NO_VM, rec' = { state: ABSENT, identity: false, launcher: false },
     clones' = Set(), intents' = Set(),
   }
 
@@ -1264,7 +1324,8 @@ module image_store_traces {
   var pc: int
 
   pure val TO_READY = [
-    "reserve", "beginClone", "cloneEffect", "prove", "boot", "installAndStop", "markReady",
+    "reserve", "beginClone", "cloneEffect", "prove", "boot", "installLauncher",
+    "installAndStop", "markReady",
   ]
   pure val SENT_AT_RESTART_LISTED_RESOLVES =
     ["issue"].concat(TO_READY).concat(["newRun", "observe", "resolve"])
@@ -1282,6 +1343,7 @@ module image_store_traces {
     all { kind == "cloneEffect", S::cloneEffect },
     all { kind == "prove", S::prove },
     all { kind == "boot", S::boot },
+    all { kind == "installLauncher", S::installLauncher },
     all { kind == "installAndStop", S::installAndStop },
     all { kind == "markReady", S::markReady },
     all { kind == "issue", S::issue },
