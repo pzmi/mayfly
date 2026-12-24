@@ -235,6 +235,15 @@ SW7; `AckBeforeCommitJournal`.
 the server (PostgreSQL). Each adapter verifies its durability settings from the store itself at
 open and refuses to open a production store without them (§4.1, §4.2). Pinned by JC-26, SW7.
 
+The settings also ask that it survive a power cut or a kernel panic of the host. On Apple systems
+SQLite's `synchronous = FULL` calls plain `fsync`, which leaves the last commits in the drive's
+cache, so the SQLite adapter also sets `fullfsync` (every sync is a `fcntl(F_FULLFSYNC)`) and
+`checkpoint_fullfsync` on every connection, the reader's too, since the last one to close runs the
+checkpoint. Linux accepts and reads back both, and they change nothing there. *Limitation:* a
+read-back shows what was asked, not what the drive did, and SQLite falls back to `fsync` without a
+word on a file system that has no `F_FULLFSYNC`. No test here cuts the power: the real effect, and
+what it costs per commit, can only be checked on a Mac (HW-01, `doc/hw01.md`).
+
 Mapping to mayfly's system invariants: ES-I11 is I16; ES-I6 and ES-I1 carry I12 (a durable record
 precedes the GitHub ack); ES-I14 and ES-I18 carry I10 (an ambiguous effect stays `Unknown`).
 
@@ -691,7 +700,7 @@ across both and fails on a drift. Statement triggers on both engines refuse `UPD
 | Lease claim | `INSERT … ON CONFLICT DO UPDATE … WHERE consumer_lease.lease_until <= :now RETURNING fence`; `:now` from `StoreClock` read inside the transaction | the same with `now()` in a one-statement transaction (the database's clock) |
 | Advance / renew / release | in one `BEGIN IMMEDIATE`: check `fence = ? AND lease_until > :now`; then checkpoint `= max(…)`, `DELETE FROM stream_dispatch WHERE … AND marked <= ?to`, extend | `SELECT … FROM consumer_lease WHERE fence = $f AND lease_until > now() FOR UPDATE`; no row → `LeaseLost`; then the same writes |
 | Snapshot save | `INSERT … ON CONFLICT DO UPDATE … WHERE excluded.revision > aggregate_snapshot.revision` | the same |
-| Durability at open | `PRAGMA journal_mode` = `wal`, `synchronous` = 2 (`FULL`), `foreign_keys` = 1, read back and checked | `SHOW fsync`, `synchronous_commit`, `full_page_writes` = `on`, read back and checked |
+| Durability at open | `PRAGMA journal_mode` = `wal`, `synchronous` = 2 (`FULL`), `fullfsync` = 1, `checkpoint_fullfsync` = 1 (both of effect on Apple systems only), `foreign_keys` = 1, read back and checked on every connection | `SHOW fsync`, `synchronous_commit`, `full_page_writes` = `on`, read back and checked |
 | Commit outcome | an error from `COMMIT` → `OutcomeUnknown` (a lost `SQLITE_IOERR` on commit is ambiguous) | an error or lost connection after `COMMIT` was sent → `OutcomeUnknown`; any error before it → definite |
 | Payload type | `TEXT` holding JSON | `jsonb`; NUL (`\u0000`) refused at encode for both (JC-19), since `jsonb` refuses it |
 | Ids | 32-hex `TEXT` | `uuid` or 32-hex `text` (ES-09 decides; parity test compares the logical type) |

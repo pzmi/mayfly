@@ -346,8 +346,9 @@ transaction holds the expected revisions, the events, inline projections, dispat
 command receipt and the inbox entry that caused it; reactors are only kicks after commit and are
 never replayed. An architecture rule pins this (foundation §3).
 
-SQLite: WAL, `foreign_keys=ON`, `synchronous=FULL`, `busy_timeout`; a single writer thread is an
-implementation detail, never a premise. Migrations are forward-only, raw SQL, never edited once
+SQLite: WAL, `foreign_keys=ON`, `synchronous=FULL`, `fullfsync=ON` and `checkpoint_fullfsync=ON`
+(for macOS, where a plain `fsync` does not empty the drive's cache), `busy_timeout`; a single writer
+thread is an implementation detail, never a premise. Migrations are forward-only, raw SQL, never edited once
 released; a backup is taken automatically before every migration. Secrets never enter the journal.
 
 ### 5.3 Events

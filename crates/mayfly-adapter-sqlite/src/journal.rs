@@ -26,8 +26,9 @@ use crate::writer::{NotQueued, Worker};
 /// What the adapter requires of the engine's durability settings at open (ES-I19, JC-26).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Durability {
-    /// Production: `journal_mode` reads back `wal` and `synchronous` reads back `2` (`FULL`)
-    /// on every connection, or the store refuses to open.
+    /// Production: `journal_mode` reads back `wal`, `synchronous` reads back `2` (`FULL`), and
+    /// `fullfsync` and `checkpoint_fullfsync` read back `1` on every connection, or the store
+    /// refuses to open.
     #[default]
     Full,
     /// The test profile: the same settings are asked for, and a store where they did not take
@@ -142,42 +143,79 @@ fn open_error(error: &rusqlite::Error) -> OpenError {
     OpenError::Engine(read_error(error))
 }
 
-/// The durability problem with what a connection read back, if any (pinned by
-/// `should_name_the_setting_when_durability_does_not_read_back`).
-fn durability_problem(journal_mode: &str, synchronous: i64) -> Option<(&'static str, String)> {
-    if !journal_mode.eq_ignore_ascii_case("wal") {
-        return Some(("journal_mode", journal_mode.to_owned()));
-    }
-    if synchronous != 2 {
-        return Some(("synchronous", synchronous.to_string()));
-    }
-    None
+/// What a connection's durability settings read back as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Settings {
+    journal_mode: String,
+    synchronous: i64,
+    fullfsync: i64,
+    checkpoint_fullfsync: i64,
 }
 
-/// Opens and configures one connection: lock wait, WAL, `synchronous = FULL` and foreign keys,
-/// each read back.
+/// The durability problem with what a connection read back, if any (pinned by
+/// `should_name_the_setting_when_durability_does_not_read_back`).
+fn durability_problem(found: &Settings) -> Option<(&'static str, String)> {
+    if !found.journal_mode.eq_ignore_ascii_case("wal") {
+        return Some(("journal_mode", found.journal_mode.clone()));
+    }
+    [
+        ("synchronous", found.synchronous, 2),
+        ("fullfsync", found.fullfsync, 1),
+        ("checkpoint_fullfsync", found.checkpoint_fullfsync, 1),
+    ]
+    .into_iter()
+    .find(|(_, value, required)| value != required)
+    .map(|(setting, value, _)| (setting, value.to_string()))
+}
+
+fn setting(conn: &Connection, pragma: &str) -> Result<i64, OpenError> {
+    conn.query_row(pragma, [], |r| r.get(0))
+        .map_err(|e| open_error(&e))
+}
+
+/// Opens and configures one connection: lock wait, full flushes, WAL, `synchronous = FULL` and
+/// foreign keys, each setting read back. The crate's production code opens connections nowhere
+/// else, so the writers, the reader, the migrations and the copy taken before one all have them.
+///
+/// `synchronous = FULL` alone makes SQLite call plain `fsync` on Apple systems, which hands the
+/// bytes to the drive but does not make it write its cache out: a power cut or a kernel panic
+/// could take the last commits. `fullfsync` makes every sync a `fcntl(F_FULLFSYNC)`;
+/// `checkpoint_fullfsync` asks the same of checkpoints on its own, so they stay full if the first
+/// is ever given up for speed. They are asked for before WAL, so that the switch to it is synced
+/// the same way, and of the reader too: the last connection to close runs the checkpoint, and that
+/// may be the reader.
+///
+/// Elsewhere the bundled SQLite stores and reads back both flags and syncs as before, so they
+/// need no `#[cfg]`. A read-back shows what was asked, not what the drive did: on a file system
+/// without `F_FULLFSYNC`, SQLite falls back to `fsync` and says nothing. Only a Mac can show
+/// the real effect (`doc/hw01.md`).
+///
+/// Pinned by: `journal::tests::should_ask_for_full_flushes_when_any_connection_is_opened`.
 fn connect(path: &Path, options: &SqliteOptions) -> Result<Connection, OpenError> {
     let conn = Connection::open(path).map_err(|e| open_error(&e))?;
     conn.busy_timeout(options.busy_timeout)
+        .map_err(|e| open_error(&e))?;
+    conn.execute_batch("PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON;")
         .map_err(|e| open_error(&e))?;
     let journal_mode: String = conn
         .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
         .map_err(|e| open_error(&e))?;
     conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")
         .map_err(|e| open_error(&e))?;
-    let synchronous: i64 = conn
-        .query_row("PRAGMA synchronous", [], |r| r.get(0))
-        .map_err(|e| open_error(&e))?;
-    let foreign_keys: i64 = conn
-        .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
-        .map_err(|e| open_error(&e))?;
+    let found = Settings {
+        journal_mode,
+        synchronous: setting(&conn, "PRAGMA synchronous")?,
+        fullfsync: setting(&conn, "PRAGMA fullfsync")?,
+        checkpoint_fullfsync: setting(&conn, "PRAGMA checkpoint_fullfsync")?,
+    };
+    let foreign_keys = setting(&conn, "PRAGMA foreign_keys")?;
     if foreign_keys != 1 {
         return Err(OpenError::Durability {
             setting: "foreign_keys",
             found: foreign_keys.to_string(),
         });
     }
-    if let Some((setting, found)) = durability_problem(&journal_mode, synchronous)
+    if let Some((setting, found)) = durability_problem(&found)
         && options.durability == Durability::Full
     {
         return Err(OpenError::Durability { setting, found });
@@ -472,24 +510,35 @@ impl<H: StoreHooks> mayfly_control::recovery::StructureCheck for SqliteJournal<H
 
 #[cfg(test)]
 mod tests {
+    use mayfly_testkit::block_on;
+
     use super::*;
 
     #[test]
     fn should_name_the_setting_when_durability_does_not_read_back() {
         // given
         let readings = [
-            ("wal", 2),
-            ("WAL", 2),
-            ("memory", 2),
-            ("delete", 2),
-            ("wal", 1),
-            ("wal", 0),
+            ("wal", 2, 1, 1),
+            ("WAL", 2, 1, 1),
+            ("memory", 2, 1, 1),
+            ("delete", 2, 1, 1),
+            ("wal", 1, 1, 1),
+            ("wal", 0, 1, 1),
+            ("wal", 2, 0, 1),
+            ("wal", 2, 1, 0),
         ];
 
         // when
         let problems: Vec<_> = readings
-            .iter()
-            .map(|(mode, sync)| durability_problem(mode, *sync))
+            .into_iter()
+            .map(|(mode, synchronous, fullfsync, checkpoint_fullfsync)| {
+                durability_problem(&Settings {
+                    journal_mode: mode.to_owned(),
+                    synchronous,
+                    fullfsync,
+                    checkpoint_fullfsync,
+                })
+            })
             .collect();
 
         // then
@@ -502,8 +551,46 @@ mod tests {
                 Some(("journal_mode", "delete".to_owned())),
                 Some(("synchronous", "1".to_owned())),
                 Some(("synchronous", "0".to_owned())),
+                Some(("fullfsync", "0".to_owned())),
+                Some(("checkpoint_fullfsync", "0".to_owned())),
             ]
         );
+    }
+
+    fn full_flushes(conn: &Connection) -> Result<(i64, i64), Failure> {
+        let read = |pragma| {
+            conn.query_row(pragma, [], |r| r.get(0))
+                .map_err(|e| crate::classify::classify(&e))
+        };
+        Ok((
+            read("PRAGMA fullfsync")?,
+            read("PRAGMA checkpoint_fullfsync")?,
+        ))
+    }
+
+    #[test]
+    fn should_ask_for_full_flushes_when_any_connection_is_opened() {
+        // given
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let path = dir.path().join("journal.sqlite");
+        let options = SqliteOptions {
+            writers: NonZeroUsize::new(2).unwrap_or(NonZeroUsize::MIN),
+            ..SqliteOptions::new(Millis::new(1))
+        };
+        let journal = SqliteJournal::open(&path, options).unwrap_or_else(|e| panic!("{e}"));
+
+        // when
+        let writers = [
+            block_on(journal.write(full_flushes)),
+            block_on(journal.write(full_flushes)),
+        ];
+        let reader = block_on(journal.read(full_flushes));
+        let unasked = Connection::open(&path).unwrap_or_else(|e| panic!("{e}"));
+
+        // then: the engine's own default is off, so the ones above were asked for
+        assert_eq!(writers, [Ok((1, 1)), Ok((1, 1))]);
+        assert_eq!(reader, Ok((1, 1)));
+        assert!(matches!(full_flushes(&unasked), Ok((0, 0))));
     }
 
     #[test]
