@@ -2019,6 +2019,7 @@ impl Daemon<'_> {
             async move {
                 let mut done = false;
                 let mut held = false;
+                let mut hypervisor_refuses = false;
                 loop {
                     let observation = tokio::select! {
                         biased;
@@ -2062,6 +2063,17 @@ impl Daemon<'_> {
                             }
                         }
                         continue;
+                    }
+                    if let ObservationKind::CapacityReported(report) = &observation.kind {
+                        let refuses = mayfly_control::inbox::hypervisor_refuses(report);
+                        if refuses && !hypervisor_refuses {
+                            tracing::warn!(
+                                macos_guests = report.used.macos_guests,
+                                configured = report.totals.macos_guests,
+                                "hypervisor_refused_macos_guest"
+                            );
+                        }
+                        hypervisor_refuses = refuses;
                     }
                     // only what the inbox recorded may prove a VM absent (CP-06)
                     if inbox.record(&observation).await.is_ok() {

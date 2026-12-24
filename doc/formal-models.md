@@ -931,6 +931,8 @@ Pressure (CP-16) is three flags of the data plane, memory, disk and the hypervis
 cleared by `pressureChanges` in both relations: `dpFits` refuses what needs a flagged dimension, and
 `dpReport` carries the flags beside unchanged totals. The hypervisor's limit is reported too when the
 macOS guests in use reach the total, as the ledger does, and `macosPressed` tells the two apart.
+The hypervisor's refusal of a start (CP-18) is that flag being set; its end, seen or lapsed, is the
+flag being cleared: the model lets either happen at any time.
 `noReservationUnderPressure` reads the report's flags, not the limits `reserve` is guarded by, so
 dropping the memory flag from `limMem` (mutant 30) makes simulation of `admitStep` report it.
 `startAttempt` plans on the report as read (`roomAtAll`), and `startOnEarlierRead` on the one before

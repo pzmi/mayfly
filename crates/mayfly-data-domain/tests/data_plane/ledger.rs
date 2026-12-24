@@ -1008,3 +1008,102 @@ fn should_give_a_clone_its_bases_guest_when_the_base_is_known_from_the_image_lis
     assert_eq!(ledger.vms[&vm(1)].guest, Some(GuestOs::Linux));
     assert!(started.is_ok(), "{started:?}");
 }
+
+/// A host with a macOS VM running (attempt 1), one stopped (attempt 2) and a stopped Linux VM
+/// (attempt 3), whose hypervisor refused a macOS guest although the totals leave one free.
+fn refused_by_the_hypervisor(lapses: Millis) -> Ledger {
+    let mut ledger = ledger(roomy());
+    ledger.vms.insert(vm(1), known(GuestOs::Macos));
+    ledger.vms.insert(vm(2), known(GuestOs::Macos));
+    ledger.vms.insert(vm(3), known(GuestOs::Linux));
+    ledger.commit((EPOCH, DirectiveId::from_u128(1)), &start(1));
+    ledger.remember_hypervisor_refusal(lapses);
+    ledger
+}
+
+const NO_MACOS_GUEST: RefusalReason = RefusalReason::InsufficientResources {
+    dimension: ResourceDimension::MacosGuests,
+};
+
+#[test]
+fn should_admit_no_macos_guest_until_one_ends_when_the_hypervisor_refused_one() {
+    // given
+    let mut ledger = refused_by_the_hypervisor(Millis::new(1_000));
+
+    // when: time passes, then the running macOS guest is stopped
+    ledger.recheck_hypervisor(Millis::new(999));
+    let standing = (ledger.admits(&start(2)), ledger.admits(&start(3)).is_ok());
+    let reported = ledger.report();
+    ledger.commit(
+        (EPOCH, DirectiveId::from_u128(2)),
+        &DirectiveKind::StopVm {
+            grace: Millis::new(1),
+            proof: super::support::proof(1),
+        },
+    );
+    ledger.recheck_hypervisor(Millis::new(999));
+
+    // then: a Linux VM starts all along
+    assert_eq!(standing, (Err(NO_MACOS_GUEST), true));
+    assert!(reported.used.macos_guests < reported.totals.macos_guests);
+    assert!(
+        reported
+            .reasons
+            .contains(&CapacityConstraint::HypervisorLimit)
+    );
+    assert!(ledger.admits(&start(2)).is_ok());
+    assert!(
+        !ledger
+            .report()
+            .reasons
+            .contains(&CapacityConstraint::HypervisorLimit)
+    );
+}
+
+#[test]
+fn should_admit_a_macos_guest_again_when_one_that_started_after_the_refusal_ends() {
+    // given: a foreign macOS guest seen only after the refusal
+    let mut ledger = refused_by_the_hypervisor(Millis::new(1_000));
+    ledger.probe.foreign.macos_guests = 1;
+    ledger.probe.totals.macos_guests = 4;
+    ledger.recheck_hypervisor(Millis::new(1));
+    let standing = ledger.admits(&start(2));
+
+    // when
+    ledger.probe.foreign.macos_guests = 0;
+    ledger.recheck_hypervisor(Millis::new(2));
+
+    // then
+    assert_eq!(standing, Err(NO_MACOS_GUEST));
+    assert!(ledger.admits(&start(2)).is_ok());
+}
+
+#[test]
+fn should_keep_the_refusal_when_only_a_reservation_of_a_macos_guest_ends() {
+    // given: another start set aside when the hypervisor refused
+    let mut ledger = ledger(roomy());
+    ledger.vms.insert(vm(1), known(GuestOs::Macos));
+    ledger.vms.insert(vm(2), known(GuestOs::Macos));
+    let key = (EPOCH, DirectiveId::from_u128(1));
+    assert_eq!(ledger.reserve(key, &start(1)), Ok(()));
+    ledger.remember_hypervisor_refusal(Millis::new(1_000));
+
+    // when: that start fails too
+    ledger.release(key);
+    ledger.recheck_hypervisor(Millis::new(1));
+
+    // then
+    assert_eq!(ledger.admits(&start(2)), Err(NO_MACOS_GUEST));
+}
+
+#[test]
+fn should_admit_a_macos_guest_again_when_the_hypervisors_refusal_lapsed() {
+    // given
+    let mut ledger = refused_by_the_hypervisor(Millis::new(1_000));
+
+    // when
+    ledger.recheck_hypervisor(Millis::new(1_000));
+
+    // then
+    assert!(ledger.admits(&start(2)).is_ok());
+}

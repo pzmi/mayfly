@@ -61,10 +61,11 @@ pub enum VmError {
     /// (I10, ADR 0025).
     Ambiguous(Ambiguity),
     /// Nothing happened: the hypervisor refused another running macOS guest (a `start` only,
-    /// domain-model §9.2). Definite like [`VmError::Definite`] and answered `effect_failed` the
-    /// same way (pinned by `executor::tests::should_answer_a_hypervisor_refusal_as_a_definite_failure_when_a_start_meets_the_limit`);
-    /// kept apart so the refusal can be reported as `HypervisorLimitHit`, which the executor
-    /// does not emit yet.
+    /// domain-model §9.2). Definite like [`VmError::Definite`], but the host's answer, not the
+    /// image's failure: refused `insufficient_resources{macos_guests}`, and the capacity report
+    /// then shows the limit (`DataPlane::hypervisor_refused`, CP-18). `HypervisorLimitHit` is not
+    /// sent: the report says it. Pinned by
+    /// `tests/executor/main.rs::should_try_a_macos_start_again_when_the_hypervisors_refusal_lapsed`.
     HypervisorLimit,
 }
 

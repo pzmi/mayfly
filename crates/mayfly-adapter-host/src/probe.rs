@@ -199,9 +199,9 @@ pub fn slept(before: Clocks, now: Clocks) -> Duration {
 /// The ledger's host reading from the host's readings, the operator's configuration and the
 /// foreign VMs. Totals are physical memory and the volume's size; what is actually free is
 /// watched by the two low-water marks, which stop what needs that dimension (F17). The
-/// hypervisor's own refusal is not something the host shows: the provider answers it as
-/// `HypervisorLimitHit`, so the probe never sets [`HostReading::hypervisor_limit`], and the
-/// ledger still stops macOS guests at [`HostConfig::macos_guests`], foreign ones included.
+/// hypervisor's own refusal is not something the host shows, so the probe never sets
+/// [`HostReading::hypervisor_limit`]: the ledger remembers it from the start it met, and
+/// still stops macOS guests at [`HostConfig::macos_guests`], foreign ones included.
 ///
 /// Slots not configured are measured ([`vm_slots`]) from `cpus`; when the CPUs could not be
 /// read (`None`) the slot count is not known, so `vm_slots` is reported unsized (no slot is

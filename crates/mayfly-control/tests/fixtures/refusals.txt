@@ -1,0 +1,52 @@
+What follows from each refusal (CP-18). A refusal is definite: the effect did not start. Every
+row is compared with the code by tests/store/refusals.rs, which finds the reasons itself, so a
+row changes only in the commit that changes what the code does. Whether a reason counts for the
+breaker follows the owner's rules (CP-06, rules 1, 2 and 5): a try the host turned down does not.
+It covers an attempt's directives. Image placements read a refusal by a rule of their own (CP-26).
+
+1. How the control plane reads the data plane's reason (mayfly_control::inbox::refusal).
+
+| protocol's reason | read as |
+|:--|:--|
+| insufficient_resources | insufficient_resources |
+| capacity_unknown | insufficient_resources |
+| proof_mismatch | proof_mismatch |
+| protected_target | proof_mismatch |
+| target_absent | target_absent |
+| safe_mode | safe_mode |
+| deadline_expired | effect_failed |
+| effect_failed | effect_failed |
+
+No protocol's reason is read as stale_epoch: a directive of an older session is answered with an
+unknown outcome, not with a refusal. The data plane itself answers effect_failed for a definite
+failure of the provider or the guest, and for a launch whose config it does not hold (any more).
+The hypervisor's refusal of another macOS guest is the host's: insufficient_resources.
+
+2. What the attempt, the breaker and the reconciler make of it, when every try is refused for the
+same reason. The first columns name the refused directive.
+
+  retry        it is sent again until the retry budget is spent; without it, the first refusal
+               decides
+  retired      the attempt ends, its VM (if there is one) is cleaned up
+  quarantined  the VM is kept for the operator and holds its slot
+  vanished     the VM is recorded as gone, and the attempt ends
+  goes on      nothing is retried; the cleanup continues without the diagnostics
+  stays        the VM stays in quarantine, running
+  counts       the pool's breaker counts the attempt as a failure of its image
+
+"holds the host": the reconciler admits nothing more there until a newer capacity report. "clone,
+verify" also speaks for the fresh verification of an activation. A stop or delete does not count by
+itself: the attempt was over. Its VM found gone does (CP-06).
+
+Every cell is walked, with two limits: each row meets one reason on every try, never a mix, and
+"holds the host" is walked with a refused clone only (the projection it reads takes the reason
+from any directive alike).
+
+| attempt's reason | clone, verify | start | launch | diagnostics | stop | delete | stop in quarantine | holds the host |
+|:--|:--|:--|:--|:--|:--|:--|:--|:--|
+| insufficient_resources | retry, retired | retry, retired | retired | goes on | retry, quarantined | retry, quarantined | retry, stays | yes |
+| safe_mode | retry, retired | retry, retired | retired | goes on | retry, quarantined | retry, quarantined | retry, stays | no |
+| stale_epoch | retry, retired | retry, retired | retired | goes on | retry, quarantined | retry, quarantined | retry, stays | no |
+| proof_mismatch | retry, retired, counts | quarantined | quarantined | goes on | quarantined | quarantined | retry, stays | no |
+| target_absent | retry, retired, counts | vanished, counts | retired, counts | goes on | vanished, counts | retry, quarantined | vanished | no |
+| effect_failed | retry, retired, counts | retry, retired, counts | retired, counts | goes on | retry, quarantined | retry, quarantined | retry, stays | no |

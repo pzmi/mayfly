@@ -9,8 +9,9 @@
 //!   `AttemptRetired{stage_failed}` when the attempt retired at once. When the host declined the
 //!   last try (no room, safe mode, a stale epoch) nothing was tried and it is no failure (owner,
 //!   2026-12-23; the stale epoch is the implementer's reading). Only that last answer decides,
-//!   whatever the budget's earlier tries met. `deadline_expired` and the hypervisor's own refusal
-//!   reach the attempt as `effect_failed`, so they count;
+//!   whatever the budget's earlier tries met. The hypervisor's refusal of a macOS guest is the
+//!   host's too: the data plane answers it `insufficient_resources` (CP-18). `deadline_expired`
+//!   reaches the attempt as `effect_failed`, so it counts;
 //! - `AttemptRetired{launch_refused}`: the runner's launch was tried and failed (owner,
 //!   2026-12-23), unless the host declined to try it, as above;
 //! - `AttemptRetired{jit_presumed_leaked}` of an attempt whose launch's outcome stayed unknown and

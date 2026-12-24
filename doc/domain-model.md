@@ -169,7 +169,7 @@ registrations are reaped once GitHub reports them offline or abandoned.
 
 **U10 Disk low / foreign macOS guest.** EXE `CapacityReported{free shrinks: disk | macOS slots
 held by a foreign guest}` → FLT `CapacityReportApplied` (and `DiskLowWaterCrossed` below the
-reserve) | EXE refusal `DirectiveRefused{insufficient_resources}` or `HypervisorLimitHit` →
+reserve) | EXE refusal `DirectiveRefused{insufficient_resources}`, the hypervisor's own included (CP-18) →
 `AdmissionClosed{cause}` / admissible shrinks → DEM
 `ReportedMaxChanged{reason}` at the next poll (≤ one long-poll of lag).
 
@@ -668,9 +668,9 @@ observation; the proposed operator assertion was declined (OD10, ADR 0025).
   the hypervisor's limit with fewer macOS guests in use than the total) is recorded with nothing
   to deliver, like an unknown one (ADR 0052): the data plane refuses every VM that needs it,
   whatever is free. A VM that does not need the dimension is still admitted. The next report
-  without the pressure restores it. The hypervisor's limit is part of the rule, but nothing sets it
-  below the total yet: the probe cannot see it, and a start the hypervisor refuses is answered
-  `effect_failed` (CP-18).
+  without the pressure restores it. The hypervisor's own limit shows only when a start meets it:
+  the data plane answers that start `insufficient_resources{macos_guests}` and reports
+  `hypervisor_limit` until a macOS guest ends, 5 min at most (CP-18).
 
 ### 6.3.1 The capacity carve: properties and policy (KER-05D, ADR 0069)
 
@@ -1329,7 +1329,7 @@ only code that knows wire shapes; the domain sees neither JSON nor HTTP.
   or `InventoryIncomplete` (any parse or exit failure; I25), except that a listed VM whose
   `get` answers Tart's exact missing-VM shape went meanwhile and is left out of a complete
   listing (DP-10); exit codes → `Definite`/`Ambiguous`; "2 macOS guests running"
-  refusal → `HypervisorLimitHit`; version string → capability set checked against fixture
+  refusal → `insufficient_resources{macos_guests}` (CP-18); version string → capability set checked against fixture
   versions (unsupported → admission closed, R12).
 - **Process model when the daemon dies (OD1, decided: ADR 0037):** each VM runs under a per-VM
   shim, `mayfly vm-shim`, started with `setsid`; the shim runs `tart run` as its child with stdio

@@ -100,6 +100,13 @@ pub struct Config {
 /// The least period of the runner-status reads, whatever [`Config::status_every`] says.
 pub const MIN_STATUS_EVERY: Millis = Millis::new(1_000);
 
+/// How long the hypervisor's refusal of a macOS guest stands when no macOS guest is seen to end.
+/// What took the last guest may be nothing mayfly lists (another app, another account), so its end
+/// may go unseen; after this long one more start is tried. Until then the host takes no macOS guest,
+/// so a limit that lasts costs one clone per period. Pinned by
+/// `tests/executor/main.rs::should_try_a_macos_start_again_when_the_hypervisors_refusal_lapsed`.
+pub const HYPERVISOR_RETRY: Millis = Millis::new(300_000);
+
 /// The ports the executor drives.
 #[derive(Debug, Clone)]
 pub struct Ports<V, I, G, H, C, D> {
@@ -443,7 +450,8 @@ async fn bounded<C: ProcessClock, F: Future>(clock: &C, due: Millis, work: F) ->
 fn outcome<T>(result: Result<T, VmError>, applied: impl FnOnce(T) -> ObservationKind) -> Stimulus {
     match result {
         Ok(value) => Stimulus::Applied(applied(value)),
-        Err(VmError::Definite | VmError::HypervisorLimit) => Stimulus::Failed,
+        Err(VmError::Definite) => Stimulus::Failed,
+        Err(VmError::HypervisorLimit) => Stimulus::HypervisorRefused,
         Err(VmError::Ambiguous(cause)) => Stimulus::Ambiguous(cause.reason()),
     }
 }
@@ -641,7 +649,7 @@ where
         };
         core.last_report = None;
         // the session opens with its capacity report, then the exits an earlier session reported
-        core.capacity_on_change(&mut run);
+        core.capacity_on_change(&mut run, ports.clock.monotonic());
         for exited in core.runners.resend(epoch, &core.plane.ledger.vms) {
             run.unsolicited(exited);
         }
@@ -650,7 +658,7 @@ where
                 core.complete(ports, &mut run, work);
             }
             core.start_ready(ports, &mut run);
-            core.capacity_on_change(&mut run);
+            core.capacity_on_change(&mut run, ports.clock.monotonic());
             let flushed = flush(
                 ports,
                 sink,
@@ -711,7 +719,7 @@ where
             let work = poll_fn(|cx| run.in_flight.poll_next(cx)).await;
             core.complete(ports, &mut run, work);
         }
-        core.capacity_on_change(&mut run);
+        core.capacity_on_change(&mut run, ports.clock.monotonic());
         core.plane.link(LinkStimulus::Hello);
         if let SessionEnd::SourceClosed(_) = end {
             // The source ended; the sink may still take what the drain settled.
@@ -988,7 +996,9 @@ impl Core {
 
     /// Sends `CapacityReported` when the report differs from the last one sent (ADR 0024);
     /// [`Executor::serve`] clears the last one first, so a session opens with one.
-    fn capacity_on_change(&mut self, run: &mut Run<'_>) {
+    /// A hypervisor's refusal that no longer stands at the monotonic `now` is forgotten first.
+    fn capacity_on_change(&mut self, run: &mut Run<'_>, now: Millis) {
+        self.plane.ledger.recheck_hypervisor(now);
         let mut now = self.plane.ledger.clone().report();
         now.report_id = 0;
         if self.last_report.as_ref() == Some(&now) {
@@ -1317,6 +1327,13 @@ impl Core {
                 {
                     self.runners.launched(vm);
                 }
+                let stimulus = match stimulus {
+                    Stimulus::HypervisorRefused => {
+                        let lapses = after(ports.clock.monotonic(), HYPERVISOR_RETRY);
+                        self.plane.hypervisor_refused(key.0, key.1, lapses)
+                    }
+                    other => other,
+                };
                 let overdue = run.running.remove(&key).is_some_and(|r| r.overdue);
                 if !overdue {
                     let progress = self.plane.finish(key.0, key.1, stimulus);
@@ -1482,7 +1499,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn should_answer_a_hypervisor_refusal_as_a_definite_failure_when_a_start_meets_the_limit() {
+    fn should_read_a_hypervisor_refusal_as_the_hosts_when_a_start_meets_the_limit() {
         // given
         let refused: Result<(), VmError> = Err(VmError::HypervisorLimit);
 
@@ -1490,6 +1507,6 @@ mod tests {
         let stimulus = outcome(refused, |()| ObservationKind::HypervisorLimitHit);
 
         // then
-        assert_eq!(stimulus, Stimulus::Failed);
+        assert_eq!(stimulus, Stimulus::HypervisorRefused);
     }
 }

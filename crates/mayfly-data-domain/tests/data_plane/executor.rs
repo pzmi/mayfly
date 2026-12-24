@@ -8,7 +8,7 @@ use mayfly_data_domain::{
 };
 use mayfly_domain::{Deadline, DirectiveId, Epoch, Generation, Millis, ProviderInstanceId, Sample};
 use mayfly_protocol::{
-    DirectiveKind, DirectiveTag, InventoryGap, Mode, ObservationKind, RefusalReason,
+    DirectiveKind, DirectiveTag, GuestOs, InventoryGap, Mode, ObservationKind, RefusalReason,
     ResourceDimension, UnknownReason, Welcome,
 };
 
@@ -1187,4 +1187,80 @@ fn should_name_the_proof_only_when_the_kind_is_destructive() {
 
     // then
     assert_eq!(with_proof, [DirectiveTag::StopVm, DirectiveTag::DeleteVm]);
+}
+
+fn start(n: u128) -> DirectiveKind {
+    DirectiveKind::StartVm {
+        vm_name: vm(n),
+        run_options: super::support::run_options(),
+    }
+}
+
+/// A session on a host with a stopped VM of `guest` for attempts 1 and 2, the start of the first
+/// under way; and how the hypervisor's refusal of it ended.
+fn refused_start(guest: GuestOs) -> (DataPlane, Progress) {
+    let mut ledger = ledger(roomy());
+    for n in [1, 2] {
+        ledger.vms.insert(
+            vm(n),
+            mayfly_data_domain::VmUse {
+                guest: Some(guest),
+                running: false,
+                memory_bytes: None,
+                disk_bytes: Some(80 * super::support::GIB),
+            },
+        );
+    }
+    let mut dp = open_with(Mode::Normal, ledger);
+    let id = DirectiveId::from_u128(1);
+    let first = receive_through(&mut dp, &directive(1, EPOCH, start(1)));
+    assert_eq!(first, Receipt::Execute);
+    let stimulus = dp.hypervisor_refused(EPOCH, id, Millis::new(9_000));
+    let ended = dp.finish(EPOCH, id, stimulus);
+    (dp, ended)
+}
+
+#[test]
+fn should_refuse_every_macos_start_when_the_hypervisor_refused_one() {
+    // given
+    let no_macos_guest = refused(RefusalReason::InsufficientResources {
+        dimension: ResourceDimension::MacosGuests,
+    });
+
+    // when
+    let (mut dp, first) = refused_start(GuestOs::Macos);
+    let second = receive_through(&mut dp, &directive(2, EPOCH, start(2)));
+
+    // then
+    assert_eq!(progress_kind(&first), no_macos_guest);
+    assert_eq!(reply_kind(&second), no_macos_guest);
+    assert!(dp.ledger.reservations.is_empty());
+}
+
+#[test]
+fn should_answer_effect_failed_when_the_hypervisor_refused_a_vm_that_is_not_macos() {
+    // given
+    let failed = refused(RefusalReason::EffectFailed);
+
+    // when
+    let (mut dp, first) = refused_start(GuestOs::Linux);
+    let second = receive_through(&mut dp, &directive(2, EPOCH, start(2)));
+
+    // then: nothing is remembered of it
+    assert_eq!(progress_kind(&first), failed);
+    assert_eq!(second, Receipt::Execute);
+    assert_eq!(dp.ledger.hypervisor_refusal, None);
+}
+
+#[test]
+fn should_answer_nothing_as_the_hosts_when_the_hypervisor_refused_no_start_of_the_session() {
+    // given
+    let mut dp = open();
+
+    // when
+    let got = dp.hypervisor_refused(EPOCH, DirectiveId::from_u128(7), Millis::new(9_000));
+
+    // then
+    assert_eq!(got, Stimulus::Failed);
+    assert_eq!(dp.ledger.hypervisor_refusal, None);
 }

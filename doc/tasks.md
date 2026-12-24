@@ -253,6 +253,12 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | CP-20 | A capacity report that could not be recorded is asked for again | CP-19 | opus | |
 | CP-21 | `mayfly status` and `doctor` say why a job waits | CP-16 | opus | |
 | CP-22 | A reservation that cannot start is released at once when another host has room, model first | CP-16 | opus | |
+| CP-23 | A refusal of something never tried does not count for the breaker, model first; before the first tag | CP-18, CP-20 | opus | |
+| CP-24 | A VM found gone after its job is no failure of the image, model first | CP-18 | opus | |
+| CP-25 | A cleanup the host declines waits instead of quarantining, model first | CP-18, CP-20 | opus | |
+| CP-26 | An image placement the host declines waits for room, model first; before the first tag | CP-18, CP-20, CP-23 | opus | |
+| CP-27 | Preparing a base takes its memory and macOS guest on both planes, model first | CP-18, CP-26 | opus | |
+| CP-28 | A table of what the data plane makes of each provider, image, guest and launch error | CP-18 | opus | |
 | DP-08 | Image listing on the link: resolve `Unknown` placements after a restart | CP-07, VER-09 | opus | |
 | DP-09 | Observe a runner's exit: `RunnerExited` from the guest's runner status | DP-05, LNK-02, RT-07 | opus | |
 | DP-10 | A VM gone between `tart list` and `tart get` is observed absent; the listing stays complete, model first | DP-04, TART-01, DEC-07 | opus | |
@@ -338,7 +344,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | HW-01 | (owner) Run `cargo xtask hw01` on the owner's Mac and send the report | HW-01X | sonnet | |
 | GH-00 | (owner) Live remainder of the scale-set spec, folded into HW-02 | GH-00R, GH-03 | sonnet | |
 | HW-02 | (owner) Live GitHub scale set on a disposable organisation | GH-04, HW-01, GH-00, IMG-01 | sonnet | |
-| HW-03 | (owner) Canary next to Tartelet, then cutover | E2E-02, HW-02, OPS-03, OPS-12, CP-11, CP-16, CP-19, CP-20, CP-21; CP-06 and CP-12 before the cutover | sonnet | |
+| HW-03 | (owner) Canary next to Tartelet, then cutover | E2E-02, HW-02, OPS-03, OPS-12, CP-11, CP-16, CP-19, CP-20, CP-21, CP-23, CP-26, CP-27; CP-06 and CP-12 before the cutover | sonnet | |
 
 ## Tasks
 
@@ -1507,11 +1513,10 @@ stream released (`mayfly-composition`'s
 `src/consume.rs::should_leave_no_lease_when_cancelled_during_a_catch_up`), unless it takes more than
 5 s.
 Limits: a job whose `JobStarted` and `JobCompleted` were both lost counts as an unbound exit; an
-attempt already on its way when the breaker trips still runs its course; `deadline_expired` and the
-hypervisor's own refusal of a macOS guest reach the attempt as `effect_failed`, so they still
-count; a launch whose config the data plane does not hold (the link lost it, its deadline passed, a
-restart emptied it) is refused `effect_failed` like one that failed in the guest, and counts:
-nothing the control plane receives tells the two apart without a new protocol value; once an operator resolves a quarantine
+attempt already on its way when the breaker trips still runs its course; `deadline_expired` and a
+launch whose config the data plane does not hold (the link lost it, its deadline passed, a restart
+emptied it) reach the attempt as `effect_failed`, so they count: the table of every reason and what
+follows from it is `crates/mayfly-control/tests/fixtures/refusals.txt` (CP-18); once an operator resolves a quarantine
 with a delete, a vanish counts again.
 As built (CP-06b): the durable consumer `quarantine_policy` (`mayfly_control::quarantine`) holds
 the lease and opens the case; the loop `mayfly_composition::attention` escalates (4 h, 24 h:
@@ -2465,10 +2470,9 @@ capacity correctly, so it is one release.
   refusal its report still shows the pressure, and nothing is placed until the probe, read every
   30 s, no longer does. Each time the pressure comes back it can cost the attempts then under way.
   The probe has one threshold and no hysteresis; none is added here.
-- **The hypervisor's limit is read, but nothing sets it yet.** The host probe cannot see the
-  hypervisor's refusal (`HostReading::hypervisor_limit` is always false), and the executor answers a
-  start the hypervisor refused `effect_failed`. Today the reason only ever says that the macOS guests
-  in use reach the total. CP-18 makes the data plane report the refusal.
+- **The hypervisor's limit** below the total is something no probe can see
+  (`HostReading::hypervisor_limit` is always false): the data plane reports it once a start met it
+  (CP-18).
 Limits: neither `mayfly status` nor `doctor` says that a host is under pressure, or that this is why a
 job waits (CP-21). The plan's hold reason, which nothing shows yet, names the dimension without capacity, or
 `quarantine_held` where a quarantined VM's holds would make room for one, even under pressure. Image
@@ -2517,7 +2521,9 @@ Facts, read in the code on 2026-12-24:
 Accept: `status` says, per host and pool, why jobs wait and how many, in words an operator can act on
 (for example "host short of memory, 1 job waiting"), and `doctor` names the pressure and what to do;
 `--json` carries the same as a stable code; tests for memory, disk, macOS guests, an unknown
-dimension, a quarantined VM and no reason at all.
+dimension, the hypervisor's own refusal of a macOS guest (CP-18: a limit that never lifts shows only as
+a WARNING each time a start meets it, about every 5 min), a host on which directives keep expiring
+(CP-23), a placement that waits for the host (CP-26), a quarantined VM and no reason at all.
 
 #### CP-22 A reservation that cannot start is released at once when another host has room
 Open; from CP-16's review. Cites: CP-10, CP-16; `reconcile::has_room_at_all`. A reservation whose
@@ -2526,6 +2532,101 @@ even while another host could take the job at once.
 Accept: model first; a reservation that never started, on a host whose report admits no VM of its
 size, is released in the same pass when another host has room for it, and keeps its place when none
 has; no job is given two VMs; a host that flaps does not make the reservation move back and forth.
+
+#### CP-23 A refusal of something never tried does not count
+Open; from CP-18's review; before HW-03. Cites: CP-06's rules 1 and 2, CP-18; ADR 0066; `doc/event-store.md`
+§6. The orchestrator's decision with an advisor (2026-12-24), reading the owner's rules: rule 1 for what was
+never tried, rule 2 for a launch that failed.
+- `deadline_expired` does not count, and holds the host until a newer capacity report, as
+  `insufficient_resources` does. The protocol already has the reason; the inbox folds it into
+  `effect_failed`. A host whose directives always expire then admits nothing and trips nothing, so the
+  first one is a WARNING and a reason in `status` (CP-21).
+- A launch whose one-time config the data plane no longer holds does not count when the config was taken
+  in an earlier session (a restart or a lost link emptied it), and counts when it was taken in the same
+  one, where only a fault of mayfly explains it. The data plane says so with a new refusal,
+  `launch_config_absent`, at protocol 1.7; a session below 1.7 is written `effect_failed`, as
+  `target_absent` was, and an older control plane counts it as today.
+**Must land before the first tag.** Both add a value to the journal's `DirectiveRefused`, which an older
+build cannot read. ADR 0066 gives the reason one commit is enough: "No release has been cut, so no
+journal holds the old shape; after the first release such a change ships as prepare then activate."
+To check at intake: that the attempt's events say in which epoch the config was taken; if not, an
+optional field.
+Model: `formal/breaker.qnt` (`failureAt`).
+Accept: rows of both reasons in `refusals.txt`, walked; golden fixtures of both values;
+`DETERMINISM_CASES` extended. Tests: nothing counts when the last try expired before it started; the host
+is held after an expiry until a newer report; nothing counts for a config taken in an earlier session,
+and the launch counts for one taken in its own; `effect_failed` is written below 1.7.
+
+#### CP-24 A VM found gone after its job is no failure
+Open; from CP-18's review. Cites: P15; CP-06's rule 4. The orchestrator's decision with an advisor
+(2026-12-24): it narrows P15's sentence that a vanish counts unless the attempt was quarantined, and is
+to be recorded there as the orchestrator's reading, not as the owner's. After a `job_done` retirement a
+vanished VM says nothing about the image; before or during a job, and in the cleanup of any other
+retirement, it counts as today. The event is recorded either way. It cannot loop: each needs a
+completed job.
+Model: `formal/breaker.qnt`.
+Accept: P15 and the table's text changed in the same commit. Tests: nothing counts when the VM vanishes
+after a `job_done` retirement; it counts when it vanishes during a job, and in a surplus cleanup.
+
+#### CP-25 A cleanup the host declines waits
+Open; from CP-18's review. Cites: ADR 0025, I28; CP-18. The orchestrator's decision with an advisor
+(2026-12-24). Today a stop or delete the host declined twice (no room, safe mode, a stale epoch)
+quarantines the VM, which holds its slot until an operator acts. Quarantine is for an ownership or an
+outcome that cannot be proven, and "not now" is neither. The attempt stays in cleanup and keeps its
+lease, and the directive is issued again after a newer capacity report or in a new session, one try for
+each. The delete still needs its full proof; `proof_mismatch` and `target_absent` are unchanged. Not
+through `CleanupHeld`, which means a runner still active on GitHub.
+Model: `formal/lifecycle.qnt` and `formal/quarantine.qnt`, with the invariant that nothing is quarantined
+without a doubt about ownership or outcome.
+Accept: the stop and delete cells of the host's reasons read "waits"; the glossary's "Quarantine" agrees.
+Tests: the lease is kept while the host declines a delete; the delete is sent again on a newer report,
+and in a new session; a proof that does not match still quarantines.
+
+#### CP-26 An image placement the host declines waits for room
+Open; from CP-18's review; before HW-03. Cites: P17; ADR 0024; `placement::decide`, `placement::policy`.
+The orchestrator's decision with an advisor (2026-12-24). Any refusal of a pull or first materialisation
+fails the placement, and a failed one is never requested again: with the disk low for a moment when an
+image is pinned, the pool gets nothing on that host, also once there is room.
+A refusal by the host (`insufficient_resources`, `capacity_unknown`, `safe_mode`, `deadline_expired`)
+leaves the placement wanted. It is issued again only after a newer capacity report that shows the short
+dimension free, one try for each report. Any other refusal fails it as today, so a bad image is never
+retried in a loop. The operator sees the state `waiting_for_host` with the dimension, one WARNING when it
+begins, and the same reason in CP-21's status.
+**Must land before the first tag**, for ADR 0066's reason: "No release has been cut, so no journal holds
+the old shape; after the first release such a change ships as prepare then activate."
+Model: `formal/image_store.qnt`.
+Accept: a placement column in `refusals.txt`, walked; P17's failure path rewritten. Tests: the placement
+stays wanted when the host has no disk; no pull is sent while the report lacks room, and one is when a
+newer report has it; an image refused for itself fails; a pass over its own result still plans nothing
+new.
+
+#### CP-27 Preparing a base takes its room
+Open; from CP-18's review; before HW-03. Cites: I33; ADR 0024; CP-18. The orchestrator's decision with an
+advisor (2026-12-24). Preparing a base boots a VM, but the ledger counts only its disk, a gap against I33:
+two running macOS jobs and a newly pinned image meet the hypervisor's limit, which fails the placement;
+and a base being prepared can cost a job's start and the 5 min that follow.
+- Data plane: preparing a base demands the base VM's memory and, for a macOS image, one macOS guest. A
+  hypervisor's refusal of its boot is the host's, remembered as for a start. It takes no VM slot, which
+  caps runner VMs; the ledger's documentation says so.
+- Control plane: while a macOS base is due or being prepared on a host, admission treats one macOS guest
+  and its memory as taken, or two busy macOS pools could starve a new image for good. No running job is
+  interrupted, so the wait is at most the longest one.
+Model: `formal/scheduling.qnt`: no base boots without its memory and macOS guest, and a due macOS base is
+not starved.
+Accept: the `materialise_image` rows of `matrix/ledger.txt` change in this commit only; I33's wording
+agrees. Tests: a materialisation is refused while both macOS guests run; the hypervisor's refusal of a
+base is answered as the host's; one macOS guest fewer is admitted while a macOS base is due; the base is
+prepared when a guest ends; no running job is interrupted for one. On a real Mac only: that a base VM
+counts against the two guests, and Tart's sentence when a base meets the limit.
+
+#### CP-28 A table of what the data plane makes of each error
+Open; from CP-18's review; independent of the others. Cites: CP-18. The defect CP-18 fixed lay between the
+provider's error and the refusal the control plane is told: `VmError::HypervisorLimit` was read as a
+failed effect. The compiler asks for an arm for each new error, and nothing shows whether the choice was
+meant.
+Accept: one table in `mayfly-data`, from every error of the provider, the image store, the guest
+transport and the launch to its answer (a refusal and its reason, or unknown), walked through the real
+functions; a new error fails it until it has a row, and a wrong row fails it.
 
 #### CP-17 A launch nobody answers does not hold its slot for good
 Open; found in CP-06's review. Cites: ADR 0025; plan §6, §10; `attempt/decide.rs`, `evolve.rs`;
@@ -2564,7 +2665,7 @@ leaves no lease on a stop, or the card says why one must (a mint may wait minute
 test like `should_leave_no_lease_when_cancelled_during_a_catch_up`.
 
 #### CP-18 One table of every refusal reason
-Open; with CP-16 or right after it. One of the four guardrails the owner agreed to (2026-12-23). Cites:
+Built. One of the four guardrails the owner agreed to (2026-12-23). Cites:
 ADRs 0024, 0025, 0066; I33; CP-06's rules 1 and 2; CP-03F. What follows from a refusal is decided in
 several places, each with a `match` of its own: the inbox maps the protocol's reason to the attempt's
 (`mayfly_control::inbox::refusal`), the attempt decides on quarantine, retry and cleanup
@@ -2582,6 +2683,38 @@ the card proposes which, the owner decides what then counts.
 Accept: a test walks every reason through the real functions and compares each with its row; a new
 reason in either enum fails it until its row is filled in; the test's own test shows that a wrong
 row fails; CP-06's limits point at the table.
+
+As built (CP-18): the table is `crates/mayfly-control/tests/fixtures/refusals.txt`. The walk,
+`mayfly-control`'s
+`tests/store/refusals.rs::should_do_what_the_table_says_when_each_reason_is_walked_through_the_code`,
+drives an attempt to every directive that can be refused, refuses it until nothing more is sent, and
+reads the outcome from `inbox::refusal`, the attempt's `decide`, the saga's `next_step`,
+`pool::first_failure` and a reconciler's pass. It takes the reasons from serde's own list of each
+enum's variants, so a new one fails until it has a row. The table's own test
+(`should_name_the_row_when_a_cell_is_wrong_or_a_row_is_missing_or_unknown`) changes every cell,
+leaves out every row and adds one. What the data plane merges is written in the table's text, not
+walked: the control plane's tests may not see that plane.
+**The hypervisor's refusal of a macOS guest no longer counts.** The host turned the try down, which the
+owner's rule 1 of CP-06 (a try the host turned down does not count) is read as covering. The start is answered `insufficient_resources{macos_guests}`, a
+value every build reads, so it is one release. Not counting alone would have cloned and deleted
+without end, so the ledger remembers the refusal (`Ledger::remember_hypervisor_refusal`), reports
+`hypervisor_limit` and admits no macOS guest, and CP-16 places none; the daemon logs the WARNING
+`hypervisor_refused_macos_guest` each time it begins. It is forgotten when a macOS guest
+is seen to end, and after 5 min (`HYPERVISOR_RETRY`): the guest that took the place may be one
+mayfly cannot list. A limit nobody lifts so costs one clone each 5 min, and Linux VMs start all along.
+A refusal of a VM that is not macOS stays `effect_failed` and counts, since that limit does not speak
+of it. Pinned over both planes by `mayfly-composition`'s
+`tests/directive_loop/pressure.rs::should_place_no_other_macos_vm_until_a_guest_ends_when_the_hypervisor_refused_one`,
+and by `mayfly-data`'s
+`tests/executor/main.rs::should_try_a_macos_start_again_when_the_hypervisors_refusal_lapsed`.
+Limits: the wording Tart prints for this limit is matched as its source has it, to be checked on a Mac
+(HW-01). The refusal is read as the host's only for the start of a VM, not for preparing a macOS base
+(CP-27). The table speaks of an attempt's directives, not of image placements (CP-26), and what the
+data plane makes of its own errors is not enforced (CP-28).
+What the card was to propose is decided by the orchestrator with an advisor (2026-12-24), as readings
+of the owner's rules in CP-06, not as decisions of the owner's; until each is built, the table shows
+today's behaviour: a passed deadline and a launch whose config is gone (CP-23), a VM found gone after
+its job (CP-24), a cleanup the host declined (CP-25).
 
 #### DP-01 Data-plane executor and observer
 Cites: plan §3.1, §8.1, §9; ADR 0024. `mayfly-data`: ports `VmProvider`, `ImageStore`,
@@ -5024,7 +5157,8 @@ Order (owner, 2026-12-22): the watched canary may start before CP-06; the cutove
 its breaker exists, an image whose runner crashes at launch is started again without limit (GH-12).
 CP-12 was also required before the cutover, and is built.
 Depends on CP-21: the operator must see why a job waits. Depends on CP-20: a report lost
-to a failed save must not leave the host unused. Depended on CP-16 too (the owner agreed,
+to a failed save must not leave the host unused. Depends on CP-23, CP-26 and CP-27: a busy or briefly
+full host must neither block a healthy image nor lose a new one. Depended on CP-16 too (the owner agreed,
 2026-12-23) and on CP-19, both built: a host under memory pressure is given no VM, and a restarted
 mayfly follows its new reports.
 Open (CP-11): count on the canary the extra VMs started because a short job's `JobStarted` came late

@@ -34,7 +34,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mayfly_domain::{DirectiveId, Epoch, ImageDigest, OwnedVmName, Resources, VmNameClass};
+use mayfly_domain::{DirectiveId, Epoch, ImageDigest, Millis, OwnedVmName, Resources, VmNameClass};
 use mayfly_protocol::{
     BaseName, Capacity, CapacityConstraint, CapacityReport, DirectiveKind, GuestOs, RefusalReason,
     ResourceDimension, RunOptions, UnknownCapacity, UnknownCause, VmObservation,
@@ -104,7 +104,8 @@ pub struct HostProbe {
     pub disk_low_water: bool,
     /// The host reports memory pressure: nothing that needs memory starts.
     pub memory_pressure: bool,
-    /// The hypervisor refused another macOS guest: no macOS guest starts.
+    /// The host shows that the hypervisor runs no other macOS guest: none starts. No probe can read
+    /// that today; a refusal met by a start is [`Ledger::hypervisor_refusal`].
     pub hypervisor_limit: bool,
 }
 
@@ -169,6 +170,16 @@ pub struct Reservation {
     pub held: bool,
 }
 
+/// The hypervisor's refusal of a macOS guest, while it stands: nothing the host shows says it, so
+/// the ledger remembers it ([`Ledger::remember_hypervisor_refusal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HypervisorRefusal {
+    /// The monotonic instant it lapses.
+    pub lapses: Millis,
+    /// The macOS guests last counted running: fewer than that means one ended.
+    pub running: u32,
+}
+
 /// The ledger.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ledger {
@@ -201,6 +212,8 @@ pub struct Ledger {
     pub measured: MeasuredDisks,
     /// Capacity set aside per `(epoch, directive)` from admission until its outcome is applied.
     pub reservations: BTreeMap<(Epoch, DirectiveId), Reservation>,
+    /// The hypervisor's last refusal of a macOS guest, while no macOS guest starts because of it.
+    pub hypervisor_refusal: Option<HypervisorRefusal>,
     /// A complete inventory has been applied since the start: until then our VMs are not known
     /// and every dimension is unknown.
     pub inventory_read: bool,
@@ -365,10 +378,48 @@ impl Ledger {
                 base_images: BTreeMap::new(),
             },
             reservations: BTreeMap::new(),
+            hypervisor_refusal: None,
             next_report_id: 1,
             inventory_read: false,
             images_read: false,
         }
+    }
+
+    /// The hypervisor refused to run another macOS guest: none is admitted, and the report says
+    /// `hypervisor_limit`, until one is counted to have ended or `lapses` passes
+    /// ([`Ledger::recheck_hypervisor`]). Pinned by
+    /// `tests/data_plane/ledger.rs::should_admit_no_macos_guest_until_one_ends_when_the_hypervisor_refused_one`.
+    pub fn remember_hypervisor_refusal(&mut self, lapses: Millis) {
+        self.hypervisor_refusal = Some(HypervisorRefusal {
+            lapses,
+            running: self.running_macos_guests(),
+        });
+    }
+
+    /// Forgets the hypervisor's refusal once it no longer stands at the monotonic `now`: fewer
+    /// macOS guests run than were last counted, ours or foreign, or it lapsed. Pinned by
+    /// `tests/data_plane/ledger.rs::should_admit_no_macos_guest_until_one_ends_when_the_hypervisor_refused_one`
+    /// and `should_admit_a_macos_guest_again_when_the_hypervisors_refusal_lapsed`.
+    pub fn recheck_hypervisor(&mut self, now: Millis) {
+        let running = self.running_macos_guests();
+        self.hypervisor_refusal = self
+            .hypervisor_refusal
+            .filter(|refusal| now < refusal.lapses && running >= refusal.running)
+            .map(|refusal| HypervisorRefusal { running, ..refusal });
+    }
+
+    /// The macOS guests known to run: what is used, without what is only set aside.
+    fn running_macos_guests(&self) -> u32 {
+        let reserved = self
+            .reservations
+            .values()
+            .fold(ZERO, |sum, r| plus(sum, r.demand));
+        minus(self.used(), reserved).macos_guests
+    }
+
+    /// Whether the hypervisor's limit is reached whatever the totals say.
+    const fn hypervisor_limited(&self) -> bool {
+        self.probe.hypervisor_limit || self.hypervisor_refusal.is_some()
     }
 
     /// What the host has for VMs after the operator reserve.
@@ -658,7 +709,8 @@ impl Ledger {
 
     /// Whether `demand` fits what is free, checked per dimension in [`ResourceDimension`]
     /// order. A dimension the demand does not use always fits; one it uses does not while the
-    /// probe flags its pressure (low disk, memory pressure, the hypervisor's limit), nor while
+    /// probe flags its pressure (low disk, memory pressure, the hypervisor's limit) or a hypervisor's
+    /// refusal stands ([`Ledger::hypervisor_refusal`]), nor while
     /// it is unknown ([`Ledger::unknown`], ADR 0052): a known shortage is named first.
     ///
     /// # Errors
@@ -678,7 +730,7 @@ impl Ledger {
             (
                 ResourceDimension::MacosGuests,
                 u64::from(demand.macos_guests),
-                probe.hypervisor_limit,
+                self.hypervisor_limited(),
                 u64::from(free.macos_guests),
             ),
             (
@@ -981,7 +1033,7 @@ impl Ledger {
             (foreign != ZERO, CapacityConstraint::ForeignGuests),
             (probe.reserve != ZERO, CapacityConstraint::OperatorReserve),
             (
-                probe.hypervisor_limit || used.macos_guests >= totals.macos_guests,
+                self.hypervisor_limited() || used.macos_guests >= totals.macos_guests,
                 CapacityConstraint::HypervisorLimit,
             ),
         ];

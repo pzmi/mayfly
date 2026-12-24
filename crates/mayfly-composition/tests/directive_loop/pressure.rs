@@ -22,7 +22,7 @@ use mayfly_testkit::clock::{FakeClock, SeededRng};
 use mayfly_testkit::delivery::MemoryLedger;
 use mayfly_testkit::fleet::{self, FleetStore, PoolSpec, T0, World};
 use mayfly_testkit::journal::MemoryJournal;
-use mayfly_testkit_data::Op;
+use mayfly_testkit_data::{Fault, Op};
 
 use crate::support::{Dp, EPOCH, NeverFires, Tapped, connect_at, probe, run};
 
@@ -54,19 +54,19 @@ struct Seen {
 
 /// One trusted job, on a host the control plane last heard of with room.
 fn one_job(store: &FleetStore) -> World<'_> {
-    let mut world = pool_keeping(store, 0);
+    let mut world = pool_keeping(store, GuestOs::Linux, 0);
     world.trusted_jobs(&PoolName::sample(), 1);
     world
 }
 
-/// A pool that keeps `min_prepared` VMs ahead of any job, on a host the control plane last heard
+/// A pool of `os` that keeps `min_prepared` VMs ahead of any job, on a host the control plane last heard
 /// of with room.
-fn pool_keeping(store: &FleetStore, min_prepared: u32) -> World<'_> {
+fn pool_keeping(store: &FleetStore, os: GuestOs, min_prepared: u32) -> World<'_> {
     let mut world = World::new(store);
     world.register_host(HostId::sample().as_str(), fleet::report(64, 0, 4));
     world.configure_pool(PoolSpec {
         name: PoolName::sample(),
-        os: GuestOs::Linux,
+        os,
         memory_gib: 8,
         max_running: 4,
         min_prepared,
@@ -351,7 +351,7 @@ fn should_fill_a_warm_pool_once_after_the_pressure_when_no_job_waits() {
     let journal = MemoryJournal::new();
     let clock = FakeClock::at(T0);
     let store = fleet::store(&journal, &clock);
-    let world = pool_keeping(&store, 1);
+    let world = pool_keeping(&store, GuestOs::Linux, 1);
 
     // when
     let seen = run(async {
@@ -381,4 +381,43 @@ fn should_fill_a_warm_pool_once_after_the_pressure_when_no_job_waits() {
         "{seen:?}"
     );
     assert_eq!(phases_left(&world), [Phase::Prepared]);
+}
+
+#[test]
+fn should_place_no_other_macos_vm_until_a_guest_ends_when_the_hypervisor_refused_one() {
+    // given: a job for a macOS VM, a foreign macOS guest, and a hypervisor that runs no second
+    // one, although the host's totals say two
+    let busy = {
+        let mut reading = probe();
+        reading.foreign.macos_guests = 1;
+        reading
+    };
+    let journal = MemoryJournal::new();
+    let clock = FakeClock::at(T0);
+    let store = fleet::store(&journal, &clock);
+    let mut world = pool_keeping(&store, GuestOs::Macos, 0);
+    world.trusted_jobs(&PoolName::sample(), 1);
+
+    // when: the foreign guest runs for a phase, then ends
+    let seen = run(async {
+        let mut dp = Dp::start_for(mayfly_protocol::GuestOs::Macos, busy.clone()).await;
+        dp.provider.fail_next(Op::Start, Fault::HypervisorLimit);
+        session(&store, &journal, EPOCH, &mut dp, &[busy, probe()]).await
+    });
+
+    // then: one VM was cloned and refused its start; the next one is made after the guest ended
+    let [under, after] = seen[..] else {
+        panic!("{seen:?}")
+    };
+    assert_eq!(
+        (under.clones, under.starts, under.vms_left),
+        (1, 1, 0),
+        "{seen:?}"
+    );
+    assert_eq!(
+        (after.clones, after.starts, after.vms_left),
+        (2, 2, 1),
+        "{seen:?}"
+    );
+    assert_eq!(phases_left(&world), [Phase::Activating]);
 }

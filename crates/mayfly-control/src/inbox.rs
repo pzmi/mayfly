@@ -580,6 +580,18 @@ const fn pressed(report: &CapacityReport, reason: CapacityConstraint) -> Option<
     }
 }
 
+/// Whether `report` says that the hypervisor runs no other macOS guest although the totals leave
+/// one: only a start it refused shows that (CP-18). The daemon logs a WARNING when it begins, since
+/// nothing else says why macOS jobs wait. Pinned by
+/// `tests/store/inbox.rs::should_tell_the_hypervisors_refusal_from_a_full_host_when_the_limit_is_reported`.
+#[must_use]
+pub fn hypervisor_refuses(report: &CapacityReport) -> bool {
+    report
+        .reasons
+        .contains(&CapacityConstraint::HypervisorLimit)
+        && pressed(report, CapacityConstraint::HypervisorLimit).is_some()
+}
+
 /// `report` as the `Host` records it: totals, foreign use, slots and macOS guests, with every
 /// unknown dimension and every one under pressure delivering nothing (see the module docs).
 #[must_use]
@@ -703,7 +715,10 @@ const fn diagnostics_loss(reason: mayfly_protocol::DiagnosticsLoss) -> Diagnosti
 /// `insufficient_resources` (the reconciler holds the host until a newer report, CP-03);
 /// `protected_target` is a target that is not ours to touch, a proof mismatch; and
 /// `deadline_expired`, a stage that never started, is a failed effect: nothing happened either
-/// way. `target_absent` is the attempt's own reason (ADR 0066).
+/// way. `target_absent` is the attempt's own reason (ADR 0066). What follows from each reason
+/// for an attempt is the table `tests/fixtures/refusals.txt` (CP-18); an image placement reads a
+/// refusal by a rule of its own, which the table leaves out (CP-26). Pinned by
+/// `tests/store/refusals.rs::should_do_what_the_table_says_when_each_reason_is_walked_through_the_code`.
 #[must_use]
 pub const fn refusal(reason: mayfly_protocol::RefusalReason) -> RefusalReason {
     match reason {

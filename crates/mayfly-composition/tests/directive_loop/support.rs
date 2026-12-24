@@ -296,18 +296,23 @@ impl Dp {
 
     /// The data plane of a host whose probe reads `reading`.
     pub async fn start_on(reading: HostProbe) -> Self {
-        let provider = FakeVmProvider::new(Some(GuestOs::Linux), Some(80 * GIB));
+        Self::start_for(GuestOs::Linux, reading).await
+    }
+
+    /// The same for a host whose base image runs `os`.
+    pub async fn start_for(os: GuestOs, reading: HostProbe) -> Self {
+        let provider = FakeVmProvider::new(Some(os), Some(80 * GIB));
         let images = FakeImageStore::new(ImageListing {
             images: BTreeSet::from([ImageDigest::sample()]),
             bases: BTreeMap::from([(
                 BaseName::new("mfb-base").unwrap_or_else(|e| panic!("{e}")),
-                GuestOs::Linux,
+                os,
             )]),
             ..ImageListing::default()
         });
         let guest = FakeGuest::new(GuestScript {
             verify: Ok(GuestAnswer::Verified(GuestFacts {
-                os: GuestOs::Linux,
+                os,
                 uptime: Millis::new(5),
             })),
             launch: Ok(mayfly_data::LaunchAnswer::Delivered),

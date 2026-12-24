@@ -887,3 +887,123 @@ fn should_answer_an_incomplete_inventory_when_no_listing_finishes_by_the_deadlin
         );
     });
 }
+
+/// Whether each capacity report of `seen` says the hypervisor's limit is reached.
+fn limits(seen: &[mayfly_protocol::Observation]) -> Vec<bool> {
+    seen.iter()
+        .filter_map(|o| match &o.kind {
+            ObservationKind::CapacityReported(report) => Some(
+                report
+                    .reasons
+                    .contains(&mayfly_protocol::CapacityConstraint::HypervisorLimit),
+            ),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A stopped macOS clone.
+fn macos(instance_id: &str) -> FakeVm {
+    FakeVm {
+        guest: Some(mayfly_protocol::GuestOs::Macos),
+        ..described(instance_id, false)
+    }
+}
+
+#[test]
+fn should_try_a_macos_start_again_when_the_hypervisors_refusal_lapsed() {
+    run(async {
+        // given: two stopped macOS clones and room for both by the totals, on a host whose
+        // hypervisor runs no more macOS guests
+        let fakes = Fakes::new(probe(4));
+        fakes
+            .provider
+            .seed(&vm(1).to_string(), macos("0a:00:00:00:01:01"));
+        fakes
+            .provider
+            .seed(&vm(2).to_string(), macos("0a:00:00:00:01:02"));
+        fakes.provider.fail_next(Op::Start, Fault::HypervisorLimit);
+        let mut exec = fakes.open(2).await;
+        let start = |id: u128, n: u128| {
+            due(
+                id,
+                DirectiveKind::StartVm {
+                    vm_name: vm(n),
+                    run_options: support::run_options(),
+                },
+                Millis::new(2 * mayfly_data::HYPERVISOR_RETRY.get()),
+            )
+        };
+        let (first, second, third) = (start(1, 1), start(2, 2), start(3, 2));
+        let clock = fakes.clock.clone();
+
+        // when: a second start while the refusal stands, a third once it lapsed
+        let (_, seen) = session(&mut exec, |feed, mut tap| async move {
+            feed.send(first).await;
+            tap.wait_for(answers(1)).await;
+            feed.send(second).await;
+            tap.wait_for(answers(2)).await;
+            clock.advance(mayfly_data::HYPERVISOR_RETRY);
+            // the first report without the limit
+            tap.wait_for(|o| limits(std::slice::from_ref(o)) == [false])
+                .await;
+            feed.send(third).await;
+            tap.wait_for(answers(3)).await;
+            tap
+        })
+        .await;
+
+        // then: the host's refusal, not the image's; the second start never reached the provider
+        let no_macos_guest = [ObservationKind::DirectiveRefused {
+            reason: RefusalReason::InsufficientResources {
+                dimension: ResourceDimension::MacosGuests,
+            },
+        }];
+        assert_eq!(answers_to(&seen, 1), no_macos_guest);
+        assert_eq!(answers_to(&seen, 2), no_macos_guest);
+        assert_eq!(answers_to(&seen, 3), [ObservationKind::VmBooted]);
+        assert_eq!(fakes.provider.calls(Op::Start), 2);
+        // the opening report, the first start set aside, its refusal, the lapse
+        assert_eq!(limits(&seen)[..4], [false, false, true, false], "{seen:?}");
+    });
+}
+
+#[test]
+fn should_remember_the_hypervisors_refusal_when_it_comes_after_the_deadline() {
+    run(async {
+        // given: a macOS start that is still running at its deadline
+        let fakes = Fakes::new(probe(4));
+        fakes
+            .provider
+            .seed(&vm(1).to_string(), macos("0a:00:00:00:01:01"));
+        let held = fakes.provider.hold_next(Op::Start);
+        fakes.provider.fail_next(Op::Start, Fault::HypervisorLimit);
+        let mut exec = fakes.open(2).await;
+        let clock = fakes.clock.clone();
+        let start = DirectiveKind::StartVm {
+            vm_name: vm(1),
+            run_options: support::run_options(),
+        };
+
+        // when
+        let (_, seen) = session(&mut exec, |feed, mut tap| async move {
+            feed.send(directive(1, start)).await;
+            held.started().await;
+            clock.advance(DEADLINE);
+            tap.wait_for(answers(1)).await;
+            held.release();
+            tap.wait_for(|o| limits(std::slice::from_ref(o)) == [true])
+                .await;
+            tap
+        })
+        .await;
+
+        // then: the answer stays what the deadline made it
+        assert_eq!(
+            answers_to(&seen, 1),
+            [ObservationKind::OutcomeUnknown {
+                reason: UnknownReason::Deadline
+            }]
+        );
+    });
+}

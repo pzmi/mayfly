@@ -22,9 +22,9 @@ use mayfly_domain::{
     classify_vm_name,
 };
 use mayfly_protocol::{
-    Directive, DirectiveKind, DirectiveOutcome, DirectiveRef, DirectiveTag, EpochCheck, Mode,
-    ObservationKind, OwnershipProof, ProtocolVersion, RefusalReason, ResourceDimension, SUPPORTED,
-    UnknownReason, VersionRefusal, VmObservation, admit_frame, check_epoch,
+    Directive, DirectiveKind, DirectiveOutcome, DirectiveRef, DirectiveTag, EpochCheck, GuestOs,
+    Mode, ObservationKind, OwnershipProof, ProtocolVersion, RefusalReason, ResourceDimension,
+    SUPPORTED, UnknownReason, VersionRefusal, VmObservation, admit_frame, check_epoch,
 };
 
 use crate::inventory::Inventory;
@@ -206,6 +206,11 @@ pub enum Stimulus {
     /// not the recorded one, ADR 0038 decision 2, ADR 0082): nothing happened, and the refusal
     /// is `proof_mismatch`, which the control plane quarantines.
     IdentityRefused,
+    /// The hypervisor refused to run another macOS guest (`VmError::HypervisorLimit`): nothing
+    /// happened, and it is the host that turned the start down, not the image that failed, so
+    /// the refusal is `insufficient_resources{macos_guests}`. Only [`DataPlane::hypervisor_refused`]
+    /// lets it reach a directive.
+    HypervisorRefused,
     /// The effect may or may not have happened (`VmError::Ambiguous`).
     Ambiguous(UnknownReason),
     /// The deadline passed before the stage could start (it waited for a free slot or its
@@ -251,6 +256,7 @@ pub fn step(phase: &Phase, stimulus: Stimulus) -> Result<Phase, Misfit> {
             Stimulus::Applied(_)
             | Stimulus::Failed
             | Stimulus::IdentityRefused
+            | Stimulus::HypervisorRefused
             | Stimulus::Ambiguous(_)
             | Stimulus::Expired => Err(Misfit::NotRunning),
         },
@@ -267,12 +273,18 @@ pub fn step(phase: &Phase, stimulus: Stimulus) -> Result<Phase, Misfit> {
             Stimulus::Applied(_)
             | Stimulus::Failed
             | Stimulus::IdentityRefused
+            | Stimulus::HypervisorRefused
             | Stimulus::Ambiguous(_) => Err(Misfit::NotRunning),
         },
         Phase::Executing(Stage::Effect) => match stimulus {
             Stimulus::Applied(kind) => applied(kind),
             Stimulus::Failed => Ok(Phase::Refused(RefusalReason::EffectFailed)),
             Stimulus::IdentityRefused => Ok(Phase::Refused(RefusalReason::ProofMismatch)),
+            Stimulus::HypervisorRefused => {
+                Ok(Phase::Refused(RefusalReason::InsufficientResources {
+                    dimension: ResourceDimension::MacosGuests,
+                }))
+            }
             Stimulus::Expired => Ok(Phase::Refused(RefusalReason::DeadlineExpired)),
             Stimulus::Ambiguous(reason) => match reason {
                 UnknownReason::Deadline | UnknownReason::ProcessLost | UnknownReason::HostSlept => {
@@ -630,7 +642,8 @@ impl DataPlane {
     }
 
     /// The effect of `id` under `epoch` ended with `result` ([`Stimulus::Applied`],
-    /// [`Stimulus::Failed`], [`Stimulus::IdentityRefused`] or [`Stimulus::Ambiguous`]). The ledger follows: an applied effect
+    /// [`Stimulus::Failed`], [`Stimulus::IdentityRefused`], [`Stimulus::HypervisorRefused`] or
+    /// [`Stimulus::Ambiguous`]). The ledger follows: an applied effect
     /// is recorded, a refused one released, an unknown one held. An applied observation must
     /// answer the directive's kind.
     pub fn finish(&mut self, epoch: Epoch, id: DirectiveId, result: Stimulus) -> Progress {
@@ -649,9 +662,47 @@ impl DataPlane {
             | Stimulus::TargetAbsent
             | Stimulus::Failed
             | Stimulus::IdentityRefused
+            | Stimulus::HypervisorRefused
             | Stimulus::Ambiguous(_)
             | Stimulus::Expired => Ok(result),
         })
+    }
+
+    /// The hypervisor refused the start `id` made under `epoch`: how that effect ended. For a
+    /// macOS guest the host declined it, and the ledger remembers so until `lapses`
+    /// ([`Ledger::remember_hypervisor_refusal`]), also when the directive was already answered at
+    /// its deadline. For a VM that is not macOS it is a plain failure: told as the host's, nothing
+    /// would hold the host and nothing would count the attempts. Preparing a macOS base boots a VM
+    /// too and can meet the same limit; that still ends as a plain failure here, although the host
+    /// declined it (CP-27).
+    /// Pinned by
+    /// `tests/data_plane/executor.rs::should_refuse_every_macos_start_when_the_hypervisor_refused_one`
+    /// and `should_answer_effect_failed_when_the_hypervisor_refused_a_vm_that_is_not_macos`.
+    pub fn hypervisor_refused(
+        &mut self,
+        epoch: Epoch,
+        id: DirectiveId,
+        lapses: Millis,
+    ) -> Stimulus {
+        let kind = match &self.link {
+            Link::Open(session) if session.epoch == epoch => {
+                session.table.get(&id).map(|entry| &entry.directive.kind)
+            }
+            Link::Open(_) | Link::Idle | Link::Awaiting | Link::Entering(_) => None,
+        };
+        let macos = match kind {
+            Some(DirectiveKind::StartVm { vm_name, .. }) => self
+                .ledger
+                .vms
+                .get(vm_name)
+                .is_some_and(|vm| vm.guest == Some(GuestOs::Macos)),
+            Some(_) | None => false,
+        };
+        if !macos {
+            return Stimulus::Failed;
+        }
+        self.ledger.remember_hypervisor_refusal(lapses);
+        Stimulus::HypervisorRefused
     }
 
     fn advance(

@@ -1,7 +1,9 @@
 //! The observation inbox (P8): observations recorded as units keyed by data plane and
 //! observation, acked only after they commit, idempotent, a refusal consuming no key.
 
-use mayfly_control::inbox::{Inbox, Recorded, fact_of, inbox_source, refusal, reported_capacity};
+use mayfly_control::inbox::{
+    Inbox, Recorded, fact_of, hypervisor_refuses, inbox_source, refusal, reported_capacity,
+};
 use mayfly_control::journal::{InboxKey, Journal, MessageId};
 use mayfly_control::projection::views::Hosts;
 use mayfly_control::queries;
@@ -787,6 +789,22 @@ fn should_keep_the_macos_slots_when_the_host_is_merely_full_of_macos_guests() {
     assert_eq!(read.macos_guests, 2);
     assert_eq!(read.total, full.totals.resources);
     assert_eq!(read.vm_slots, 4);
+}
+
+#[test]
+fn should_tell_the_hypervisors_refusal_from_a_full_host_when_the_limit_is_reported() {
+    // given
+    let reports = [
+        with_reasons(1, 1, &[CapacityConstraint::HypervisorLimit]),
+        with_reasons(1, 2, &[CapacityConstraint::HypervisorLimit]),
+        with_reasons(1, 1, &[CapacityConstraint::MemoryPressure]),
+    ];
+
+    // when
+    let refuses = reports.each_ref().map(hypervisor_refuses);
+
+    // then
+    assert_eq!(refuses, [true, false, false]);
 }
 
 #[test]

@@ -162,6 +162,7 @@ fn should_define_every_pair_when_each_directive_phase_meets_each_stimulus() {
         ),
         ("failed", Stimulus::Failed),
         ("identity_refused", Stimulus::IdentityRefused),
+        ("hypervisor_refused", Stimulus::HypervisorRefused),
         (
             "ambiguous_deadline",
             Stimulus::Ambiguous(UnknownReason::Deadline),

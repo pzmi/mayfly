@@ -41,6 +41,8 @@ pub enum Op {
 pub enum Fault {
     /// It fails before acting (`VmError::Definite`; a listing is `ListFailed`).
     Definite,
+    /// The hypervisor refuses another macOS guest: nothing happened (a start only).
+    HypervisorLimit,
     /// It reports an ambiguous error, having applied its effect or not.
     Ambiguous {
         /// What the error says.
@@ -276,6 +278,7 @@ impl FakeVmProvider {
                 }
                 Err(VmError::Ambiguous(cause))
             }
+            Some(Fault::HypervisorLimit) => Err(VmError::HypervisorLimit),
             Some(Fault::Definite | Fault::Incomplete(_)) => Err(VmError::Definite),
         }
     }
@@ -306,9 +309,11 @@ impl VmProvider for FakeVmProvider {
         match fault {
             None => Inventory::Complete { vms },
             Some(Fault::Incomplete(reason)) => Inventory::Incomplete { reason },
-            Some(Fault::Definite | Fault::Ambiguous { .. }) => Inventory::Incomplete {
-                reason: InventoryGap::ListFailed,
-            },
+            Some(Fault::Definite | Fault::HypervisorLimit | Fault::Ambiguous { .. }) => {
+                Inventory::Incomplete {
+                    reason: InventoryGap::ListFailed,
+                }
+            }
         }
     }
 
