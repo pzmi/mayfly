@@ -140,6 +140,15 @@
 //! hide it (CP-03F). A lost [`PassMemory`] reads every kept refusal of a live lease as new and
 //! holds its host until its next report: a delayed reservation, the safe direction.
 //!
+//! **A pool refused again and again is tried ever less often** (CP-30, [`crate::pace`]): where a
+//! newer report has ended the hold, the pool that was refused is still not reserved for nor started
+//! on that host until its pace lets it, and then with one VM until that is Prepared. The pace adds at
+//! most 2 min after the refusal; the hold for a report is separate. The host's other pools go on, and
+//! so does this one elsewhere
+//! (`tests/reconcile.rs::should_hold_back_only_the_refused_pool_when_it_is_refused_again_soon`,
+//! `should_try_one_vm_at_a_time_when_a_pool_was_refused_again`,
+//! `should_try_the_pool_again_at_once_when_a_vm_that_was_tried_became_prepared`).
+//!
 //! **Pressure on a host** (CP-16): a dimension its report shows under pressure delivers nothing
 //! (`mayfly_control::inbox::reported_capacity`), so the pass reserves nothing there that needs it.
 //! A reservation from before the pressure is not started ([`has_room_at_all`]); the start grace
@@ -177,6 +186,7 @@ use crate::capacity::{
 };
 use crate::demand::{self, Capacity, RunnerCounts, WireMode};
 use crate::host::ReleaseEvidence;
+use crate::pace::{self, Pace};
 use crate::pool::PoolMode;
 
 /// How a pool's capacity policy follows the VMs it waits for: the composition root's mapping of
@@ -367,6 +377,8 @@ pub struct PassMemory {
     pub refusals: BTreeMap<AttemptId, u64>,
     /// Hosts held after a refusal, with the epoch and id of the report in force when it was read.
     pub held: BTreeMap<HostId, (Epoch, u64)>,
+    /// How each pool refused on a host is held back there by time (CP-30).
+    pub paces: BTreeMap<(HostId, PoolName), Pace>,
 }
 
 /// Everything [`plan_pass`] reads.
@@ -636,7 +648,7 @@ pub fn plan_pass(inputs: &PassInputs) -> Pass {
     pools.dedup_by(|a, b| a.pool == b.pool);
     let pool_of: BTreeMap<&PoolName, &PoolView> = pools.iter().map(|p| (&p.pool, *p)).collect();
 
-    let mut memory = read_refusals(&hosts, &inputs.memory);
+    let mut memory = read_refusals(&hosts, &inputs.memory, now);
     let needs = needs_of(&hosts, &pools, safe);
 
     let mut commands = Vec::new();
@@ -664,12 +676,16 @@ pub fn plan_pass(inputs: &PassInputs) -> Pass {
                 .map(|p| {
                     let terms = host.terms.get(&p.pool);
                     let wanted = remaining.get(&p.pool).copied().unwrap_or(0);
+                    let max_running = terms.map_or(0, |t| t.max_running);
+                    let paced = tries_left(&memory, host, p, now);
                     PoolInput {
                         pool: p.pool.clone(),
                         os: p.os,
                         vm: vm_on(p, host),
-                        open: terms_open(host, p) && placed_on(p, host),
-                        max_running: terms.map_or(0, |t| t.max_running),
+                        open: terms_open(host, p) && placed_on(p, host) && paced != Some(0),
+                        max_running: paced.map_or(max_running, |left| {
+                            max_running.min(places_taken(host, p, left))
+                        }),
                         wanted,
                         policy: (p.policy)(wanted),
                     }
@@ -738,7 +754,7 @@ pub fn plan_pass(inputs: &PassInputs) -> Pass {
         commands.extend(reservations);
     } else {
         let (releases, completions) = cleanup(&hosts, &pools, now, inputs.settings, &mut memory);
-        let starts = starts(&hosts, &pool_of, &releases, &memory.held);
+        let starts = starts(&hosts, &pool_of, &releases, &memory, now);
         let activations = activations(&hosts, &pool_of, &needs);
         let granted: BTreeSet<AttemptId> = activations
             .iter()
@@ -776,12 +792,83 @@ pub fn plan_pass(inputs: &PassInputs) -> Pass {
     }
 }
 
+/// Whether an attempt at `stage` has a VM that became Prepared.
+const fn works(stage: RunnerStage) -> bool {
+    match stage {
+        RunnerStage::Prepared
+        | RunnerStage::Granted
+        | RunnerStage::Activating
+        | RunnerStage::Listening
+        | RunnerStage::Busy => true,
+        RunnerStage::NotStarted
+        | RunnerStage::Preparing
+        | RunnerStage::Ending
+        | RunnerStage::Gone(_)
+        | RunnerStage::Quarantined => false,
+    }
+}
+
+/// How many VMs of `pool` may be started on `host` now for its pace there (CP-30): none while it
+/// waits or while the one started since its latest refusal is still to become Prepared, else one.
+/// `None`: it has no pace, that of a first refusal or a quiet one, and nothing limits it.
+fn vms_to_try(memory: &PassMemory, host: &HostView, pool: &PoolView, now: Millis) -> Option<u32> {
+    let pace = memory
+        .paces
+        .get(&(host.host_id.clone(), pool.pool.clone()))
+        .filter(|p| pace::one_at_a_time(p, now))?;
+    let under_way = host.leases.iter().any(|l| {
+        l.pool == pool.pool
+            && !l.quarantined
+            && l.stage == RunnerStage::Preparing
+            && !pace.known.contains(&l.attempt_id)
+    });
+    Some(u32::from(!under_way && !pace::waits(pace, now)))
+}
+
+/// How many VMs of `pool` may be reserved on `host` now for its pace there: [`vms_to_try`], less
+/// the reservations not started yet.
+fn tries_left(memory: &PassMemory, host: &HostView, pool: &PoolView, now: Millis) -> Option<u32> {
+    let reserved = host
+        .leases
+        .iter()
+        .any(|l| l.pool == pool.pool && !l.quarantined && l.stage == RunnerStage::NotStarted);
+    vms_to_try(memory, host, pool, now).map(|n| if reserved { 0 } else { n })
+}
+
+/// The pool's leases on the host, quarantined ones too, and `more`.
+fn places_taken(host: &HostView, pool: &PoolView, more: u32) -> u32 {
+    let leases = host.leases.iter().filter(|l| l.pool == pool.pool).count();
+    u32::try_from(leases)
+        .unwrap_or(u32::MAX)
+        .saturating_add(more)
+}
+
+/// Ends the pace of every pool on `host` with a VM that became Prepared and proves the room there
+/// ([`pace::proves_room`]).
+fn end_paces(host: &HostView, paces: &mut BTreeMap<(HostId, PoolName), Pace>) {
+    for lease in host
+        .leases
+        .iter()
+        .filter(|l| !l.quarantined && works(l.stage))
+    {
+        let key = (host.host_id.clone(), lease.pool.clone());
+        if paces
+            .get(&key)
+            .is_some_and(|p| pace::proves_room(p, lease.attempt_id))
+        {
+            paces.remove(&key);
+        }
+    }
+}
+
 /// The memory after reading every refusal: a refusal not read before holds its host at the
-/// report in force now; a hold ends once a newer report is applied.
-fn read_refusals(hosts: &[HostView], before: &PassMemory) -> PassMemory {
+/// report in force now, and moves the pace of its pool there; if its VM became Prepared since, it
+/// ends that pace. A hold ends once a newer report is applied.
+fn read_refusals(hosts: &[HostView], before: &PassMemory, now: Millis) -> PassMemory {
     let mut memory = before.clone();
     let mut live = BTreeSet::new();
     for host in hosts {
+        end_paces(host, &mut memory.paces);
         for lease in &host.leases {
             live.insert(lease.attempt_id);
             if let Some(revision) = lease.refusal
@@ -789,6 +876,20 @@ fn read_refusals(hosts: &[HostView], before: &PassMemory) -> PassMemory {
             {
                 memory.refusals.insert(lease.attempt_id, revision);
                 memory.held.insert(host.host_id.clone(), report_order(host));
+                let key = (host.host_id.clone(), lease.pool.clone());
+                if works(lease.stage) {
+                    // refused, tried again and Prepared before this pass read any of it
+                    memory.paces.remove(&key);
+                    continue;
+                }
+                let started = host
+                    .leases
+                    .iter()
+                    .filter(|l| l.pool == lease.pool && l.stage != RunnerStage::NotStarted)
+                    .map(|l| l.attempt_id)
+                    .collect();
+                let pace = pace::refused(memory.paces.get(&key), lease.attempt_id, &started, now);
+                memory.paces.insert(key, pace);
             }
         }
     }
@@ -799,6 +900,14 @@ fn read_refusals(hosts: &[HostView], before: &PassMemory) -> PassMemory {
             .find(|h| &h.host_id == host_id)
             .is_some_and(|h| report_order(h) <= *at)
     });
+    memory
+        .paces
+        .retain(|(host_id, _), _| hosts.iter().any(|h| &h.host_id == host_id));
+    for ((host_id, _), pace) in &mut memory.paces {
+        if before.held.contains_key(host_id) && memory.held.contains_key(host_id) {
+            pace.held = now;
+        }
+    }
     memory
 }
 
@@ -1155,8 +1264,9 @@ fn has_room_at_all(host: &HostView, holds: Footprint) -> bool {
 }
 
 /// P2's driver (CP-10): every lease with no `AttemptStarted` yet whose host would admit for its
-/// pool now ([`grantable`]), that no data-plane refusal holds (`held`: each start there would
-/// spend its attempt's tries on the same refusal in milliseconds), whose report still admits a VM
+/// pool now ([`grantable`]), that no data-plane refusal holds (each start there would
+/// spend its attempt's tries on the same refusal in milliseconds) nor holds back for this pool
+/// ([`vms_to_try`]), whose report still admits a VM
 /// of its size ([`has_room_at_all`]), and whose pin's base is materialised there
 /// ([`placed_on`]), unless this pass releases it. Anything else waits: a
 /// newer report or a placement that moves kicks the next pass, and the start grace releases a
@@ -1166,7 +1276,8 @@ fn starts(
     hosts: &[HostView],
     pool_of: &BTreeMap<&PoolName, &PoolView>,
     releases: &[PassCommand],
-    held: &BTreeMap<HostId, (Epoch, u64)>,
+    memory: &PassMemory,
+    now: Millis,
 ) -> Vec<PassCommand> {
     let released: BTreeSet<AttemptId> = releases
         .iter()
@@ -1182,18 +1293,25 @@ fn starts(
         })
         .collect();
     let mut out = Vec::new();
-    for host in hosts.iter().filter(|h| !held.contains_key(&h.host_id)) {
+    for host in hosts
+        .iter()
+        .filter(|h| !memory.held.contains_key(&h.host_id))
+    {
+        let mut started: BTreeMap<&PoolName, u32> = BTreeMap::new();
         for lease in &host.leases {
             let Some(pool) = pool_of.get(&lease.pool) else {
                 continue;
             };
+            let started = started.entry(&lease.pool).or_default();
             if lease.stage == RunnerStage::NotStarted
                 && !lease.quarantined
                 && !released.contains(&lease.attempt_id)
                 && grantable(host, pool)
+                && vms_to_try(memory, host, pool, now).is_none_or(|n| *started < n)
                 && has_room_at_all(host, lease.holds)
                 && placed_on(pool, host)
             {
+                *started += 1;
                 out.push(PassCommand::Start {
                     host_id: host.host_id.clone(),
                     attempt_id: lease.attempt_id,

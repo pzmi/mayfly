@@ -60,6 +60,11 @@ pub const DRIVEN: &[Driven] = &[
         init: "init",
         steps: &["step"],
     },
+    Driven {
+        name: "pace",
+        init: "init",
+        steps: &["step", "rowStep"],
+    },
 ];
 
 /// The budget of one generation run.

@@ -6,8 +6,9 @@
 //!
 //! **Paced.** Each answer ends the hold, and a host that then refuses again is held again: the wait
 //! doubles from [`ASK_FIRST`] to [`ASK_MAX`] and starts afresh only once the host was not held for
-//! [`ASK_MAX`]. A clone that is refused every time so costs at most one try in [`ASK_MAX`]. This does
-//! not pace a refused start: its VM is deleted, and the report of that ends the hold unasked (CP-30).
+//! [`ASK_MAX`]. A clone that is refused every time so costs at most one try in [`ASK_MAX`]. A
+//! refused start needs no ask, since its VM is deleted and the report of that ends the hold; what
+//! spaces its tries is the pool's pace on the host (`mayfly_control_domain::pace`, CP-30).
 //!
 //! **By a clock that only goes forward.** A step of the wall clock neither delays nor hastens an
 //! ask: [`HoldWatch::turn`] is given monotonic time, and only the directive's deadline is wall time.

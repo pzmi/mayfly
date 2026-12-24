@@ -303,6 +303,212 @@ fn should_hold_the_host_until_a_newer_report_when_the_data_plane_refuses_insuffi
     assert!(reread.memory.held.is_empty());
 }
 
+/// A pool with a job, taking room for that only.
+fn one_job(name: &str) -> PoolView {
+    PoolView {
+        policy: demand,
+        ..linux(name, Some(1))
+    }
+}
+
+/// The passes over one host, each on the memory of the one before.
+struct Passes {
+    inputs: PassInputs,
+    reports: u64,
+}
+
+impl Passes {
+    /// Two pools with a job each on an empty host.
+    fn of_two_pools() -> Self {
+        let h = host("h1", &[("big", 8), ("lin", 8)]);
+        Self {
+            inputs: inputs(vec![h], ["big", "lin"].map(one_job).to_vec()),
+            reports: 1,
+        }
+    }
+
+    fn pass(&mut self) -> Vec<PassCommand> {
+        let pass = plan_pass(&self.inputs);
+        self.inputs.memory = pass.memory;
+        pass.commands
+    }
+
+    /// Attempt `n` of "big" starts and is refused, a pass reads it, and it is gone with a newer
+    /// report.
+    fn refuse(&mut self, n: u128) {
+        let mut refused = lease(n, "big", RunnerStage::Preparing);
+        refused.refusal = Some(7);
+        self.inputs.hosts[0].leases = vec![refused];
+        let _ = self.pass();
+        self.inputs.hosts[0].leases.clear();
+        self.reports += 1;
+        self.inputs.hosts[0].report = Some(report(self.reports, 64, 8));
+    }
+
+    fn wait(&mut self, seconds: u64) {
+        self.inputs.now = Millis::new(self.inputs.now.get() + seconds * 1_000);
+    }
+
+    /// The pools a pass reserves for now.
+    fn reserved(&mut self) -> Vec<String> {
+        let commands = self.pass();
+        reserves(&commands).into_iter().map(|(_, p)| p).collect()
+    }
+}
+
+#[test]
+fn should_hold_back_only_the_refused_pool_when_it_is_refused_again_soon() {
+    // given: "big" refused once, then again, each time with a newer report after it
+    let mut passes = Passes::of_two_pools();
+    passes.refuse(1);
+    let after_one = passes.reserved();
+    passes.refuse(2);
+
+    // when: 0, 29 and 30 s after the second refusal, with a reservation of "big" waiting too
+    let at_once = passes.reserved();
+    passes.inputs.hosts[0].leases = vec![lease(3, "big", RunnerStage::NotStarted)];
+    passes.wait(29);
+    let started_early = started(&passes.pass());
+    passes.wait(1);
+    let started_then = started(&passes.pass());
+
+    // then
+    assert_eq!(after_one, ["big", "lin"]);
+    assert_eq!(at_once, ["lin"]);
+    assert_eq!((started_early, started_then), (vec![], vec![3]));
+}
+
+#[test]
+fn should_reserve_elsewhere_when_a_pool_is_held_back_on_one_host() {
+    // given
+    let mut passes = Passes::of_two_pools();
+    passes.refuse(1);
+    passes.refuse(2);
+    passes.inputs.hosts.push(host("h2", &[("big", 8)]));
+
+    // when
+    let commands = passes.pass();
+
+    // then
+    let big = ("h2".to_owned(), "big".to_owned());
+    assert!(reserves(&commands).contains(&big), "{commands:?}");
+}
+
+#[test]
+fn should_try_one_vm_at_a_time_when_a_pool_was_refused_again() {
+    // given: three jobs of "big", whose VMs were refused twice, each time with a newer report that has
+    // room for all, and the 30 s after that gone by
+    let mut passes = Passes::of_two_pools();
+    passes.inputs.pools = vec![PoolView {
+        scale_set: linux("big", Some(3)).scale_set,
+        ..one_job("big")
+    }];
+    passes.refuse(1);
+    let after_one = passes.reserved().len();
+    passes.refuse(2);
+    passes.wait(30);
+    let first = passes.reserved();
+
+    // when: that one is reserved with another from before, then started, then Prepared, or 5 min go by
+    let lease_at = |n, stage| lease(n, "big", stage);
+    passes.inputs.hosts[0].leases = vec![
+        lease_at(3, RunnerStage::NotStarted),
+        lease_at(4, RunnerStage::NotStarted),
+    ];
+    let commands = passes.pass();
+    let two_reserved = (reserves(&commands).len(), started(&commands));
+    passes.inputs.hosts[0].leases = vec![
+        lease_at(3, RunnerStage::Preparing),
+        lease_at(4, RunnerStage::NotStarted),
+    ];
+    let commands = passes.pass();
+    let one_started = (reserves(&commands).len(), started(&commands));
+    passes.inputs.hosts[0].leases.pop();
+    let under_way = passes.reserved().len();
+    let mut slow = passes.inputs.clone();
+    slow.now = Millis::new(slow.now.get() + 5 * MINUTE);
+    let after_5_min = reserves(&plan_pass(&slow).commands).len();
+    passes.inputs.hosts[0].leases[0].stage = RunnerStage::Prepared;
+    let prepared = passes.reserved().len();
+
+    // then
+    assert_eq!((after_one, first), (3, vec!["big".to_owned()]));
+    assert_eq!(two_reserved, (0, vec![3]));
+    assert_eq!(one_started, (0, vec![]));
+    assert_eq!((under_way, after_5_min, prepared), (0, 2, 2));
+}
+
+#[test]
+fn should_try_the_pool_again_at_once_when_a_vm_that_was_tried_became_prepared() {
+    // given: a pool refused twice, the second time with another VM of it at `stage` beside it; then
+    // one of the two is seen Prepared
+    let after = |other: RunnerStage, works: u128| {
+        let mut passes = Passes::of_two_pools();
+        passes.refuse(1);
+        let mut refused = lease(2, "big", RunnerStage::Preparing);
+        refused.refusal = Some(7);
+        passes.inputs.hosts[0].leases = vec![refused, lease(3, "big", other)];
+        let _ = passes.pass();
+        for lease in &mut passes.inputs.hosts[0].leases {
+            if lease.attempt_id == AttemptId::from_u128(works) {
+                lease.stage = RunnerStage::Prepared;
+            }
+        }
+        let _ = passes.pass();
+        passes.inputs.memory.paces.len()
+    };
+
+    // when: the refused one, on its second try; one started before that refusal; one that ran a job
+    // then and still does; one refused and Prepared between two passes; and one started since
+    let refused = after(RunnerStage::Preparing, 2);
+    let older = after(RunnerStage::Preparing, 3);
+    let running = after(RunnerStage::Busy, 9);
+    let at_once = {
+        let mut passes = Passes::of_two_pools();
+        passes.refuse(1);
+        let mut both = lease(2, "big", RunnerStage::Prepared);
+        both.refusal = Some(7);
+        let pace = passes.inputs.memory.paces.values_mut().next();
+        let pace = pace.unwrap_or_else(|| panic!("no pace"));
+        pace.known.insert(AttemptId::from_u128(2));
+        passes.inputs.hosts[0].leases = vec![both];
+        let _ = passes.pass();
+        passes.inputs.memory.paces.len()
+    };
+    let since = after(RunnerStage::NotStarted, 3);
+
+    // then: what was tried ends the pace, what was there before does not
+    assert_eq!([refused, older, running], [0, 1, 1]);
+    assert_eq!([at_once, since], [0, 0]);
+}
+
+#[test]
+fn should_not_forget_the_pace_when_the_host_was_held_for_long() {
+    // given: a pool refused twice, the second time with no report for 10 min
+    let mut passes = Passes::of_two_pools();
+    passes.refuse(1);
+    let mut refused = lease(2, "big", RunnerStage::Preparing);
+    refused.refusal = Some(7);
+    passes.inputs.hosts[0].leases = vec![refused];
+    for _ in 0..10 {
+        let _ = passes.pass();
+        passes.wait(60);
+    }
+
+    // when: the host reports at last, and refuses the pool again
+    passes.refuse(3);
+
+    // then: the third refusal in a row, not a first one
+    let waits: Vec<u64> = passes
+        .inputs
+        .memory
+        .paces
+        .values()
+        .map(|p| p.wait.get())
+        .collect();
+    assert_eq!(waits, [MINUTE]);
+}
+
 #[test]
 fn should_end_the_hold_when_a_newer_epochs_report_has_a_lower_id() {
     // given: a refusal read while report 500 of epoch 1 was in force holds the host

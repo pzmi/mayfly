@@ -24,6 +24,7 @@ pub mod event;
 pub mod host;
 pub mod image;
 pub mod operations;
+pub mod pace;
 pub mod placement;
 pub mod pool;
 pub mod reconcile;

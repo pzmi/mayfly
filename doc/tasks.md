@@ -262,6 +262,8 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | CP-27 | Preparing a base takes its memory and macOS guest on both planes, model first | CP-18, CP-26 | opus | |
 | CP-28 | A table of what the data plane makes of each provider, image, guest and launch error | CP-18 | opus | |
 | CP-29 | An image that was pulled or made ready, its answer lost, is settled by any later listing, model first | CP-20, DP-08 | opus | |
+| CP-30 | A host that keeps refusing a pool is tried ever less often, model first | CP-18, CP-20 | opus | |
+| CP-32 | The reconciler measures time with a clock that is never set back | CP-30 | opus | |
 | DP-08 | Image listing on the link: resolve `Unknown` placements after a restart | CP-07, VER-09 | opus | |
 | DP-09 | Observe a runner's exit: `RunnerExited` from the guest's runner status | DP-05, LNK-02, RT-07 | opus | |
 | DP-10 | A VM gone between `tart list` and `tart get` is observed absent; the listing stays complete, model first | DP-04, TART-01, DEC-07 | opus | |
@@ -349,7 +351,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | HW-01 | (owner) Run `cargo xtask hw01` on the owner's Mac and send the report | HW-01X | sonnet | |
 | GH-00 | (owner) Live remainder of the scale-set spec, folded into HW-02 | GH-00R, GH-03 | sonnet | |
 | HW-02 | (owner) Live GitHub scale set on a disposable organisation | GH-04, HW-01, GH-00, IMG-01 | sonnet | |
-| HW-03 | (owner) Canary next to Tartelet, then cutover | E2E-02, HW-02, OPS-03, OPS-12, CP-11, CP-16, CP-19, CP-20, CP-21, CP-23, CP-26, CP-27; CP-06 and CP-12 before the cutover | sonnet | |
+| HW-03 | (owner) Canary next to Tartelet, then cutover | E2E-02, HW-02, OPS-03, OPS-12, CP-11, CP-16, CP-19, CP-20, CP-21, CP-23, CP-26, CP-27, CP-30; CP-06 and CP-12 before the cutover | sonnet | |
 
 ## Tasks
 
@@ -2605,7 +2607,10 @@ Accept: `status` says, per host and pool, why jobs wait and how many, in words a
 dimension, the hypervisor's own refusal of a macOS guest (CP-18: a limit that never lifts shows only as
 a WARNING each time a start meets it, about every 5 min), a host on which directives keep expiring
 (CP-23), a placement that waits for the host (CP-26), a quarantined VM and no reason at all; and that
-observations are held back because the store takes none, since when and with which error (CP-20).
+observations are held back because the store takes none, since when and with which error (CP-20); and
+that a pool is held on a host after a refusal, the refusal's reason and the end of the hold: a newer report,
+or the time its pace gives (`PassMemory::held` and `paces`, CP-20, CP-30). `capacity::HoldReason` names such
+a pool `terms_closed` today, which is to be told apart.
 
 #### CP-22 A reservation that cannot start is released at once when another host has room
 Open; from CP-16's review. Cites: CP-10, CP-16; `reconcile::has_room_at_all`. A reservation whose
@@ -2726,6 +2731,70 @@ them, by a complete listing asked for after they became unknown; such a listing 
 operator, paced as P19's; one taken before the effect settles nothing; one that does **not** show the
 image never settles it as failed while the effect may still be running (a pull can outlast its deadline),
 and what tells that it no longer runs is decided at intake; a restart is no longer needed.
+
+#### CP-30 A host that keeps refusing a pool is tried ever less often
+Built; from CP-20's review; before HW-03. Cites: ADR 0024; P5; CP-03F, CP-16, CP-18, CP-20. After a
+refusal for want of room the host is held until a newer report (CP-03F). That paces a refused clone,
+which leaves the host as it was. A refused start does not: its VM is deleted, the ledger changes, the
+report of that ends the hold, and where the report shows room the next VM is cloned, refused and deleted
+at once, for as long as it lasts. The breaker does not count refusals (CP-06, rule 1).
+The rules, the orchestrator's choice (2026-12-24), not the owner's (`mayfly_control_domain::pace`):
+- **A pool refused again on a host is held back there by time**, 30 s after the second refusal in a row,
+  1 min after the third and 2 min after each one from the fourth, whatever newer reports say. The first
+  refusal costs a report only, as before: one is usually a race;
+- **per pool, not per host.** `insufficient_resources` and `capacity_unknown` both depend on the VM's
+  size and guest OS (`tests/fixtures/refusals.txt`), and the attempt keeps no dimension. A pool with a
+  big VM or a macOS guest so does not stop the others, which go on once the host has reported. If the
+  whole host is short, each pool paces itself;
+- **one try is one step.** What is started together is refused together, on both of its tries; only an
+  attempt started since the last step lengthens the wait;
+- **one VM a try**, from the second refusal in a row on, where the wait by time begins too: one VM of the
+  pool at a time is reserved and started there, until one became Prepared. A report that wrongly shows
+  room for eight then costs one VM, not eight, to disprove. A single refusal does not limit the next try:
+  it is often a race that the newer report settles, and must not serialize a pool behind a boot. The
+  price is one more full round of VMs, once per incident;
+- **what ends it**: a VM of the pool seen Prepared there that was started since the latest refused try, or
+  refused in it and tried again; or 5 min without any hold. A report that shows new room does not, since
+  each round of the loop brings one. The pace so adds at most 2 min after a refusal, well below the 5 min
+  of CP-20's ask, because no report ends it. The host's hold for a report is separate: it may last longer,
+  and another pool's refusal renews it;
+- **memory only**: a restart begins the schedule again, two tries at once, both with
+  every VM the report has room for, then 30 s; refusals of leases still live hold the host once more. A wall clock set back to before the refusal ends the wait, and one
+  set back within it costs at most one more wait; until the clock is past the last pass again, only a kick
+  runs a pass (CP-32).
+While it is held back the pool offers GitHub no room on that host beyond its running VMs, and one VM more
+while it is tried again; another host may take the job, and a reservation that waits is released by the
+start grace.
+Model: `formal/pace.qnt` (new, with its driver), since `formal/scheduling.qnt` has no
+time. `triesAreFew` bounds a pool's refused tries in any time without a success, a restart or a quiet
+pool.
+Limits: nothing shows the hold yet (CP-21); a row of refusals is told from a quiet pool by the last pass
+that saw the hold, so by up to a minute; the 5 min count from the end of the pool's own wait or of any
+hold of the host for a report.
+Tests: `mayfly-control-domain`'s
+`src/pace.rs::should_wait_ever_longer_up_to_the_longest_when_each_try_is_refused`,
+`should_wait_no_longer_when_a_known_attempt_is_refused_again`,
+`should_begin_anew_when_the_pool_was_free_for_long`,
+`should_hold_nothing_back_when_the_clock_is_set_back_before_the_refusal`,
+`tests/reconcile.rs::should_hold_back_only_the_refused_pool_when_it_is_refused_again_soon`,
+`should_reserve_elsewhere_when_a_pool_is_held_back_on_one_host`,
+`should_try_one_vm_at_a_time_when_a_pool_was_refused_again`,
+`should_try_the_pool_again_at_once_when_a_vm_that_was_tried_became_prepared`,
+`should_not_forget_the_pace_when_the_host_was_held_for_long`; `mayfly-control`'s
+`tests/store/reconciler.rs::should_try_a_pool_ever_less_often_when_its_host_refuses_every_start` (eight
+jobs: two rounds of eight VMs at once, then eight single VMs in 15 min; without the pace the loop has no pause at all);
+`mayfly-conformance`'s `tests/pace.rs`.
+
+#### CP-32 The reconciler measures time with a clock that is never set back
+Open; from CP-30's review. Cites: ADR 0020; CP-30, CP-03. The pass memory (`paces`, `idle_since`,
+`surplus_since`, the start grace's instants) and `Reconciler::next_due` compare readings of the wall
+clock. After it is set back by an hour no timer pass is due for that hour, only kicked ones run, and a
+window or a pace that is under way begins again; after it is set forward one ends early. All of it lives
+in memory, so a monotonic clock, read through a port, can serve it; what is compared with an instant
+from the journal stays on the wall clock.
+Accept: a pass is due one interval after the last whatever the wall clock does, and a pace, a surplus
+window and a start grace last as long as they say when it is set back or forward within them, each with
+a test on a fake clock.
 
 #### CP-17 A launch nobody answers does not hold its slot for good
 Open; found in CP-06's review. Cites: ADR 0025; plan §6, §10; `attempt/decide.rs`, `evolve.rs`;

@@ -1,7 +1,7 @@
 # The committed regression traces and how each one is regenerated (ver §6.2; ES-06 exports the
 # event store's, VER-01 the lifecycle's; VER-01's `formal-freshness` stage checks them all, and
 # `mayfly-conformance` replays every trace whose model has a driver: the lifecycle's, the
-# breaker's and the quarantine's now, the event store's from ES-07).
+# breaker's, the quarantine's and the pace's now, the event store's from ES-07).
 #
 # Every trace listed here is regenerated with the locked Quint, from the repository root:
 #
@@ -41,7 +41,8 @@
 # step: DP-08's decision B (`sentAtRestartListedResolves`, `sentAtRestartAbsentNotApplied`,
 # `heldAtRestartSentUnderNewRun`); the image store has no driver yet, so they are decoded and
 # checked, not replayed. The breaker's are `breaker_traces` in `formal/breaker.qnt` and the
-# quarantine's `quarantine_traces` in `formal/quarantine.qnt` (CP-06), both with a driver.
+# quarantine's `quarantine_traces` in `formal/quarantine.qnt` (CP-06), and those of a host that
+# refuses `pace_traces` in `formal/pace.qnt` (CP-30), all with a driver.
 # Every
 # `*.itf.json` here has exactly one entry.
 
@@ -1003,5 +1004,45 @@ main = "quarantine_traces"
 init = "tinit"
 step = "deletedByTheOperator"
 max_steps = 16
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "pace-refusedEveryTime.itf.json"
+model = "pace.qnt"
+main = "pace_traces"
+init = "tinit"
+step = "refusedEveryTime"
+max_steps = 33
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "pace-oneTryOfTwoPools.itf.json"
+model = "pace.qnt"
+main = "pace_traces"
+init = "tinit"
+step = "oneTryOfTwoPools"
+max_steps = 17
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "pace-quietOrLongHeld.itf.json"
+model = "pace.qnt"
+main = "pace_traces"
+init = "tinit"
+step = "quietOrLongHeld"
+max_steps = 23
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "pace-oneVmAtATime.itf.json"
+model = "pace.qnt"
+main = "pace_traces"
+init = "tinit"
+step = "oneVmAtATime"
+max_steps = 20
 seed = "0x5ce1"
 invariant = "allInvariants"

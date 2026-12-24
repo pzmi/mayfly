@@ -178,7 +178,8 @@ pub const REGISTRATION_CONSUMED: &str = "registration_consumed";
 /// until a newer capacity report, and is read at once, not at the next interval (CP-20). Only a
 /// refused clone is paced by that hold: it leaves the host as it was, so no report comes until one
 /// is asked for (`crate::holds`). A refused start leaves a VM to delete, the ledger changes, and the
-/// report that says so ends the hold: nothing but the speed of a VM paces the next one (CP-30).
+/// report that says so ends the hold; the pool's pace on the host then spaces the tries
+/// (`mayfly_control_domain::pace`, CP-30).
 pub const DIRECTIVE_REFUSED: &str = "directive_refused";
 
 /// The default stage retry budget of the attempts the reconciler starts: `formal/lifecycle.qnt`'s
@@ -372,11 +373,17 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier, P: ProjectionStore>
     }
 
     /// When the timer next makes a pass due: at once before the first pass, else one interval
-    /// after the last.
+    /// after the last, or as soon as a pool held back on a host may be tried there again (CP-30).
+    /// Pinned by
+    /// `tests/store/reconciler.rs::should_try_a_pool_ever_less_often_when_its_host_refuses_every_start`.
     #[must_use]
     pub fn next_due(&self) -> Millis {
-        self.lock().last_pass.map_or(Millis::new(0), |last| {
-            Millis::new(last.get().saturating_add(self.config.interval.get()))
+        let timing = self.lock();
+        timing.last_pass.map_or(Millis::new(0), |last| {
+            let interval = Millis::new(last.get().saturating_add(self.config.interval.get()));
+            let paces = timing.memory.paces.values();
+            let freed = paces.map(|p| p.until).filter(|until| *until > last).min();
+            freed.map_or(interval, |freed| freed.min(interval))
         })
     }
 
