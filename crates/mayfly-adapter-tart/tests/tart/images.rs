@@ -1702,6 +1702,25 @@ fn should_drop_the_disks_of_gone_clones_when_a_gone_base_is_evicted_or_built_aga
 }
 
 #[test]
+fn should_name_the_link_when_vms_or_cache_is_one() {
+    for sub in ["vms", "cache"] {
+        // given: a private home whose subfolder is a link to another folder
+        let root = LinkedDir::new();
+        let home = root.path().join("home");
+        private_dir(&home, 0o700);
+        let elsewhere = root.path().join("elsewhere");
+        private_dir(&elsewhere, 0o700);
+        std::os::unix::fs::symlink(&elsewhere, home.join(sub)).expect("link");
+
+        // when
+        let checked = verify::check_private(&home);
+
+        // then
+        assert_eq!(checked, Err(UnsafeLayout::Symlink(home.join(sub))));
+    }
+}
+
+#[test]
 fn should_create_nothing_when_the_registry_directory_would_sit_under_an_unsafe_ancestor() {
     // given
     let root = LinkedDir::new();

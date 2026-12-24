@@ -409,6 +409,16 @@ impl<M: ManifestSource> TartImageStore<M> {
             .map_err(|_| VmError::Definite)
     }
 
+    /// [`Self::holds_vms`], saying so when it does not: the record of a base whose VM is not
+    /// listed is then left as it is.
+    async fn may_forget(&self) -> bool {
+        let holds = self.holds_vms().await;
+        if !holds {
+            tracing::warn!("vms_folder_unusable");
+        }
+        holds
+    }
+
     /// Whether `TART_HOME/vms` is a directory of its own that reads. A link to a disk that is
     /// not mounted makes Tart list nothing, which says nothing of a base behind it.
     async fn holds_vms(&self) -> bool {
@@ -613,7 +623,7 @@ impl<M: ManifestSource> TartImageStore<M> {
             }
             BaseState::Customizing | BaseState::Verifying | BaseState::Retiring => {
                 if !self.local_names().await?.contains(name) {
-                    if !self.holds_vms().await {
+                    if !self.may_forget().await {
                         return Err(VmError::Definite);
                     }
                     let _forgotten = self.bases.update(|record| record.forget_base(name));
@@ -828,7 +838,7 @@ impl<M: ManifestSource> ImageStore for TartImageStore<M> {
                         // `TART_HOME`. Built anew below, over this entry (IC-16).
                         Ok(None)
                             if !self.local_names().await?.contains(name)
-                                && self.holds_vms().await =>
+                                && self.may_forget().await =>
                         {
                             self.booter.forget_shim(name);
                         }
@@ -952,7 +962,7 @@ impl<M: ManifestSource> ImageStore for TartImageStore<M> {
             return Err(VmError::Definite);
         }
         if !names.contains(name) {
-            if !self.holds_vms().await {
+            if !self.may_forget().await {
                 return Err(VmError::Definite);
             }
             self.booter.forget_shim(name);

@@ -478,8 +478,8 @@ impl std::fmt::Display for DaemonError {
             Self::StateDir(e) => e.fmt(f),
             Self::Places(e) => write!(
                 f,
-                "refusing an unsafe directory layout: {e:?}; every ancestor must be owned by \
-                 root or this user and not writable by others unless sticky"
+                "refusing an unsafe directory layout: {}",
+                paths::layout_advice(e)
             ),
             Self::Identity(e) => e.fmt(f),
             Self::History(e) => e.fmt(f),
@@ -491,6 +491,11 @@ impl std::fmt::Display for DaemonError {
                  floor beside a journal restored from a backup could mint an epoch a VM already \
                  saw (ADR 0026); restore the floor file before starting",
                 path.display()
+            ),
+            Self::Images(mayfly_adapter_tart::images::ConfigError::UnsafeLayout(e)) => write!(
+                f,
+                "the image store refused to start: {}",
+                paths::layout_advice(e)
             ),
             Self::Images(e) => write!(f, "the image store refused to start: {e:?}"),
             Self::Start(what) => write!(f, "cannot start: {what}"),

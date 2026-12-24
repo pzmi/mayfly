@@ -287,6 +287,29 @@ fn runtime_socket(env: &PlatformEnv) -> Option<PathBuf> {
     absolute(env.xdg_runtime_dir.as_ref()).map(|dir| dir.join(SOCKET))
 }
 
+/// What an unsafe layout means and what to do, for the daemon's refusal and `doctor`. Pinned by
+/// `tests::should_say_what_to_do_when_a_folder_is_a_link`.
+#[must_use]
+pub fn layout_advice(layout: &UnsafeLayout) -> String {
+    match layout {
+        UnsafeLayout::Symlink(path) => format!(
+            "{} is a link that mayfly does not follow: the state directory, `tart_home` and its \
+             `vms` and `cache` must be real folders (to keep VMs on another disk, set \
+             `tart_home` to a folder on that disk), and a link above them must be root's or this \
+             user's",
+            path.display()
+        ),
+        UnsafeLayout::NotADirectory(_)
+        | UnsafeLayout::Unreadable(_)
+        | UnsafeLayout::OwnedByOther(_)
+        | UnsafeLayout::OpenToOthers(_)
+        | UnsafeLayout::UnsafeAncestor(_) => format!(
+            "{layout:?}; every ancestor must be owned by root or this user and not writable by \
+             others unless sticky"
+        ),
+    }
+}
+
 /// Makes `dir` a private directory of the daemon's user, safely (ADR 0087's layout rule, the
 /// one `TART_HOME` is held to, applied to every directory the daemon writes in):
 ///
@@ -613,5 +636,20 @@ mod tests {
         )));
         assert!(!is_fallback(Path::new("/var/lib/mayfly/mayfly.sock")));
         assert!(!is_fallback(Path::new("/tmp/mayfly-.sock")));
+    }
+
+    #[test]
+    fn should_say_what_to_do_when_a_folder_is_a_link() {
+        // given
+        let link = UnsafeLayout::Symlink(PathBuf::from("/t/vms"));
+        let open = UnsafeLayout::OpenToOthers(PathBuf::from("/t"));
+
+        // when
+        let (of_link, of_open) = (layout_advice(&link), layout_advice(&open));
+
+        // then
+        assert!(of_link.starts_with("/t/vms is a link"), "{of_link}");
+        assert!(of_link.contains("set `tart_home` to a folder"), "{of_link}");
+        assert!(of_open.contains("OpenToOthers"), "{of_open}");
     }
 }

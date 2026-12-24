@@ -307,7 +307,10 @@ fn home_check(home: Option<&Path>, euid: u32) -> Check {
         return check(
             name,
             Verdict::Fail,
-            format!("{shown}: not private to uid {euid}, the user doctor runs as: {layout:?}"),
+            format!(
+                "{shown}: not private to uid {euid}, the user doctor runs as: {}",
+                crate::paths::layout_advice(&layout)
+            ),
         );
     }
     match FloorFile::in_home(home).stored() {

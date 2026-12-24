@@ -424,9 +424,9 @@ pub enum UnsafeLayout {
     /// It is missing, or the system could not look at or make it (a volume not mounted yet, an
     /// I/O error, a permission): unlike every other variant, this may pass by itself.
     Unreadable(PathBuf),
-    /// A symlink that is not trusted: the directory itself is one, or a link on the way to it is
-    /// owned by neither root nor the daemon's user, names `.` or `..` in its target, or is one
-    /// more than [`MAX_LINKS`] followed (a loop).
+    /// A symlink that is not trusted: the directory itself or its `vms` or `cache` is one, or a
+    /// link on the way to it is owned by neither root nor the daemon's user, names `.` or `..` in
+    /// its target, or is one more than [`MAX_LINKS`] followed (a loop).
     Symlink(PathBuf),
     /// It is not owned by the daemon's user.
     OwnedByOther(PathBuf),
@@ -496,8 +496,9 @@ fn facts(path: &Path) -> Option<DirFacts> {
 /// Checks that `dir` is private to the daemon's user and that no ancestor lets anyone else
 /// swap it: the start-up check of ADR 0087. The path is walked from `/` as [`check_path`] walks
 /// it; `dir` itself must then be a directory, not a symlink, owned by the daemon's user with no
-/// access for group or others. Its `vms` and `cache` subdirectories, when present, must not be
-/// writable by group or others either. Pinned by
+/// access for group or others. Its `vms` and `cache` subdirectories, when present, must be
+/// directories and not links, the daemon's user's and not writable by group or others. Pinned by
+/// `tests/tart/images.rs::should_name_the_link_when_vms_or_cache_is_one`,
 /// `tests/tart/images.rs::should_refuse_to_start_when_tart_home_or_an_ancestor_lets_others_swap_it`
 /// and `tests/tart/images.rs::should_follow_only_trusted_links_when_checking_a_private_directory`.
 ///
@@ -519,6 +520,9 @@ pub fn check_private(dir: &Path) -> Result<(), UnsafeLayout> {
     }
     for sub in ["vms", "cache"] {
         let path = dir.join(sub);
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(UnsafeLayout::Symlink(path));
+        }
         if let Some(sub_facts) = facts(&path)
             && (!sub_facts.directory
                 || sub_facts.uid != euid

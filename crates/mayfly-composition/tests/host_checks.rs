@@ -502,6 +502,24 @@ fn should_judge_tart_home_when_it_is_missing_open_or_unmarked() {
 }
 
 #[test]
+fn should_say_tart_homes_vms_is_a_link_when_it_is_one() {
+    // given: `vms` linked to a folder elsewhere
+    let world = World::new(FILE_KEY);
+    let vms = world.home().join("vms");
+    let elsewhere = world.dir.path().join("elsewhere");
+    ok(std::fs::create_dir(&elsewhere));
+    ok(std::os::unix::fs::symlink(&elsewhere, &vms));
+
+    // when
+    let (verdict, detail) = world.check(&mut Fake::healthy(), "tart_home");
+
+    // then
+    assert_eq!(verdict, Verdict::Fail, "{detail}");
+    assert!(detail.contains("vms is a link"), "{detail}");
+    assert!(detail.contains("set `tart_home` to a folder"), "{detail}");
+}
+
+#[test]
 fn should_fail_the_socket_when_it_or_its_directory_is_open_to_others() {
     // given
     let world = World::new(FILE_KEY);
