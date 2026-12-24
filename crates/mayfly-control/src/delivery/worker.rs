@@ -229,6 +229,11 @@ impl Books {
         self.reported.touch(key).1
     }
 
+    /// The failure runs of every stream of `consumer` end.
+    fn forget_failures(&mut self, consumer: &ConsumerName) {
+        self.failures.entries.retain(|key, _| key.0 != *consumer);
+    }
+
     /// The stream advanced or was drained to its mark: its failure run and its report end.
     fn delivered(&mut self, key: &BookKey) {
         self.failures.remove(key);
@@ -371,6 +376,21 @@ impl<J: Journal, L: DeliveryLedger, R: Rng, T: DeliveryTimer> DeliveryWorker<J, 
     pub async fn catch_up<C: Consumer>(&self, consumer: &C) -> Result<DrainReport, DeliveryError> {
         self.register::<C>().await?;
         self.drain(consumer, None).await
+    }
+
+    /// Ends every backoff of `C`'s streams ([`DeliveryLedger::expedite`]), for when what made
+    /// it fail is over, and forgets the failures counted here: a drain afterwards takes the
+    /// streams up, and one that fails again backs off from the base. Pinned by DC-30
+    /// (`crates/mayfly-testkit/src/contracts/delivery.rs`) and
+    /// `tests/store/delivery.rs::should_back_off_from_the_base_again_when_the_consumer_was_expedited`.
+    ///
+    /// # Errors
+    /// [`DeliveryError`].
+    pub async fn expedite<C: Consumer>(&self, _of: &C) -> Result<(), DeliveryError> {
+        let name = name_of::<C>()?;
+        self.ledger.expedite(&name).await?;
+        self.books().forget_failures(&name);
+        Ok(())
     }
 
     /// How long until a stream of `C` can be claimed ([`DeliveryLedger::due_in`]): what the loop

@@ -35,9 +35,11 @@
 //!    `crates/mayfly-cli/tests/e2e_mayflyd/lost_base.rs::should_delete_the_finished_vm_and_admit_nothing_when_the_images_cannot_be_listed`
 //!    and `should_hold_the_next_start_when_the_images_cannot_be_listed` beside it.
 //! 7. Once recovery completes, the saga's deadline timer, the reconciler and the image
-//!    placement manager start, and the durable consumers catch up, each with its own worker
-//!    (`catch_up` per consumer, ES-05): the attempt saga, the directive relay and the placement
-//!    relay; then one complete pass of the terms policy (P4, CP-08) applies each pool's terms
+//!    placement manager start. After the placement manager's first pass, failed or not, which
+//!    tells the daemon the base names a clone is composed with, the directive relay's backoffs
+//!    are ended (a held directive goes out at once) and the durable consumers catch up, each
+//!    with its own worker (`catch_up` per consumer, ES-05): the attempt saga, the directive
+//!    relay and the placement relay; then one complete pass of the terms policy (P4, CP-08) applies each pool's terms
 //!    to this host; once all of that succeeded, one ready line is reported ([`Ready`]), and the
 //!    terms policy's own loop starts. The breaker and quarantine policies (P15, P16, CP-06)
 //!    consume in a loop of their own from recovery on, in safe mode too: they only journal, and
@@ -232,7 +234,8 @@ use crate::service::places::{self, HistoryError};
 use crate::service::plist::LABEL;
 use crate::state_dir::{StateDirError, StateDirLock};
 use crate::supervise::{
-    Cuttable, Notifier, Seams, SessionCut, Shutdown, ShutdownSignal, Stops, UnsavedObservations,
+    Cuttable, Notifier, RelayBackoff, Seams, SessionCut, Shutdown, ShutdownSignal, Stops,
+    UnsavedObservations,
 };
 use crate::trusted_file;
 
@@ -255,6 +258,9 @@ pub(crate) const TIMER_FLOOR: Duration = Duration::from_millis(100);
 /// The least time between two passes of the terms policy (P4): a kick on a busy host stream
 /// waits this long rather than start a pass per commit.
 const TERMS_FLOOR: Duration = Duration::from_secs(1);
+
+/// The turns a late first placement pass lets go by (`Seams::late_first_pass`).
+const LATE_TURNS: u32 = 10_000;
 
 /// How long the data plane waits between two inventories while nothing asks.
 const OBSERVE_EVERY: Millis = Millis::new(30_000);
@@ -1318,6 +1324,10 @@ struct Daemon<'a> {
     job_end: Option<JobEndPace>,
     /// A test's failed saves of observations; none otherwise.
     unsaved: UnsavedObservations,
+    /// A test's backoff for the directive relay.
+    relay_backoff: RelayBackoff,
+    /// A test's slow first placement pass.
+    late_first_pass: bool,
     /// The minted JIT configs held for their launch, which each run's control-plane link end
     /// takes from (LNK-02) and the registration manager mints into (RT-07).
     broker: Arc<JitBroker>,
@@ -1565,6 +1575,8 @@ async fn run_control_plane(
         github: GithubSide::new(github),
         job_end: seams.job_end,
         unsaved: seams.unsaved.clone(),
+        relay_backoff: seams.relay_backoff.clone(),
+        late_first_pass: seams.late_first_pass,
         broker: Arc::new(JitBroker::new()),
         inventories,
         listing_wanted: tokio::sync::Notify::new(),
@@ -2133,16 +2145,26 @@ impl Daemon<'_> {
             directives,
             mut observations,
         } = session;
-        let workers = || -> Result<Worker, DaemonError> {
+        let workers_with = |delivery: DeliveryConfig| -> Result<Worker, DaemonError> {
             Ok(DeliveryWorker::new(
                 self.journal.clone(),
                 self.journal.ledger(self.store_clock),
                 OsRng::seeded().map_err(|_| DaemonError::Start("the random generator"))?,
                 SystemClock,
-                self.delivery,
+                delivery,
             ))
         };
-        let (saga_worker, relay_worker, placement_worker) = (workers()?, workers()?, workers()?);
+        let workers = || workers_with(self.delivery);
+        let relaying = self
+            .relay_backoff
+            .get()
+            .map_or(self.delivery, |after| DeliveryConfig {
+                backoff_base: after,
+                backoff_cap: after,
+                ..self.delivery
+            });
+        let (saga_worker, relay_worker, placement_worker) =
+            (workers()?, workers_with(relaying)?, workers()?);
         let (breaker_worker, quarantine_worker) = (workers()?, workers()?);
         let breaker = BreakerPolicy::new(&self.store, epoch);
         let quarantine = QuarantinePolicy::new(&self.store, epoch);
@@ -2164,7 +2186,10 @@ impl Daemon<'_> {
             index.clone(),
         );
         let asks = directives.clone();
-        // set while the run only cleans up: nothing that makes or starts a VM goes out
+        // set while the run only cleans up: nothing that makes or starts a VM goes out. Clones
+        // too: the base names a clone is composed with are the daemon's, not the run's, so
+        // after a lost session a reserved or retried one is sendable. Pinned by
+        // `tests/daemon.rs::should_hold_a_retried_clone_when_a_later_run_only_cleans_up`.
         let starts_held = Arc::new(AtomicBool::new(false));
         let relay = DirectiveRelay::new(
             LinkSink::new(
@@ -2211,6 +2236,9 @@ impl Daemon<'_> {
         // set once the ready line is out: the terms policy's loop starts only then, so its
         // passes never race the ready line's own pass on the host stream
         let (readied_tx, readied) = watch::channel(false);
+        // set after the first placement pass, which tells the relay the base names a clone is
+        // composed with; a pass that failed sets it too, so it holds up no ready line
+        let (placed_tx, mut placed) = watch::channel(false);
         // set once the reconciler passed with this host stopping: the graceful stop reads the
         // leases only then, so a pass that read the fleet before the stop cannot reserve after
         // the stop found the host empty
@@ -2458,6 +2486,20 @@ impl Daemon<'_> {
                         }
                     }
                 }
+                // before the relay's first turn after recovery: without the base names a held
+                // clone would be refused and back off again
+                tokio::select! {
+                    () = cancel.cancelled() => return,
+                    Ok(_) = placed.wait_for(|placed| *placed) => {}
+                }
+                // a directive held while recovery was incomplete, by this process or the one
+                // before, was released with a backoff of up to a minute. Pinned by
+                // `tests/daemon.rs::should_hold_a_retried_clone_when_a_later_run_only_cleans_up`,
+                // `should_send_a_held_clone_at_once_when_mayflyd_restarted_before_the_images_were_listed`
+                // and `should_send_a_held_clone_at_once_when_the_process_that_held_it_is_gone`
+                if relay_worker.expedite(relay).await.is_err() {
+                    tracing::warn!(consumer = "directive_relay", "consumer_backoff_kept");
+                }
                 let catch_up = || async {
                     let saga_ok = saga_worker.catch_up(saga).await.is_ok();
                     if !saga_ok {
@@ -2628,6 +2670,11 @@ impl Daemon<'_> {
                     () = cancel.cancelled() => return,
                     Ok(_) = recovered.wait_for(Option::is_some) => {}
                 }
+                if self.late_first_pass {
+                    for _ in 0..LATE_TURNS {
+                        tokio::task::yield_now().await;
+                    }
+                }
                 loop {
                     match manager.tick().await {
                         Ok(Some(report)) => {
@@ -2642,6 +2689,7 @@ impl Daemon<'_> {
                         Ok(None) => {}
                         Err(_) => tracing::warn!("placement_pass_failed"),
                     }
+                    placed_tx.send_replace(true);
                     let wait = Duration::from_millis(
                         manager
                             .next_due()

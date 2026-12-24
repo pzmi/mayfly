@@ -32,6 +32,7 @@ use mayfly_control::reconciler::kick_prepared;
 use mayfly_control::store::{Committed, StoreNotifier};
 use mayfly_control_domain::DomainEvent;
 use mayfly_control_domain::attempt::{AttemptQuarantined, VmVanished};
+use mayfly_domain::Millis;
 use mayfly_protocol::{Directive, DirectiveSource, LinkError};
 use tokio::sync::{Notify, broadcast, watch};
 
@@ -356,6 +357,31 @@ pub struct Seams {
     pub job_end: Option<crate::github::JobEndPace>,
     /// Fails saves of observations, as a store in trouble does.
     pub unsaved: UnsavedObservations,
+    /// The directive relay's backoff, instead of the default.
+    pub relay_backoff: RelayBackoff,
+    /// The first placement pass of a run starts only after the run's other loops have had many
+    /// turns, as a slow one would: what has to wait for it is seen to wait.
+    pub late_first_pass: bool,
+}
+
+/// A backoff a test gives the directive relay, both its base and its cap, of the runs that
+/// start once it is set. A test that sets years sees what only an `expedite` sends
+/// (`tests/daemon.rs`).
+#[derive(Debug, Clone, Default)]
+pub struct RelayBackoff(Arc<AtomicU64>);
+
+impl RelayBackoff {
+    /// The runs that start from now on back off by `after`.
+    pub fn set(&self, after: Millis) {
+        self.0.store(after.get(), Ordering::SeqCst);
+    }
+
+    /// The backoff set, if one is.
+    pub(crate) fn get(&self) -> Option<Millis> {
+        Some(self.0.load(Ordering::SeqCst))
+            .filter(|after| *after > 0)
+            .map(Millis::new)
+    }
 }
 
 /// Fails the next saves of observations, each as a busy store would: nothing is committed.

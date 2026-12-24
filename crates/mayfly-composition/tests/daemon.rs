@@ -3917,6 +3917,293 @@ mod placement {
         assert_eq!(prepared(&journal, &host), Some(attempt), "{events:?}");
     }
 
+    /// Stops the daemon when dropped.
+    struct StopOnDrop<'a>(&'a Shutdown);
+
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.cancel();
+        }
+    }
+
+    /// A backoff only an `expedite` ends within a test.
+    const YEARS: Millis = Millis::new(315_000_000_000);
+
+    /// Waits until the clone is sent, or the relay is backed off for longer than a minute: more
+    /// than any lease (30 s), so only a refusal does that, and a draw of the full jitter over
+    /// years is all but never below it.
+    fn wait_until_the_relay_was_refused(world: &World, clones: impl Fn() -> usize, before: usize) {
+        use mayfly_control::delivery::{ConsumerName, DeliveryLedger as _};
+        let ledger = open_journal(world)
+            .ledger(mayfly_composition::clocks::AnchoredStoreClock::now_anchored());
+        let relay = ConsumerName::new("directive_relay").expect("the relay's name");
+        mayfly_testkit_shared::poll::wait_until(
+            BOUND,
+            "the retried clone sent, or refused",
+            || {
+                clones() > before
+                    || block_on(ledger.due_in(&relay))
+                        .expect("due")
+                        .is_some_and(|due| due > Millis::new(60_000))
+            },
+        );
+    }
+
+    /// When the `nth` event of `kind` in `stream` was recorded, counted from one.
+    fn recorded(
+        journal: &SqliteJournal,
+        stream: &mayfly_control::journal::StreamId,
+        kind: &str,
+        nth: usize,
+    ) -> Millis {
+        block_on(journal.read_stream(stream, None, None))
+            .expect("the stream's events")
+            .iter()
+            .filter(|e| e.kind.event_type == kind)
+            .nth(nth - 1)
+            .map(|e| e.recorded_at)
+            .unwrap_or_else(|| panic!("no {kind} number {nth} in {stream}"))
+    }
+
+    /// Asserts the attempt's retried clone was sent once the `run`th recovery had completed.
+    fn assert_the_retry_followed_recovery(world: &World, attempt: AttemptId, run: usize) {
+        let journal = open_journal(world);
+        let host = host_of(world).to_string();
+        let runs = stream_of::<HostRun>(&host).expect("the host run's stream");
+        let stream = stream_of::<Attempt>(&attempt.to_string()).expect("the attempt's stream");
+        let completed = recorded(&journal, &runs, "recovery_completed", run);
+        let sent = recorded(&journal, &stream, "directive_sent", 2);
+        assert!(completed <= sent, "{completed:?} {sent:?}");
+    }
+
+    /// The attempt whose clone is held, its send recorded, and the held invocation.
+    fn held_attempt(world: &World, host: &HostId) -> (AttemptId, Option<HeldClone>) {
+        let mut held = None;
+        let mut attempt = None;
+        mayfly_testkit_shared::poll::wait_until(
+            BOUND,
+            "the attempt's clone held and its send recorded",
+            || {
+                held = held.take().or_else(|| HeldClone::find(world));
+                let Ok(journal) = SqliteJournal::open(
+                    &world.state().join("journal.db"),
+                    SqliteOptions::new(Millis::new(1)),
+                ) else {
+                    return false;
+                };
+                attempt = reserved_attempts(&journal, host).into_iter().find(|a| {
+                    attempt_events(&journal, *a)
+                        .iter()
+                        .any(|e| matches!(e, AttemptEvent::DirectiveSent(_)))
+                });
+                held.is_some() && attempt.is_some()
+            },
+        );
+        (attempt.expect("the attempt"), held)
+    }
+
+    /// `faults` with the images impossible to list as well.
+    fn and_no_image_listing(faults: &str) -> String {
+        format!(
+            "{faults}\n[[rule]]\nid = \"oci-list-fails\"\ncommand = \"list\"\narg0 = \"oci\"\naction = \"fail_before_effect\"\n"
+        )
+    }
+
+    /// OPS-01C: the base names a clone is composed with outlive a run, so a run that only
+    /// cleans up after a lost session could send a retried one. It holds it, and sends it as
+    /// soon as recovery completes, not when the backoff it was held with ends.
+    #[test]
+    fn should_hold_a_retried_clone_when_a_later_run_only_cleans_up() {
+        // given: a mayflyd that pulled the base and prepared nothing (only its own process
+        // trusts the registry), then a run in this process whose attempt's clone is held before
+        // it makes the VM
+        let (image, registry) = registry();
+        let world = serving(&registry, &image, true);
+        let _reaped = Reaped(&world);
+        let faults = world.tart_home().join("faults.toml");
+        let hang = CLONE_HANGS_AFTER_EFFECT
+            .replace("hang_after_effect", "hang")
+            // the base's clone is behind it
+            .replace("skip = 1", "skip = 0");
+        let config = std::fs::read_to_string(world.config()).expect("the config");
+        assert!(config.contains("min_prepared = 1"), "{config}");
+        std::fs::write(
+            world.config(),
+            config.replace("min_prepared = 1", "min_prepared = 0"),
+        )
+        .expect("nothing prepared ahead");
+        let oci_fails = and_no_image_listing(&hang);
+        let (cut, shutdown) = (SessionCut::default(), Shutdown::new());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let clones = || world.commands().iter().filter(|c| *c == "clone").count();
+
+        // when: the session is lost, the images cannot be listed in the next run, and the
+        // clone is retried. The waits below block, so they run beside the daemon's thread.
+        let mut ready = || {
+            mayfly_testkit_shared::poll::wait_until(BOUND, "the daemon's ready report", || {
+                rx.try_recv().is_ok()
+            });
+        };
+        let (first, host) = pinned_run(&world);
+        mayfly_testkit_shared::poll::wait_until(BOUND, "the base materialised", || {
+            world.pool_on(host.as_str())["placement"] == "materialised"
+        });
+        assert_eq!(first.terminate(), Some(0));
+        std::fs::write(world.config(), &config).expect("one prepared ahead");
+        std::fs::write(&faults, &hang).expect("the faults");
+        let before_this_process = clones();
+        let seams = Seams {
+            cut: cut.clone(),
+            ..Seams::default()
+        };
+        let watch = || {
+            // a failed wait stops the daemon too, or the test would never end
+            let _stop = StopOnDrop(&shutdown);
+            ready();
+            let (attempt, held) = held_attempt(&world, &host);
+            std::fs::write(&faults, &oci_fails).expect("the faults");
+            seams.relay_backoff.set(YEARS);
+            seams.cut.cut();
+            drop(held);
+            wait_until_the_relay_was_refused(&world, clones, before_this_process + 1);
+            let before = clones() - before_this_process;
+            // the images list again
+            std::fs::write(&faults, &hang).expect("the faults");
+            ready();
+            mayfly_testkit_shared::poll::wait_until(BOUND, "the retried clone", || {
+                clones() > before_this_process + 1
+            });
+            (attempt, before, clones() - before_this_process)
+        };
+        let (ran, seen) = std::thread::scope(|scope| {
+            let watching = scope.spawn(watch);
+            let ran = in_process_with(&world, &seams, &shutdown, async {}, tx);
+            (ran, watching.join())
+        });
+
+        // then: no retry while recovery waited, one after it
+        assert!(ran.is_ok(), "{ran:?}");
+        let (attempt, waiting, after) = seen.unwrap_or_else(|_| panic!("the watcher failed"));
+        assert_eq!((waiting, after), (1, 2));
+        // the run that pulled the base completed a recovery too
+        assert_the_retry_followed_recovery(&world, attempt, 3);
+    }
+
+    /// OPS-01C: a new process knows no base name until its first placement pass, and the relay
+    /// waits for that pass before it sends what was held, or the clone would be refused and
+    /// back off again.
+    #[test]
+    fn should_send_a_held_clone_at_once_when_mayflyd_restarted_before_the_images_were_listed() {
+        // given: a mayflyd killed with its attempt's clone held before it made the VM
+        let (image, registry) = registry();
+        let world = serving(&registry, &image, true);
+        let _reaped = Reaped(&world);
+        let faults = world.tart_home().join("faults.toml");
+        let hang = CLONE_HANGS_AFTER_EFFECT.replace("hang_after_effect", "hang");
+        std::fs::write(&faults, &hang).expect("the faults");
+        let (first, host) = pinned_run(&world);
+        let (attempt, held) = held_attempt(&world, &host);
+        first.kill();
+        drop(held);
+        let clones = || world.commands().iter().filter(|c| *c == "clone").count();
+        let before_this_process = clones();
+        std::fs::write(&faults, and_no_image_listing(&hang)).expect("the faults");
+        let shutdown = Shutdown::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        // its first placement pass is late, or the pass could win the race by chance
+        let seams = Seams {
+            late_first_pass: true,
+            ..Seams::default()
+        };
+        seams.relay_backoff.set(YEARS);
+
+        // when: the next process cannot list the images, retries the clone, then can
+        let watch = || {
+            let _stop = StopOnDrop(&shutdown);
+            wait_until_the_relay_was_refused(&world, clones, before_this_process);
+            let waiting = clones() - before_this_process;
+            std::fs::write(&faults, &hang).expect("the faults");
+            mayfly_testkit_shared::poll::wait_until(BOUND, "the daemon's ready report", || {
+                rx.try_recv().is_ok()
+            });
+            mayfly_testkit_shared::poll::wait_until(BOUND, "the retried clone", || {
+                clones() > before_this_process
+            });
+            (waiting, clones() - before_this_process)
+        };
+        let (ran, seen) = std::thread::scope(|scope| {
+            let watching = scope.spawn(watch);
+            let ran = in_process_with(&world, &seams, &shutdown, async {}, tx);
+            (ran, watching.join())
+        });
+
+        // then
+        assert!(ran.is_ok(), "{ran:?}");
+        assert_eq!(seen.ok(), Some((0, 1)));
+        assert_the_retry_followed_recovery(&world, attempt, 2);
+    }
+
+    /// OPS-01C: the process before may have died while it held the clone, and this one lists the
+    /// images at once: it never only cleans up, and still sends what was held without waiting.
+    #[test]
+    fn should_send_a_held_clone_at_once_when_the_process_that_held_it_is_gone() {
+        // given: a mayflyd killed with its attempt's clone held before it made the VM, then a
+        // run that cannot list the images, retries the clone, holds it and stops
+        let (image, registry) = registry();
+        let world = serving(&registry, &image, true);
+        let _reaped = Reaped(&world);
+        let faults = world.tart_home().join("faults.toml");
+        let hang = CLONE_HANGS_AFTER_EFFECT.replace("hang_after_effect", "hang");
+        std::fs::write(&faults, &hang).expect("the faults");
+        let (first, host) = pinned_run(&world);
+        let (attempt, held) = held_attempt(&world, &host);
+        first.kill();
+        drop(held);
+        let clones = || world.commands().iter().filter(|c| *c == "clone").count();
+        let before_this_process = clones();
+        std::fs::write(&faults, and_no_image_listing(&hang)).expect("the faults");
+        let seams = Seams::default();
+        seams.relay_backoff.set(YEARS);
+        let shutdown = Shutdown::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ran, held_back) = std::thread::scope(|scope| {
+            let watching = scope.spawn(|| {
+                let _stop = StopOnDrop(&shutdown);
+                wait_until_the_relay_was_refused(&world, clones, before_this_process);
+                clones() - before_this_process
+            });
+            let ran = in_process_with(&world, &seams, &shutdown, async {}, tx);
+            (ran, watching.join())
+        });
+        assert!(ran.is_ok(), "{ran:?}");
+        assert_eq!(held_back.ok(), Some(0));
+
+        // when: the next run lists the images from its start
+        std::fs::write(&faults, &hang).expect("the faults");
+        let shutdown = Shutdown::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ran, sent) = std::thread::scope(|scope| {
+            let watching = scope.spawn(|| {
+                let _stop = StopOnDrop(&shutdown);
+                mayfly_testkit_shared::poll::wait_until(BOUND, "the daemon's ready report", || {
+                    rx.try_recv().is_ok()
+                });
+                mayfly_testkit_shared::poll::wait_until(BOUND, "the retried clone", || {
+                    clones() > before_this_process
+                });
+                clones() - before_this_process
+            });
+            let ran = in_process_with(&world, &Seams::default(), &shutdown, async {}, tx);
+            (ran, watching.join())
+        });
+
+        // then
+        assert!(ran.is_ok(), "{ran:?}");
+        assert_eq!(sent.ok(), Some(1));
+        // the run that pulled the base completed a recovery, this one the second
+        assert_the_retry_followed_recovery(&world, attempt, 2);
+    }
+
     /// DP-08, decision B (2026-12-21): a pull the killed run sent is Unknown at the restart and
     /// settled from the restart's own listing at once, not at its deadline (an hour, far past
     /// [`BOUND`]). The data plane lists an image only once its pull returned and was verified

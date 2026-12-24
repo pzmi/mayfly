@@ -329,6 +329,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | VER-11 | The test suite passes under umask 002 (absorbed by VER-12) | — | sonnet | |
 | VER-12 | The file and daemon tests pass as another user, behind a symlinked `TMPDIR` and under umask 002 | — | opus | |
 | VER-13 | A stale fake Tart says so itself | — | sonnet | |
+| VER-14 | A garbled `rustc --print=cfg` failed an architecture fixture once: find the race | — | opus | |
 | SEC-01 | Threat model and secret-handling audit | RT-04, DP-05 | opus | |
 | OPS-01 | launchd service and foreground mode, install/uninstall, real `doctor` checks | RT-03 | sonnet | |
 | OPS-01C | A restart after a place was edited starts in the new places | OPS-01, CP-06 | opus | |
@@ -4821,6 +4822,24 @@ did not know, and passed once it was built again.
 Accept: the test support refuses a fake that was not built from the current sources, with one message that
 names the build command, or whatever runs the tests builds it first; the daemon's and the operator's
 tests, which start built binaries too, get the same; a test shows the refusal for a stale binary.
+
+#### VER-14 A garbled `rustc --print=cfg` in an architecture fixture
+Open; seen once (2026-12-24), unexplained. In `check --only fmt-check,docs,architecture,secrets`,
+fixture `cli-bypasses-composition` expected `ARCH-forbidden-edge` and got:
+`ARCH-metadata: cargo metadata failed: ... error: failed to parse the cfg from `rustc --print=cfg``,
+followed by the output, its lines cut and mixed, and
+`failed to parse `nknown"` as a cfg expression: unexpected content `"` found after cfg expression`.
+`nknown"` is the tail of a `target_..="unknown"` line, and the output also held library file names,
+a sysroot path and the split-debuginfo values: two answers of `rustc` in one. It passed when run
+again. Running then: the same checkout's `formal-verify` (no cargo build) and another worktree's
+gate with its own target directory; the run had `CARGO_TARGET_DIR` set and one build job. The
+fixtures run on up to 8 threads (4 on the machine seen), and each loads one `cargo metadata` per
+target on parallel threads, all inheriting that target directory
+(`tools/xtask/src/architecture/fixtures.rs`, `mod.rs`).
+Question: do concurrent `cargo metadata` calls that share a target directory corrupt, or read half
+written, cargo's cache of `rustc` answers (`<target>/.rustc_info.json`)? Not shown.
+Accept: a test or a loop that brings the failure back, the cause named, and the fixtures no longer
+share what races (or the calls no longer run at once).
 
 #### SEC-01 Threat model and secret audit
 Cites: plan §13. `doc/security.md` (assets, actors, boundaries, mitigations with tests),

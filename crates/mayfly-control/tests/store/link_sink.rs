@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use mayfly_control::delivery::{
-    DeliveryConfig, DirectiveDetails as _, DirectiveSink as _, Kicks, LeaseFence, LinkSink,
-    RelayedDirective, SinkConfig, SinkError, compose, send_deadline,
+    DeliveryConfig, DeliveryWorker, DirectiveDetails as _, DirectiveRelay, DirectiveSink as _,
+    Kicks, LeaseFence, LinkSink, RelayedDirective, SinkConfig, SinkError, compose, send_deadline,
 };
 use mayfly_control::journal::Journal;
 use mayfly_control::recovery::Recovery;
@@ -31,6 +31,7 @@ use mayfly_protocol::{AttemptRef, Directive, DirectiveKind, LinkError, Mode};
 use mayfly_testkit::attempts::{FixedDetails, observe, save};
 use mayfly_testkit::block_on;
 use mayfly_testkit::clock::{FakeClock, SeededRng};
+use mayfly_testkit::delivery::MemoryLedger;
 use mayfly_testkit::journal::MemoryJournal;
 
 use crate::attempts::{EPOCH, Harness, harness, stream};
@@ -232,6 +233,62 @@ fn should_hold_starts_and_launches_and_send_the_rest_when_starts_are_held() {
         "{sent:?}"
     );
     assert_eq!(sink.stats().held_start, 4);
+}
+
+#[test]
+fn should_send_a_held_clone_without_waiting_when_the_hold_is_lifted_and_the_relay_expedited() {
+    // given: the relay over the ledger, a clone pending and held, refused until it backed off
+    // for longer than its base
+    let h = harness();
+    let clock = FakeClock::at(Millis::new(5_000));
+    let worker = DeliveryWorker::new(
+        h.journal.clone(),
+        MemoryLedger::new(&h.journal, clock.clone()),
+        SeededRng::new(3),
+        clock.clone(),
+        DeliveryConfig::default(),
+    );
+    let link = Link::default();
+    let hold = Arc::new(AtomicBool::new(true));
+    let relay = DirectiveRelay::new(sink(&h, &link, &h.sessions).holding_starts(Arc::clone(&hold)));
+    block_on(worker.register::<DirectiveRelay<Sink<'_>>>()).unwrap_or_else(|e| panic!("{e}"));
+    driven(&h, 1, path::cloning(1));
+    let drain = || {
+        block_on(worker.drain(&relay, None))
+            .unwrap_or_else(|e| panic!("{e}"))
+            .failed
+    };
+    let mut refusals = 0;
+    for _ in 0..8 {
+        for (_, after) in drain() {
+            refusals += 1;
+            clock.advance(after);
+        }
+    }
+    let _ = drain();
+
+    // when: the hold lifted, a drain, then one after an expedite, the clock still
+    hold.store(false, Ordering::Release);
+    let before = drain();
+    let unsent = link.sent().len();
+    block_on(worker.expedite(&relay)).unwrap_or_else(|e| panic!("{e}"));
+    let after = drain();
+
+    // then
+    assert_eq!(refusals, 8);
+    assert_eq!((before, unsent), (Vec::new(), 0), "still backed off");
+    assert_eq!(after, Vec::new());
+    assert!(
+        matches!(
+            link.sent().as_slice(),
+            [Directive {
+                kind: DirectiveKind::CloneVm { .. },
+                ..
+            }]
+        ),
+        "{:?}",
+        link.sent()
+    );
 }
 
 #[test]

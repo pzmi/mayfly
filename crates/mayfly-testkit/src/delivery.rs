@@ -317,6 +317,17 @@ impl<C: StoreClock> DeliveryLedger for MemoryLedger<C> {
         })
     }
 
+    async fn expedite(&self, consumer: &ConsumerName) -> Result<(), StorageError> {
+        self.with(|s, _| {
+            for (key, mark) in &mut s.delivery.marks {
+                if key.0 == *consumer {
+                    mark.retry_at = None;
+                }
+            }
+        });
+        Ok(())
+    }
+
     async fn due_in(&self, consumer: &ConsumerName) -> Result<Option<Millis>, StorageError> {
         Ok(self.with(|s, now| {
             let rows = &s.delivery;

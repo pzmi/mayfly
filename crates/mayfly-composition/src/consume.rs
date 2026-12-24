@@ -282,6 +282,9 @@ mod tests {
             }
             due
         }
+        async fn expedite(&self, consumer: &ConsumerName) -> Result<(), StorageError> {
+            self.inner.expedite(consumer).await
+        }
         async fn retire(&self, consumer: &ConsumerName) -> Result<(), StorageError> {
             self.inner.retire(consumer).await
         }

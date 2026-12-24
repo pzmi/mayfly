@@ -526,6 +526,20 @@ impl<C: StoreClock + 'static, H: StoreHooks> DeliveryLedger for SqliteLedger<C, 
         .await
     }
 
+    async fn expedite(&self, consumer: &ConsumerName) -> Result<(), StorageError> {
+        let consumer = consumer.clone();
+        self.transact(move |conn, _| {
+            exec(
+                conn,
+                "UPDATE stream_dispatch SET retry_at = NULL \
+                 WHERE consumer = ?1 AND retry_at IS NOT NULL",
+                params![consumer.as_str()],
+            )
+            .map(|_| ())
+        })
+        .await
+    }
+
     async fn due_in(&self, consumer: &ConsumerName) -> Result<Option<Millis>, StorageError> {
         let (clock, consumer) = (Arc::clone(&self.clock), consumer.clone());
         self.journal

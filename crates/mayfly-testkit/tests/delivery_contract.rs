@@ -44,6 +44,10 @@ enum Flaw {
     /// `AlwaysDueLedger`: `due_in` reads the marks and neither the leases nor the `retry_at`s, so
     /// a stream nobody can claim yet is due now, and a loop that trusts it looks again and again.
     AlwaysDue,
+    /// `DeafLedger`: `expedite` answers and changes nothing, so a backoff is always waited out.
+    Deaf,
+    /// `LoudLedger`: `expedite` ends the backoffs of every consumer, not only the one named.
+    Loud,
 }
 
 /// A memory ledger with `flaw`. Clones share the store and the skip counts.
@@ -127,9 +131,12 @@ impl DeliveryLedger for Flawed {
                     .map_or(to, |h| h.revision);
                 self.inner.advance(claim, head, ttl).await
             }
-            Flaw::Skipping | Flaw::GreedyClaim | Flaw::Cursorless | Flaw::AlwaysDue => {
-                self.inner.advance(claim, to, ttl).await
-            }
+            Flaw::Skipping
+            | Flaw::GreedyClaim
+            | Flaw::Cursorless
+            | Flaw::AlwaysDue
+            | Flaw::Deaf
+            | Flaw::Loud => self.inner.advance(claim, to, ttl).await,
         }
     }
 
@@ -165,6 +172,18 @@ impl DeliveryLedger for Flawed {
         } else {
             due
         })
+    }
+
+    async fn expedite(&self, consumer: &ConsumerName) -> Result<(), StorageError> {
+        if self.flaw == Flaw::Deaf {
+            return Ok(());
+        }
+        if self.flaw == Flaw::Loud {
+            for other in self.inner.registered().await? {
+                self.inner.expedite(&other.name).await?;
+            }
+        }
+        self.inner.expedite(consumer).await
     }
 
     async fn retire(&self, consumer: &ConsumerName) -> Result<(), StorageError> {
@@ -350,6 +369,30 @@ fn should_fail_the_starvation_case_when_discovery_restarts_from_the_lowest_key()
 
     // then
     assert_eq!(failed, ["DC-28"]);
+}
+
+#[test]
+fn should_fail_the_expedite_case_when_the_ledger_keeps_its_backoffs() {
+    // given
+    let flaw = Flaw::Deaf;
+
+    // when
+    let failed = failed_with(flaw);
+
+    // then
+    assert_eq!(failed, ["DC-30"]);
+}
+
+#[test]
+fn should_fail_the_expedite_case_when_the_ledger_expedites_every_consumer() {
+    // given
+    let flaw = Flaw::Loud;
+
+    // when
+    let failed = failed_with(flaw);
+
+    // then
+    assert_eq!(failed, ["DC-30"]);
 }
 
 #[test]

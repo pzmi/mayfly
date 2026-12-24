@@ -314,7 +314,8 @@ pub fn layout_advice(layout: &UnsafeLayout) -> String {
             path.display()
         ),
         UnsafeLayout::OwnedByOther(path) => format!(
-            "{} belongs to another user: `sudo chown \"$USER\" {}` mends it",
+            "{} belongs to another user: if nobody else uses it, `sudo chown \"$USER\" {}` mends \
+             it; otherwise choose another folder",
             path.display(),
             quoted(path)
         ),
@@ -700,5 +701,10 @@ mod tests {
         for (advice, command) in advice.iter().zip(commands) {
             assert!(advice.contains(command), "{advice}");
         }
+        // another user's folder may be in use: it is taken over only if it is not
+        assert!(
+            advice[1].contains("if nobody else uses it, `sudo chown"),
+            "{advice:?}"
+        );
     }
 }

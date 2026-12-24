@@ -163,6 +163,7 @@ cases! {
     ClaimedWhenReached => "DC-27", "claimed_when_reached", "DC-27: a drain claims each stream when it reaches it: slow streams early in a round waste no later claim.";
     FailingStreamNoStarvation => "DC-28", "failing_stream_no_starvation", "DC-28: a stream that keeps failing is handled once per drain and never keeps a later stream waiting: discovery walks the stream space round-robin from the last claim.";
     DueWhenClaimable => "DC-29", "due_when_claimable", "DC-29: `due_in` is the time until a marked stream can be claimed: its lease's end, its `retry_at`, the later when both hold it back, the least over the streams; zero when one can be claimed, none when nothing is marked.";
+    ExpediteEndsBackoff => "DC-30", "expedite_ends_backoff", "DC-30: `expedite` ends every backoff of its consumer and nothing else: a backed-off stream is claimable at once, a live lease still holds, another consumer's backoff stays.";
 }
 
 impl Display for DeliveryCase {
@@ -306,6 +307,7 @@ pub async fn check_case_with<F: DeliveryFactory>(
         DeliveryCase::ClaimedWhenReached => claimed_when_reached(factory).await,
         DeliveryCase::FailingStreamNoStarvation => failing_stream_no_starvation(factory).await,
         DeliveryCase::DueWhenClaimable => due_when_claimable(factory).await,
+        DeliveryCase::ExpediteEndsBackoff => expedite_ends_backoff(factory).await,
     }
 }
 
@@ -1522,6 +1524,51 @@ async fn failing_stream_no_starvation<F: DeliveryFactory>(factory: &F) -> Check 
     eq("streams failed", &failed, &vec![s1])?;
     eq("streams lost", &report.lost, &Vec::new())?;
     eq("delivered", &report.delivered, &2)
+}
+
+/// DC-30.
+async fn expedite_ends_backoff<F: DeliveryFactory>(factory: &F) -> Check {
+    let (store, name) = registered(factory).await?;
+    let ledger = &store.ledger;
+    let other = consumer("other");
+    io("register", ledger.register(&other).await)?;
+    let (a, b) = (stream("attempt-a"), stream("attempt-b"));
+    append(&store.journal, &a, None, &[1]).await?;
+    append(&store.journal, &b, None, &[2]).await?;
+    let backoff = Some(Millis::new(10 * TTL.get()));
+    for held in claim(ledger, &name, Some(&a)).await? {
+        io("release", ledger.release(&held, backoff).await)?;
+    }
+    for held in claim(ledger, &other, Some(&a)).await? {
+        io("release", ledger.release(&held, backoff).await)?;
+    }
+    let _leased = claim_one(ledger, &name, &b).await?;
+    eq(
+        "backed off before",
+        &claim(ledger, &name, Some(&a)).await?.len(),
+        &0,
+    )?;
+
+    io("expedite", ledger.expedite(&name).await)?;
+
+    let due = io("due_in", ledger.due_in(&other).await)?;
+    eq(
+        "the other consumer's backoff stays (its other stream is due)",
+        &due,
+        &Some(Millis::new(0)),
+    )?;
+    eq(
+        "the other consumer's stream still backed off",
+        &claim(ledger, &other, Some(&a)).await?.len(),
+        &0,
+    )?;
+    eq(
+        "a live lease still holds",
+        &claim(ledger, &name, Some(&b)).await?.len(),
+        &0,
+    )?;
+    let again = claim_one(ledger, &name, &a).await?;
+    eq("the checkpoint did not move", &again.checkpoint, &None)
 }
 
 /// DC-29. The dead worker of the LNK-01 stall is the first step: its lease is the only thing

@@ -265,6 +265,36 @@ fn should_back_off_with_jitter_from_the_rng_when_a_consumer_keeps_failing() {
 }
 
 #[test]
+fn should_back_off_from_the_base_again_when_the_consumer_was_expedited() {
+    // given: five failures, the backoff grown to its cap
+    let h = harness(8);
+    let consumer = Seen::default();
+    *consumer
+        .failing
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = true;
+    block_on(h.worker.register::<Seen>()).unwrap_or_else(|e| panic!("{e}"));
+    increment(&h, 1);
+    let drain = || {
+        let report = block_on(h.worker.drain(&consumer, None)).unwrap_or_else(|e| panic!("{e}"));
+        report.failed.into_iter().map(|(_, after)| after).next()
+    };
+    for _ in 0..5 {
+        h.store_clock
+            .advance(drain().unwrap_or_else(|| panic!("a failure")));
+    }
+
+    // when: expedited, and it fails once more
+    block_on(h.worker.expedite(&consumer)).unwrap_or_else(|e| panic!("{e}"));
+    let next = drain();
+
+    // then: due at once, and drawn from the base, not from the cap
+    let rng = SeededRng::new(SEED);
+    let expected = [100, 200, 400, 400, 400, 100].map(|d| 1 + rng.below(d));
+    assert_eq!(next, Some(Millis::new(expected[5])));
+}
+
+#[test]
 fn should_not_retry_before_the_backoff_passes_when_a_consumer_fails() {
     // given
     let h = harness(8);

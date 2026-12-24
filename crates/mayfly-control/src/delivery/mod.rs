@@ -29,7 +29,7 @@
 //!
 //! Implementations of [`DeliveryLedger`]: `mayfly_testkit::delivery::MemoryLedger` (over
 //! `MemoryJournal`) and the SQLite adapter's `SqliteLedger`; both pass the delivery contract,
-//! `mayfly_testkit::contracts::delivery` (DC-01..DC-29), whose own tests show the broken
+//! `mayfly_testkit::contracts::delivery` (DC-01..DC-30), whose own tests show the broken
 //! ledgers of `doc/event-store.md` §7.6 failing named cases.
 
 mod kicks;
@@ -98,7 +98,7 @@ impl<C: Clock> DeliveryTimer for C {
 /// here reads the journal in a global order (ES-I17): marks are found by `(consumer, stream_id)`
 /// key, and `retry_at` is a filter, never an order.
 ///
-/// Pinned by `crates/mayfly-testkit/src/contracts/delivery.rs` (DC-01..DC-29), run on memory by
+/// Pinned by `crates/mayfly-testkit/src/contracts/delivery.rs` (DC-01..DC-30), run on memory by
 /// `crates/mayfly-testkit/tests/delivery_contract.rs` and on SQLite, in the journal contract's
 /// five modes, by `crates/mayfly-adapter-sqlite/tests/delivery_contract.rs`.
 pub trait DeliveryLedger: Send + Sync {
@@ -195,6 +195,18 @@ pub trait DeliveryLedger: Send + Sync {
         &self,
         consumer: &ConsumerName,
     ) -> impl Future<Output = Result<Option<Millis>, StorageError>> + Send;
+
+    /// Ends every backoff of `consumer`: its marked streams are claimable as soon as no lease
+    /// holds them, whatever `retry_after` they were released with. Marks, checkpoints and
+    /// leases do not move, and other consumers keep theirs. For the caller that knows what
+    /// made the consumer fail is over (DC-30).
+    ///
+    /// # Errors
+    /// [`StorageError`] when the store fails.
+    fn expedite(
+        &self,
+        consumer: &ConsumerName,
+    ) -> impl Future<Output = Result<(), StorageError>> + Send;
 
     /// Retires `consumer`: its registration, marks and checkpoints are removed and its leases
     /// end, keeping only their fences, so a consumer registered again under the name is a new

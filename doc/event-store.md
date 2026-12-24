@@ -200,7 +200,7 @@ after each SW run, and JC-19 (store errors carry codes and ids only).
 the head and never moves back; every committed event is delivered at least once; within a claim a
 stream's events are delivered in revision order; a lease that expired or was taken over cannot move
 the checkpoint, clear a mark or start an effect; each takeover hands out a strictly higher fence.
-Pinned by DC-01..DC-29; model `ES_I14_durableDelivery` (`bootstrapAfterWrites`,
+Pinned by DC-01..DC-30; model `ES_I14_durableDelivery` (`bootstrapAfterWrites`,
 `markDuringProcessing`, `staleWorkerFenced`, `workerCrashRedelivers`, `retireThenRegister`); SW9;
 `UnfencedLedger`, `ClearAllMarksLedger`.
 
@@ -396,6 +396,8 @@ pub trait DeliveryLedger: Send + Sync {
     /// Ends the claim; `retry_after` keeps the mark unclaimable until store time passes it.
     fn release(&self, claim: &Claim, retry_after: Option<Millis>) -> impl Future<Output = Result<(), LeaseLost>> + Send;
     fn retire(&self, c: &ConsumerName) -> impl Future<Output = Result<(), StorageError>> + Send;
+    /// Ends every backoff of the consumer: nothing else moves (DC-30).
+    fn expedite(&self, c: &ConsumerName) -> impl Future<Output = Result<(), StorageError>> + Send;
     /// How long until a marked stream can be claimed; none marked: `None` (LNK-01, DC-29).
     fn due_in(&self, c: &ConsumerName) -> impl Future<Output = Result<Option<Millis>, StorageError>> + Send;
 }
@@ -489,6 +491,12 @@ its `retry_at`, the least over the streams, zero when one can be claimed now, `N
 marked (DC-29, on every mode). It reads what `claim` judges and takes nothing; the claim judges
 again. The composition's loop asks it after each turn and sleeps until then (§5.1). A PostgreSQL
 ledger answers it with the same statement.
+
+**As built (OPS-01C).** `expedite` clears the `retry_at` of every mark of a consumer (DC-30), and
+the worker's `expedite` also forgets the failures it counted. The daemon calls it for the directive
+relay whenever a recovery completes, after the first placement pass has told it the base names, so
+a directive held while the run only cleaned up goes out at once and not when its backoff (up to
+60 s) ends. A lease still holds, so no stream gets a second holder.
 
 **Raising the floor after the first release.** Until the first tagged release no store exists
 outside development, so ES-05 could raise the floor to 2 in one step. From the first release on,
@@ -1098,7 +1106,8 @@ round waste no later claim (ES-05F). DC-28 a stream that keeps failing is handle
 and never keeps a later stream waiting: discovery walks the stream space round-robin from the last
 claim (ES-05G). DC-29 `due_in` is the time until a marked stream can be claimed: its lease's end,
 its `retry_at`, the later of the two, the least over the streams; zero when one can be claimed, none
-when nothing is marked (LNK-01).
+when nothing is marked (LNK-01). DC-30 `expedite` ends every backoff of its consumer and nothing
+else: a live lease still holds, another consumer's backoff stays (OPS-01C).
 
 **Snapshots (SC).** SC-01 a request on crossing the interval; SC-02 one request per stream, target
 only rising; SC-03 a refused unit leaves no request; SC-04 no snapshot: load whole; SC-05 snapshot
@@ -1302,6 +1311,8 @@ then a fix.
 | `GreedyClaimLedger` (a claim takes every claimable stream whatever its limit) | contract | DC-23, DC-27, DC-28 |
 | `CursorlessLedger` (discovery restarts from the lowest key at every claim) | contract | DC-28 |
 | `AlwaysDueLedger` (`due_in` calls every marked stream due now) | contract | DC-29 |
+| `DeafLedger` (`expedite` changes nothing) | contract | DC-30 |
+| `LoudLedger` (`expedite` ends every consumer's backoffs) | contract | DC-30 |
 | A worker without its `handle` deadline (`SuiteWorker::WithoutHandleDeadline`) | contract | DC-26 |
 | `BlindSnapshotUpsert`, `ResealingSnapshots` | contract | SC-09, SC-08 |
 | `ClockReadingProjection`, `OrderDependentProjection` | contract | PC-01, PC-03, PC-10, PC-11, PC-12 |
