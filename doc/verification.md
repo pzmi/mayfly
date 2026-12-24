@@ -666,7 +666,9 @@ suite):
 
 Floors **ratchet only up**: a floor rises to the measured value rounded down when it exceeds the
 floor by a whole point; lowering one needs the owner. `xtask`, `faultlab` and the fake binaries
-are reported, not floored. Coverage measures execution; mutants (§9) measure whether tests can
+are reported, not floored. A coverage run that leaves an untracked file in the tree fails and names
+it (`tools/xtask/src/coverage.rs`, `should_fail_and_name_the_files_when_a_run_leaves_some_in_the_tree`):
+a test that starts an instrumented program passes `LLVM_PROFILE_FILE` on. Coverage measures execution; mutants (§9) measure whether tests can
 fail.
 
 ---

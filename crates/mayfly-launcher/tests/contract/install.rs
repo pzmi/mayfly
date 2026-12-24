@@ -334,14 +334,14 @@ fn should_let_the_user_in_when_the_umask_is_strict() {
 
     // when
     let codes = worlds.each_ref().map(|world| {
-        Command::new("/bin/sh")
-            .args(["-c", "umask 077; exec \"$0\" setup \"$1\" \"$2\""])
-            .arg(world.launcher())
-            .args([uid.to_string(), gid.to_string()])
-            .env_clear()
-            .stdout(std::process::Stdio::null())
-            .status()
+        world
+            .command_through(
+                "umask 077; exec \"$0\" \"$@\"",
+                &["setup", &uid.to_string(), &gid.to_string()],
+            )
+            .output()
             .expect("it runs")
+            .status
             .code()
     });
 

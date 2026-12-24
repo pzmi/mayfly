@@ -20,7 +20,8 @@
 //! The report is `target/coverage/lcov.info`, stamped with a fingerprint of the tree it
 //! measured. `changed-lines` reads the report only while the stamp matches, so it never joins
 //! a diff with the LCOV of other file contents; with a stale or absent report it measures
-//! again. Floors **ratchet only up** (`should_never_lower_a_floor_below_its_starting_value_when_the_floors_file_is_read`);
+//! again. A run that leaves an untracked file in the tree fails, since that alone would make its
+//! report stale. Floors **ratchet only up** (`should_never_lower_a_floor_below_its_starting_value_when_the_floors_file_is_read`);
 //! lowering one needs the owner.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -458,6 +459,43 @@ fn fresh_lcov(root: &Path) -> Result<Option<String>, String> {
         .map_err(|e| format!("cannot read {LCOV_PATH}: {e}"))
 }
 
+/// The untracked files of the tree that no ignore rule covers.
+fn untracked(root: &Path) -> Result<BTreeSet<String>, String> {
+    let listed = git(root, &["ls-files", "--others", "--exclude-standard"])?;
+    Ok(listed.lines().map(str::to_owned).collect())
+}
+
+/// Runs `run`, and fails when it left untracked files in the tree: they would make the report it
+/// wrote stale at once, and `land` refuses such a tree. A profile that is there already fails it
+/// before `run`, so the `changed-lines` stage does not measure again for nothing. No file is
+/// removed. Pinned by `should_fail_and_name_the_files_when_a_run_leaves_some_in_the_tree` and
+/// `should_not_run_when_a_profile_is_in_the_tree_already`.
+fn leaving_no_files<T>(root: &Path, run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let before = untracked(root)?;
+    let profiles: Vec<&str> = before
+        .iter()
+        .map(String::as_str)
+        .filter(|path| path.ends_with(".profraw"))
+        .collect();
+    if !profiles.is_empty() {
+        return Err(format!(
+            "an earlier run left coverage profiles in the tree; remove them:\n  {}",
+            profiles.join("\n  ")
+        ));
+    }
+    let result = run();
+    let after = untracked(root)?;
+    let left: Vec<&str> = after.difference(&before).map(String::as_str).collect();
+    if left.is_empty() {
+        return result;
+    }
+    let first = result.err().map(|e| e + "\n").unwrap_or_default();
+    Err(format!(
+        "{first}the coverage run left files in the tree:\n  {}\nA `.profraw` comes from a test of the crate it is in that starts an instrumented program without passing LLVM_PROFILE_FILE on; fix the test and remove the files",
+        left.join("\n  ")
+    ))
+}
+
 /// Runs the instrumented workspace tests and writes the LCOV report and its stamp. The
 /// fingerprint is taken before the run, so an edit made during it leaves the report stale.
 fn measure(root: &Path) -> Result<String, String> {
@@ -471,6 +509,15 @@ fn measure(root: &Path) -> Result<String, String> {
         Err(e) => return Err(format!("cannot remove {STAMP_PATH}: {e}")),
     }
     let stamp = stamp_of(root, &tree_fingerprint(root)?);
+    leaving_no_files(root, || instrumented_tests(root))?;
+    std::fs::write(root.join(STAMP_PATH), stamp)
+        .map_err(|e| format!("cannot write {STAMP_PATH}: {e}"))?;
+    std::fs::read_to_string(root.join(LCOV_PATH))
+        .map_err(|e| format!("cannot read {LCOV_PATH}: {e}"))
+}
+
+/// `cargo llvm-cov nextest` over the workspace, its report at [`LCOV_PATH`].
+fn instrumented_tests(root: &Path) -> Result<(), String> {
     let status = Command::new("cargo")
         .args([
             "llvm-cov",
@@ -493,10 +540,7 @@ fn measure(root: &Path) -> Result<String, String> {
     if !status.success() {
         return Err(format!("cargo llvm-cov failed with {status}"));
     }
-    std::fs::write(root.join(STAMP_PATH), stamp)
-        .map_err(|e| format!("cannot write {STAMP_PATH}: {e}"))?;
-    std::fs::read_to_string(root.join(LCOV_PATH))
-        .map_err(|e| format!("cannot read {LCOV_PATH}: {e}"))
+    Ok(())
 }
 
 fn read_floors(root: &Path) -> Result<Floors, String> {
@@ -622,6 +666,59 @@ end_of_record
             changed_line: 90,
             crate_floors: BTreeMap::from([("mayfly-domain".to_owned(), domain)]),
         }
+    }
+
+    /// A repository that ignores `target/` and holds one untracked file.
+    fn repository() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("a directory");
+        git(dir.path(), &["init", "--quiet"]).expect("a repository");
+        std::fs::create_dir(dir.path().join("target")).expect("a directory");
+        std::fs::write(dir.path().join(".gitignore"), "/target\n").expect("written");
+        dir
+    }
+
+    #[test]
+    fn should_fail_and_name_the_files_when_a_run_leaves_some_in_the_tree() {
+        // given
+        let dir = repository();
+        let run = |file: &'static str, result: Result<u8, String>| {
+            let path = dir.path().join(file);
+            let ran = leaving_no_files(dir.path(), || {
+                std::fs::write(&path, "x").expect("written");
+                result
+            });
+            std::fs::remove_file(&path).expect("removed");
+            ran
+        };
+
+        // when
+        let ignored = run("target/default_1.profraw", Ok(1));
+        let left = run("default_1.profraw", Ok(1)).expect_err("a file is left");
+        let failed = run("notes", Err("a test failed".to_owned())).expect_err("both");
+
+        // then: a failure of the run itself is not hidden
+        assert_eq!(ignored, Ok(1));
+        assert!(left.contains("\n  default_1.profraw\n"), "{left}");
+        assert!(failed.starts_with("a test failed\n"), "{failed}");
+        assert!(failed.contains("\n  notes\n"), "{failed}");
+    }
+
+    #[test]
+    fn should_not_run_when_a_profile_is_in_the_tree_already() {
+        // given
+        let dir = repository();
+        std::fs::write(dir.path().join("default_1.profraw"), "x").expect("written");
+
+        // when
+        let mut ran = false;
+        let refused = leaving_no_files(dir.path(), || {
+            ran = true;
+            Ok(())
+        });
+
+        // then
+        assert!(refused.is_err_and(|e| e.contains("default_1.profraw")));
+        assert!(!ran);
     }
 
     #[test]

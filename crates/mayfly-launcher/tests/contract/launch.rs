@@ -105,13 +105,11 @@ fn should_give_the_runner_only_files_and_dev_null_when_it_was_started() {
 fn should_name_a_leaked_descriptor_in_the_log_when_the_exec_was_given_one() {
     // given: an exec whose agent left descriptor 9 open
     let mut world = World::new();
-    let mut leaking = std::process::Command::new("/bin/sh");
+    let mut leaking = world.command_through("exec \"$0\" 9< /dev/null", &[]);
     leaking
-        .args(["-c", "exec \"$0\" 9< /dev/null"])
-        .arg(world.launcher())
-        .env_clear()
         .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null());
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit());
 
     // when
     let mut child = leaking.spawn().expect("it runs");
@@ -471,13 +469,11 @@ fn should_count_a_guest_as_used_when_only_an_exit_is_left() {
 fn should_start_nothing_and_say_why_when_the_exit_has_no_room() {
     // given: a launch that can write not one byte to a file, as on a full disk
     let mut world = World::new();
-    let mut full = std::process::Command::new("/bin/sh");
-    full.args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$0\""])
-        .arg(world.launcher())
-        .env_clear()
+    let mut full = world.command_through("trap '' XFSZ; ulimit -f 0; exec \"$0\"", &[]);
+    // it could not write a coverage run's profile either, and would leave an empty one
+    full.env("LLVM_PROFILE_FILE", "/dev/null")
         .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped());
+        .stdout(std::process::Stdio::null());
 
     // when
     let mut child = full.spawn().expect("it runs");

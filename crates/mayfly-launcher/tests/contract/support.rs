@@ -163,14 +163,16 @@ impl World {
     /// The launcher as `tart exec` runs it: `args`, and an environment of nothing (but a coverage
     /// run's profile path).
     pub fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(self.launcher());
+        let mut command = bare_command(&self.launcher());
+        command.args(args);
         command
-            .args(args)
-            .env_clear()
-            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+    }
+
+    /// [`World::command`] through a shell that runs `script` first, for what an exec can bring along:
+    /// a umask, a limit, a descriptor. `script` starts the launcher as `exec "$0" "$@"`.
+    pub fn command_through(&self, script: &str, args: &[&str]) -> Command {
+        let mut command = bare_command(Path::new("/bin/sh"));
+        command.args(["-c", script]).arg(self.launcher()).args(args);
         command
     }
 
@@ -324,4 +326,18 @@ pub struct Said {
 fn run(command: &mut Command) {
     let status = command.status().expect("it runs");
     assert!(status.success(), "{command:?}");
+}
+
+/// Runs `program` with nothing on its stdin and an environment of nothing but a coverage run's
+/// profile path. The only place these tests clear an environment: an instrumented launcher without
+/// that path writes its profile into the directory the test runs in, which is the source tree.
+fn bare_command(program: &Path) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env_clear()
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
 }
