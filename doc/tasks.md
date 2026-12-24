@@ -324,6 +324,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | VER-12 | The file and daemon tests pass as another user, behind a symlinked `TMPDIR` and under umask 002 | — | opus | |
 | SEC-01 | Threat model and secret-handling audit | RT-04, DP-05 | opus | |
 | OPS-01 | launchd service and foreground mode, install/uninstall, real `doctor` checks | RT-03 | sonnet | |
+| OPS-01C | A restart after a place was edited starts in the new places | OPS-01, CP-06 | opus | |
 | OPS-02 | Image manifest, `mayfly image verify`, digest pinning | RT-01 | sonnet | |
 | IMG-01 | The product in-guest launcher and a reproducible image recipe | DP-05, DP-07 | opus | |
 | IMG-02 | In-guest job-started hook: the hard trust boundary (ADR 0090) | DP-05, GH-08, IMG-01 | opus | |
@@ -4619,8 +4620,10 @@ Note (RT-02): a P24 stop takes up to 25 s for the loops and 5 s for the runtime
 the plist passes `--config`, which `mayflyd` requires.
 
 **As built** (ADR 0095, decisions 1 to 4 accepted by the owner 2026-12-23): `mayfly service install|uninstall`
-(with `--leave-vms`), `mayflyd --launchd` with `--installed-state-dir|-tart-home|-socket` (the
-orchestrator's choice, ADR 0095 decision 10, put to the owner 2026-12-24, not answered yet), the plist golden
+(with `--leave-vms`), `mayflyd --launchd` with `--installed-state-dir|-tart-home|-socket` (ADR 0095
+decision 10: the refusal they drive is the orchestrator's; the owner answered on 2026-12-24 that a
+restart starts in the new places instead, which OPS-01C builds, and the refusal stands until
+then), the plist golden
 (`crates/mayfly-composition/tests/fixtures/service/`), the log not rotated (a documented
 limitation), `ExitTimeOut` 45 s. `doctor`'s host checks are `operator/host_checks.rs` with their
 JSON golden (`tests/fixtures/doctor/host-healthy.json`). Softnet is not checked; the App's
@@ -4633,6 +4636,127 @@ that `launchctl print` exits 113 for a job it does not hold; that a VM and its s
 removes) or the linked one; what the Login Items background controls show and do to the job; that
 `tart` and the Keychain key are reached from the LaunchAgent; that the log is appended to after
 truncation; and that `doctor`'s `sleep` check reads `pmset -g custom` as that Mac prints it.
+
+#### OPS-01C A restart after a place was edited starts in the new places
+Cites: ADR 0095 decision 10; ADRs 0025, 0087; dm I17, I25, I28; plan §8, §10. The owner decided on
+2026-12-24: a restart after an edit of `state_dir`, `tart_home` or the socket starts in the new
+places; mayfly keeps managing the VMs in the old Tart folder; a folder gone for good is released
+only by `mayfly service install --replace --leave-vms`, and its VMs are recorded as lost, never
+deleted; prefer robust and user-friendly over small. **Everything else below is the orchestrator's
+and its advisor's choice, not the owner's.** Until a case lands, the daemon goes on refusing it
+(exit 78, or 0 under `--launchd`): no commit lifts the refusal for more than it makes safe.
+
+Eight commits, each safe alone:
+1. Models: `formal/recovery.qnt` (two homes, an unlisted one, a name in two, abandonment;
+   `noAbsenceWhileAHomeIsUnlisted`, `actOnlyInTheListingHome`, `abandonedIsLostNeverDeleted`,
+   `givenUpNeverDeleted`) and `formal/image_store.qnt` (a materialised base lost, then
+   materialised again, with the relation `lossStep` from a materialised base;
+   `baseLostOnlyWhenGone`). Neither model has a conformance driver (`DRIVEN`).
+2. Socket only: lift the refusal when only the socket differs; `uninstall` and `--replace` ask the
+   configured socket when the other two places are unchanged.
+3. History and home ids: `service/places.rs`, `places.json` under its own lock (never the
+   `service` commands' lock), seeded from `--installed-*`; a random `mayfly-home-id` in each home,
+   recorded with the home directory's file identity before first use; never run `tart` on a home
+   whose id file is missing. The history carries the highest epoch floor seen from the start.
+   Unwritable is retried; foreign-owned or unparsable is a proven refusal. No behaviour change.
+4. `BaseLost`: an `ImagePlacement` command and event (event additive, new golden,
+   `DETERMINISM_CASES`), recorded by the inbox from a complete image listing of a later run epoch
+   than the materialising send that shows neither the base nor a VM under its name, nothing
+   pending; the placement returns to `Wanted`, so it is pulled again. It heals a base deleted by
+   hand too. Change `formal/image_store.qnt` first:
+   - Tart's image cache lives under `TART_HOME`, so a move loses the pull too: a placement back in
+     `Pulled` would answer `materialise` with a definite failure, end `Failed` and not be asked
+     for again. Cover a `Pulled` placement whose image the complete listing omits, not only a
+     materialised one.
+   - A materialised placement with a refresh or an eviction pending at the move is handled: the
+     loss check runs after the sent directives are resolved; a directive held and unsent keeps the
+     placement pending, so recovery waits for it or the loss is allowed with it pending. The model
+     cannot yet express a placement both materialised and pending.
+   - A listing that keeps failing (`tart get`, the registry) keeps admission closed: `status` and
+     `doctor` name it.
+5. Adapter: a composite over one `TartProvider` and guest transport per home (clones to the
+   current home; an operation acts only where exactly one home lists the name, every home
+   readable), an ordered list of shim directories, a base registry per home (restored on a move
+   back), an epoch floor per home (all raised before an effect). The highest floor in the places
+   history counts beside the homes' floor files: a journal below it is never trusted, so a home
+   that is unmounted while an old journal is restored does not lower it, and a home that returns
+   with a higher floor ends the session. Wired with one home: no behaviour change. Tested on
+   `mayfly-fake-tart` with two homes, the routing rule included (a clone only to the current home
+   and only when no home lists the name), which the model states but does not record per home.
+   Tested there too: homes are listed one after another, so a VM moved between two listings is
+   not read as absent; and a move back to a home that still has its base registry.
+6. Lift the refusal for a `TART_HOME` change: old homes listed until a complete listing shows no
+   `mf-*` VM there (drained); an unreadable one keeps the inventory incomplete and admission
+   closed; warnings, `doctor` and uninstall rules (a drained place needs no answer, an undrained
+   one refuses without `--leave-vms`). A renamed home is recognised by its id and file identity.
+   Uninstall removes history entries proven drained (a complete listing of the home, its id file
+   matching) and keeps the rest, so a reinstall still knows about homes that may hold VMs, and
+   `doctor` lists them. It never removes an abandoned home's entry or the highest floor.
+   Several old homes at once (the model has one) are tested here: each is drained on its own.
+7. Lift it for a `state_dir` change by adopting the state: both old locks, `VACUUM INTO` a copy of
+   the journal, copy `images/`, `host-id` renamed in last, a `moved-to` tombstone in the old
+   directory; shims stay where they are and are searched. A target holding another host's journal
+   is a proven refusal.
+8. Abandonment: `install --replace --leave-vms` marks the old home; the next recovery records each
+   attempt whose VM no remaining home lists with a new `Abandon` command
+   (`AttemptLost{HomeAbandoned}`), **before** the inventory is recorded, else it reads as
+   `VmVanished`. Until this lands, a home gone for good keeps admission closed, which is safe.
+   - **First step, model first:** make `Lost` by abandonment legal where the models and their
+     drivers say `Lost` means the VM is gone: `formal/lifecycle.qnt`'s
+     `(LOST and instance != NONE) implies vanished` and `formal/quarantine.qnt`'s
+     `releasedOnlyWhenAbsent` and `goneOnlyWhenAbsent`, with the conformance drivers of both
+     (`lifecycle`, `quarantine`; `breaker` is the third driven model). Never drop an invariant:
+     state the abandoned case in it.
+   - **A VM given up is never deleted**, also when its disk comes back or `tart_home` is set back.
+     The history keeps the abandoned home's id and when. **The guard, built in this commit:** the
+     data plane (commit 5's composite) never acts on a VM it finds in a home whose id is recorded
+     abandoned, for an attempt older than the abandonment; tested on `mayfly-fake-tart` with the
+     abandoned folder configured again, a delete issued anew and a duplicate frame included.
+   - For an attempt reserved before the abandonment: a settled one's leaked VM is reported; after
+     a rolled-back journal (`EpochBelowFloor` among the recorded reasons, not only the first) a
+     safe-mode plan proposes quarantine for a live one's listed VM, and otherwise adopts, since
+     `Lost` is final and only a restore makes a given-up attempt look live; a delete removes only
+     the listing home's copy.
+   - **The limit:** a copy moved by hand into a listed home has the name and MAC of a VM mayfly
+     still manages and cannot be told apart. It is spared only while it stays in the abandoned
+     home.
+   - **First step, with the models above:** a live record whose VM is found only in an abandoned
+     home is given up, not adopted, so its slot does not stay taken (an abandonment followed by
+     the folder configured again before the abandonment was recorded). The data plane reports
+     which VMs are in an abandoned home.
+   - The rollback is read from `SafeMode.needs_plan` (true today only for `EpochBelowFloor`), or
+     from a flag of its own should another reason come to need a plan: `SafeMode.reason` keeps
+     only the latest reason.
+   - Several old homes at once are abandoned one by one or together: tested here.
+   - That the abandonment was recorded is the journal's fact (an event), so a restore to before it
+     records it again; the safe-mode plan proposes `abandon`, never `lost`.
+   - Accepted: a crash between the history's mark and the journal's records can give up a clone the
+     next run makes before it records the abandonment; it is reported, not deleted.
+   - Amendments in the same commit: dm I10 (the exception), I17, I25, I28, the "Lost" glossary
+     entry, a proposed I34 (a VM given up is never deleted), ADRs 0025 and 0087.
+
+Intake findings (read at 95fc8fb, for the commit named):
+- **(8) A lost attempt's registration** is removed by the reaper: a journaled runner id whose
+  attempt's VM is gone (`Lost` included) gets `RequestDeregistration{NotLive}`
+  (`registration/reaper.rs`), and its run-start sweep waits for recovery
+  (`composition/github.rs`, `reap`). A runner still busy is tried again only at the next sweep
+  (daily, after an outage, or `doctor`).
+- **(4) The image listing** travels beside the recovery inventory (`mayfly-data`'s `beside`) and
+  the inbox applies it inside recovery's pass, before `CompleteRecovery` and `OpenAdmission`. It is
+  absent when the image store could not be listed, and admission then opens all the same; clones
+  from a base that is gone would fail and count toward the breaker. Proposed: recovery keeps
+  waiting while the host has a materialised placement and the inventory carries no image listing.
+- **(8) Abandonment clears an `Unknown` outcome that no listing observed.** The owner accepted
+  this on 2026-12-24 as a small exception to the rule that nobody declares an outcome (the
+  explicit command: the VMs are recorded lost, never deleted, and memory may be over-committed if
+  any still run). State it where I10 is: "no longer managed" claims nothing about the VM. In safe
+  mode a recovery plan must propose abandonment too, not `lost`.
+
+(owner, on the Mac; with HW-01) still to confirm, none of it checkable here: `tart` calls against
+two homes, `tart stop` and `tart exec` on a VM whose shim runs with the old `TART_HOME` included;
+what `tart list` does with a missing home; that a renamed home still lists its running VM and keeps
+file identities; how an unmounted volume's mount point appears; launchd's retries on the mendable
+exits.
 
 #### IMG-01 The product in-guest launcher and a reproducible image recipe
 Cites: ADR 0082 decision 4 (the launcher contract), ADR 0087 decision 10 (`install-runner`), ADRs
@@ -4836,6 +4960,10 @@ Cites: plan §10. `doc/runbook.md`: stale runner, disk full, GitHub outage, lost
 review, keychain locked, safe mode, upgrade/rollback.
 DEC-01 adds: quarantine cases (never auto-deleted; how to resolve), provider limitation reports,
 image refresh, diagnostics bundle, the external dead-man alert on the heartbeat metric.
+OPS-01C (with its commit 8) adds: a Tart folder gone for good (`install --replace --leave-vms`):
+its VMs are recorded lost and never deleted, also if the folder returns; do not move or copy
+`mf-*` VMs from it into the configured folder by hand, since mayfly cannot tell such a copy from
+the VM it manages under that name, and may delete it.
 CP-11 adds: allowing a public repository (`cancel_refused_runs = true` first, until IMG-03).
 
 #### OPS-05 Watchdog, heartbeat metric, distinct exit codes
@@ -5088,6 +5216,8 @@ checksums, computed from github.com's release downloads and not yet cross-checke
 v2.338.2 release page. `hardware.yml` is optional: should the owner register
 a self-hosted runner later, it runs the same command and uploads the report. What the command
 confirms, by the task that asked for it:
+OPS-01C: the two-home checks its card lists under "(owner, on the Mac)"; `cargo xtask hw01` does
+not run them yet.
 DEC-01: also verifies `tart set --random-mac` and MAC read-back, `tart exec -i`, the run lock and
 its PID, shim survival across a daemon kill and `tart stop` semantics.
 SEC-02: also runs the generic `SecretProvider` contract (SP-01..SP-08) on the real Keychain

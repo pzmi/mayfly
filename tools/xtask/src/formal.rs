@@ -86,7 +86,7 @@ pub const MODELS: &[Model] = &[
     },
     Model {
         file: "image_store.qnt",
-        steps: &["step"],
+        steps: &["step", "lossStep"],
     },
     Model {
         file: "breaker.qnt",

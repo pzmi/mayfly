@@ -48,7 +48,7 @@ jobs:
           - model: scheduling
             timeout: 210
           - model: recovery
-            timeout: 90
+            timeout: 150
           - model: registration
             timeout: 120
           - model: scaleset

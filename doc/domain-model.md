@@ -483,7 +483,8 @@ tables. "Anemic" data is the intended shape.
 
 I01–I16 keep their verification.md meaning, with one refinement: **I14** reads "image revision"
 for "image generation". **I10 stays strict**: an ambiguous effect leaves `Unknown` only on an
-observation; the proposed operator assertion was declined (OD10, ADR 0025).
+observation (planned exception, OPS-01C: abandoning a Tart folder records the attempt lost, "no
+longer managed", which claims nothing about its VM); the proposed operator assertion was declined (OD10, ADR 0025).
 
 | Id | Invariant | Protected by |
 |:--|:--|:--|

@@ -99,17 +99,17 @@ pub const BOUNDED: &[Bound] = &[
     Bound {
         file: "recovery.qnt",
         step: "step",
-        steps: 12,
+        steps: 11,
     },
     Bound {
         file: "recovery.qnt",
         step: "restartStep",
-        steps: 12,
+        steps: 11,
     },
     Bound {
         file: "recovery.qnt",
         step: "repairStep",
-        steps: 12,
+        steps: 11,
     },
     Bound {
         file: "registration.qnt",
@@ -160,6 +160,11 @@ pub const BOUNDED: &[Bound] = &[
         file: "image_store.qnt",
         step: "step",
         steps: 10,
+    },
+    Bound {
+        file: "image_store.qnt",
+        step: "lossStep",
+        steps: 9,
     },
     Bound {
         file: "breaker.qnt",

@@ -6,13 +6,21 @@ Date: 2026-12-23
 
 Accepted (owner, 2026-12-23): decisions 1 to 4. The owner was asked about the label, the state
 directory, staying stopped after a proven refusal and uninstalling while jobs run. Decisions 5 to
-9 are the implementation's and were not put to the owner. Decision 10 is the choice of the
-orchestrator that ran OPS-01; it was put to the owner on 2026-12-24 and is not answered yet.
+9 are the implementation's and were not put to the owner.
+
+Decision 10, answered by the owner on 2026-12-24: a restart after an edit of a place starts in the
+new places; mayfly keeps managing the VMs in the old Tart folder; a folder gone for good is
+released only by `mayfly service install --replace --leave-vms`, and its VMs are recorded as lost,
+never deleted. The owner's general preference was robust and user-friendly over small. How this is
+carried out is the choice of the orchestrator and its advisor, not put to the owner. **It is not
+built yet (OPS-01C): the refusal described under decision 10 stands for each case until the commit
+that makes that case safe lands.**
 
 Amends ADR 0031 decision 1 ("No flag changes the daemon's semantics between the two"):
 `--launchd` changes what one end of the process reports. Decision 10's `--installed-*`
-arguments also change what the daemon does because of a flag (given them, it refuses a
-configuration that resolves elsewhere), part of what was put to the owner and is not answered.
+arguments also change what the daemon does because of a flag (today, given them, it refuses a
+configuration that resolves elsewhere; under the owner's answer they name the places the service
+was installed with).
 Amends ADR 0091 decision 5 (see its amendment of 2026-12-23).
 
 ## Context
@@ -88,7 +96,25 @@ process group. A VM's `tart run` runs under its shim in the shim's own session (
    root); its clock check sends one unauthenticated request to the configured `api_url` and
    reads the `Date` header. **The log is not rotated**: a `newsyslog.d` entry needs root, and
    launchd opens `StandardErrorPath` when it starts the job. `doctor` warns when it is large.
-10. **The plist names the places (the orchestrator's choice, not the owner's).** Install writes
+10. **A restart after an edit starts in the new places (owner, 2026-12-24); the VMs in the old
+    Tart folder stay managed, and a folder gone for good is released only by `install --replace
+    --leave-vms`, its VMs recorded as lost, never deleted.** The orchestrator's and its advisor's
+    choices, not the owner's: the daemon keeps a history of the places it has used; lists every
+    old `TART_HOME` beside the new one until it holds no `mf-*` VM, and claims no absence while one
+    cannot be read; acts on a VM only in the one home that lists its name; rebuilds image bases in
+    the new home; adopts the journal and host id into a new, empty `state_dir`; and still refuses a
+    `state_dir` that holds another host's journal (OPS-01C, `doc/tasks.md`).
+    **The exception to "nobody declares an outcome" is the owner's (2026-12-24).** The option they
+    chose, an explicit command, says that mayfly forgets the old folder and records its VMs as
+    lost, never as deleted, that memory may be over-committed if any still run, and that this is a
+    small exception to the rule that nobody, the operator included, declares an outcome. The
+    orchestrator's choices: that it clears an `Unknown` outcome (I10), how it is recorded, and
+    what a safe mode proposes afterwards. A VM given up is never deleted, also when its disk comes
+    back or `tart_home` is set back: the data plane does not act on a VM in an abandoned home. A
+    copy moved by hand into a listed home cannot be told from the VM mayfly manages under its
+    name, and is spared only while it stays in the abandoned home.
+
+    **Until each case lands, what OPS-01 built stands:** the plist names the places. Install writes
     the state directory, `TART_HOME` and operator socket it resolved into the job's arguments:
     `--installed-state-dir`, `--installed-tart-home`, `--installed-socket`. A `mayflyd` given
     them starts nothing and writes nothing when its configuration resolves to any other, a

@@ -54,6 +54,14 @@
  * can make `RecordNotApplied` wrong; the model reaches it, and it costs one more
  * `MaterialiseImage`, which the store makes a no-op on a Ready base: a residual, not a
  * violation, since no invariant claims a not-applied outcome exact.
+ *
+ * A materialised base can be gone afterwards (OPS-01C): a restart after `tart_home` moved finds
+ * the new home without it, with that home's own registry (`homeMoved`), or an operator deletes
+ * its VM by hand (`handDelete`, then `recoverAbsent`). The control plane records it lost
+ * (`recordBaseLost`, `ImagePlacement`'s `BaseLost`) from a listing of a later session than the
+ * materialising send that shows neither the base nor a VM under its name, and may then issue
+ * the materialisation again. A listing of the send's own session may predate the build and
+ * proves no loss.
  */
 module image_store {
   // ---- constants ----------------------------------------------------------------------------
@@ -86,8 +94,11 @@ module image_store {
   }
   type Ghost = {
     clonedWith: Set[Facts], deletedWith: Set[Facts],
-    materialisedWith: Set[Materialisation], issuedWhileUnknown: bool,
+    materialisedWith: Set[Materialisation], issuedWhileUnknown: bool, lostWith: Set[Loss],
   }
+  /// A base the control plane recorded lost: whether the listing it rests on is of a later
+  /// session than the materialising send, and what that listing showed.
+  type Loss = { later: bool, listed: bool, vmListed: bool }
   /// A materialisation the control plane recorded: the facts of the observation it rests on,
   /// and whether that observation was made after the directive it resolves was issued.
   type Materialisation = { at: Facts, fresh: bool }
@@ -140,6 +151,7 @@ module image_store {
     intents' = Set(),
     g' = {
       clonedWith: Set(), deletedWith: Set(), materialisedWith: Set(), issuedWhileUnknown: false,
+      lostWith: Set(),
     },
     cp' = CP_IDLE,
     seen' = {
@@ -334,6 +346,41 @@ module image_store {
     vm' = vm, unchangedClones, g' = g,
   }
 
+  // ---- a base gone after it was materialised (OPS-01C) ------------------------------------
+
+  /// A new run after `tart_home` moved: its home holds neither the base nor its registry entry
+  /// (each home has its own). A directive the old run sent is `Unknown`, as at any new run.
+  action homeMoved = all {
+    rec' = { state: ABSENT, identity: false },
+    vm' = NO_VM,
+    clones' = Set(), intents' = Set(),
+    link' = { ...link, session: link.session + 1, trusted: true },
+    cp' = if (cp == CP_IN_FLIGHT and link.sent) CP_UNKNOWN else cp,
+    g' = g, seen' = seen,
+  }
+
+  /// The operator deletes the base's VM by hand.
+  action handDelete = all {
+    cp' = cp, seen' = seen, link' = link,
+    vm.exists, vm.ours, not(vm.running),
+    vm' = NO_VM,
+    rec' = rec, unchangedClones, g' = g,
+  }
+
+  /// The inbox records a materialised base lost: nothing pending, and a listing of a later
+  /// session than the materialising send shows neither the base nor a VM under its name. The
+  /// placement is free to be materialised again.
+  action recordBaseLost = all {
+    cp == CP_MATERIALISED, seen.taken,
+    seen.session > link.sentIn,
+    not(seen.listed), not(seen.vmListed),
+    cp' = CP_IDLE,
+    g' = { ...g, lostWith: g.lostWith.union(Set({
+      later: seen.session > link.sentIn, listed: seen.listed, vmListed: seen.vmListed,
+    })) },
+    seen' = seen, link' = link, unchangedStore,
+  }
+
   // ---- writers mayfly does not control ------------------------------------------------------
 
   /// A foreign VM appears under the base's name.
@@ -503,8 +550,36 @@ module image_store {
       quarantineTampered,
       foreignCreate, replace, tamper, foreignRemove, operatorResolves,
       issue, issueHeld, send, answerLost, answer, observe, resolve, newRun, newSafeRun,
-      cpEvicted,
+      cpEvicted, homeMoved, handDelete, recordBaseLost,
     }
+  }
+
+  /// The preparation of `lossStep`: a base built, Ready and answered for, at once, as
+  /// `toReady` between `issue` and `answer` leaves it. Only from the initial state.
+  action prepareMaterialised = all {
+    link.issues == 0, rec.state == ABSENT, not(vm.exists),
+    rec' = { state: READY, identity: true },
+    vm' = { exists: true, ours: true, running: false, intact: true },
+    unchangedClones,
+    cp' = CP_MATERIALISED,
+    link' = { ...link, sent: true, sentIn: link.session, issues: 1 },
+    g' = { ...g, materialisedWith: g.materialisedWith.union(Set({
+      at: { owned: true, ready: true, integrity: true, stopped: true, noDeps: true,
+            quarantined: false },
+      fresh: true,
+    })) },
+    seen' = seen,
+  }
+
+  /// A materialised base and what can take it away: after the preparation, the losses, the
+  /// runs, the listings and the control plane's records, without the build. A loss takes more
+  /// steps from `init` than a bounded check of `step` reaches.
+  action lossStep = any {
+    prepareMaterialised,
+    handDelete, homeMoved, recoverAbsent, recoverChanged, quarantineTampered, tamper,
+    foreignCreate, foreignRemove, reserve, beginClone,
+    issue, issueHeld, send, answerLost, answer, observe, resolve, newRun, newSafeRun,
+    cpEvicted, recordBaseLost,
   }
 
   // ---- invariants ---------------------------------------------------------------------------
@@ -538,6 +613,11 @@ module image_store {
   val noSentDirectiveOutlivesItsRun =
     not(link.trusted and cp == CP_IN_FLIGHT and link.sent and link.sentIn != link.session)
 
+  /// A base is recorded lost only from a listing that comes after its materialisation and shows
+  /// nothing of it: neither the base nor a VM under its name.
+  val baseLostOnlyWhenGone =
+    g.lostWith.forall(l => l.later and not(l.listed) and not(l.vmListed))
+
   // Every invariant of the model, so a new one cannot be left out of a stage.
   val allInvariants = and {
     cloneAllowedOnlyWhenOwnedReadyIntact,
@@ -546,6 +626,7 @@ module image_store {
     materialisedOnlyFromReady,
     noDirectiveWhileUnknown,
     noSentDirectiveOutlivesItsRun,
+    baseLostOnlyWhenGone,
   }
 
   // ---- scenarios ----------------------------------------------------------------------------
@@ -733,6 +814,52 @@ module image_store {
     init.then(issue).then(newSafeRun)
       .expect(cp == CP_IN_FLIGHT and link.sent and not(link.trusted) and allInvariants)
       .then(newRun).expect(cp == CP_UNKNOWN and allInvariants)
+  }
+
+  // A restart after `tart_home` moved: the new home's listing shows nothing of the materialised
+  // base, it is recorded lost and materialised again in the new home.
+  run baseLostWithItsHomeIsMaterialisedAgainTest = {
+    init.then(issue).then(toReady).then(answer).expect(cp == CP_MATERIALISED)
+      .then(homeMoved).then(observe).then(recordBaseLost).expect(cp == CP_IDLE)
+      .then(issue).then(toReady).then(answer)
+      .expect(cp == CP_MATERIALISED and link.issues == 2 and allInvariants)
+  }
+
+  // A base deleted by hand is recorded lost at the next run, and not from a listing of the
+  // session that sent its materialisation.
+  run handDeletedBaseIsLostAtTheNextRunTest = {
+    init.then(issue).then(toReady).then(answer).then(handDelete).then(recoverAbsent)
+      .then(observe).expect(not(seen.listed) and seen.session == link.sentIn)
+      .then(newRun).then(observe).then(recordBaseLost)
+      .expect(cp == CP_IDLE and allInvariants)
+  }
+
+  // A listing of the send's own session proves no loss.
+  run sameSessionListingLosesNothingTest = {
+    init.then(issue).then(toReady).then(answer).then(handDelete).then(recoverAbsent)
+      .then(observe)
+      .then(recordBaseLost.fail())
+  }
+
+  // A base still there is not lost.
+  run presentBaseIsNotLostTest = {
+    init.then(issue).then(toReady).then(answer).then(newRun).then(observe)
+      .then(recordBaseLost.fail())
+  }
+
+  // A VM under its name that is not listed as a base (quarantined) is not lost either.
+  run quarantinedBaseIsNotLostTest = {
+    init.then(issue).then(toReady).then(answer).then(newRun)
+      .then(tamper).then(quarantineTampered).then(observe)
+      .expect(not(seen.listed) and seen.vmListed)
+      .then(recordBaseLost.fail())
+  }
+
+  // The preparation of `lossStep` is a materialised base: it is lost and issued again.
+  run preparedBaseIsLostAndIssuedAgainTest = {
+    init.then(prepareMaterialised).expect(allInvariants and canJobClone(1))
+      .then(homeMoved).then(observe).then(recordBaseLost).then(issue)
+      .expect(cp == CP_IN_FLIGHT and link.issues == 2 and allInvariants)
   }
 
   // ---- negative controls: a guard dropped is caught by its invariant ------------------------
