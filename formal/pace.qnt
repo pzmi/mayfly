@@ -53,11 +53,12 @@ module pace {
   /// What happened, kept apart from the policy's memory. `rows`: per pool, the refused tries in a
   /// row, a try being whatever was started since the one before was refused; `tryOf`: the row
   /// each attempt was started in; `last`: when the latest of them was refused; `heldAt`: when the
-  /// host was last seen held for a report as time went on; `first`: when the first of the row was
+  /// pool was last refused, or the host seen held for a report as time went on; `first`: when the first of the row was
   /// refused; `refusedIn`: the row each attempt was last refused in; `tooMany`: a VM was started
   /// beside another of the same try.
   type Ghost = {
-    rows: str -> int, first: str -> int, last: str -> int, tryOf: int -> int, heldAt: int,
+    rows: str -> int, first: str -> int, last: str -> int, tryOf: int -> int,
+    heldAt: str -> int,
     refusedIn: int -> int, tooSoon: bool, tooMany: bool,
   }
 
@@ -144,7 +145,8 @@ module pace {
     paces' = POOLS.mapBy(_ => FREE),
     g' = {
       rows: POOLS.mapBy(_ => 0), first: POOLS.mapBy(_ => NEVER), last: POOLS.mapBy(_ => NEVER),
-      tryOf: ATTEMPTS.mapBy(_ => 0), refusedIn: ATTEMPTS.mapBy(_ => 0), heldAt: NEVER,
+      tryOf: ATTEMPTS.mapBy(_ => 0), refusedIn: ATTEMPTS.mapBy(_ => 0),
+      heldAt: POOLS.mapBy(_ => NEVER),
       tooSoon: false, tooMany: false,
     },
   }
@@ -160,7 +162,7 @@ module pace {
   /// Whether the pool's row is over at `t` because it was free of any hold for long.
   def rowIsOverAt(p: str, t: int): bool =
     g.rows.get(p) == 0
-      or t - max2(g.last.get(p) + owed(g.rows.get(p)), g.heldAt) >= QUIET
+      or t - max2(g.last.get(p) + owed(g.rows.get(p)), g.heldAt.get(p)) >= QUIET
   def rowIsOver(p: str): bool = rowIsOverAt(p, now)
 
   /// The ghost once the rows of `over` are over: what was started or refused in them counts no more.
@@ -204,13 +206,16 @@ module pace {
     // of a try not refused before: a row goes on, unless the pool was free for long in between
     val first = anew or g.tryOf.get(a) == g.rows.get(p)
     val row = if (anew) 1 else g.rows.get(p) + 1
+    val heldAt = g.heldAt.set(p, now)
     all {
       x.phase == STARTED,
       x.tries < MAX_TRIES,
       attempts' = attempts.set(a, { ...x, tries: x.tries + 1 }),
       held' = true,
       paces' = paces.set(p, refusedPace(rule, paces.get(p), a, startedOf(p), now)),
-      g' = if (not(first)) { ...g, refusedIn: g.refusedIn.set(a, g.rows.get(p)) } else { ...g,
+      g' = if (not(first)) { ...g, refusedIn: g.refusedIn.set(a, g.rows.get(p)), heldAt: heldAt }
+      else { ...g,
+        heldAt: heldAt,
         rows: g.rows.set(p, row),
         first: if (anew) g.first.set(p, now) else g.first,
         refusedIn: ATTEMPTS.mapBy(b =>
@@ -269,7 +274,8 @@ module pace {
       if (held) { ...paces.get(p), held: now + d }
       else if (quiet(paces.get(p), now + d) and rule != QUIET_KEPT) FREE
       else paces.get(p)),
-    g' = if (held) { ...g, heldAt: now + d } else without(POOLS.filter(p => rowIsOverAt(p, now + d))),
+    g' = if (held) { ...g, heldAt: POOLS.mapBy(_ => now + d) }
+      else without(POOLS.filter(p => rowIsOverAt(p, now + d))),
     held' = held, attempts' = attempts,
   }
   action passes(d: int): bool = passesBy(RULE, d)
@@ -356,8 +362,11 @@ module pace {
   })
 
   /// waitIsEarned: the wait is as long as the refused tries in a row account for: neither a retry
-  /// of a refused attempt nor one started beside it lengthens it.
-  val waitIsEarned = POOLS.forall(p => paces.get(p).wait == owed(g.rows.get(p)))
+  /// of a refused attempt nor one started beside it lengthens it. And a pace is there for as long as
+  /// the row: what ends the one ends the other.
+  val waitIsEarned = POOLS.forall(p => and {
+    paces.get(p).wait == owed(g.rows.get(p)), paces.get(p).paced == (g.rows.get(p) > 0),
+  })
 
   /// othersGoOn: a pool the host refused nothing is held back by the report alone.
   val othersGoOn = POOLS.forall(p => g.rows.get(p) == 0 implies not(waits(paces.get(p), now)))
@@ -469,6 +478,12 @@ module pace {
   }
 
   // a restart begins the schedule again: two tries at once, then 30 s
+  run aSecondTryRefusedLateKeepsThePaceTest = {
+    init.then(refusedStart(1, "a")).then(starts(2, "a")).then(refused(2)).then(reports)
+      .then(passes(4)).then(refused(2)).then(ends(2)).then(reports)
+      .then(passes(4)).then(passes(1)).then(passes(1)).then(passes(1)).expect(allInvariants)
+  }
+
   run aRestartForgetsThePaceTest = {
     init.then(refusedStart(1, "a")).then(refusedStart(2, "a")).then(restarts)
       .expect(and { admits("a"), allInvariants })

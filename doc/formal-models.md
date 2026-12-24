@@ -152,7 +152,7 @@ listings.
 a tick of 30 s. It has the time that `formal/scheduling.qnt` lacks, and none of its capacity: it narrows
 that model's guards and adds no reservation or start. The ghost counts the refused tries in a row by
 itself, each attempt carrying the row it was started in, and the invariants compare the policy's memory
-with that count. Negative controls, each the real relation with one rule changed: a report that ends
+with that count, and `waitIsEarned` also that a pace is there exactly as long as its row. Negative controls, each the real relation with one rule changed: a report that ends
 every hold (the code before), a step for each refusal, no bound, a success ignored, one on a second try
 ignored, all VMs at once, and a quiet pace kept, which the next hold for another pool brings back
 (`keepingAQuietPaceIsCaughtTest`), each caught by `triesArePaced`, `triesAreFew`, `waitIsEarned`,
