@@ -502,8 +502,8 @@ fn should_start_nothing_and_say_why_when_the_exit_has_no_room() {
 
 #[test]
 fn should_record_the_exit_once_it_can_when_the_first_try_failed() {
-    // given: a directory in the exit's place, so writing it fails until that is gone
-    let world = World::with_runner("#!/bin/sh\nmkdir ../state/exit\nexit 5\n");
+    // given: a link to nowhere where the exit is written first, so that fails until it is gone
+    let world = World::with_runner("#!/bin/sh\nln -sfn nowhere/exit ../state/exit.part\nexit 5\n");
     let said = world.launch("config");
 
     // when: the supervisor says that a try failed
@@ -516,7 +516,7 @@ fn should_record_the_exit_once_it_can_when_the_first_try_failed() {
             log.contains("the exit code is not recorded yet")
         },
     );
-    fs::remove_dir(world.state("exit")).expect("removed");
+    fs::remove_file(world.state("exit.part")).expect("removed");
     world.wait_exit();
 
     // then
@@ -529,15 +529,40 @@ fn should_record_the_exit_once_it_can_when_the_first_try_failed() {
 
 #[test]
 fn should_end_the_supervisor_when_the_state_directory_is_gone() {
-    // given: a job that removes it
-    let world = World::with_runner("#!/bin/sh\nrm -rf ../state\n");
+    // given: a job that removes it, one that puts a file in its place, and one that does so above it
+    let jobs = [
+        "rm -rf ../state",
+        "mv ../state ../old; echo > ../state",
+        "cd ../..; mv mayfly old; echo > mayfly",
+    ];
+    for job in jobs {
+        let world = World::with_runner(&format!("#!/bin/sh\n{job}\n"));
 
-    // when: run as this test's child, so its end is seen
+        // when: run as this test's child, so its end is seen
+        let said = world.exec(&["supervise"], b"6\nconfig");
+
+        // then
+        assert_eq!(said.code, 0, "{job}: {}", said.stderr);
+        assert_eq!(said.stdout, "started\n", "{job}");
+    }
+}
+
+#[test]
+fn should_record_the_exit_when_the_job_left_directories_in_its_place() {
+    // given
+    let world = World::with_runner(
+        "#!/bin/sh\ncd ../state\nrm exit.part\nmkdir -p exit/full exit.part/full\nexit 5\n",
+    );
+
+    // when
     let said = world.exec(&["supervise"], b"6\nconfig");
 
     // then
     assert_eq!(said.code, 0, "{}", said.stderr);
-    assert_eq!(said.stdout, "started\n");
+    assert_eq!(
+        world.status(),
+        "{\"v\":1,\"state\":\"exited\",\"code\":5}\n"
+    );
 }
 
 #[test]

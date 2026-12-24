@@ -26,8 +26,10 @@
 //! /usr/bin/sudo -n <one of the above, or the launcher>
 //! ```
 //!
-//! Paths are absolute and hold no `..`; the tree is root's, so a change takes uid 0 or `sudo`. A
-//! program that is not one of them is recorded, as by default.
+//! Paths are absolute, hold no `..` and go through no link: one could lead out of the tree, to a file
+//! of the host's, so the fake fails (exit 99) at a link instead of following it. `mv` moves a link
+//! itself. The tree is root's, so a change takes uid 0 or `sudo`. A program that is not one of them
+//! is recorded, as by default.
 //!
 //! The launcher answers only once its file is there and executable; before that the exec fails as
 //! for any program the guest lacks. Tart's text and exit code for that are assumed, not recorded
@@ -38,16 +40,19 @@
 //! process group of its own: ending `tart exec` need not end what runs in the guest. It finds the
 //! guest's MAC and uptime under the tree's `sys` and `proc`. It works from its own path (ADR 0097
 //! decision 4), so it needs no word that it is in a fake. Only on Linux, where the guest's processes
-//! can be found by their working directory: `stop`, `delete` and the next `run` end them, as the
-//! end of a VM does. After a SIGKILL of a foreground `run` they stay until one of those. A fault
+//! can be found by their environment: `stop`, `delete` and the next `run` end them, as the
+//! end of a VM does ([`end`] says how, and what it misses). After a SIGKILL of a foreground `run` they stay until one of those. A fault
 //! rule for the emulated launcher (`job_*`, `launch_exit_code`, `echo_stdin`, `corrupt_output`) is
 //! refused there, not ignored. The log holds no `stdin` record of a real launcher's: its stdin never
-//! passes through the fake.
+//! passes through the fake. The file runs as the user of this process, whatever `uid` says: only
+//! `setup` is refused without root there, and nothing else shows what that user may not do. Nor is a
+//! program that really runs held to the tree.
 //!
 //! Pinned by `tests/cli/inside.rs`.
 
 use std::fs::{self, Permissions};
 use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, lchown, symlink};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
@@ -58,10 +63,14 @@ use serde::Deserialize;
 use crate::commands::{Ctx, Done, local_vm};
 use crate::fail::Fail;
 use crate::faults::{Action, Rule};
-use crate::guest::LAUNCHER;
-use crate::home::{Home, Lock};
+use crate::guest::{LAUNCHER, NOT_SET_UP};
+use crate::home::{GUEST_TMP, Home, Lock};
 use crate::timefmt::now_ms;
 use crate::vm::kill_hard;
+
+/// The variable that marks the processes of a real launcher: its guest's own directory for temporary
+/// files. mayfly's launcher hands it on to the runner, as it does a login's.
+const MARK: &str = "TMPDIR";
 
 /// Whether this system has the `/proc` that [`end`] finds a guest's processes in.
 #[cfg(target_os = "linux")]
@@ -155,17 +164,17 @@ pub(crate) fn exec(
         ["/usr/bin/id", "-u"] => Done::out(format!("{}\n", if sudo { 0 } else { inside.uid() })),
         ["/usr/bin/id", "-g"] => Done::out(format!("{}\n", if sudo { 0 } else { inside.gid() })),
         ["/bin/mkdir", "-p", path] => {
-            call.change("mkdir", &[path], |paths| fs::create_dir_all(&paths[0]))
+            call.change("mkdir", &[path], |paths| fs::create_dir_all(&paths[0]))?
         }
         ["/bin/dd", target] if target.starts_with("of=") => call.dd(ctx, &target[3..])?,
         ["/bin/chmod", mode, path] => match u32::from_str_radix(mode, 8) {
             Ok(mode) => call.change("chmod", &[path], |paths| {
                 fs::set_permissions(&paths[0], Permissions::from_mode(mode))
-            }),
+            })?,
             Err(_) => failed(1, &format!("chmod: invalid mode: '{mode}'")),
         },
         ["/bin/mv", "-f", from, to] => {
-            call.change("mv", &[from, to], |paths| fs::rename(&paths[0], &paths[1]))
+            call.change("mv", &[from, to], |paths| fs::rename(&paths[0], &paths[1]))?
         }
         _ if sudo => failed(1, "sudo: only the emulated programs can be run"),
         _ => return Ok(None),
@@ -183,13 +192,23 @@ fn failed(code: i32, message: &str) -> Done {
 }
 
 impl Call<'_> {
-    /// `path` in the tree; `None` when it is not absolute or leaves it.
-    fn at(&self, path: &str) -> Option<PathBuf> {
-        let relative = Path::new(path).strip_prefix("/").ok()?;
-        relative
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)))
-            .then(|| self.tree.join(relative))
+    /// `path` in the tree; `None` when it is not absolute or leaves it. No part of it may be a link,
+    /// but for the last when `last_may_be_link`.
+    fn at(&self, path: &str, last_may_be_link: bool) -> Result<Option<PathBuf>, Fail> {
+        let Ok(relative) = Path::new(path).strip_prefix("/") else {
+            return Ok(None);
+        };
+        let plain = |part| matches!(part, Component::Normal(_));
+        if !relative.components().all(plain) {
+            return Ok(None);
+        }
+        let checked = if last_may_be_link {
+            relative.parent().unwrap_or(relative)
+        } else {
+            relative
+        };
+        unlinked(&self.tree, checked)?;
+        Ok(Some(self.tree.join(relative)))
     }
 
     /// Lets `change` change the files `paths` name, as root only, and says what `program` would.
@@ -198,18 +217,23 @@ impl Call<'_> {
         program: &str,
         paths: &[&str],
         change: impl FnOnce(&[PathBuf]) -> std::io::Result<()>,
-    ) -> Done {
+    ) -> Result<Done, Fail> {
         let named = paths.join(" ");
-        let Some(found) = paths.iter().map(|p| self.at(p)).collect::<Option<Vec<_>>>() else {
-            return failed(1, &format!("{program}: {named}: not a path the fake takes"));
-        };
-        if !self.root {
-            return failed(1, &format!("{program}: {named}: Permission denied"));
+        let mut found = Vec::new();
+        for path in paths {
+            let Some(path) = self.at(path, program == "mv")? else {
+                let why = format!("{program}: {named}: not a path the fake takes");
+                return Ok(failed(1, &why));
+            };
+            found.push(path);
         }
-        match change(&found) {
+        if !self.root {
+            return Ok(failed(1, &format!("{program}: {named}: Permission denied")));
+        }
+        Ok(match change(&found) {
             Ok(()) => Done::out(String::new()),
             Err(e) => failed(1, &format!("{program}: {named}: {e}")),
-        }
+        })
     }
 
     fn dd(&self, ctx: &mut Ctx<'_>, target: &str) -> Result<Done, Fail> {
@@ -220,7 +244,7 @@ impl Call<'_> {
                 .map_err(|e| Fail::fake(&format!("cannot read stdin: {e}")))?;
             crate::guest::digest_bytes(ctx, &bytes)?;
         }
-        let mut done = self.change("dd", &[target], |paths| fs::write(&paths[0], &bytes));
+        let mut done = self.change("dd", &[target], |paths| fs::write(&paths[0], &bytes))?;
         if done.code == 0 {
             done.stderr = format!("{} bytes copied\n", bytes.len());
         }
@@ -228,7 +252,7 @@ impl Call<'_> {
     }
 
     fn launcher(&self, ctx: &mut Ctx<'_>, args: &[String]) -> Result<Done, Fail> {
-        let file = self.tree.join(&LAUNCHER[1..]);
+        let file = unlinked(&self.tree, Path::new(&LAUNCHER[1..]))?;
         let missing = |why: &str| Ok(failed(1, &format!("Error: exec: \"{LAUNCHER}\": {why}")));
         match fs::metadata(&file) {
             Ok(meta) if meta.is_file() && meta.mode() & 0o111 != 0 => {}
@@ -236,6 +260,9 @@ impl Call<'_> {
             Err(_) => return missing("no such file or directory"),
         }
         if self.inside.launcher == Launcher::Real {
+            if !self.root && args.first().is_some_and(|verb| verb == "setup") {
+                return Ok(failed(NOT_SET_UP, "launcher: setup must run as root"));
+            }
             return self.run(ctx, &file, args);
         }
         crate::guest::installed_launcher(ctx, self.guest, self.interactive, args, self.root, &file)
@@ -257,9 +284,11 @@ impl Call<'_> {
             };
             let up = now_ms().saturating_sub(run.started_at_ms);
             ctx.home.write_guest_facts(self.guest, &vm.mac, up)?;
+            let tree = canonical(&self.tree)?;
             Command::new(file)
                 .args(args)
                 .env_clear()
+                .env(MARK, tree.join(GUEST_TMP))
                 .current_dir(&self.tree)
                 .process_group(0)
                 .stdin(if self.interactive {
@@ -286,6 +315,29 @@ impl Call<'_> {
             },
         )
     }
+}
+
+/// `relative` in `tree`, where no part of it that exists is a link.
+///
+/// The check and what follows it are two steps: a program that really runs in the guest could put a
+/// link there between them. Pinned by `tests/cli/inside.rs::should_follow_no_link_when_a_path_goes_through_one`.
+pub(crate) fn unlinked(tree: &Path, relative: &Path) -> Result<PathBuf, Fail> {
+    let mut path = tree.to_owned();
+    for part in relative.components() {
+        path.push(part);
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_symlink()) {
+            return Err(Fail::fake(&format!(
+                "{} goes through a link, which could lead out of the guest",
+                relative.display()
+            )));
+        }
+    }
+    Ok(path)
+}
+
+fn canonical(tree: &Path) -> Result<PathBuf, Fail> {
+    tree.canonicalize()
+        .map_err(|e| Fail::fake(&format!("cannot find a guest's files: {e}")))
 }
 
 /// Whether `rule` asks for something only the emulated launcher does.
@@ -347,23 +399,35 @@ fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Ends every process that works in the tree of `guest`, as the end of its VM does, and returns once
-/// none is left. A process ended here can have started another just before, so it looks again
-/// until it finds none.
+/// Ends the processes of `guest`, as the end of its VM does, and returns once none is left. A process
+/// ended here can have started another just before, so it looks again until it finds none.
+///
+/// The guest's are those a real launcher started: they have [`MARK`] in their environment, wherever
+/// they work, or no environment at all and work in the tree, as the launcher's own helpers do. So a
+/// shell of a developer's that stands in the tree is left alone, and a job that moved to `/` is not.
+/// Pinned by `tests/cli/inside.rs::should_end_the_guest_s_processes_only_when_its_vm_stops`. Two
+/// limits: a process that dropped the mark, by `env -i` and variables of its own or by setting
+/// `TMPDIR`, survives; and so does one of another user's, whose environment this one may not read.
 pub(crate) fn end(home: &Home, guest: &str) {
     let Ok(tree) = home.guest_dir(guest).canonicalize() else {
         return;
     };
     crate::commands::poll(None, || {
-        let left = working_in(&tree);
+        let left = processes_of(&tree);
         left.iter().copied().for_each(kill_hard);
         left.is_empty()
     });
 }
 
-/// The processes whose working directory is in `tree`, this one left out. None where there is no
-/// `/proc`; no real launcher runs there.
-fn working_in(tree: &Path) -> Vec<u32> {
+/// The processes of the guest in `tree`, this one left out. None where there is no `/proc`; no real
+/// launcher runs there.
+fn processes_of(tree: &Path) -> Vec<u32> {
+    let mark = [
+        MARK.as_bytes(),
+        b"=",
+        tree.join(GUEST_TMP).as_os_str().as_bytes(),
+    ]
+    .concat();
     let Ok(processes) = fs::read_dir("/proc") else {
         return Vec::new();
     };
@@ -372,7 +436,13 @@ fn working_in(tree: &Path) -> Vec<u32> {
         .filter_map(|entry| entry.file_name().to_str().and_then(pid))
         .filter(|pid| *pid != std::process::id())
         .filter(|pid| {
-            fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|cwd| cwd.starts_with(tree))
+            // a zombie has an empty environment too, but no working directory
+            fs::read(format!("/proc/{pid}/environ")).is_ok_and(|environment| {
+                environment.split(|byte| *byte == 0).any(|v| v == mark)
+                    || environment.is_empty()
+                        && fs::read_link(format!("/proc/{pid}/cwd"))
+                            .is_ok_and(|cwd| cwd.starts_with(tree))
+            })
         })
         .collect()
 }

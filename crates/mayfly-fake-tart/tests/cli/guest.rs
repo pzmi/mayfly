@@ -7,6 +7,7 @@ use serde_json::Value;
 use crate::support::Fake;
 
 const LAUNCHER: &str = "/usr/local/libexec/mayfly/launcher";
+const NONCE: &[u8] = b"0123456789abcdef0123456789abcdef\n";
 
 /// The pid holding `vm`'s run lock (`vms/<vm>/config.json`), as `fcntl(F_GETLK)` reports it.
 fn lock_holder(fake: &Fake, vm: &str) -> Option<i32> {
@@ -62,7 +63,7 @@ fn should_answer_the_launcher_contract_when_the_guest_is_verified_launched_and_r
     let launch = |stdin: &[u8]| fake.tart_with_stdin(&["exec", "-i", "vm1", LAUNCHER], stdin);
 
     // when
-    let verified = fake.tart_with_stdin(&["exec", "-i", "vm1", LAUNCHER, "verify"], b"00ff\n");
+    let verified = fake.tart_with_stdin(&["exec", "-i", "vm1", LAUNCHER, "verify"], NONCE);
     let before = fake.tart(&["exec", "vm1", LAUNCHER, "status"]);
     let wrong = launch(b"n0 0a:0b:0c:0d:0e:0f 3\ncfg");
     let empty = launch(format!("n2 {mac_text} 3\n").as_bytes());
@@ -72,7 +73,7 @@ fn should_answer_the_launcher_contract_when_the_guest_is_verified_launched_and_r
 
     // then
     let claims = json(&verified.stdout());
-    assert_eq!(claims["nonce"], "00ff");
+    assert_eq!(claims["nonce"], "0123456789abcdef0123456789abcdef");
     assert_eq!(claims["mac"], mac);
     assert_eq!(claims["os"], "macos");
     assert_eq!(json(&before.stdout())["state"], "none");
@@ -101,6 +102,47 @@ fn should_answer_the_launcher_contract_when_the_guest_is_verified_launched_and_r
             .expect("log")
             .contains("\"cfg\"")
     );
+}
+
+#[test]
+fn should_refuse_a_malformed_first_line_when_verifying_or_launching() {
+    // given
+    let fake = Fake::new();
+    running(&fake, &["vm1"]);
+    let mac = json(&fake.tart(&["get", "vm1", "--format", "json"]).stdout())["MACAddress"].clone();
+    let mac = mac.as_str().expect("a MAC").to_owned();
+    let exec = |args: &[&str], stdin: &str| {
+        let argv = [&["exec", "-i", "vm1", LAUNCHER], args].concat();
+        let ran = fake.tart_with_stdin(&argv, stdin.as_bytes());
+        (ran.code(), ran.stdout())
+    };
+    let nonces = [
+        "0123456789abcdef0123456789abcdef",
+        "0123456789ABCDEF0123456789abcdef\n",
+        "0123456789abcdef0123456789abcde\n",
+        " 0123456789abcdef0123456789abcdef\n",
+        "",
+    ];
+    let hellos = [
+        format!("n.1 {mac} 3\ncfg"),
+        format!("{} {mac} 3\ncfg", "n".repeat(65)),
+        "n1  3\ncfg".to_owned(),
+        "n1 m\u{1} 3\ncfg".to_owned(),
+        format!("n1 {} 3\ncfg", "m".repeat(130)),
+        format!("n1 {mac} 3"),
+    ];
+
+    // when
+    let verified = nonces.map(|nonce| exec(&["verify"], nonce));
+    let launched = hellos.map(|hello| exec(&[], &hello));
+    let (nul, _) = exec(&[], &format!("n1 {mac} 3\nc\0g"));
+    let status = fake.tart(&["exec", "vm1", LAUNCHER, "status"]);
+
+    // then
+    assert_eq!(verified, [const { (Some(64), String::new()) }; 5]);
+    assert_eq!(launched, [const { (Some(64), String::new()) }; 6]);
+    assert_eq!(nul, Some(64), "no environment can hold a NUL");
+    assert_eq!(json(&status.stdout())["state"], "none");
 }
 
 #[test]
@@ -217,7 +259,7 @@ fn should_answer_from_the_other_guest_when_the_exec_is_routed_elsewhere() {
     .expect("log");
 
     // when
-    let verified = fake.tart_with_stdin(&["exec", "-i", "vm1", LAUNCHER, "verify"], b"01");
+    let verified = fake.tart_with_stdin(&["exec", "-i", "vm1", LAUNCHER, "verify"], NONCE);
     let diagnostics = fake.tart(&["exec", "vm1", LAUNCHER, "diagnostics"]);
 
     // then

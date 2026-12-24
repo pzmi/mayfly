@@ -68,12 +68,11 @@ impl Fake {
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn tart");
-        child
-            .stdin
-            .take()
-            .expect("stdin")
-            .write_all(stdin)
-            .expect("write stdin");
+        let written = child.stdin.take().expect("stdin").write_all(stdin);
+        // a program that refuses need not read its stdin first, so its end can come before the write
+        if let Err(e) = written {
+            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "write stdin: {e}");
+        }
         Ran {
             output: child.wait_with_output().expect("wait"),
         }

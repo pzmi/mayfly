@@ -63,6 +63,8 @@ const LEASH: &str = "fake-tart.leash";
 const STATE: &str = "state.json";
 const FAULTS: &str = "faults.toml";
 const INSIDE: &str = "guest.toml";
+/// A guest's directory for temporary files, in its tree.
+pub(crate) const GUEST_TMP: &str = "tmp";
 const IMAGE_ROOT: &str = "image-root";
 const GUESTS: &str = "guests";
 const LOG: &str = "invocations.jsonl";
@@ -215,13 +217,17 @@ impl Home {
     }
 
     /// Writes what a Linux kernel says of the guest where its programs read it: one network card
-    /// with `mac`, and the uptime.
+    /// with `mac`, and the uptime. Makes the directory for its temporary files.
     pub fn write_guest_facts(&self, name: &str, mac: &str, up_ms: u64) -> Result<(), Fail> {
         let tree = self.guest_dir(name);
+        for path in ["sys/class/net/eth0/device", "proc", GUEST_TMP] {
+            crate::inside::unlinked(&tree, Path::new(path))?;
+        }
         let card = tree.join("sys/class/net/eth0");
         let uptime = format!("{}.{:02} 0.00\n", up_ms / 1000, up_ms % 1000 / 10);
         fs::create_dir_all(card.join("device"))
             .and_then(|()| fs::create_dir_all(tree.join("proc")))
+            .and_then(|()| fs::create_dir_all(tree.join(GUEST_TMP)))
             .map_err(|e| io("cannot create a guest's files", &e))?;
         write_atomic(&card.join("address"), format!("{mac}\n").as_bytes())?;
         write_atomic(&card.join("ifindex"), b"2\n")?;

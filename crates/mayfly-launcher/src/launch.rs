@@ -135,16 +135,17 @@ mod tests {
     use super::*;
 
     /// The deadline `mayfly-composition` gives a launch, kept equal to the one in its `daemon.rs` by
-    /// `tools/xtask/tests/repository_policy.rs::should_agree_on_the_launch_deadline_when_host_and_guest_state_it`.
+    /// `tools/xtask/tests/repository_policy.rs::should_agree_on_the_deadlines_when_host_and_guest_state_them`.
     const HOST: Duration = Duration::from_secs(120);
 
     #[test]
     fn should_end_before_the_host_gives_up_when_another_launch_is_waited_out() {
         // given
-        let held = CONFIG_DEADLINE + child::HELPER_DEADLINE + REPORT_DEADLINE;
+        let helper = child::HELPER_DEADLINE + child::END_DEADLINE;
+        let held = CONFIG_DEADLINE + helper + REPORT_DEADLINE;
 
         // when
-        let longest = HELLO_DEADLINE + child::HELPER_DEADLINE + LOCK_DEADLINE + held;
+        let longest = HELLO_DEADLINE + helper + LOCK_DEADLINE + held;
 
         // then
         assert!(held < LOCK_DEADLINE, "{held:?}");

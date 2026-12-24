@@ -7,14 +7,20 @@ use std::io::{self, ErrorKind};
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::guest::Guest;
 use crate::state::{LAUNCH_LOCK, State};
 use crate::{Failure, child, digest, exit, parse, platform};
 
+/// How long the programs of one install may take together. The host gives an install 900 s, and one
+/// that hangs must not keep the launch lock after that. Pinned by
+/// `tests::should_end_before_the_host_gives_up_when_a_step_hangs`.
+const INSTALL_DEADLINE: Duration = Duration::from_secs(870);
+
 /// What the fetch is held to: HTTPS only, redirects included; no configuration file of the user's;
-/// an error status fails; and all of it ends before the 900 s the host gives the whole install.
+/// an error status fails; and one transfer leaves the other steps some
+/// of [`INSTALL_DEADLINE`].
 /// `-q` counts only as the first argument.
 const CURL: &[&str] = &[
     "-q",
@@ -77,6 +83,7 @@ pub fn install(guest: &Guest, version: &str, sha256: &str) -> Result<(), Failure
             "install-runner takes a version X.Y.Z and a SHA-256 of 64 lowercase hex digits",
         ));
     }
+    let until = Instant::now() + INSTALL_DEADLINE;
     let state = State::open(guest)?;
     // so no launch starts a tree that is being replaced, and no other install works beside this one
     let _lock = state
@@ -97,12 +104,13 @@ pub fn install(guest: &Guest, version: &str, sha256: &str) -> Result<(), Failure
         .join(format!("{STAGING}{}", std::process::id()));
     let installed = clear_staging(guest)
         .map_err(|e| Failure::io("the staging directory", &e))
-        .and_then(|()| install_through(guest, &work, version, sha256));
+        .and_then(|()| install_through(guest, &work, (version, sha256), until));
     let cleared = clear_staging(guest).map_err(|e| Failure::io("the staging directory", &e));
     installed.and(cleared)?;
     // the base is stopped next: everything has to be on its disk by then
     ran(
         &mut child::command(&guest.at("bin/sync")),
+        until,
         exit::INTERNAL,
         "sync",
     )
@@ -128,7 +136,12 @@ fn clear(path: &Path) -> io::Result<()> {
 }
 
 /// Fetches, checks, unpacks, asks and moves, with everything in the directory `work` until then.
-fn install_through(guest: &Guest, work: &Path, version: &str, sha256: &str) -> Result<(), Failure> {
+fn install_through(
+    guest: &Guest,
+    work: &Path,
+    (version, sha256): (&str, &str),
+    until: Instant,
+) -> Result<(), Failure> {
     let (package, tree) = (work.join("package.tar.gz"), work.join("runner"));
     // private, so what was checked is what is unpacked
     fs::DirBuilder::new()
@@ -142,6 +155,7 @@ fn install_through(guest: &Guest, work: &Path, version: &str, sha256: &str) -> R
             .arg("--output")
             .arg(&package)
             .arg(url(version)),
+        until,
         exit::FETCH,
         "fetching the runner: curl",
     )?;
@@ -159,13 +173,14 @@ fn install_through(guest: &Guest, work: &Path, version: &str, sha256: &str) -> R
             .arg("-C")
             .arg(&tree)
             .arg("--no-same-owner"),
+        until,
         exit::UNPACK,
         "unpacking the runner: tar",
     )?;
     if !tree.join("run.sh").is_file() {
         return Err(Failure::new(exit::UNPACK, "the package holds no run.sh"));
     }
-    check_version(guest, &tree, version)?;
+    check_version(guest, &tree, version, until)?;
     let place = guest.runner();
     clear(&place)
         .and_then(|()| fs::rename(&tree, &place))
@@ -173,30 +188,29 @@ fn install_through(guest: &Guest, work: &Path, version: &str, sha256: &str) -> R
 }
 
 /// Asks the unpacked runner which version it is, which also shows that it runs in this guest.
-fn check_version(guest: &Guest, tree: &Path, version: &str) -> Result<(), Failure> {
-    let output = child::command(&tree.join("bin/Runner.Listener"))
+fn check_version(guest: &Guest, tree: &Path, version: &str, until: Instant) -> Result<(), Failure> {
+    let mut listener = child::command(&tree.join("bin/Runner.Listener"));
+    listener
         .arg("--version")
         .current_dir(tree)
         .envs(child::runner_login(guest))
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .output()
-        .map_err(|e| {
-            Failure::new(
-                exit::VERSION,
-                format!("the runner cannot be started here: {e}"),
-            )
-        })?;
-    if !output.status.success() {
+        .stderr(Stdio::inherit());
+    let (status, answer) = child::run(&mut listener, until).map_err(|e| {
+        Failure::new(
+            exit::VERSION,
+            format!("the runner does not say its version here: {e}"),
+        )
+    })?;
+    if !status.success() {
         return Err(Failure::new(
             exit::VERSION,
             format!(
-                "the runner does not run here ({}); does the image lack a library it needs?",
-                output.status
+                "the runner does not run here ({status}); does the image lack a library it needs?"
             ),
         ));
     }
-    if String::from_utf8_lossy(&output.stdout).trim() == version {
+    if answer.trim() == version {
         Ok(())
     } else {
         Err(Failure::new(
@@ -206,15 +220,50 @@ fn check_version(guest: &Guest, tree: &Path, version: &str) -> Result<(), Failur
     }
 }
 
-/// Runs `command` to its end, its own complaints on this process's stderr.
-fn ran(command: &mut Command, code: u8, what: &str) -> Result<(), Failure> {
-    let status = command
-        .stderr(Stdio::inherit())
-        .status()
-        .map_err(|e| Failure::new(code, format!("{what} cannot be run: {e}")))?;
+/// Runs `command` to its end, which has to come by `until`, its own complaints on this process's
+/// stderr. Pinned by `tests::should_fail_the_step_when_its_program_hangs`.
+fn ran(command: &mut Command, until: Instant, code: u8, what: &str) -> Result<(), Failure> {
+    let (status, _) = child::run(command.stderr(Stdio::inherit()), until)
+        .map_err(|e| Failure::new(code, format!("{what} did not run to its end: {e}")))?;
     if status.success() {
         Ok(())
     } else {
         Err(Failure::new(code, format!("{what} ended with {status}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The deadline `mayfly-composition` gives an install, kept equal to the one in its `daemon.rs` by
+    /// `tools/xtask/tests/repository_policy.rs::should_agree_on_the_deadlines_when_host_and_guest_state_them`.
+    const HOST: Duration = Duration::from_secs(900);
+
+    #[test]
+    fn should_end_before_the_host_gives_up_when_a_step_hangs() {
+        // given: some seconds for what is no program: the checksum, the moves, the answer
+        let rest = Duration::from_secs(20);
+
+        // when
+        let longest = INSTALL_DEADLINE + child::END_DEADLINE + rest;
+
+        // then
+        assert!(longest < HOST, "{longest:?}");
+    }
+
+    #[test]
+    fn should_fail_the_step_when_its_program_hangs() {
+        // given
+        let mut hangs = child::command(Path::new("/bin/sh"));
+        hangs.args(["-c", "exec tail -f /dev/null"]);
+
+        // when
+        let until = Instant::now() + Duration::from_millis(50);
+        let failed = ran(&mut hangs, until, exit::UNPACK, "tar").expect_err("late");
+
+        // then
+        assert_eq!(failed.code, exit::UNPACK);
+        assert!(failed.message.starts_with("tar did not run to its end"));
     }
 }

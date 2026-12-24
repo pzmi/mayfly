@@ -136,10 +136,12 @@ fn prepare(guest: &Guest) -> Result<(State, File, File, Config), Failure> {
 }
 
 /// Records the exit code, however long that takes: without it the host never learns that the
-/// runner ended. Meanwhile `status` says `running` and the log says why. Pinned by
-/// `tests/contract/launch.rs::should_record_the_exit_once_it_can_when_the_first_try_failed`. Only a
-/// state directory that is gone ends it, since nothing could read the code there. Pinned by
-/// `tests/contract/launch.rs::should_end_the_supervisor_when_the_state_directory_is_gone`.
+/// runner ended. Meanwhile `status` does not say `exited`, and the log says why. Pinned by
+/// `tests/contract/launch.rs::should_record_the_exit_once_it_can_when_the_first_try_failed`. It ends
+/// without a record only when the state directory is gone or no directory any more, since nothing
+/// could read the code there. Pinned by
+/// `tests/contract/launch.rs::should_end_the_supervisor_when_the_state_directory_is_gone`. A disk
+/// that the job left read-only keeps it trying, once a second, until the VM ends.
 fn record(state: &State, log: &File, code: i32) {
     let mut told = false;
     while let Err(e) = state.record_exit(code) {
@@ -151,11 +153,20 @@ fn record(state: &State, log: &File, code: i32) {
             let _logged = writeln!(log, "launcher: the exit code is not recorded yet: {e}");
             told = true;
         }
-        if e.kind() == io::ErrorKind::StorageFull {
+        if no_room(e.kind()) {
             let _shortened = state.shorten_log();
         }
         thread::sleep(RECORD_RETRY);
     }
+}
+
+/// Whether the disk, or this user's share of it, is full. Pinned by
+/// `tests::should_see_a_full_disk_when_it_is_only_the_user_s_share`.
+fn no_room(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    )
 }
 
 /// The open descriptors above 2. The listing's own is closed again when each is looked at. None
@@ -218,6 +229,22 @@ fn code_of(status: ExitStatus) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn should_see_a_full_disk_when_it_is_only_the_user_s_share() {
+        // given: ENOSPC, EDQUOT, EROFS
+        let errors = [
+            rustix::io::Errno::NOSPC,
+            rustix::io::Errno::DQUOT,
+            rustix::io::Errno::ROFS,
+        ];
+
+        // when
+        let full = errors.map(|errno| no_room(io::Error::from(errno).kind()));
+
+        // then
+        assert_eq!(full, [true, true, false]);
+    }
 
     #[test]
     fn should_add_128_to_the_signal_when_a_signal_ended_the_runner() {

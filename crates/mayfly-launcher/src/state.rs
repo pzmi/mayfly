@@ -133,11 +133,18 @@ impl State {
     }
 
     /// Records the runner's exit code, whole or not at all, in the room [`State::reserve_exit`] took.
-    /// Pinned by `tests::should_record_in_the_reserved_file_when_the_runner_ended`.
+    /// Pinned by `tests::should_record_in_the_reserved_file_when_the_runner_ended`. A directory in the
+    /// place of either file, which only the job can have made, is removed first. Pinned by
+    /// `tests/contract/launch.rs::should_record_the_exit_when_the_job_left_directories_in_its_place`.
     ///
     /// # Errors
     /// Any I/O error. It can be called again.
     pub fn record_exit(&self, code: i32) -> io::Result<()> {
+        for name in [RESERVED, EXIT] {
+            if fs::symlink_metadata(self.path(name)).is_ok_and(|meta| meta.is_dir()) {
+                fs::remove_dir_all(self.path(name))?;
+            }
+        }
         self.write_reserved(code)?;
         fs::rename(self.path(RESERVED), self.path(EXIT))?;
         self.sync()
@@ -153,10 +160,14 @@ impl State {
         file.sync_all()
     }
 
-    /// Whether the directory itself is no longer there.
+    /// Whether the directory itself is no longer there, or something else is in its place or in that
+    /// of a directory above it.
     #[must_use]
     pub fn gone(&self) -> bool {
-        matches!(exists(&self.dir), Ok(false))
+        fs::symlink_metadata(&self.dir).map_or_else(
+            |e| matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+            |meta| !meta.is_dir(),
+        )
     }
 
     /// Gives up all but the end of a long log, for the room. Pinned by
@@ -239,6 +250,7 @@ fn exists(path: &Path) -> io::Result<bool> {
     }
 }
 
+/// The recorded exit code. A directory in its place records none.
 fn exit_code(dir: &Path) -> io::Result<Option<i32>> {
     match fs::read_to_string(dir.join(EXIT)) {
         Ok(text) => text
@@ -246,7 +258,7 @@ fn exit_code(dir: &Path) -> io::Result<Option<i32>> {
             .parse()
             .map(Some)
             .map_err(|_| io::Error::other("the recorded exit code is no number")),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::IsADirectory) => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -316,6 +328,19 @@ mod tests {
         assert_eq!((exit.ino(), exit.len()), (room.ino(), room.len()));
         assert_eq!(exit_code(&state.dir).ok(), Some(Some(-3)));
         assert!(!state.path(RESERVED).exists());
+    }
+
+    #[test]
+    fn should_know_no_exit_when_a_directory_is_in_its_place() {
+        // given
+        let dir = tempfile::tempdir().expect("a directory");
+        fs::create_dir(dir.path().join(EXIT)).expect("made");
+
+        // when
+        let code = exit_code(dir.path()).ok();
+
+        // then
+        assert_eq!(code, Some(None));
     }
 
     #[test]

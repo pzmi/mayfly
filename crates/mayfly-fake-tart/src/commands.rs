@@ -440,6 +440,10 @@ fn clone_vm(ctx: &Ctx<'_>, source: &str, name: &str, overwrite: bool) -> Result<
     ctx.home.set_config_mac(name, &vm.mac)?;
     vm.os.clone_from(&src.os);
     vm.installed_runner.clone_from(&src.installed_runner);
+    if ctx.home.read_inside()?.launcher != crate::inside::Launcher::Baked {
+        // the launcher's marker is one of the files such a guest's clone gets
+        vm.runner = crate::guest::inherited(src.runner.as_ref());
+    }
     vm.disk_format.clone_from(&src.disk_format);
     (vm.cpu, vm.memory_mb, vm.disk_gb) = (src.cpu, src.memory_mb, src.disk_gb);
     let local = (src.source == Source::Local).then_some(source);

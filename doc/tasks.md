@@ -4684,6 +4684,14 @@ launcher it finds there (`crates/mayfly-fake-tart/src/inside.rs`); no other test
 The launch's first line names the config's length, in the launcher, the transport and the fake. Not
 built: the installation into a base, the shipped files, `GuestTransport` and `ImageStore` over the
 real launcher, the hardware checks.
+No committed test runs the real launcher inside the fake yet: neither crate may depend on the other,
+and until the sixth part the fake has only run scripts for it. That part's tests use
+`launcher = "real"` and hold at least:
+- the injection, `setup`, `install-runner` and a launch, through the adapter's own transport;
+- a job's exit code, read through `status`;
+- a second launch, answered `launched`;
+- a clone of a used guest, refused as a base and for a launch;
+- `stop`, which leaves no supervisor and no runner.
 
 #### IMG-02 In-guest job-started hook: the hard trust boundary
 Cites: ADR 0090 (amended 2026-11-12, owner: accepted and required), ADRs 0030, 0082,

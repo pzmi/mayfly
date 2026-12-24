@@ -3,7 +3,7 @@
 //! shares nothing with mayfly's.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::PathBuf;
 
 use serde_json::Value;
@@ -58,6 +58,15 @@ fn inject(fake: &Fake, vm: &str, launcher: &[u8]) -> Ran {
     exec(fake, vm, &[SUDO, &[LAUNCHER, "setup", "501", "20"]])
 }
 
+fn install_runner(fake: &Fake, vm: &str) -> Ran {
+    let sha256 = "0f".repeat(32);
+    exec(
+        fake,
+        vm,
+        &[&[LAUNCHER, "install-runner", "2.330.0", &sha256]],
+    )
+}
+
 fn json(ran: &Ran) -> Value {
     let text = ran.stdout();
     serde_json::from_str(text.trim()).unwrap_or_else(|e| panic!("{e}: {text}: {}", ran.stderr()))
@@ -83,6 +92,13 @@ fn should_have_no_launcher_until_one_was_put_into_the_guest_when_images_bring_no
     let setup = inject(&fake, "base", b"some program");
     let version = exec(&fake, "base", &[&[LAUNCHER, "version"]]);
     let status = exec(&fake, "base", &[&[LAUNCHER, "status"]]);
+    let too_early = exec_with(
+        &fake,
+        "base",
+        &[&[LAUNCHER]],
+        hello(&fake, "base").as_bytes(),
+    );
+    let installed = install_runner(&fake, "base");
     let launch = exec_with(
         &fake,
         "base",
@@ -106,6 +122,12 @@ fn should_have_no_launcher_until_one_was_put_into_the_guest_when_images_bring_no
     assert_eq!(json(&setup)["sha256"], sha256.as_str());
     assert_eq!(json(&version), json(&setup));
     assert_eq!(json(&status)["state"], "none");
+    assert_eq!(
+        (too_early.code(), too_early.stdout()),
+        (Some(70), String::new()),
+        "no runner is installed"
+    );
+    assert_eq!(installed.code(), Some(0), "{}", installed.stderr());
     assert_eq!(launch.code(), Some(0), "{}", launch.stderr());
     assert_eq!(used.code(), Some(14), "a used guest is no base");
 }
@@ -131,7 +153,8 @@ fn should_refuse_each_step_when_the_ones_before_it_are_missing() {
         &fake,
         "base",
         &[&[LAUNCHER]],
-        hello(&fake, "base").as_bytes(),
+        // more than a pipe holds: the launcher ends while this is still being written
+        &vec![b'x'; 1 << 20],
     );
     let install = exec(
         &fake,
@@ -185,6 +208,127 @@ fn should_change_nothing_when_the_user_is_not_root_or_the_path_leaves_the_guest(
     assert_eq!([plain.code(), sudo.code(), outside.code()], [Some(1); 3]);
     assert_eq!(root.code(), Some(0), "{}", root.stderr());
     assert!(!fake.home().join("guests/escaped").exists());
+}
+
+#[test]
+fn should_follow_no_link_when_a_path_goes_through_one() {
+    // given: an image with links out of the guest, to a directory and to a file
+    let fake = Fake::new();
+    fake.detached();
+    fs::write(
+        fake.home().join("guest.toml"),
+        "launcher = \"absent\"\nuid = 0\n",
+    )
+    .expect("guest.toml");
+    let host = tempfile::tempdir().expect("a directory");
+    fs::write(host.path().join("file"), "the host's").expect("a file");
+    let image = fake.home().join("image-root");
+    fs::create_dir_all(image.join("usr")).expect("directories");
+    symlink(host.path(), image.join("usr/local")).expect("a link");
+    symlink(host.path().join("file"), image.join("file")).expect("a link");
+    fake.tart(&["create", "base"]);
+    fake.tart(&["run", "base"]);
+
+    // when
+    let refused = [
+        exec(
+            &fake,
+            "base",
+            &[&["/bin/mkdir", "-p", "/usr/local/libexec"]],
+        ),
+        exec_with(&fake, "base", &[&["/bin/dd", "of=/usr/local/new"]], b"x"),
+        exec_with(&fake, "base", &[&["/bin/dd", "of=/file"]], b"x"),
+        exec(&fake, "base", &[&["/bin/chmod", "0000", "/file"]]),
+        exec(
+            &fake,
+            "base",
+            &[&["/bin/mv", "-f", "/usr/local/file", "/x"]],
+        ),
+        exec(
+            &fake,
+            "base",
+            &[&["/bin/mv", "-f", "/file", "/usr/local/x"]],
+        ),
+        exec(&fake, "base", &[&[LAUNCHER, "status"]]),
+    ];
+    let moved = exec(&fake, "base", &[&["/bin/mv", "-f", "/file", "/moved"]]);
+
+    // then: nothing of the host's changed, and `mv` moved the link itself
+    for ran in refused {
+        assert_eq!(ran.code(), Some(99), "{}", ran.stderr());
+        assert!(ran.stderr().contains("through a link"), "{}", ran.stderr());
+    }
+    assert_eq!(moved.code(), Some(0), "{}", moved.stderr());
+    assert!(tree(&fake, "base").join("moved").is_symlink());
+    let left: Vec<_> = fs::read_dir(host.path())
+        .expect("the directory")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    assert_eq!(left, ["file"]);
+    let file = fs::read_to_string(host.path().join("file")).expect("the file");
+    assert_eq!(file, "the host's");
+    let mode = fs::metadata(host.path().join("file")).expect("the file");
+    assert_ne!(mode.permissions().mode() & 0o777, 0);
+}
+
+#[test]
+fn should_put_the_state_nowhere_else_when_a_link_is_in_its_place() {
+    // given: the launcher's file is in place, the directory above its state is a link
+    let fake = Fake::new();
+    fake.detached();
+    fs::write(fake.home().join("guest.toml"), "launcher = \"absent\"\n").expect("guest.toml");
+    let host = tempfile::tempdir().expect("a directory");
+    let image = fake.home().join("image-root");
+    fs::create_dir_all(image.join("usr/local")).expect("directories");
+    symlink(host.path(), image.join("usr/local/var")).expect("a link");
+    fake.tart(&["create", "base"]);
+    fake.tart(&["run", "base"]);
+
+    // when
+    let setup = inject(&fake, "base", b"program");
+
+    // then
+    assert_eq!(setup.code(), Some(99), "{}", setup.stderr());
+    assert_eq!(fs::read_dir(host.path()).expect("it").count(), 0);
+}
+
+#[test]
+fn should_take_a_clone_for_used_when_its_source_ran_a_runner() {
+    // given: one source whose runner ended, one whose runner still ran
+    let fake = fake("launcher = \"absent\"\n");
+    inject(&fake, "base", b"program");
+    install_runner(&fake, "base");
+    fake.tart(&["clone", "base", "ended"]);
+    let rules = |job: &str| {
+        fake.faults(&format!(
+            "run_mode = \"detached\"\n[[rule]]\ncommand = \"exec\"\narg0 = \"{LAUNCHER}\"\n{job}\n"
+        ));
+    };
+    let launch = |vm: &str| {
+        let ran = exec_with(&fake, vm, &[&[LAUNCHER]], hello(&fake, vm).as_bytes());
+        (ran.code(), ran.stdout().starts_with("launched "))
+    };
+    fake.tart(&["run", "ended"]);
+    rules("job_exit_code = 5");
+    let first = launch("ended");
+    rules("job_ms = 3600000");
+    let second = launch("base");
+
+    // when
+    let clones = ["ended", "base"].map(|source| {
+        let vm = format!("{source}-clone");
+        fake.tart(&["clone", source, &vm]);
+        fake.tart(&["run", &vm]);
+        let state = json(&exec(&fake, &vm, &[&[LAUNCHER, "status"]]))["state"].clone();
+        let setup = exec(&fake, &vm, &[SUDO, &[LAUNCHER, "setup", "501", "20"]]);
+        let install = install_runner(&fake, &vm);
+        (state, setup.code(), install.code(), launch(&vm))
+    });
+
+    // then
+    assert_eq!([first, second], [(Some(0), false); 2]);
+    let used = |state: &str| (state.into(), Some(14), Some(14), (Some(3), true));
+    assert_eq!(clones, [used("exited"), used("running")]);
 }
 
 #[test]
@@ -270,8 +414,9 @@ fn should_refuse_guest_settings_when_they_are_unknown() {
     assert_eq!(ran.code(), Some(99), "{}", ran.stderr());
 }
 
-/// A launcher that detaches a process, which waits on a pipe that nobody writes to, and answers
-/// with what it was given and what it finds.
+/// A launcher that detaches two processes, which wait on a pipe that nobody writes to, and answers
+/// with what it was given and what it finds. One of the two leaves the guest's tree, the other has no
+/// environment.
 #[cfg(target_os = "linux")]
 const SCRIPT: &[u8] = b"#!/bin/sh
 root=${0%/usr/local/libexec/mayfly/launcher}
@@ -279,8 +424,9 @@ case $1 in
 setup) echo \"{\\\"ids\\\":\\\"$2 $3\\\"}\" ;;
 hold)
   mkfifo \"$root/pipe\"
-  setsid sh -c 'echo $$ > held.new; mv held.new held; read -r _ <> pipe' </dev/null >/dev/null 2>&1 &
-  while [ ! -e \"$root/held\" ]; do :; done ;;
+  setsid sh -c 'echo $$ > held.new; mv held.new held; cd /; read -r _ <> \"$0\"' \"$root/pipe\" </dev/null >/dev/null 2>&1 &
+  env -i /bin/sh -c 'echo $$ > bare.new; mv bare.new bare; read -r _ <> pipe' </dev/null >/dev/null 2>&1 &
+  while [ ! -e \"$root/held\" ] || [ ! -e \"$root/bare\" ]; do :; done ;;
 *)
   read -r line
   echo \"line $line\"
@@ -322,7 +468,7 @@ fn lives(pid: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn should_keep_the_guest_s_processes_until_its_vm_stops_when_the_exec_has_ended() {
+fn should_end_the_guest_s_processes_only_when_its_vm_stops() {
     // given: a second guest of the same kind, which must be left alone
     let fake = fake("launcher = \"real\"\n");
     inject(&fake, "base", SCRIPT);
@@ -331,21 +477,32 @@ fn should_keep_the_guest_s_processes_until_its_vm_stops_when_the_exec_has_ended(
     let held = |vm: &str| {
         let ran = exec(&fake, vm, &[&[LAUNCHER, "hold"]]);
         assert_eq!(ran.code(), Some(0), "{}", ran.stderr());
-        fs::read_to_string(tree(&fake, vm).join("held")).expect("a pid")
+        ["held", "bare"].map(|file| fs::read_to_string(tree(&fake, vm).join(file)).expect("a pid"))
     };
     let (one, other) = (held("vm1"), held("base"));
+    // and somebody else's process that stands in the first one's tree
+    let mut foreign = std::process::Command::new("/bin/sh")
+        .args(["-c", "read -r _"])
+        .current_dir(tree(&fake, "vm1"))
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("a shell");
+    let lives = |pids: &[String; 2]| pids.each_ref().map(|pid| lives(pid));
 
     // when
     let before = (lives(&one), lives(&other));
     let stopped = fake.tart(&["stop", "vm1"]);
     let after = (lives(&one), lives(&other));
     fake.tart(&["stop", "base"]);
+    drop(foreign.stdin.take());
+    let foreign = foreign.wait().expect("its end");
 
-    // then
-    assert_eq!(before, (true, true));
+    // then: the shell ended by itself, at the end of its stdin
+    assert_eq!(foreign.code(), Some(1), "{foreign}");
+    assert_eq!(before, ([true; 2], [true; 2]));
     assert_eq!(stopped.code(), Some(0));
-    assert_eq!(after, (false, true));
-    assert!(!lives(&other));
+    assert_eq!(after, ([false; 2], [true; 2]));
+    assert_eq!(lives(&other), [false; 2]);
 }
 
 #[cfg(target_os = "linux")]
@@ -363,4 +520,19 @@ fn should_refuse_a_rule_for_the_emulated_launcher_when_the_launcher_is_real() {
 
     // then
     assert_eq!(ran.code(), Some(99), "{}", ran.stderr());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn should_refuse_a_setup_without_root_when_the_launcher_is_real() {
+    // given
+    let fake = fake("launcher = \"real\"\nuid = 501\n");
+    let as_root = inject(&fake, "base", SCRIPT);
+
+    // when
+    let plain = exec(&fake, "base", &[&[LAUNCHER, "setup", "501", "20"]]);
+
+    // then
+    assert_eq!(as_root.code(), Some(0), "{}", as_root.stderr());
+    assert_eq!((plain.code(), plain.stdout()), (Some(70), String::new()));
 }

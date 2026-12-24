@@ -4,7 +4,7 @@
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,9 @@ use crate::platform;
 
 /// How long a program that answers a question about the guest may take.
 pub const HELPER_DEADLINE: Duration = Duration::from_secs(5);
+
+/// How long a child that was killed is waited for. One stuck in the kernel is left behind then.
+pub const END_DEADLINE: Duration = Duration::from_secs(1);
 
 /// The most bytes such an answer may have.
 const ANSWER_LIMIT: usize = 64 * 1024;
@@ -93,44 +96,57 @@ pub fn output(program: &Path, args: &[&str]) -> io::Result<String> {
     output_within(program, args, HELPER_DEADLINE)
 }
 
-/// [`output`] with a deadline. A program that misses it is killed. Pinned by
-/// `tests::should_kill_a_helper_when_it_does_not_answer_in_time`.
 fn output_within(program: &Path, args: &[&str], deadline: Duration) -> io::Result<String> {
-    let until = Instant::now() + deadline;
-    let mut child = command(program).args(args).stdout(Stdio::piped()).spawn()?;
-    let answer = answer(&mut child, until);
-    if answer.is_err() {
-        // it may have ended by itself
-        let _gone = child.kill();
-        child.wait()?;
+    let mut command = command(program);
+    command.args(args).stdout(Stdio::piped());
+    match run(&mut command, Instant::now() + deadline)? {
+        (status, answer) if status.success() => Ok(answer),
+        (status, _) => Err(io::Error::other(format!("it ended with {status}"))),
     }
-    answer
 }
 
-fn answer(child: &mut Child, until: Instant) -> io::Result<String> {
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("it has no stdout"))?;
+/// Runs `command` to its end, and returns how it ended and, when its stdout is piped, what it wrote
+/// there. One that is not done by `until`, or writes too much, is killed, and this returns whether or
+/// not the kernel lets it end, so what the caller holds is not held for ever. Pinned by
+/// `tests::should_kill_a_child_when_it_does_not_end_in_time`.
+///
+/// # Errors
+/// Any error of starting it or waiting for it; [`io::ErrorKind::TimedOut`] or another at `until`.
+pub fn run(command: &mut Command, until: Instant) -> io::Result<(ExitStatus, String)> {
+    let mut child = command.spawn()?;
+    let ended = end_of(&mut child, until);
+    if ended.is_err() {
+        // it may have ended by itself
+        let _gone = child.kill();
+        let _left = status_by(&mut child, Instant::now() + END_DEADLINE);
+    }
+    ended
+}
+
+fn end_of(child: &mut Child, until: Instant) -> io::Result<(ExitStatus, String)> {
     let mut answer = Vec::new();
-    let mut part = [0_u8; 4096];
-    loop {
-        let count = bounded::read(&stdout, &mut part, until)
-            .map_err(|failure| io::Error::other(failure.message))?;
-        if count == 0 {
-            break;
-        }
-        answer.extend_from_slice(&part[..count]);
-        if answer.len() > ANSWER_LIMIT {
-            return Err(io::Error::other("its answer is too long"));
+    if let Some(stdout) = child.stdout.take() {
+        let mut part = [0_u8; 4096];
+        loop {
+            let count = bounded::read(&stdout, &mut part, until)
+                .map_err(|failure| io::Error::other(failure.message))?;
+            if count == 0 {
+                break;
+            }
+            answer.extend_from_slice(&part[..count]);
+            if answer.len() > ANSWER_LIMIT {
+                return Err(io::Error::other("its answer is too long"));
+            }
         }
     }
+    let status = status_by(child, until)?;
+    Ok((status, String::from_utf8_lossy(&answer).into_owned()))
+}
+
+fn status_by(child: &mut Child, until: Instant) -> io::Result<ExitStatus> {
     loop {
         match child.try_wait()? {
-            Some(status) if status.success() => {
-                return Ok(String::from_utf8_lossy(&answer).into_owned());
-            }
-            Some(status) => return Err(io::Error::other(format!("it ended with {status}"))),
+            Some(status) => return Ok(status),
             None if Instant::now() >= until => return Err(io::ErrorKind::TimedOut.into()),
             None => thread::sleep(Duration::from_millis(5)),
         }
@@ -144,17 +160,28 @@ mod tests {
     const SH: &str = "/bin/sh";
 
     #[test]
-    fn should_kill_a_helper_when_it_does_not_answer_in_time() {
-        // given: one that never answers, and one that closes its stdout and stays
-        let silent = ["-c", "exec tail -f /dev/null"];
-        let closed = ["-c", "exec tail -f /dev/null >&-"];
+    fn should_kill_a_child_when_it_does_not_end_in_time() {
+        // given: one that never answers, one that closes its stdout and stays, one nobody listens to
+        let silent = ("exec tail -f /dev/null", true);
+        let closed = ("exec >&-; kill -STOP $$", true);
+        let unheard = ("exec tail -f /dev/null", false);
 
-        // when
-        let late = [silent, closed]
-            .map(|args| output_within(Path::new(SH), &args, Duration::from_millis(50)).is_err());
+        // when: each holds a pipe on its stderr until it ends
+        let late = [silent, closed, unheard].map(|(script, piped)| {
+            let (held, holds) = io::pipe().expect("a pipe");
+            let mut child = command(Path::new(SH));
+            child.args(["-c", script]).stderr(holds);
+            if piped {
+                child.stdout(Stdio::piped());
+            }
+            let ended = run(&mut child, Instant::now() + Duration::from_millis(50));
+            drop(child);
+            let until = Instant::now() + Duration::from_secs(30);
+            (ended.is_err(), bounded::read(&held, &mut [0], until))
+        });
 
-        // then: it returned, which takes the end of the child it waits for
-        assert_eq!(late, [true, true]);
+        // then: nobody holds the pipes any more
+        assert_eq!(late, [(true, Ok(0)), (true, Ok(0)), (true, Ok(0))]);
     }
 
     #[test]

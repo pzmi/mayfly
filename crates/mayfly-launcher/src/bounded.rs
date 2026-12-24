@@ -1,6 +1,7 @@
-//! Reading and writing a pipe with a deadline. The host bounds its own side of an exec, but ending `tart exec`
-//! need not end the process in the guest: without a deadline here, a launcher whose host gave up
-//! would hold the launch lock for ever, and could start a runner long after nobody expects one.
+//! Reading and writing a pipe with a deadline. The host bounds its own side of an exec, but ending
+//! `tart exec` need not end the process in the guest: without a deadline here, a launcher whose host
+//! gave up would hold the launch lock for ever, and could start a runner long after nobody expects
+//! one.
 
 use std::io;
 use std::os::fd::AsFd;
@@ -96,9 +97,9 @@ pub fn line(source: &impl AsFd, limit: usize, deadline: Duration) -> Result<Stri
 }
 
 /// The JIT config, on its way to the runner. It has no `Debug` and its bytes are overwritten when
-/// it is dropped, best effort: no test can look at freed memory without `unsafe`, so none pins it. The copy the standard library makes to
-/// start the runner is only freed, and the one in the runner's own environment is there for the
-/// job to read whatever this process does.
+/// it is dropped, best effort; no test pins it. The copy the standard library makes to start the runner
+/// is only freed, and the one in the runner's own environment is there for the job to read whatever
+/// this process does.
 pub struct Config(Vec<u8>);
 
 impl Config {

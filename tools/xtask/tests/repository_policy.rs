@@ -211,18 +211,22 @@ fn seconds(path: &str, name: &str) -> Option<u64> {
 }
 
 #[test]
-fn should_agree_on_the_launch_deadline_when_host_and_guest_state_it() {
+fn should_agree_on_the_deadlines_when_host_and_guest_state_them() {
     // given: two crates that may share no code (ADR 0097)
     let host = "crates/mayfly-composition/src/daemon.rs";
-    let guest = "crates/mayfly-launcher/src/launch.rs";
+    let guest = |file| format!("crates/mayfly-launcher/src/{file}.rs");
 
     // when
-    let stated = [
-        seconds(host, "launch: "),
-        seconds(guest, "const HOST: Duration = "),
-    ];
+    let stated = ["launch", "install"].map(|verb| {
+        [
+            seconds(host, &format!("{verb}: ")),
+            seconds(&guest(verb), "const HOST: Duration = "),
+        ]
+    });
 
     // then
-    assert!(stated[0].is_some(), "{host} states no launch deadline");
-    assert_eq!(stated[0], stated[1]);
+    for [host, guest] in stated {
+        assert!(host.is_some(), "the host states no deadline");
+        assert_eq!(host, guest);
+    }
 }
