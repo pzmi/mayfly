@@ -4652,8 +4652,12 @@ Eight commits, each safe alone:
    `givenUpNeverDeleted`) and `formal/image_store.qnt` (a materialised base lost, then
    materialised again, with the relation `lossStep` from a materialised base;
    `baseLostOnlyWhenGone`). Neither model has a conformance driver (`DRIVEN`).
-2. Socket only: lift the refusal when only the socket differs; `uninstall` and `--replace` ask the
-   configured socket when the other two places are unchanged.
+2. Socket only: lift the refusal when only the socket differs; `--replace` asks no daemon whose
+   state directory and `TART_HOME` it keeps; `uninstall` asks on the recorded and the configured
+   socket, and believes an empty list only from a daemon whose `status` names the host id in the
+   state directory. No
+   configuration key names a socket, so this arises mostly from a build that changes the socket's
+   place.
 3. History and home ids: `service/places.rs`, `places.json` under its own lock (never the
    `service` commands' lock), seeded from `--installed-*`; a random `mayfly-home-id` in each home,
    recorded with the home directory's file identity before first use; never run `tart` on a home
@@ -4674,6 +4678,13 @@ Eight commits, each safe alone:
      cannot yet express a placement both materialised and pending.
    - A listing that keeps failing (`tart get`, the registry) keeps admission closed: `status` and
      `doctor` name it.
+   **Also mid-run** (model first, a second guard of `recordBaseLost`): a listing that lacks a
+   materialised base proves nothing by itself, as observations are unordered (plan §3.2), and
+   only makes the control plane ask `ReportInventory`, remembering the placement's revision. The
+   answer to that ask is a listing begun after the data plane received it
+   (`Inventories`), so after the base was answered for; if it still shows neither base nor VM and
+   the revision is unchanged, record `BaseLost`. A run that ends forgets the ask, and the
+   later-epoch rule covers it.
 5. Adapter: a composite over one `TartProvider` and guest transport per home (clones to the
    current home; an operation acts only where exactly one home lists the name, every home
    readable), an ordered list of shim directories, a base registry per home (restored on a move
@@ -4744,13 +4755,14 @@ Intake findings (read at 95fc8fb, for the commit named):
 - **(4) The image listing** travels beside the recovery inventory (`mayfly-data`'s `beside`) and
   the inbox applies it inside recovery's pass, before `CompleteRecovery` and `OpenAdmission`. It is
   absent when the image store could not be listed, and admission then opens all the same; clones
-  from a base that is gone would fail and count toward the breaker. Proposed: recovery keeps
-  waiting while the host has a materialised placement and the inventory carries no image listing.
+  from a base that is gone would fail and count toward the breaker. Adopted (orchestrator):
+  recovery keeps waiting while the host has a materialised placement and the inventory carries no
+  image listing.
 - **(8) Abandonment clears an `Unknown` outcome that no listing observed.** The owner accepted
   this on 2026-12-24 as a small exception to the rule that nobody declares an outcome (the
   explicit command: the VMs are recorded lost, never deleted, and memory may be over-committed if
   any still run). State it where I10 is: "no longer managed" claims nothing about the VM. In safe
-  mode a recovery plan must propose abandonment too, not `lost`.
+  mode a recovery plan must propose `abandon` too, not `lost`.
 
 (owner, on the Mac; with HW-01) still to confirm, none of it checkable here: `tart` calls against
 two homes, `tart stop` and `tart exec` on a VM whose shim runs with the old `TART_HOME` included;

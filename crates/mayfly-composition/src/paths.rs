@@ -170,6 +170,14 @@ pub struct Whereabouts {
     pub socket: PathBuf,
 }
 
+/// Whether the daemons of two places hold the same things: the state directory and
+/// `TART_HOME`. The socket only says where one answers. Pinned by
+/// `tests/service.rs::should_ask_no_daemon_when_the_replacement_changes_only_the_socket`.
+#[must_use]
+pub fn same_places(one: &Whereabouts, other: &Whereabouts) -> bool {
+    one.state_dir == other.state_dir && one.tart_home == other.tart_home
+}
+
 /// The places and the operator socket ([`socket`]) of a configuration: the one reading install
 /// and `mayflyd` share, so the two compare alike. The paths are the configuration's as written
 /// (absolute, or it is refused): nothing is looked up on disk, so a volume not mounted yet gives

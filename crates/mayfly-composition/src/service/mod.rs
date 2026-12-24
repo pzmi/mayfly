@@ -8,8 +8,9 @@
 //! writes no configuration, no state and nothing outside the user's home, and no log rotation
 //! rule (ADR 0095: a limitation).
 //!
-//! **Where the service's daemon can run**: only in the places the plist names, which are on
-//! record; `mayflyd` refuses a configuration that gives others (ADR 0095 decision 10).
+//! **Where the service's daemon can run**: only in the state directory and `TART_HOME` the
+//! plist names, which are on record; `mayflyd` refuses a configuration that gives others
+//! (ADR 0095 decision 10). The socket may differ: it says only where the daemon answers.
 //!
 //! **What uninstall removes**: only what the record proves. The plist is removed when its bytes
 //! hash to what the record holds, never for its name; a modified or foreign plist is left and
@@ -34,9 +35,10 @@ use sha2::{Digest as _, Sha256};
 
 use crate::config::LoadError;
 use crate::daemon;
+use crate::identity::known_host_id;
 use crate::operator::{client, wire};
 pub use crate::paths::Whereabouts;
-use crate::paths::{self, PlatformEnv};
+use crate::paths::{self, PlatformEnv, same_places};
 use crate::state_dir::StateDirLock;
 use crate::trusted_file;
 use launchctl::{LaunchctlError, Launchd, PAUSE};
@@ -139,17 +141,45 @@ pub struct Request {
     pub leave_vms: bool,
 }
 
-/// Asks the `mayflyd` at a socket how many VMs it may have ([`ask_vms`]), or says why it
-/// cannot be asked.
-pub type Vms<'a> = &'a dyn Fn(&Path) -> Result<usize, String>;
+/// What a daemon told of itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Told {
+    /// How many of its attempts have a VM that may exist.
+    pub vms: usize,
+    /// The host id its `status` names.
+    pub host: String,
+}
 
-/// How many attempts of the daemon at `socket` have a VM that may exist: `vm list`, without
-/// those whose VM vanished.
+/// Asks the `mayflyd` at a socket what it has ([`ask_vms`]), or says why it cannot be asked.
+pub type Vms<'a> = &'a dyn Fn(&Path) -> Result<Told, String>;
+
+/// The host id of the daemon at `socket`, from its `status`, and how many of its attempts have
+/// a VM that may exist: `vm list`, without those whose VM vanished. Pinned by
+/// `tests/service.rs::should_count_the_vms_that_may_exist_when_the_daemon_lists_them`.
 ///
 /// # Errors
 /// Why the daemon could not be asked.
-pub fn ask_vms(socket: &Path) -> Result<usize, String> {
-    let answer = client::request(socket, &wire::Request::VmList).map_err(|e| e.to_string())?;
+pub fn ask_vms(socket: &Path) -> Result<Told, String> {
+    /// The one field of a `status` read here, so that a daemon of another build is understood.
+    #[derive(Deserialize)]
+    struct Host {
+        host: String,
+    }
+    let Host { host } = asked(socket, &wire::Request::Status, "status")?;
+    let list: wire::VmList = asked(socket, &wire::Request::VmList, "list")?;
+    Ok(Told {
+        vms: list.vms.iter().filter(|vm| vm.desync.is_none()).count(),
+        host,
+    })
+}
+
+/// The answer of the daemon at `socket` to `request`, read as `T`.
+fn asked<T: serde::de::DeserializeOwned>(
+    socket: &Path,
+    request: &wire::Request,
+    what: &str,
+) -> Result<T, String> {
+    let answer = client::request(socket, request).map_err(|e| e.to_string())?;
     if !answer.ok {
         return Err(answer
             .error
@@ -157,27 +187,56 @@ pub fn ask_vms(socket: &Path) -> Result<usize, String> {
     }
     answer
         .result
-        .and_then(|v| serde_json::from_value::<wire::VmList>(v).ok())
-        .map(|list| list.vms.iter().filter(|vm| vm.desync.is_none()).count())
-        .ok_or_else(|| "mayflyd answered a list this mayfly cannot read".to_owned())
+        .and_then(|v| serde_json::from_value::<T>(v).ok())
+        .ok_or_else(|| format!("mayflyd answered a {what} this mayfly cannot read"))
 }
 
 /// Refuses to leave VMs that no `mayflyd` would take over. What is guaranteed is only what the
 /// daemon answered: a job may take a VM between the answer and the unload, unless the host was
 /// drained first.
-fn nothing_left_behind(at: &Whereabouts, config: &Path, vms: Vms) -> Result<(), ServiceError> {
-    match vms(&at.socket) {
-        Ok(0) => Ok(()),
-        Ok(count) => Err(ServiceError::VmsRunning {
+///
+/// `sockets` are where the daemon of one state directory and `TART_HOME`, `daemon`'s, may
+/// answer; `daemon`'s socket is the one the refusal names when nothing told. Any of them that
+/// lists VMs refuses. An empty list counts only from a daemon that names the host id in the
+/// state directory: with more than one socket, what answers need not be that daemon. Pinned by
+/// `tests/service.rs::should_believe_an_empty_list_only_when_it_is_from_the_host_of_the_state_directory`.
+fn nothing_left_behind(
+    daemon: &Whereabouts,
+    sockets: &[&Whereabouts],
+    config: &Path,
+    vms: Vms,
+) -> Result<(), ServiceError> {
+    let answers: Vec<_> = sockets.iter().map(|at| (*at, vms(&at.socket))).collect();
+    let most = answers
+        .iter()
+        .filter_map(|(at, told)| told.as_ref().ok().map(|told| (told.vms, *at)))
+        .max_by_key(|(count, _)| *count);
+    if let Some((count, at)) = most.filter(|(count, _)| *count > 0) {
+        return Err(ServiceError::VmsRunning {
             count,
             at: Box::new(at.clone()),
-        }),
-        Err(why) => Err(ServiceError::VmsUnknown {
-            why,
-            at: Box::new(at.clone()),
-            config: config.to_path_buf(),
-        }),
+        });
     }
+    let host = known_host_id(&daemon.state_dir)
+        .ok()
+        .flatten()
+        .map(|host| host.to_string());
+    if answers
+        .iter()
+        .any(|(_, told)| matches!(told, Ok(told) if Some(&told.host) == host.as_ref()))
+    {
+        return Ok(());
+    }
+    Err(ServiceError::VmsUnknown {
+        why: answers
+            .into_iter()
+            .find_map(|(_, told)| told.err())
+            .unwrap_or_else(|| {
+                "what answered is not the host of the state directory, by its host-id".to_owned()
+            }),
+        at: Box::new(daemon.clone()),
+        config: config.to_path_buf(),
+    })
 }
 
 /// What install did.
@@ -751,17 +810,38 @@ fn answers(launchd: &mut dyn Launchd, socket: &Path, looks: u32) -> bool {
     })
 }
 
-/// Refuses when any of `daemons` other than `kept` has VMs, or cannot be asked.
+/// Refuses when the daemon of any recorded state directory and `TART_HOME`, other than
+/// `kept`'s, has VMs or cannot be asked. It is asked on every socket on record for the two and
+/// on `configured`'s, when the configuration still gives them and another socket: a daemon
+/// restarted after such an edit answers there. Pinned by
+/// `tests/service.rs::should_ask_the_configured_socket_when_only_the_socket_moved`.
 fn none_abandoned(
     daemons: &[Whereabouts],
     kept: Option<&Whereabouts>,
+    configured: Option<&Whereabouts>,
     config: &Path,
     vms: Vms,
 ) -> Result<(), ServiceError> {
     daemons
         .iter()
-        .filter(|daemon| Some(*daemon) != kept)
-        .try_for_each(|daemon| nothing_left_behind(daemon, config, vms))
+        .enumerate()
+        .filter(|(at, daemon)| {
+            !kept.is_some_and(|kept| same_places(kept, daemon))
+                && !daemons[..*at].iter().any(|seen| same_places(seen, daemon))
+        })
+        .try_for_each(|(_, daemon)| {
+            let mut sockets: Vec<&Whereabouts> = Vec::new();
+            for at in daemons.iter().chain(configured) {
+                if same_places(at, daemon) && sockets.iter().all(|seen| seen.socket != at.socket) {
+                    sockets.push(at);
+                }
+            }
+            // the daemon an install would start again serves the configured socket
+            let named = configured
+                .filter(|at| same_places(at, daemon))
+                .unwrap_or(daemon);
+            nothing_left_behind(named, &sockets, config, vms)
+        })
 }
 
 /// Holds off every other `service` command of this user until it is dropped, so that two at
@@ -856,13 +936,14 @@ fn swap(
 ///
 /// It is a replacement when the plist would change, or when the state directory, `TART_HOME`
 /// or socket are not the ones the record holds, which an edit of the configuration alone
-/// does. A replacement restarts the daemon. The next one adopts the VMs of the places it
-/// keeps; a daemon of any other recorded place is asked first, and its VMs or its silence
-/// refuse the command, unless `leave_vms`.
+/// does. A replacement restarts the daemon. The next one adopts the VMs of the state directory
+/// and `TART_HOME` it keeps, whatever its socket; a daemon of any other recorded ones is asked
+/// first, and its VMs or its silence refuse the command, unless `leave_vms`.
 ///
 /// The plist gives `mayflyd` the places it was installed for, and `mayflyd` starts nothing when
-/// its configuration gives others (`daemon::DaemonError::Moved`). So a daemon of this service
-/// runs only in places the record holds, whatever is edited and however it is restarted.
+/// its configuration gives another state directory or `TART_HOME`
+/// (`daemon::DaemonError::Moved`). So a daemon of this service runs only in a state directory
+/// and `TART_HOME` the record holds, whatever is edited and however it is restarted.
 ///
 /// The order, what a restart of the job would do, and what the record holds, so that a failure
 /// or a crash after any step leaves every place that may have VMs on record:
@@ -942,7 +1023,7 @@ pub fn install(
     if let Some(record) = &old
         && !request.leave_vms
     {
-        none_abandoned(&record.daemons, Some(&new), &record.config, vms)?;
+        none_abandoned(&record.daemons, Some(&new), None, &record.config, vms)?;
     }
     if let Some(temp) = clear_staged(&plist, old.as_ref())? {
         return Err(ServiceError::Foreign(temp));
@@ -1059,6 +1140,7 @@ fn forget(home: &Path, record: &Record) -> Result<(), ServiceError> {
 pub fn uninstall(
     home: &Path,
     uid: u32,
+    env: &PlatformEnv,
     leave_vms: bool,
     launchd: &mut dyn Launchd,
     vms: Vms,
@@ -1075,10 +1157,20 @@ pub fn uninstall(
         };
     };
     let plist = &record.plist;
+    let none_left = || {
+        let configured = configured(&record, uid, env).ok();
+        none_abandoned(
+            &record.daemons,
+            None,
+            configured.as_ref(),
+            &record.config,
+            vms,
+        )
+    };
     match found(plist)? {
         Found::Nothing => {
             if !leave_vms {
-                none_abandoned(&record.daemons, None, &record.config, vms)?;
+                none_left()?;
             }
             let loaded = launchd.loaded(LABEL).map_err(ServiceError::Launchctl)?;
             let left = clear_staged(plist, Some(&record))?;
@@ -1091,7 +1183,7 @@ pub fn uninstall(
         }
         Found::File(hash) if record.plist_sha256.contains(&hash) => {
             if !leave_vms {
-                none_abandoned(&record.daemons, None, &record.config, vms)?;
+                none_left()?;
             }
             unload(launchd, plist)?;
             match found(plist)? {
@@ -1148,7 +1240,7 @@ pub enum State {
 /// `mayflyd` compares when the job starts again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NextStart {
-    /// The configuration gives the places on record.
+    /// The configuration gives the state directory and `TART_HOME` on record.
     AsInstalled,
     /// It gives others.
     Moved {
@@ -1169,17 +1261,25 @@ pub enum NextStart {
     },
 }
 
+/// The places the installed configuration gives now.
+fn configured(record: &Record, uid: u32, env: &PlatformEnv) -> Result<Whereabouts, LoadError> {
+    daemon::load_as(&record.config, env, uid)
+        .map(|loaded| paths::whereabouts(loaded.config.state_dir.as_deref(), &loaded.places, env))
+}
+
 fn next_start(record: &Record, uid: u32, env: &PlatformEnv) -> NextStart {
     let config = record.config.clone();
-    match daemon::load_as(&config, env, uid) {
+    match configured(record, uid, env) {
         Err(e) => NextStart::Untold {
             config,
             why: e.to_string(),
         },
-        Ok(loaded) => {
-            let configured =
-                paths::whereabouts(loaded.config.state_dir.as_deref(), &loaded.places, env);
-            if record.daemons.iter().all(|daemon| *daemon == configured) {
+        Ok(configured) => {
+            if record
+                .daemons
+                .iter()
+                .all(|daemon| same_places(daemon, &configured))
+            {
                 NextStart::AsInstalled
             } else {
                 NextStart::Moved {

@@ -57,7 +57,7 @@ can look like a root-owned folder until the volume is mounted, and that stays st
 looks at it in the same instant: start it again.
 
 **Another configuration or program** (after moving either): run
-`mayfly --config <config> service install --replace`. The new `mayflyd` adopts the running VMs. If `state_dir`, `tart_home` or the socket change, also by
+`mayfly --config <config> service install --replace`. The new `mayflyd` adopts the running VMs. If `state_dir` or `tart_home` change, also by
 an edit of the same file, it could not, so the command is refused while the old daemon has VMs
 or cannot be asked: drain it first with the command the refusal prints,
 `mayfly --socket '<its socket>' host drain`, or pass `--leave-vms`. After an install that was
@@ -71,7 +71,8 @@ service with others starts nothing and stays stopped (the log says
 `the service was installed for state_dir ...`). Its VMs are then unmanaged until you put the old
 values back and `launchctl kickstart gui/$(id -u)/io.github.pzmi.mayfly`, or run install. To
 move with a drain: old values back, kickstart, drain, edit again, and install with `--replace`.
-A link pointed elsewhere above either directory is not seen.
+A link pointed elsewhere above either directory is not seen. A change of the operator socket
+alone stops nothing: the daemon serves the configured one.
 
 **With Homebrew:** run `mayfly service uninstall` *before* `brew uninstall`, and
 `launchctl kickstart -k gui/$(id -u)/io.github.pzmi.mayfly` after `brew upgrade`. If `mayfly` is

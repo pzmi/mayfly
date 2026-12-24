@@ -287,7 +287,9 @@ pub struct Options {
     /// binary; a test passes its own).
     pub env: PlatformEnv,
     /// The places `service install` wrote into the plist, when this run is the service's: a
-    /// configuration that resolves to any other starts nothing ([`DaemonError::Moved`]).
+    /// configuration that resolves to another state directory or `TART_HOME` starts nothing
+    /// ([`DaemonError::Moved`]); another socket alone is served. Pinned by
+    /// `tests/daemon.rs::should_serve_the_configured_socket_when_only_the_socket_differs_from_the_installed_one`.
     pub installed: Option<Whereabouts>,
 }
 
@@ -337,7 +339,8 @@ impl std::fmt::Display for Ready {
 pub enum DaemonError {
     /// The configuration did not load or lacks what the daemon needs.
     Config(LoadError),
-    /// The configuration no longer gives the places the service was installed for.
+    /// The configuration no longer gives the state directory and `TART_HOME` the service was
+    /// installed for.
     Moved {
         /// The configuration.
         config: PathBuf,
@@ -1232,7 +1235,7 @@ pub(crate) fn prepared(options: &Options) -> Result<Loaded, DaemonError> {
             &loaded.places,
             &options.env,
         );
-        if configured != *installed {
+        if !paths::same_places(&configured, installed) {
             return Err(DaemonError::Moved {
                 config: options.config.clone(),
                 installed: Box::new(installed.clone()),

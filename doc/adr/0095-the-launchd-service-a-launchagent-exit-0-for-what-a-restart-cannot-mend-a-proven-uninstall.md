@@ -12,9 +12,9 @@ Decision 10, answered by the owner on 2026-12-24: a restart after an edit of a p
 new places; mayfly keeps managing the VMs in the old Tart folder; a folder gone for good is
 released only by `mayfly service install --replace --leave-vms`, and its VMs are recorded as lost,
 never deleted. The owner's general preference was robust and user-friendly over small. How this is
-carried out is the choice of the orchestrator and its advisor, not put to the owner. **It is not
-built yet (OPS-01C): the refusal described under decision 10 stands for each case until the commit
-that makes that case safe lands.**
+carried out is the choice of the orchestrator and its advisor, not put to the owner. **OPS-01C
+builds it case by case: the refusal described under decision 10 stands for each case until the
+commit that makes that case safe lands.** Built: an edit that changes only the operator socket.
 
 Amends ADR 0031 decision 1 ("No flag changes the daemon's semantics between the two"):
 `--launchd` changes what one end of the process reports. Decision 10's `--installed-*`
@@ -58,15 +58,17 @@ process group. A VM's `tart run` runs under its shim in the shim's own session (
    stopped: use a folder below the mount point.
 4. **Uninstall refuses while VMs may run.** `mayfly service uninstall` asks `mayflyd` for its
    VMs and, if it has any or cannot be asked, changes nothing, says so and names
-   `mayfly host drain`. `--leave-vms` uninstalls anyway: the VMs that run are left, and nothing
+   `mayfly host drain`. An answer of no VM counts only from a daemon whose `status` names the
+   host id in the state directory. `--leave-vms` uninstalls anyway: the VMs that run are left, and nothing
    manages or removes them until a `mayflyd` runs again with that state directory. The answer is
    of the moment it was asked: a job may take a VM between it and the unload. A host whose drain
    has finished admits no new VM, so a drain first closes that window.
 5. **`install --replace` (the implementation's choice).** A replacement restarts the daemon, and
    the next one adopts the VMs from the journal and `tart`, so it goes on while VMs run. A
-   replacement that changes the state directory, `TART_HOME` or the socket, by another
-   configuration or by an edit of the same one, is refused like an uninstall unless the daemon
-   there answers that it has no VM, or `--leave-vms`. Until the new service is in place the
+   replacement that changes the state directory or `TART_HOME`, by another configuration or by
+   an edit of the same one, is refused like an uninstall unless the daemon there answers that it
+   has no VM, or `--leave-vms`. One that changes only the socket asks no daemon: the new one
+   adopts its VMs. Until the new service is in place the
    record holds the old places and the new (the table at `service::install`). Uninstall asks
    every place on record, also when the plist is already gone.
 6. **What the plist says.** `ProgramArguments` with absolute paths; `PATH` headed by `tart`'s
@@ -114,13 +116,21 @@ process group. A VM's `tart run` runs under its shim in the shim's own session (
     copy moved by hand into a listed home cannot be told from the VM mayfly manages under its
     name, and is spared only while it stays in the abandoned home.
 
-    **Until each case lands, what OPS-01 built stands:** the plist names the places. Install writes
+    **Built (OPS-01C): an edit that changes only the operator socket starts.** The socket holds
+    nothing: the daemon serves the configured one. `install --replace` asks no daemon whose state
+    directory and `TART_HOME` it keeps, and `uninstall` asks on the recorded sockets and on the
+    configured one. Of two sockets, what answers on one is not known to be this daemon: any VM it
+    lists refuses, and an empty list counts only from the host of the state directory
+    (decision 4; `service::nothing_left_behind`).
+
+    **Until each other case lands, what OPS-01 built stands:** the plist names the places. Install writes
     the state directory, `TART_HOME` and operator socket it resolved into the job's arguments:
     `--installed-state-dir`, `--installed-tart-home`, `--installed-socket`. A `mayflyd` given
-    them starts nothing and writes nothing when its configuration resolves to any other, a
+    them starts nothing and writes nothing when its configuration resolves to another state
+    directory or `TART_HOME`, a
     proven refusal (exit 78, or 0 under `--launchd`) that names the commands to run. So a login,
-    a crash or a `kickstart` after an edit cannot start the service's daemon in a place the
-    record does not hold, and a moved place changes the plist's bytes. Both sides read the
+    a crash or a `kickstart` after an edit cannot start the service's daemon in a state directory
+    or `TART_HOME` the record does not hold, and a moved place changes the plist's bytes. Both sides read the
     places with one function (`paths::whereabouts`) and compare the paths as the configuration
     writes them (it refuses relative ones): nothing is looked up on disk, so a volume not
     mounted yet is not a mismatch and stays retried. **Not seen:** a link above the state

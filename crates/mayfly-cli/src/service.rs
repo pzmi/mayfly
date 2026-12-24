@@ -170,7 +170,7 @@ pub fn uninstall(
     };
     let uid = platform.uid;
     let mut launchd = Launchctl::new(platform.launchctl.clone(), uid);
-    match service::uninstall(home, uid, leave_vms, &mut launchd, &service::ask_vms) {
+    match service::uninstall(home, uid, env, leave_vms, &mut launchd, &service::ask_vms) {
         Ok(Uninstalled::Nothing) => {
             let _ = writeln!(out, "{LABEL}: not installed: nothing to remove");
             0

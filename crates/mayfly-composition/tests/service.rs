@@ -8,7 +8,7 @@ use mayfly_composition::paths::PlatformEnv;
 use mayfly_composition::service::launchctl::{Launchctl, LaunchctlError, Launchd};
 use mayfly_composition::service::plist::{EXIT_TIMEOUT, LABEL, Plist};
 use mayfly_composition::service::{
-    self, Done, Installed, NextStart, Request, ServiceError, State, Uninstalled, log_path,
+    self, Done, Installed, NextStart, Request, ServiceError, State, Told, Uninstalled, log_path,
     plist_path, record_path,
 };
 use mayfly_composition::state_dir::StateDirLock;
@@ -128,6 +128,17 @@ struct World {
     vms: Result<usize, String>,
 }
 
+/// The host id the world's state directory holds.
+const HOST: &str = "h1";
+
+/// What the daemon of the world's state directory tells with `vms` VMs.
+fn told(vms: usize) -> Told {
+    Told {
+        vms,
+        host: HOST.to_owned(),
+    }
+}
+
 /// The user asked for: root's files are any user's to run, so a root test asks as another.
 fn uid() -> u32 {
     match mayfly_composition::trusted_file::effective_uid() {
@@ -148,6 +159,7 @@ impl World {
         for name in ["mayflyd", "mayfly", "tart"] {
             write(&at("bin").join(name), "", 0o755);
         }
+        write(&at("state").join("host-id"), "h1\n", 0o600);
         let repository = "127.0.0.1/mayfly/runner";
         write(
             &at("lin.toml"),
@@ -230,16 +242,19 @@ max_running = 2
 
     fn done(&self, launchd: &mut Fake) -> Result<Done, ServiceError> {
         let env = self.env();
-        service::install(&self.request, &env, launchd, &|socket| self.vms(socket))
+        service::install(&self.request, &env, launchd, &|socket| {
+            self.vms(socket).map(told)
+        })
     }
 
     fn uninstall(&self, launchd: &mut Fake) -> Result<Uninstalled, ServiceError> {
         service::uninstall(
             &self.request.home,
             self.request.uid,
+            &self.env(),
             false,
             launchd,
-            &|socket| self.vms(socket),
+            &|socket| self.vms(socket).map(told),
         )
     }
 
@@ -999,7 +1014,7 @@ fn should_name_the_way_out_when_each_refusal_is_printed() {
 fn should_install_when_the_state_directory_is_missing_but_can_be_made() {
     // given
     let world = World::new();
-    ok(std::fs::remove_dir(world.dir.path().join("state")));
+    ok(std::fs::remove_dir_all(world.dir.path().join("state")));
 
     // when
     let installed = ok(world.install(&mut Fake::default()));
@@ -1368,6 +1383,7 @@ fn should_uninstall_when_told_to_leave_the_vms() {
     let removed = service::uninstall(
         &world.request.home,
         world.request.uid,
+        &world.env(),
         true,
         &mut launchd,
         &|_| panic!("asked although told to leave them"),
@@ -1425,13 +1441,16 @@ fn should_count_the_vms_that_may_exist_when_the_daemon_lists_them() {
         vm("null"),
         vm("\"inventory\"")
     );
+    let status = "{\"api\":1,\"ok\":true,\"result\":{\"host\":\"h1\"}}\n".to_owned();
     let server = std::thread::spawn(move || {
         use std::io::{BufRead as _, Write as _};
-        let (stream, _) = ok(listener.accept());
         let mut asked = String::new();
-        let mut reader = std::io::BufReader::new(stream);
-        ok(reader.read_line(&mut asked));
-        ok(reader.into_inner().write_all(line.as_bytes()));
+        for answer in [status, line] {
+            let (stream, _) = ok(listener.accept());
+            let mut reader = std::io::BufReader::new(stream);
+            ok(reader.read_line(&mut asked));
+            ok(reader.into_inner().write_all(answer.as_bytes()));
+        }
         asked
     });
 
@@ -1441,7 +1460,7 @@ fn should_count_the_vms_that_may_exist_when_the_daemon_lists_them() {
     let nobody = service::ask_vms(&dir.path().join("none.sock"));
 
     // then
-    assert_eq!(count, Ok(1), "asked {asked}");
+    assert_eq!(count, Ok(told(1)), "asked {asked}");
     assert!(nobody.is_err());
 }
 
@@ -1733,7 +1752,7 @@ fn should_refuse_to_install_when_the_socket_would_come_from_the_environment() {
 
     // when
     let installed = service::install(&world.request, &env, &mut Fake::default(), &|socket| {
-        world.vms(socket)
+        world.vms(socket).map(told)
     });
 
     // then
@@ -1819,9 +1838,10 @@ fn should_refuse_uninstall_when_only_an_older_place_still_has_vms() {
     let removed = service::uninstall(
         &case.world.request.home,
         case.world.request.uid,
+        &case.world.env(),
         false,
         &mut case.launchd,
-        &|socket| Ok(usize::from(socket == old)),
+        &|socket| Ok(told(usize::from(socket == old))),
     );
 
     // then
@@ -1913,13 +1933,14 @@ fn should_uninstall_nothing_when_the_configuration_moved_and_the_old_daemon_is_s
     let removed = service::uninstall(
         &world.request.home,
         world.request.uid,
+        &world.env(),
         false,
         &mut launchd,
         &|socket| {
             if socket == asked {
                 Err("nobody".to_owned())
             } else {
-                Ok(5)
+                Ok(told(5))
             }
         },
     );
@@ -1949,7 +1970,7 @@ fn should_ask_every_recorded_place_when_the_first_has_no_vm() {
     ok(std::fs::remove_dir(case.staged_record()));
     case.launchd.on_bootout = None;
     let first = case.world.state().join("mayfly.sock");
-    let only_second = |socket: &Path| Ok(usize::from(socket != first) * 2);
+    let only_second = |socket: &Path| Ok(told(usize::from(socket != first) * 2));
     let env = PlatformEnv {
         home: Some(case.world.request.home.clone()),
         ..PlatformEnv::default()
@@ -1960,6 +1981,7 @@ fn should_ask_every_recorded_place_when_the_first_has_no_vm() {
     let removed = service::uninstall(
         &case.world.request.home,
         case.world.request.uid,
+        &case.world.env(),
         false,
         &mut case.launchd,
         &only_second,
@@ -2206,4 +2228,165 @@ fn should_see_a_moved_place_when_the_configuration_changes_under_the_installed_s
             if recorded.len() == 2),
         "{two:?}"
     );
+}
+
+/// Rewrites the record so that its daemon is on `old.sock` of the state directory, as a build
+/// with another rule for the socket would have left it.
+fn record_another_socket(world: &World) {
+    let record = record_path(&world.request.home);
+    let text = ok(std::fs::read_to_string(&record));
+    let now = format!("\"{}\"", world.state().join("mayfly.sock").display());
+    assert!(text.contains(&now), "{text}");
+    let old = format!("\"{}\"", world.state().join("old.sock").display());
+    write(&record, &text.replace(&now, &old), 0o600);
+}
+
+#[test]
+fn should_ask_no_daemon_when_the_replacement_changes_only_the_socket() {
+    // given: installed, VMs running, and the daemon on record at another socket
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    ok(world.install(&mut launchd));
+    record_another_socket(&world);
+    let seen = world.inspect(&mut launchd);
+    let env = world.env();
+
+    // when
+    let unasked = world.install(&mut launchd);
+    world.request.replace = true;
+    let replaced = service::install(&world.request, &env, &mut launchd, &|_| {
+        panic!("asked although the new daemon takes the VMs over")
+    });
+
+    // then
+    assert!(
+        matches!(
+            seen,
+            State::Installed {
+                next: NextStart::AsInstalled,
+                ..
+            }
+        ),
+        "{seen:?}"
+    );
+    assert!(
+        matches!(unasked, Err(ServiceError::Differs { .. })),
+        "{unasked:?}"
+    );
+    assert_eq!(ok(replaced).installed, Installed::Replaced);
+}
+
+#[test]
+fn should_ask_the_configured_socket_when_only_the_socket_moved() {
+    // given: the daemon answers where the configuration puts the socket now
+    let world = World::new();
+    let mut launchd = Fake::default();
+    ok(world.install(&mut launchd));
+    record_another_socket(&world);
+    let now = world.state().join("mayfly.sock");
+
+    // when
+    let removed = service::uninstall(
+        &world.request.home,
+        world.request.uid,
+        &world.env(),
+        false,
+        &mut launchd,
+        &|socket| {
+            if socket == now {
+                Ok(told(2))
+            } else {
+                Err("nobody".to_owned())
+            }
+        },
+    );
+
+    // then
+    assert!(
+        matches!(&removed, Err(ServiceError::VmsRunning { count: 2, at }) if at.socket == now),
+        "{removed:?}"
+    );
+    assert!(world.plist().exists() && launchd.loaded);
+}
+
+#[test]
+fn should_believe_an_empty_list_only_when_it_is_from_the_host_of_the_state_directory() {
+    // given: nothing answers on record; something on the configured socket lists no VM
+    let world = World::new();
+    let mut launchd = Fake::default();
+    ok(world.install(&mut launchd));
+    record_another_socket(&world);
+    let now = world.state().join("mayfly.sock");
+    let env = world.env();
+    let uninstall = |launchd: &mut Fake, host: &str| {
+        service::uninstall(
+            &world.request.home,
+            world.request.uid,
+            &env,
+            false,
+            launchd,
+            &|socket| {
+                if socket == now {
+                    Ok(Told {
+                        vms: 0,
+                        host: host.to_owned(),
+                    })
+                } else {
+                    Err("nobody".to_owned())
+                }
+            },
+        )
+    };
+
+    // when: another host's daemon answers, while the state directory is held
+    let held = ok(StateDirLock::acquire(&world.state()));
+    let another = uninstall(&mut launchd, "h2");
+    drop(held);
+    let own = uninstall(&mut launchd, HOST);
+
+    // then
+    let Err(refused @ ServiceError::VmsUnknown { .. }) = another else {
+        panic!("{another:?}");
+    };
+    let drain = format!("`mayfly --socket '{}' host drain`", now.display());
+    assert!(refused.to_string().contains(&drain), "{refused}");
+    assert_eq!(ok(own), Uninstalled::Removed { left: None });
+}
+
+#[test]
+fn should_ask_every_recorded_socket_when_records_differ_only_by_socket() {
+    // given: two records of one state directory and `TART_HOME`, as an install cut short
+    // leaves them, and a configuration that no longer loads
+    let world = World::new();
+    let mut launchd = Fake::default();
+    ok(world.install(&mut launchd));
+    let record = record_path(&world.request.home);
+    let mut kept: serde_json::Value =
+        ok(serde_json::from_str(&ok(std::fs::read_to_string(&record))));
+    let mut other = kept["daemons"][0].clone();
+    let old = world.state().join("old.sock");
+    other["socket"] = serde_json::json!(old);
+    let Some(daemons) = kept["daemons"].as_array_mut() else {
+        panic!("{kept}");
+    };
+    daemons.push(other);
+    write(&record, &kept.to_string(), 0o600);
+    write(&world.request.config, "schema_version = 1\n", 0o644);
+
+    // when: only the second socket lists VMs
+    let removed = service::uninstall(
+        &world.request.home,
+        world.request.uid,
+        &world.env(),
+        false,
+        &mut launchd,
+        &|socket| Ok(told(if socket == old { 3 } else { 0 })),
+    );
+
+    // then
+    assert!(
+        matches!(&removed, Err(ServiceError::VmsRunning { count: 3, at }) if at.socket == old),
+        "{removed:?}"
+    );
+    assert!(world.plist().exists() && launchd.loaded);
 }

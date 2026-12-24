@@ -363,8 +363,7 @@ fn arguments(plist: &Path) -> Vec<String> {
 
 #[test]
 fn should_start_nothing_when_the_configuration_has_left_the_installed_places() {
-    // given: installed, then one place at a time moved: `state_dir` or `tart_home` edited, and
-    // the socket, which follows one of them or the environment, as the job's argument
+    // given: installed, then one place at a time moved: `state_dir` or `tart_home` edited
     let service = Service::new();
     service.install(false);
     let config = service.dir.path().join("config.toml");
@@ -381,12 +380,6 @@ fn should_start_nothing_when_the_configuration_has_left_the_installed_places() {
         another_home.display()
     );
     let installed = arguments(&service.plist());
-    let mut another_socket = installed.clone();
-    let at = another_socket
-        .iter()
-        .position(|argument| argument == "--installed-socket")
-        .expect("the flag");
-    another_socket[at + 1] = service.dir.path().join("s").display().to_string();
     let restart = |edited: &str, args: &[String]| {
         write(&config, edited, 0o644);
         command("mayflyd")
@@ -400,7 +393,6 @@ fn should_start_nothing_when_the_configuration_has_left_the_installed_places() {
     // when
     let restarted = [
         restart(&another_tart_home, &installed),
-        restart(&text, &another_socket),
         restart(&another_state, &installed),
     ];
     let removed = service.uninstall_with(false);

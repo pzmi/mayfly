@@ -51,7 +51,7 @@ use mayfly_composition::daemon::{
     DaemonError, Options, Ready, child_environment, load_as, run_with,
 };
 use mayfly_composition::manifest::{Manifest, resolve};
-use mayfly_composition::paths::{self, Places, PlatformEnv};
+use mayfly_composition::paths::{self, Places, PlatformEnv, Whereabouts};
 use mayfly_composition::supervise::{Seams, SessionCut, Shutdown, Stops};
 use mayfly_composition::trusted_file::effective_uid;
 use mayfly_control::journal::Journal as _;
@@ -1086,12 +1086,24 @@ fn in_process_with(
     script: impl std::future::Future<Output = ()> + Send,
     ready: tokio::sync::mpsc::UnboundedSender<Ready>,
 ) -> Result<(), DaemonError> {
+    in_process_installed(world, None, seams, shutdown, script, ready)
+}
+
+/// [`in_process_with`] as the service's run, installed for `installed`.
+fn in_process_installed(
+    world: &World,
+    installed: Option<Whereabouts>,
+    seams: &Seams,
+    shutdown: &Shutdown,
+    script: impl std::future::Future<Output = ()> + Send,
+    ready: tokio::sync::mpsc::UnboundedSender<Ready>,
+) -> Result<(), DaemonError> {
     let options = Options {
         config: world.config(),
         tart: world.path("bin").join("tart"),
         shim_program: sibling("mayfly"),
         environment: child_environment(std::env::vars_os()),
-        installed: None,
+        installed,
         version: "0.1.0".to_owned(),
         env: world.env.clone(),
     };
@@ -1195,6 +1207,39 @@ fn should_stop_with_exit_one_when_the_link_is_lost_before_recovery_completes() {
     assert_eq!(error.exit_code(), 1);
     let readies: Vec<Ready> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
     assert!(readies.is_empty(), "no run was ready: {readies:?}");
+}
+
+#[test]
+fn should_serve_the_configured_socket_when_only_the_socket_differs_from_the_installed_one() {
+    // given: the service's run, installed for these places and another socket
+    let world = World::with_default_places();
+    let installed = Whereabouts {
+        state_dir: world.state(),
+        tart_home: world.tart_home(),
+        socket: world.path("installed.sock"),
+    };
+    let (cut, shutdown) = (SessionCut::default(), Shutdown::new());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let seams = Seams {
+        cut,
+        ..Seams::default()
+    };
+    let mut answered = false;
+
+    // when
+    let script = async {
+        if next_ready(&mut rx).await.is_some() {
+            answered =
+                std::os::unix::net::UnixStream::connect(world.state().join("mayfly.sock")).is_ok();
+            shutdown.cancel();
+        }
+    };
+    let ran = in_process_installed(&world, Some(installed), &seams, &shutdown, script, tx);
+
+    // then
+    assert!(ran.is_ok(), "{ran:?}");
+    assert!(answered);
+    assert!(!world.path("installed.sock").exists());
 }
 
 #[test]
