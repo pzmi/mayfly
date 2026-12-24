@@ -20,8 +20,10 @@
 //! - `serves` is the whole way from a booted VM to a connected runner; `jobRead` reaches the
 //!   registration only (the attempt's `JobBound` is not modelled: P15 does not read it).
 //! - `hostDeclines` refuses a stage's two tries: `declined` for no room, then safe mode;
-//!   `mixed` for a failed effect, then no room. `launchFails` answers `effect_failed` and
-//!   `launchDeclined` safe mode. A stale epoch is not replayed: `tests/attempt/failures.rs` in
+//!   `mixed` for a failed effect, then no room; `expired` for a failed effect, then a deadline
+//!   passed before the start. `launchFails` answers `effect_failed`, `launchDeclined` safe mode
+//!   and `launchUnheld` `launch_config_absent`; `launchOrphaned` answers the last in the epoch of
+//!   a run that adopted the attempt since its config was issued. A stale epoch is not replayed: `tests/attempt/failures.rs` in
 //!   `mayfly-control-domain` pins every reason.
 //! - `launchUnknown` answers `RunnerLaunchUnknown` and presumes the registration leaked.
 //! - `quarantines` writes nothing in the model's log; the next delivery hands its events over.
@@ -249,34 +251,29 @@ impl<P: PolicyLike> Driver for BreakerDriver<P> {
         }
         let a = pick(step, "a")?;
         let n = u128::from(a);
-        let mixed = match action {
+        let refusals = match action {
             "hostDeclines" => match step.pick("by")?.as_str() {
-                Some("declined") => false,
-                Some("mixed") => true,
+                Some("declined") => [
+                    RefusalReason::InsufficientResources,
+                    RefusalReason::SafeMode,
+                ],
+                Some("mixed") => [
+                    RefusalReason::EffectFailed,
+                    RefusalReason::InsufficientResources,
+                ],
+                Some("expired") => [RefusalReason::EffectFailed, RefusalReason::DeadlineExpired],
                 _ => return Err(bad("by is no answer of the host")),
             },
-            _ => false,
+            _ => [RefusalReason::EffectFailed; 2],
         };
         let w = &mut self.world;
         match action {
             "serves" => w.serve(n),
-            "stageFails" => w.fail_stage(n),
-            "hostDeclines" => w.refuse_stage(
-                n,
-                if mixed {
-                    [
-                        RefusalReason::EffectFailed,
-                        RefusalReason::InsufficientResources,
-                    ]
-                } else {
-                    [
-                        RefusalReason::InsufficientResources,
-                        RefusalReason::SafeMode,
-                    ]
-                },
-            ),
+            "stageFails" | "hostDeclines" => w.refuse_stage(n, refusals),
             "launchFails" => w.refuse_launch(n, RefusalReason::EffectFailed),
             "launchDeclined" => w.refuse_launch(n, RefusalReason::SafeMode),
+            "launchUnheld" => w.refuse_launch(n, RefusalReason::LaunchConfigAbsent),
+            "launchOrphaned" => w.orphan_launch(n),
             "launchUnknown" => w.lose_launch(n),
             "leakAsks" => w.ask(n, RetireReason::JitPresumedLeaked),
             "quarantines" => w.quarantine(n),

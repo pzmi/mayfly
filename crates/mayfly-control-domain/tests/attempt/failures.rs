@@ -44,10 +44,11 @@ fn refused_for(n: u128, reason: RefusalReason) -> AttemptCommand {
 }
 
 /// The refusals by which the host declines: nothing was tried.
-const DECLINED: [RefusalReason; 3] = [
+const DECLINED: [RefusalReason; 4] = [
     RefusalReason::InsufficientResources,
     RefusalReason::SafeMode,
     RefusalReason::StaleEpoch,
+    RefusalReason::DeadlineExpired,
 ];
 
 #[test]
@@ -200,7 +201,82 @@ fn should_count_a_refused_launch_only_when_it_was_tried() {
 
     // then
     assert_eq!(failed, Some((FailureCause::LaunchFailed, Stage::Activate)));
-    assert_eq!(declined, [None; 3]);
+    assert_eq!(declined, [None; 4]);
+}
+
+#[test]
+fn should_count_nothing_when_the_last_try_expired_before_it_started() {
+    // given: a clone that failed, then one whose deadline passed before it started; and a launch
+    // that expired so
+    let expired = RefusalReason::DeadlineExpired;
+    let clone = then(
+        started(),
+        [issue(1), refused(1), issue(2), refused_for(2, expired)],
+    );
+    let launch = then(jit_issued(), [issue(5), refused_for(5, expired)]);
+
+    // when
+    let found = [counted(&clone), counted(&launch)];
+
+    // then
+    assert_eq!(found, [None; 2]);
+}
+
+/// A launch issued with its config in run 1, not sent, and refused in run 2 for want of it.
+fn launch_whose_config_a_restart_lost() -> Vec<Step> {
+    let mut path = then(jit_issued(), [issue(5)]);
+    let adopt = AttemptCommand::Adopt {
+        inventory_ref: event(3),
+    };
+    path.push(at(2, Actor::Startup, adopt));
+    path.push(at(
+        2,
+        SAGA,
+        observe_in(
+            2,
+            Fact::DirectiveRefused {
+                directive_id: directive(5),
+                reason: RefusalReason::LaunchConfigAbsent,
+            },
+        ),
+    ));
+    path
+}
+
+#[test]
+fn should_count_nothing_when_the_config_was_taken_in_an_earlier_session() {
+    // given: the restart ended the session that issued the config, and emptied the data plane's
+    // store
+    let path = launch_whose_config_a_restart_lost();
+
+    // when
+    let events = history(&path);
+    let found = counted(&path);
+
+    // then: the attempt still ends as a refused launch
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AttemptEvent::AttemptRetired(e) if e.reason == RetireReason::LaunchRefused
+        )),
+        "{events:?}"
+    );
+    assert_eq!(found, None);
+}
+
+#[test]
+fn should_count_a_failed_launch_when_the_config_is_absent_in_its_own_session() {
+    // given
+    let path = then(
+        jit_issued(),
+        [issue(5), refused_for(5, RefusalReason::LaunchConfigAbsent)],
+    );
+
+    // when
+    let found = counted(&path);
+
+    // then
+    assert_eq!(found, Some((FailureCause::LaunchFailed, Stage::Activate)));
 }
 
 /// A launch whose outcome is unknown: it failed after the config was written, or timed out.

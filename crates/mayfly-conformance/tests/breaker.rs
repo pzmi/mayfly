@@ -125,6 +125,8 @@ fn should_replay_every_committed_breaker_trace_when_the_policy_conforms() {
         "outOfOrderDoesNotTrip",
         "onlyWhatFailedCounts",
         "onlyATriedLaunchCounts",
+        "anExpiredTryDoesNotCount",
+        "configsLostInTheirSessionTrip",
         "unknownLaunchesTrip",
         "anAnsweredLeakDoesNotCount",
         "aCountStandsWhenReadLate",
@@ -166,12 +168,15 @@ fn should_diverge_after_the_reset_when_a_redelivery_has_no_receipt() {
 
 #[test]
 fn should_diverge_at_the_changed_rule_when_the_policy_ignores_what_the_stream_says() {
-    // given: a stage the host declined, a launch that failed, one of unknown outcome, and failures read too late
+    // given: a stage the host declined, a launch that failed, one of unknown outcome, failures read
+    // too late, a try that expired before it started, and configs lost in their own session
     let cases = [
         ("onlyWhatFailedCounts", 5, "counted_1"),
         ("onlyATriedLaunchCounts", 5, "counted_2"),
         ("unknownLaunchesTrip", 17, "counted_1"),
         ("oldOnesDoNotTrip", 7, "counted_2"),
+        ("anExpiredTryDoesNotCount", 4, "counted_1"),
+        ("configsLostInTheirSessionTrip", 5, "counted_2"),
     ];
 
     for (script, step, field) in cases {

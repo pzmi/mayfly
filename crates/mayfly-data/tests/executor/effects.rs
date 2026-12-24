@@ -230,6 +230,44 @@ fn should_refuse_proof_mismatch_when_the_launch_identity_check_fails_or_has_no_i
 }
 
 #[test]
+fn should_refuse_launch_config_absent_when_no_config_is_held_for_the_launch() {
+    run(async {
+        // given
+        let fakes = Fakes::new(probe(4));
+        fakes.guest.script(GuestScript {
+            verify: Ok(GuestAnswer::Rejected(GuestRejection::ChallengeFailed)),
+            launch: Ok(LaunchAnswer::ConfigAbsent),
+            status: Ok(RunnerStatus::NotLaunched),
+            export: Ok(Diagnostics::Lost(DiagnosticsLoss::GuestUnreachable)),
+        });
+        let mut exec = fakes.open(2).await;
+        let launch = DirectiveKind::LaunchRunner {
+            vm_name: vm(1),
+            launch: SecretHandle {
+                handle_id: SecretHandleId::from_u128(1),
+            },
+            instance_id: Some(instance()),
+        };
+
+        // when
+        let (_, seen) = session(&mut exec, |feed, mut tap| async move {
+            feed.send(directive(1, launch)).await;
+            tap.wait_for(answers(1)).await;
+            tap
+        })
+        .await;
+
+        // then
+        assert_eq!(
+            answers_to(&seen, 1),
+            [ObservationKind::DirectiveRefused {
+                reason: RefusalReason::LaunchConfigAbsent,
+            }]
+        );
+    });
+}
+
+#[test]
 fn should_measure_the_manifest_before_admitting_a_pull_when_no_ceiling_is_configured() {
     run(async {
         // given: no disk ceiling configured; the registry's manifest of `fresh` states 30 GiB,

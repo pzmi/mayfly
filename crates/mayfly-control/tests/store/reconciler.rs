@@ -1180,9 +1180,9 @@ fn should_release_an_unstarted_lease_and_refuse_its_late_start_when_the_release_
     assert!(world.attempt(attempt).identity.is_none());
 }
 
-#[test]
-fn should_try_a_pool_ever_less_often_when_its_host_refuses_every_start() {
-    // given: eight jobs, and a host that shows room for all, takes every clone and refuses its start
+/// The tries, each the second it began and its VMs, within 15 min for eight jobs on a host that shows
+/// room for all, takes every clone and refuses its start with `reason`.
+fn tries_on_a_host_that_refuses(reason: RefusalReason) -> Vec<(u64, usize)> {
     let journal = MemoryJournal::new();
     let clock = FakeClock::at(T0);
     let store = store(&journal, &clock);
@@ -1199,7 +1199,7 @@ fn should_try_a_pool_ever_less_often_when_its_host_refuses_every_start() {
     let reconciler = Reconciler::new(&store, &journal, config, Kicks::new(8));
     let pass = || block_on(reconciler.run_pass()).unwrap_or_else(|e| panic!("{e}"));
 
-    // when: for 15 min a pass runs whenever one is due; the VMs are deleted, and the host reports
+    // a pass runs whenever one is due; the VMs are deleted, and the host reports
     let mut tries = Vec::new();
     // the bound on the tries ends a run whose clock never moves
     while clock.now().get() < T0.get() + 15 * MINUTE && tries.len() < 20 {
@@ -1212,19 +1212,33 @@ fn should_try_a_pool_ever_less_often_when_its_host_refuses_every_start() {
         tries.push(((clock.now().get() - T0.get()) / 1_000, vms.len()));
         for attempt in vms {
             while world.attempt(attempt).phase != Phase::Closed {
-                let refusal = (world.attempt(attempt).phase == Phase::Booting)
-                    .then_some(RefusalReason::InsufficientResources);
+                let refusal = (world.attempt(attempt).phase == Phase::Booting).then_some(reason);
                 world.progress(attempt, refusal);
                 let _ = pass();
             }
         }
         world.report(&h1(), report(32, 0, 8));
     }
+    tries
+}
 
-    // then: twice all eight VMs, then one at a time
-    let paced = [30, 90, 210, 330, 450, 570, 690, 810].map(|second| (second, 1));
-    assert_eq!(tries[..2], [(0, 8), (0, 8)]);
-    assert_eq!(tries[2..], paced);
+#[test]
+fn should_try_a_pool_ever_less_often_when_its_host_refuses_every_start() {
+    // given: a host short of room, and one where every directive expires before it starts (CP-23)
+    let reasons = [
+        RefusalReason::InsufficientResources,
+        RefusalReason::DeadlineExpired,
+    ];
+
+    for reason in reasons {
+        // when
+        let tries = tries_on_a_host_that_refuses(reason);
+
+        // then: twice all eight VMs, then one at a time
+        let paced = [30, 90, 210, 330, 450, 570, 690, 810].map(|second| (second, 1));
+        assert_eq!(tries[..2], [(0, 8), (0, 8)], "{reason:?}");
+        assert_eq!(tries[2..], paced, "{reason:?}");
+    }
 }
 
 #[test]
@@ -1306,6 +1320,40 @@ fn should_hold_the_host_until_a_newer_report_when_the_attempt_retries_before_the
     assert_eq!(row.phase, "cloning");
     assert!(reserved(&held.pass.commands).is_empty());
     assert!(reserved(&still.pass.commands).is_empty());
+    assert_eq!(reserved(&reread.accepted).len(), 2);
+}
+
+#[test]
+fn should_hold_the_host_until_a_newer_report_when_a_directive_expired() {
+    // given: a clone whose deadline passed before it started, and two more jobs waiting
+    let journal = MemoryJournal::new();
+    let clock = FakeClock::at(T0);
+    let store = store(&journal, &clock);
+    let mut world = fleet(&store, 0);
+    world.trusted_jobs(&lin(), 1);
+    let reconciler = Reconciler::new(
+        &store,
+        &journal,
+        ReconcilerConfig::new(EPOCH),
+        Kicks::new(8),
+    );
+    let pass = || block_on(reconciler.run_pass()).unwrap_or_else(|e| panic!("{e}"));
+    let _ = pass();
+    for (host, attempt) in world.unstarted() {
+        world.start(&host, attempt);
+    }
+    let (_, attempt) = world.leased_attempts()[0].clone();
+    world.progress(attempt, None);
+    world.progress(attempt, Some(RefusalReason::DeadlineExpired));
+    world.trusted_jobs(&lin(), 2);
+
+    // when: two passes on the same report, then one after a newer report
+    let held = [pass(), pass()];
+    world.report(&h1(), report(32, 0, 8));
+    let reread = pass();
+
+    // then
+    assert!(held.iter().all(|p| reserved(&p.pass.commands).is_empty()));
     assert_eq!(reserved(&reread.accepted).len(), 2);
 }
 

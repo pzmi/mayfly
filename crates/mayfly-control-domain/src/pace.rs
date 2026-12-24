@@ -16,9 +16,10 @@
 //! - **One try, one step.** What is started together is refused together, twice each: refusals of
 //!   attempts started before the last step lengthen nothing.
 //! - **One VM a try.** From the second refusal in a row on, a next VM of the pool is reserved and
-//!   started on the host only once the one started since the latest refused try became Prepared or is
-//!   gone ([`one_at_a_time`]): the room that a report shows for eight costs one VM to disprove. A first refusal does not limit the next try: it
-//!   would make a pool wait for a boot over a race that the newer report settled.
+//!   started on the host only once the one started since the latest refused try became Prepared or
+//!   is gone ([`one_at_a_time`]): the room that a report shows for eight costs one VM to disprove.
+//!   A first refusal does not limit the next try: it would make a pool wait for a boot over a race
+//!   that the newer report settled.
 //! - **It ends** with a VM of the pool that became Prepared there, started since the latest step or
 //!   refused at it and tried again, or once the pool was free of any hold for 5 min. The pass then
 //!   forgets it, so a later hold for another pool's refusal does not bring it back. A report that

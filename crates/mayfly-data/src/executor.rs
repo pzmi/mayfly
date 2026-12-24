@@ -956,6 +956,7 @@ where
         } => match ports.guest.launch(&vm_name, &instance_id, launch).await {
             Ok(LaunchAnswer::Delivered) => Stimulus::Applied(ObservationKind::RunnerLaunched),
             Ok(LaunchAnswer::IdentityRefused) => Stimulus::IdentityRefused,
+            Ok(LaunchAnswer::ConfigAbsent) => Stimulus::ConfigAbsent,
             Err(error) => outcome::<()>(Err(error), |()| ObservationKind::RunnerLaunched),
         },
         DirectiveKind::ExportDiagnostics { vm_name } => outcome(

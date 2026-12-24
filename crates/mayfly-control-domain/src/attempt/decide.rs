@@ -1317,6 +1317,8 @@ fn refused(state: &AttemptState, pending: Pending, reason: RefusalReason) -> Vec
         RefusalReason::InsufficientResources
         | RefusalReason::SafeMode
         | RefusalReason::StaleEpoch
+        | RefusalReason::DeadlineExpired
+        | RefusalReason::LaunchConfigAbsent
         | RefusalReason::EffectFailed => (false, None),
     };
     if let Some(event) = vanished.and_then(|by| vanished_event(state, by)) {

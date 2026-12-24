@@ -928,6 +928,26 @@ seed = "0x5ce1"
 invariant = "allInvariants"
 
 [[trace]]
+file = "breaker-anExpiredTryDoesNotCount.itf.json"
+model = "breaker.qnt"
+main = "breaker_traces"
+init = "tinit"
+step = "anExpiredTryDoesNotCount"
+max_steps = 6
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "breaker-configsLostInTheirSessionTrip.itf.json"
+model = "breaker.qnt"
+main = "breaker_traces"
+init = "tinit"
+step = "configsLostInTheirSessionTrip"
+max_steps = 6
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
 file = "breaker-unknownLaunchesTrip.itf.json"
 model = "breaker.qnt"
 main = "breaker_traces"

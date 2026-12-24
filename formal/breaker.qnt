@@ -3,7 +3,8 @@
  * P15, one pool's breakers counted from the attempts' journals (CP-06, `doc/domain-model.md`
  * §7; owner, 2026-12-22 for the unbound exit, and 2026-12-23 for what the host declined, a failed
  * launch, a launch of unknown outcome that served no job, a failure read too late and a
- * quarantined VM that vanishes).
+ * quarantined VM that vanishes; CP-23 reads two refusals by the same rules: a try whose deadline
+ * passed before it started, and a launch whose one-time config the host no longer holds).
  *
  * The world writes each attempt's stream (`log`) and its registration's one fact that matters
  * here (`consumed`: a job of this runner is known). The policy is a durable consumer: it reads
@@ -57,6 +58,12 @@ module breaker {
   pure val DECLINED = "declined"
   /// An effect failed first, and the host declined the last try.
   pure val MIXED = "mixed"
+  /// The last try's deadline passed before it started, whatever the ones before met.
+  pure val EXPIRED = "expired"
+  /// The host does not hold the launch's config, which was issued in this session, so only a
+  /// fault of mayfly explains it, or in an earlier one, whose end emptied the host's store.
+  pure val UNHELD = "unheld"
+  pure val ORPHANED = "orphaned"
   pure val IN_QUARANTINE = "inQuarantine"
 
   type Event = { kind: str, by: str, at: int }
@@ -128,6 +135,12 @@ module breaker {
   pure val NO_LAUNCH = "noLaunch"
   /// Counts a launch the host declined to try.
   pure val DECLINED_LAUNCH = "declinedLaunch"
+  /// Counts a try that expired before it started, as if it had failed.
+  pure val EXPIRY_COUNTS = "expiryCounts"
+  /// Counts any launch whose config was not held, whichever session it was issued in.
+  pure val ANY_UNHELD = "anyUnheld"
+  /// Counts none of them.
+  pure val NO_UNHELD = "noUnheld"
   /// Counts no launch of unknown outcome.
   pure val NO_UNKNOWN = "noUnknown"
   /// Counts any attempt whose config is presumed leaked, its launch answered or not.
@@ -153,9 +166,14 @@ module breaker {
       log[i].by == TRIED,
       rule == DECLINED_COUNTS,
       rule == ANY_TRY and log[i].by == MIXED,
+      rule == EXPIRY_COUNTS and log[i].by == EXPIRED,
     },
-    log[i].kind == LAUNCH_REFUSED and rule != NO_LAUNCH
-      and (log[i].by == TRIED or rule == DECLINED_LAUNCH),
+    log[i].kind == LAUNCH_REFUSED and rule != NO_LAUNCH and or {
+      log[i].by == TRIED,
+      log[i].by == UNHELD and rule != NO_UNHELD,
+      rule == DECLINED_LAUNCH,
+      rule == ANY_UNHELD and log[i].by == ORPHANED,
+    },
     log[i].kind == VANISHED and (log[i].by != IN_QUARANTINE or rule == HELD_VANISH),
     and {
       log[i].kind == RETIRED_STOPPED,
@@ -260,7 +278,8 @@ module breaker {
   }
 
   /// The host declines the last try of a stage's budget: every one (`DECLINED`), or after one
-  /// that failed (`MIXED`). The image is not at fault.
+  /// that failed (`MIXED`), or finds its deadline passed before it starts (`EXPIRED`). The image
+  /// is not at fault.
   action hostDeclines(a: int, by: str): bool = {
     val x = attempts.get(a)
     all { x.phase == PREPARING, recordBy(a, { ...x, phase: ENDING }, STAGE_FAILED, by, false) }
@@ -276,6 +295,20 @@ module breaker {
   action launchDeclined(a: int): bool = {
     val x = attempts.get(a)
     all { x.phase == PREPARING, recordBy(a, { ...x, phase: ENDING }, LAUNCH_REFUSED, DECLINED, false) }
+  }
+
+  /// The host holds no config for a launch issued and sent in one session: mayfly lost it, and
+  /// would lose the next one too.
+  action launchUnheld(a: int): bool = {
+    val x = attempts.get(a)
+    all { x.phase == PREPARING, recordBy(a, { ...x, phase: ENDING }, LAUNCH_REFUSED, UNHELD, true) }
+  }
+
+  /// A launch issued in one session is sent in the next, whose host never got the config: a
+  /// restart or a lost link explains it, and each needs a session of its own.
+  action launchOrphaned(a: int): bool = {
+    val x = attempts.get(a)
+    all { x.phase == PREPARING, recordBy(a, { ...x, phase: ENDING }, LAUNCH_REFUSED, ORPHANED, false) }
   }
 
   /// The launch is sent and its outcome is recorded unknown: it failed or timed out after the
@@ -451,7 +484,7 @@ module breaker {
   action step = {
     nondet a = ATTEMPTS.oneOf()
     nondet d = DIGESTS.oneOf()
-    nondet by = Set(DECLINED, MIXED).oneOf()
+    nondet by = Set(DECLINED, MIXED, EXPIRED).oneOf()
     any {
       tick,
       serves(a),
@@ -459,6 +492,8 @@ module breaker {
       hostDeclines(a, by),
       launchFails(a),
       launchDeclined(a),
+      launchUnheld(a),
+      launchOrphaned(a),
       launchUnknown(a),
       quarantines(a),
       guestRejected(a),
@@ -510,7 +545,8 @@ module breaker {
 
   /// onlyPoolFailuresCount: only an attempt that failed is counted: never a job read within the
   /// grace, a drain's retirement, a VM seen stopped or recovery's retirement of one, a stage or a
-  /// launch the host declined, a launch of unknown outcome with a job known, a leaked config whose
+  /// launch the host declined or whose deadline passed first, a launch whose config an earlier
+  /// session took with it, a launch of unknown outcome with a job known, a leaked config whose
   /// launch was answered, or a quarantined VM that vanished.
   val onlyPoolFailuresCount = ATTEMPTS.forall(a =>
     g.counted.get(a) > 0 implies g.truth.exists(f => f.attempt == a))
@@ -621,6 +657,19 @@ module breaker {
   run onlyALaunchThatWasTriedCountsTest = {
     oneImage.then(launchDeclined(1)).then(deliver(1)).expect(breakers.get(1).failures == Set())
       .then(launchFails(2)).then(launchFails(3)).then(deliver(2)).then(deliver(3))
+      .expect(breakers.get(1).tripped and allInvariants)
+  }
+
+  // CP-23: what was never tried does not count, and a config lost in its own session does
+  run aTryThatExpiredDoesNotCountTest = {
+    oneImage.then(hostDeclines(1, EXPIRED)).then(hostDeclines(2, EXPIRED)).then(stageFails(3))
+      .then(deliver(1)).then(deliver(2)).then(deliver(3))
+      .expect(breakers.get(1).failures == Set({ attempt: 3, at: 0 }) and allInvariants)
+  }
+
+  run onlyAConfigLostInItsOwnSessionCountsTest = {
+    oneImage.then(launchOrphaned(1)).then(deliver(1)).expect(breakers.get(1).failures == Set())
+      .then(launchUnheld(2)).then(launchUnheld(3)).then(deliver(2)).then(deliver(3))
       .expect(breakers.get(1).tripped and allInvariants)
   }
 
@@ -751,6 +800,22 @@ module breaker {
       .expect(not(onlyPoolFailuresCount))
   }
 
+  run countingAnExpiredTryIsCaughtTest = {
+    oneImage.then(hostDeclines(1, EXPIRED)).then(deliverBy(1, EXPIRY_COUNTS, false, true))
+      .expect(not(onlyPoolFailuresCount))
+  }
+
+  run countingAConfigAnEarlierSessionTookIsCaughtTest = {
+    oneImage.then(launchOrphaned(1)).then(deliverBy(1, ANY_UNHELD, false, true))
+      .expect(not(onlyPoolFailuresCount))
+  }
+
+  run ignoringAConfigLostInItsSessionIsCaughtTest = {
+    oneImage.then(launchUnheld(1)).then(launchUnheld(2))
+      .then(deliverBy(1, NO_UNHELD, false, true)).then(deliverBy(2, NO_UNHELD, false, true))
+      .expect(not(everyWindowTrips))
+  }
+
   action deliver3By(a: int, rule: str): bool =
     deliverBy(a, rule, false, true).then(deliverBy(a, rule, false, true))
       .then(deliverBy(a, rule, false, true))
@@ -832,6 +897,15 @@ module breaker_traces {
     s("launchDeclined", 1), s("launchFails", 2), s("launchFails", 3),
     s("deliver", 1), s("deliver", 2), s("deliver", 3),
   ]
+  pure val EXPIRED_TRIES = [
+    s("hostExpired", 1), s("hostExpired", 2), s("stageFails", 3),
+    s("deliver", 1), s("deliver", 2), s("deliver", 3),
+  ]
+  // the first was taken by an earlier session, the two others trip it
+  pure val LOST_CONFIGS = [
+    s("launchOrphaned", 1), s("launchUnheld", 2), s("launchUnheld", 3),
+    s("deliver", 1), s("deliver", 2), s("deliver", 3),
+  ]
   // two trip it; the third served a job
   pure val UNKNOWN_LAUNCHES = [
     s("launchUnknown", 3), s("leakAsks", 3), s("jobRead", 3), s("retires", 3),
@@ -858,14 +932,22 @@ module breaker_traces {
   action recorded(st: Stim): bool = {
     nondet a = Set(st.a).oneOf()
     nondet d = Set(1).oneOf()
-    nondet by = Set(if (st.kind == "hostMixed") B::MIXED else B::DECLINED).oneOf()
+    nondet by = Set(
+      if (st.kind == "hostMixed") B::MIXED
+      else if (st.kind == "hostExpired") B::EXPIRED else B::DECLINED
+    ).oneOf()
     any {
       all { st.kind == "tick", B::tick },
       all { st.kind == "serves", B::serves(a) },
       all { st.kind == "stageFails", B::stageFails(a) },
-      all { st.kind == "hostDeclined" or st.kind == "hostMixed", B::hostDeclines(a, by) },
+      all {
+        Set("hostDeclined", "hostMixed", "hostExpired").contains(st.kind),
+        B::hostDeclines(a, by),
+      },
       all { st.kind == "launchFails", B::launchFails(a) },
       all { st.kind == "launchDeclined", B::launchDeclined(a) },
+      all { st.kind == "launchUnheld", B::launchUnheld(a) },
+      all { st.kind == "launchOrphaned", B::launchOrphaned(a) },
       all { st.kind == "launchUnknown", B::launchUnknown(a) },
       all { st.kind == "leakAsks", B::leakAsks(a) },
       all { st.kind == "quarantines", B::quarantines(a) },
@@ -891,6 +973,8 @@ module breaker_traces {
   action outOfOrderDoesNotTrip = script(OUT_OF_ORDER_DOES_NOT_TRIP)
   action onlyWhatFailedCounts = script(ONLY_WHAT_FAILED_COUNTS)
   action onlyATriedLaunchCounts = script(LAUNCHES)
+  action anExpiredTryDoesNotCount = script(EXPIRED_TRIES)
+  action configsLostInTheirSessionTrip = script(LOST_CONFIGS)
   action unknownLaunchesTrip = script(UNKNOWN_LAUNCHES)
   action anAnsweredLeakDoesNotCount = script(ANSWERED_LEAK)
   action aCountStandsWhenReadLate = script(READ_TOO_LATE)

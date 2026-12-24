@@ -743,6 +743,35 @@ pub(super) fn cases() -> Vec<DeterminismCase<Attempt>> {
             }),
         ),
         accepted(
+            "expired_clone_backs_off",
+            cloning(),
+            observe(Fact::DirectiveRefused {
+                directive_id: directive(1),
+                reason: RefusalReason::DeadlineExpired,
+            }),
+        ),
+        accepted(
+            "launch_without_its_config_retires",
+            then(jit_issued(), [issue(5)]),
+            observe(Fact::DirectiveRefused {
+                directive_id: directive(5),
+                reason: RefusalReason::LaunchConfigAbsent,
+            }),
+        ),
+        case(
+            "launch_after_a_restart_without_its_config_retires",
+            {
+                let mut path = then(jit_issued(), [issue(5)]);
+                path.push(adopt_at(2));
+                path
+            },
+            observe_after_restart(Fact::DirectiveRefused {
+                directive_id: directive(5),
+                reason: RefusalReason::LaunchConfigAbsent,
+            }),
+            Expect::Accepted,
+        ),
+        accepted(
             "vanished_vm_closes",
             then(booting(), [issue(2)]),
             observe(Fact::DirectiveRefused {

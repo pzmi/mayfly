@@ -15,7 +15,9 @@ use mayfly_domain::{
 use serde::{Deserialize, Serialize};
 
 use crate::directive::{AttemptRef, BaseName};
-use crate::version::{IMAGE_LISTING, ProtocolVersion, UNKNOWN_FACTS, VANISHED_TARGET};
+use crate::version::{
+    IMAGE_LISTING, LAUNCH_CONFIG_ABSENT, ProtocolVersion, UNKNOWN_FACTS, VANISHED_TARGET,
+};
 
 /// One observation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,12 +244,19 @@ impl ObservationKind {
     /// disk (pinned by `should_leave_the_base_disk_out_when_the_session_is_older_than_measured_disk`).
     /// Below [`IMAGE_LISTING`] (1.5) an `Inventory` is written without its image-store listing
     /// (pinned by `should_leave_the_image_listing_out_when_the_session_is_older_than_image_listing`).
+    /// Below [`LAUNCH_CONFIG_ABSENT`] (1.7) a `launch_config_absent` refusal is written
+    /// `effect_failed` (pinned by `should_write_effect_failed_when_the_session_is_below_1_7`).
     #[must_use]
     pub fn written_in(self, version: ProtocolVersion) -> Self {
-        let this = if version < IMAGE_LISTING {
-            self.without_image_listing()
+        let this = if version < LAUNCH_CONFIG_ABSENT {
+            self.without_config_absent()
         } else {
             self
+        };
+        let this = if version < IMAGE_LISTING {
+            this.without_image_listing()
+        } else {
+            this
         };
         let this = if version < crate::MEASURED_BASE_DISK {
             this.without_base_disk()
@@ -319,6 +328,39 @@ impl ObservationKind {
 }
 
 impl ObservationKind {
+    /// The kind as protocol 1.6 carries it: a `launch_config_absent` refusal as `effect_failed`.
+    fn without_config_absent(self) -> Self {
+        match self {
+            Self::DirectiveRefused {
+                reason: RefusalReason::LaunchConfigAbsent,
+            } => Self::DirectiveRefused {
+                reason: RefusalReason::EffectFailed,
+            },
+            other @ (Self::VmCloned { .. }
+            | Self::VmBooted
+            | Self::GuestVerified { .. }
+            | Self::GuestRejected { .. }
+            | Self::RunnerLaunched
+            | Self::RunnerLaunchUnknown
+            | Self::RunnerExited { .. }
+            | Self::DiagnosticsExported { .. }
+            | Self::DiagnosticsLost { .. }
+            | Self::VmStopped
+            | Self::VmDeleted
+            | Self::VmObservedStopped { .. }
+            | Self::InventoryIncomplete { .. }
+            | Self::HostFacts(..)
+            | Self::HypervisorLimitHit
+            | Self::ImagePulled { .. }
+            | Self::ImageMaterialised { .. }
+            | Self::ImageEvicted { .. }
+            | Self::DirectiveRefused { .. }
+            | Self::OutcomeUnknown { .. }
+            | Self::CapacityReported(..)
+            | Self::Inventory { .. }) => other,
+        }
+    }
+
     /// The kind as protocol 1.4 carries it: an `Inventory` without its image-store listing.
     fn without_image_listing(self) -> Self {
         match self {
@@ -457,8 +499,12 @@ pub enum RefusalReason {
     SafeMode,
     /// A destructive directive names an image base or a VM the proof cannot cover (ADR 0026).
     ProtectedTarget,
-    /// The directive arrived after its deadline.
+    /// The deadline passed before the directive, or a stage of it, could start: nothing was done.
     DeadlineExpired,
+    /// The data plane holds no JIT config for the `LaunchRunner`: none came with it, a new session
+    /// emptied the store, or the one held is for another VM. Nothing was delivered. Written from
+    /// protocol 1.7 ([`crate::LAUNCH_CONFIG_ABSENT`]), `effect_failed` before.
+    LaunchConfigAbsent,
     /// The effect failed definitely (the provider refused the clone, the guest was not ready).
     EffectFailed,
 }
@@ -723,6 +769,28 @@ mod tests {
             written,
             [mismatch.clone(), mismatch, absent.clone(), absent.clone()]
         );
+    }
+
+    #[test]
+    fn should_write_effect_failed_when_the_session_is_below_1_7() {
+        // given
+        let absent = ObservationKind::DirectiveRefused {
+            reason: RefusalReason::LaunchConfigAbsent,
+        };
+        let sessions = [
+            ProtocolVersion::new(1, 0),
+            crate::LAUNCH_CONFIG,
+            LAUNCH_CONFIG_ABSENT,
+        ];
+
+        // when
+        let written = sessions.map(|v| absent.clone().written_in(v));
+
+        // then
+        let failed = ObservationKind::DirectiveRefused {
+            reason: RefusalReason::EffectFailed,
+        };
+        assert_eq!(written, [failed.clone(), failed, absent]);
     }
 
     #[test]

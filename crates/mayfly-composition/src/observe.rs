@@ -7,8 +7,10 @@ use std::time::Duration;
 
 use mayfly_control::inbox::{Inbox, NotRecorded};
 use mayfly_control::journal::{Journal, StreamId};
+use mayfly_control::projection::ProjectionStore;
+use mayfly_control::queries;
 use mayfly_control::store::{Clock, Rng, SaveError, StoreNotifier};
-use mayfly_protocol::Observation;
+use mayfly_protocol::{DirectiveOutcome, Observation, ObservationKind, RefusalReason};
 use tokio::time::Instant;
 
 use crate::supervise::{ShutdownSignal, UnsavedObservations};
@@ -22,6 +24,71 @@ pub const RECORD_AGAIN_MAX: Duration = Duration::from_secs(5);
 
 /// How often it is said again that the store takes no observation, while that lasts.
 pub const SAY_AGAIN: Duration = Duration::from_secs(5 * 60);
+
+/// Whether directives expire on the host before they start (CP-23): nothing counts against an image
+/// for it, and the host is held, so without a word a host on which they always do would only stay
+/// idle. One lives as long as its session, so the first expiry of each session is said.
+#[derive(Debug, Default)]
+pub struct Expiries {
+    said: bool,
+}
+
+impl Expiries {
+    /// Whether `observation` is the first directive to expire since one of an attempt was last
+    /// carried out. The answers of the reports and listings mayfly asks for do not end it: they
+    /// need no VM. Pinned by
+    /// `tests::should_say_it_once_until_an_attempts_directive_is_done_when_directives_expire`.
+    pub fn first(&mut self, observation: &Observation) -> bool {
+        let expired = matches!(
+            observation.kind,
+            ObservationKind::DirectiveRefused {
+                reason: RefusalReason::DeadlineExpired
+            }
+        );
+        let done = observation.kind.outcome() == Some(DirectiveOutcome::Applied)
+            && observation.answers.is_some_and(|a| a.attempt.is_some());
+        let first = expired && !self.said;
+        self.said = (self.said && !done) || expired;
+        first
+    }
+}
+
+/// What the WARNING of an expired directive names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expired {
+    /// What the directive asked, `snake_case`; `unknown` when it does not read, and
+    /// `none_of_an_attempt` for one of an image or for a report.
+    pub directive: String,
+    /// Its attempt.
+    pub attempt: Option<String>,
+    /// The attempt's pool.
+    pub pool: Option<String>,
+}
+
+/// What `observation` answers, read before the inbox records it: the directive then no longer
+/// waits for an answer. Pinned by
+/// `tests::should_name_the_directive_the_attempt_and_the_pool_when_a_directive_expired`.
+pub async fn expired<P: ProjectionStore>(reads: &P, observation: &Observation) -> Expired {
+    let Some((answer, attempt)) = observation.answers.and_then(|a| Some((a, a.attempt?))) else {
+        return Expired {
+            directive: "none_of_an_attempt".to_owned(),
+            attempt: None,
+            pool: None,
+        };
+    };
+    let row = queries::pending_effects(reads).await.ok();
+    let row = row.and_then(|(rows, _)| {
+        rows.into_iter()
+            .find(|r| r.directive_id == answer.directive_id)
+    });
+    Expired {
+        directive: row
+            .as_ref()
+            .map_or_else(|| "unknown".to_owned(), |r| r.directive.clone()),
+        attempt: Some(attempt.attempt_id.to_string()),
+        pool: row.map(|r| r.pool.to_string()),
+    }
+}
 
 /// What became of an observation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,10 +181,13 @@ mod tests {
     use std::cell::Cell;
 
     use mayfly_control::store::stream_of;
-    use mayfly_control_domain::attempt::Attempt;
+    use mayfly_control_domain::attempt::{Attempt, AttemptCommand};
     use mayfly_control_domain::host::Host;
-    use mayfly_domain::{AttemptId, DirectiveId, Generation, HostId, ObservationId, Sample as _};
+    use mayfly_domain::{
+        AttemptId, Deadline, DirectiveId, Generation, HostId, ObservationId, PoolName, Sample as _,
+    };
     use mayfly_protocol::{AttemptRef, Capacity, CapacityReport, DirectiveRef, ObservationKind};
+    use mayfly_testkit::attempts;
     use mayfly_testkit::clock::FakeClock;
     use mayfly_testkit::contracts::journal::InjectedFault;
     use mayfly_testkit::fleet::{self, EPOCH, FleetStore, T0, World};
@@ -307,6 +377,108 @@ mod tests {
             // then
             assert_eq!(kept, Ok([Kept::Dropped, Kept::Recorded]));
         });
+    }
+
+    #[test]
+    fn should_name_the_directive_the_attempt_and_the_pool_when_a_directive_expired() {
+        // given: an attempt whose clone was asked for
+        let journal = MemoryJournal::new();
+        let store = fleet::store(&journal, &FakeClock::at(T0));
+        let directive_id = DirectiveId::from_u128(11);
+        let issue = AttemptCommand::IssueNext {
+            directive_id,
+            deadline: Deadline::at(T0),
+        };
+        for (n, command) in [(1, attempts::start(1)), (2, issue)] {
+            let _ = mayfly_testkit::block_on(attempts::save(&store, 1, n, EPOCH, command));
+        }
+        let expired_for = |directive_id, attempt| Observation {
+            observation_id: ObservationId::from_u128(1),
+            epoch: EPOCH,
+            answers: Some(DirectiveRef {
+                directive_id,
+                attempt,
+            }),
+            observed_at_dp: T0,
+            kind: ObservationKind::DirectiveRefused {
+                reason: RefusalReason::DeadlineExpired,
+            },
+        };
+        let of_one = AttemptRef {
+            attempt_id: AttemptId::from_u128(1),
+            generation: Generation::FIRST,
+        };
+
+        // when: that one expired, one nobody waits for any more, and an image's
+        let named = [
+            expired_for(directive_id, Some(of_one)),
+            expired_for(DirectiveId::from_u128(12), Some(of_one)),
+            expired_for(DirectiveId::from_u128(13), None),
+        ]
+        .map(|o| block_on(expired(&journal, &o)));
+
+        // then
+        let (one, pool) = (of_one.attempt_id.to_string(), PoolName::sample());
+        let of = |directive: &str, attempt: Option<&str>, pool: Option<&PoolName>| Expired {
+            directive: directive.to_owned(),
+            attempt: attempt.map(str::to_owned),
+            pool: pool.map(ToString::to_string),
+        };
+        assert_eq!(
+            named,
+            [
+                of("clone_vm", Some(&one), Some(&pool)),
+                of("unknown", Some(&one), None),
+                of("none_of_an_attempt", None, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn should_say_it_once_until_an_attempts_directive_is_done_when_directives_expire() {
+        // given: two expired directives, a capacity report asked for, one more, a VM stopped, one
+        // more
+        let observed = |of_attempt: bool, kind| Observation {
+            observation_id: ObservationId::from_u128(1),
+            epoch: EPOCH,
+            answers: Some(DirectiveRef {
+                directive_id: DirectiveId::from_u128(1),
+                attempt: of_attempt.then_some(AttemptRef {
+                    attempt_id: AttemptId::from_u128(1),
+                    generation: Generation::FIRST,
+                }),
+            }),
+            observed_at_dp: T0,
+            kind,
+        };
+        let expired = || {
+            let reason = RefusalReason::DeadlineExpired;
+            observed(true, ObservationKind::DirectiveRefused { reason })
+        };
+        let report = ObservationKind::CapacityReported(CapacityReport {
+            report_id: 2,
+            totals: Capacity::default(),
+            used: Capacity::default(),
+            free: Capacity::default(),
+            foreign: Capacity::default(),
+            reasons: std::collections::BTreeSet::new(),
+            unknown: Vec::new(),
+        });
+        let seen = [
+            expired(),
+            expired(),
+            observed(false, report),
+            expired(),
+            observed(true, ObservationKind::VmStopped),
+            expired(),
+        ];
+        let mut expiries = Expiries::default();
+
+        // when
+        let said = seen.map(|o| expiries.first(&o));
+
+        // then
+        assert_eq!(said, [true, false, false, false, false, true]);
     }
 
     #[test]

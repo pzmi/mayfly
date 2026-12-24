@@ -38,6 +38,7 @@ pub use observation::{
     UnknownReason, VmObservation,
 };
 pub use version::{
-    CURRENT, GUEST_IDENTITY, IMAGE_LISTING, LAUNCH_CONFIG, MEASURED_BASE_DISK, ProtocolVersion,
-    SUPPORTED, UNKNOWN_FACTS, VersionRefusal, admit_frame, handshake_version, negotiate,
+    CURRENT, GUEST_IDENTITY, IMAGE_LISTING, LAUNCH_CONFIG, LAUNCH_CONFIG_ABSENT,
+    MEASURED_BASE_DISK, ProtocolVersion, SUPPORTED, UNKNOWN_FACTS, VersionRefusal, admit_frame,
+    handshake_version, negotiate,
 };

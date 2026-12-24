@@ -69,7 +69,8 @@ pub struct AttemptRow {
     /// that evidence (CP-03). Absent from rows written before version 3, read as none.
     #[serde(default)]
     pub vm_gone: Option<ReleaseEvidence>,
-    /// The stream revision of the latest `insufficient_resources` refusal, kept after the next
+    /// The stream revision of the latest refusal that holds the host (`insufficient_resources`, or
+    /// `deadline_expired` from version 6: CP-23), kept after the next
     /// directive (unlike `refused`): the reconciler reads a new revision as a new definite no,
     /// even when the attempt retried before the pass ran (CP-03F). Absent from rows written
     /// before version 4, read as none.
@@ -109,8 +110,9 @@ impl ProjectionSpec for Attempts {
     const NAME: &'static str = "attempts";
     /// 2: the row's `desync` (DEC-07); 3: `refused` and `vm_gone` (CP-03); 4:
     /// `capacity_refused_at` and `retirement_requested` (CP-03F); 5: `prepared_at` (CP-09);
-    /// compatible additions.
-    const VERSION: u32 = 5;
+    /// compatible additions; 6: `capacity_refused_at` is also set by a `deadline_expired`
+    /// refusal (CP-23), a change of meaning.
+    const VERSION: u32 = 6;
     const SUBSCRIBES: &'static [EventKind] = <AttemptEvent as EventSet>::KINDS;
     type Source = Attempt;
     type Row = AttemptRow;
@@ -148,8 +150,8 @@ fn refused(before: Option<&AttemptRow>, event: &AttemptEvent) -> Option<RefusalR
     }
 }
 
-/// The revision of the latest `insufficient_resources` refusal: set by one, carried otherwise.
-/// Pinned by
+/// The revision of the latest refusal that holds the host until a newer capacity report: set by an
+/// `insufficient_resources` or a `deadline_expired` (CP-23), carried otherwise. Pinned by
 /// `tests/store/projections.rs::should_keep_the_capacity_refusal_when_the_attempt_retries`.
 fn capacity_refused_at(
     before: Option<&AttemptRow>,
@@ -158,7 +160,7 @@ fn capacity_refused_at(
 ) -> Option<u64> {
     match event {
         AttemptEvent::DirectiveRefused(DirectiveRefused {
-            reason: RefusalReason::InsufficientResources,
+            reason: RefusalReason::InsufficientResources | RefusalReason::DeadlineExpired,
             ..
         }) => Some(at.revision.get()),
         _ => before.and_then(|row| row.capacity_refused_at),

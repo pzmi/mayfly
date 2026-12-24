@@ -270,8 +270,9 @@ pub struct LeaseView {
     pub stage: RunnerStage,
     /// Its attempt's image, once started.
     pub image: Option<ImageDigest>,
-    /// The attempt revision of its latest `insufficient_resources` refusal, kept after the
-    /// attempt retries (a new revision is a new refusal).
+    /// The attempt revision of its latest refusal that holds the host (`insufficient_resources`,
+    /// or `deadline_expired`: CP-23), kept after the attempt retries (a new revision is a new
+    /// refusal).
     pub refusal: Option<u64>,
     /// Its attempt's retirement is already requested: not retired again, not counted.
     pub retiring: bool,

@@ -75,6 +75,9 @@ case delete_with_proof accepted
 case directive_not_pending refused directive_not_pending
 case directive_not_sent refused directive_not_sent
 case directive_pending refused directive_pending
+case expired_clone_backs_off accepted
+  directive_refused/v1 {"directive_id":"0000000000000000000000000000d001","reason":"deadline_expired"}
+  attempt_backed_off/v1 {"stage":"clone","n":1}
 case guest_rejected_quarantines accepted
   guest_rejected/v1 {"directive_id":"0000000000000000000000000000d003","reason":"challenge_failed"}
   attempt_quarantined/v1 {"reason":"guest_identity_refused","vm":"running"}
@@ -97,8 +100,14 @@ case issue_clone accepted
 case jit_already_issued refused jit_already_issued
 case jit_presumed_leaked refused jit_presumed_leaked
 case job_already_bound refused job_already_bound
+case launch_after_a_restart_without_its_config_retires accepted
+  directive_refused/v1 {"directive_id":"0000000000000000000000000000d005","reason":"launch_config_absent"}
+  attempt_retired/v1 {"reason":"launch_refused"}
 case launch_runner accepted
   directive_issued/v1 {"directive_id":"0000000000000000000000000000d005","kind":{"launch_runner":{"handle_id":"000000000000000000000000000005ec"}},"deadline":60000}
+case launch_without_its_config_retires accepted
+  directive_refused/v1 {"directive_id":"0000000000000000000000000000d005","reason":"launch_config_absent"}
+  attempt_retired/v1 {"reason":"launch_refused"}
 case no_cleanup_to_hold refused no_cleanup_to_hold
 case no_fresh_verification refused no_fresh_verification
 case no_grant refused no_grant

@@ -14,7 +14,8 @@
 //!   `tart get` lists the VM running with the recorded instance id; any mismatch is
 //!   `IdentityRefused`. Then the launcher's status (a runner already launched is `Delivered`
 //!   without a second delivery). Then the config is taken from the data plane's
-//!   [`LaunchSecrets`] (bound to this VM and instance id) and `tart exec -i <vm> <launcher>`
+//!   [`LaunchSecrets`] (bound to this VM and instance id; none held is `ConfigAbsent`) and
+//!   `tart exec -i <vm> <launcher>`
 //!   holds a handshake on its own stdin: `<nonce> <mac> <length>` out, the config's own
 //!   length, so one cut off on its way starts nothing, and only the answer
 //!   `ok <nonce> <mac>` lets the config through, so a guest Tart routed elsewhere, or a VM
@@ -364,10 +365,9 @@ impl<S: LaunchSecrets> GuestTransport for TartGuestTransport<S> {
         if self.runner_status(vm).await? != RunnerStatus::NotLaunched {
             return Ok(LaunchAnswer::Delivered);
         }
-        let config = self
-            .secrets
-            .take(launch, vm, instance_id)
-            .ok_or(VmError::Definite)?;
+        let Some(config) = self.secrets.take(launch, vm, instance_id) else {
+            return Ok(LaunchAnswer::ConfigAbsent);
+        };
         let nonce = launch.handle_id.to_string();
         let mac = instance_id.as_str();
         let hello = format!("{nonce} {mac} {}\n", config.expose().len());

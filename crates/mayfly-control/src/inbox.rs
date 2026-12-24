@@ -930,9 +930,9 @@ const fn diagnostics_loss(reason: mayfly_protocol::DiagnosticsLoss) -> Diagnosti
 
 /// The attempt's reading of a definite refusal. `capacity_unknown` is a definite no like
 /// `insufficient_resources` (the reconciler holds the host until a newer report, CP-03);
-/// `protected_target` is a target that is not ours to touch, a proof mismatch; and
-/// `deadline_expired`, a stage that never started, is a failed effect: nothing happened either
-/// way. `target_absent` is the attempt's own reason (ADR 0066). What follows from each reason
+/// and `protected_target` is a target that is not ours to touch, a proof mismatch. `target_absent`
+/// (ADR 0066), `deadline_expired` (a stage that never started) and `launch_config_absent` (CP-23)
+/// are the attempt's own reasons. What follows from each reason
 /// for an attempt is the table `tests/fixtures/refusals.txt` (CP-18); an image placement reads a
 /// refusal by a rule of its own, which the table leaves out (CP-26). Pinned by
 /// `tests/store/refusals.rs::should_do_what_the_table_says_when_each_reason_is_walked_through_the_code`.
@@ -947,8 +947,9 @@ pub const fn refusal(reason: mayfly_protocol::RefusalReason) -> RefusalReason {
         | mayfly_protocol::RefusalReason::ProtectedTarget => RefusalReason::ProofMismatch,
         mayfly_protocol::RefusalReason::TargetAbsent => RefusalReason::TargetAbsent,
         mayfly_protocol::RefusalReason::SafeMode => RefusalReason::SafeMode,
-        mayfly_protocol::RefusalReason::DeadlineExpired
-        | mayfly_protocol::RefusalReason::EffectFailed => RefusalReason::EffectFailed,
+        mayfly_protocol::RefusalReason::DeadlineExpired => RefusalReason::DeadlineExpired,
+        mayfly_protocol::RefusalReason::LaunchConfigAbsent => RefusalReason::LaunchConfigAbsent,
+        mayfly_protocol::RefusalReason::EffectFailed => RefusalReason::EffectFailed,
     }
 }
 

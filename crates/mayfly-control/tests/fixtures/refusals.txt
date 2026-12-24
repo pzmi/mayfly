@@ -14,13 +14,16 @@ It covers an attempt's directives. Image placements read a refusal by a rule of 
 | protected_target | proof_mismatch |
 | target_absent | target_absent |
 | safe_mode | safe_mode |
-| deadline_expired | effect_failed |
+| deadline_expired | deadline_expired |
+| launch_config_absent | launch_config_absent |
 | effect_failed | effect_failed |
 
 No protocol's reason is read as stale_epoch: a directive of an older session is answered with an
 unknown outcome, not with a refusal. The data plane itself answers effect_failed for a definite
-failure of the provider or the guest, and for a launch whose config it does not hold (any more).
-The hypervisor's refusal of another macOS guest is the host's: insufficient_resources.
+failure of the provider or the guest. The hypervisor's refusal of another macOS guest is the host's:
+insufficient_resources. deadline_expired is a directive whose time ran out before it started, and
+launch_config_absent a launch whose one-time config the data plane does not hold; it says so from
+protocol 1.7, and effect_failed before (CP-23).
 
 2. What the attempt, the breaker and the reconciler make of it, when every try is refused for the
 same reason. The first columns name the refused directive.
@@ -33,6 +36,11 @@ same reason. The first columns name the refused directive.
   goes on      nothing is retried; the cleanup continues without the diagnostics
   stays        the VM stays in quarantine, running
   counts       the pool's breaker counts the attempt as a failure of its image
+
+launch_config_absent answers a launch only; its other cells are what the code would do. Its launch is
+walked in the session that issued the config, where only a fault of mayfly loses it. After a restart
+in between, which empties the data plane's memory, it does not count
+(tests/attempt/failures.rs in mayfly-control-domain).
 
 "holds the host": the reconciler admits nothing more there until a newer capacity report. "clone,
 verify" also speaks for the fresh verification of an activation. A stop or delete does not count by
@@ -47,6 +55,8 @@ from any directive alike).
 | insufficient_resources | retry, retired | retry, retired | retired | goes on | retry, quarantined | retry, quarantined | retry, stays | yes |
 | safe_mode | retry, retired | retry, retired | retired | goes on | retry, quarantined | retry, quarantined | retry, stays | no |
 | stale_epoch | retry, retired | retry, retired | retired | goes on | retry, quarantined | retry, quarantined | retry, stays | no |
+| deadline_expired | retry, retired | retry, retired | retired | goes on | retry, quarantined | retry, quarantined | retry, stays | yes |
+| launch_config_absent | retry, retired, counts | retry, retired, counts | retired, counts | goes on | retry, quarantined | retry, quarantined | retry, stays | no |
 | proof_mismatch | retry, retired, counts | quarantined | quarantined | goes on | quarantined | quarantined | retry, stays | no |
 | target_absent | retry, retired, counts | vanished, counts | retired, counts | goes on | vanished, counts | retry, quarantined | vanished | no |
 | effect_failed | retry, retired, counts | retry, retired, counts | retired, counts | goes on | retry, quarantined | retry, quarantined | retry, stays | no |

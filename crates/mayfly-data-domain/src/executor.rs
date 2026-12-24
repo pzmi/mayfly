@@ -206,6 +206,9 @@ pub enum Stimulus {
     /// not the recorded one, ADR 0038 decision 2, ADR 0082): nothing happened, and the refusal
     /// is `proof_mismatch`, which the control plane quarantines.
     IdentityRefused,
+    /// A launch for which no JIT config is held (CP-23): nothing was delivered, and the refusal
+    /// is `launch_config_absent`.
+    ConfigAbsent,
     /// The hypervisor refused to run another macOS guest (`VmError::HypervisorLimit`): nothing
     /// happened, and it is the host that turned the start down, not the image that failed, so
     /// the refusal is `insufficient_resources{macos_guests}`. Only [`DataPlane::hypervisor_refused`]
@@ -256,6 +259,7 @@ pub fn step(phase: &Phase, stimulus: Stimulus) -> Result<Phase, Misfit> {
             Stimulus::Applied(_)
             | Stimulus::Failed
             | Stimulus::IdentityRefused
+            | Stimulus::ConfigAbsent
             | Stimulus::HypervisorRefused
             | Stimulus::Ambiguous(_)
             | Stimulus::Expired => Err(Misfit::NotRunning),
@@ -273,6 +277,7 @@ pub fn step(phase: &Phase, stimulus: Stimulus) -> Result<Phase, Misfit> {
             Stimulus::Applied(_)
             | Stimulus::Failed
             | Stimulus::IdentityRefused
+            | Stimulus::ConfigAbsent
             | Stimulus::HypervisorRefused
             | Stimulus::Ambiguous(_) => Err(Misfit::NotRunning),
         },
@@ -280,6 +285,7 @@ pub fn step(phase: &Phase, stimulus: Stimulus) -> Result<Phase, Misfit> {
             Stimulus::Applied(kind) => applied(kind),
             Stimulus::Failed => Ok(Phase::Refused(RefusalReason::EffectFailed)),
             Stimulus::IdentityRefused => Ok(Phase::Refused(RefusalReason::ProofMismatch)),
+            Stimulus::ConfigAbsent => Ok(Phase::Refused(RefusalReason::LaunchConfigAbsent)),
             Stimulus::HypervisorRefused => {
                 Ok(Phase::Refused(RefusalReason::InsufficientResources {
                     dimension: ResourceDimension::MacosGuests,
@@ -649,8 +655,8 @@ impl DataPlane {
     }
 
     /// The effect of `id` under `epoch` ended with `result` ([`Stimulus::Applied`],
-    /// [`Stimulus::Failed`], [`Stimulus::IdentityRefused`], [`Stimulus::HypervisorRefused`] or
-    /// [`Stimulus::Ambiguous`]). The ledger follows: an applied effect
+    /// [`Stimulus::Failed`], [`Stimulus::IdentityRefused`], [`Stimulus::ConfigAbsent`],
+    /// [`Stimulus::HypervisorRefused`] or [`Stimulus::Ambiguous`]). The ledger follows: an applied effect
     /// is recorded, a refused one released, an unknown one held. An applied observation must
     /// answer the directive's kind.
     pub fn finish(&mut self, epoch: Epoch, id: DirectiveId, result: Stimulus) -> Progress {
@@ -669,6 +675,7 @@ impl DataPlane {
             | Stimulus::TargetAbsent
             | Stimulus::Failed
             | Stimulus::IdentityRefused
+            | Stimulus::ConfigAbsent
             | Stimulus::HypervisorRefused
             | Stimulus::Ambiguous(_)
             | Stimulus::Expired => Ok(result),

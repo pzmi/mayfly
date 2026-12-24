@@ -28,7 +28,7 @@ impl ProtocolVersion {
 }
 
 /// The version this build writes when the session allows it.
-pub const CURRENT: ProtocolVersion = ProtocolVersion::new(1, 6);
+pub const CURRENT: ProtocolVersion = ProtocolVersion::new(1, 7);
 
 /// The minor that added what the data plane cannot determine (ADR 0052: the refusal
 /// `capacity_unknown`, a capacity report's `unknown` dimensions, a listed VM's facts) and
@@ -73,9 +73,16 @@ pub const IMAGE_LISTING: ProtocolVersion = ProtocolVersion::new(1, 5);
 /// broker by the link's control-plane end and put into the data plane's store by its data-plane
 /// end before the directive is handed up. The member is written by the link adapter beside the
 /// frame's message, never through `Serialize`. A session below it carries none: the control plane
-/// takes nothing from its broker and the data plane, holding no config, fails the launch
-/// definitely, as before 1.6.
+/// takes nothing from its broker and the data plane, holding no config, refuses the launch, as
+/// before 1.6.
 pub const LAUNCH_CONFIG: ProtocolVersion = ProtocolVersion::new(1, 6);
+
+/// The minor that added the refusal `launch_config_absent` (CP-23): the data plane holds no JIT
+/// config for a `LaunchRunner`, so it tried nothing. The control plane counts it against the image
+/// only when the config was issued in the same session. A session below it is written
+/// `effect_failed` instead ([`crate::ObservationKind::written_in`]), a definite refusal too, which
+/// an older reader counts as a launch that failed.
+pub const LAUNCH_CONFIG_ABSENT: ProtocolVersion = ProtocolVersion::new(1, 7);
 
 /// What this build speaks: the highest minor of each major, one entry per major.
 pub const SUPPORTED: &[ProtocolVersion] = &[CURRENT];

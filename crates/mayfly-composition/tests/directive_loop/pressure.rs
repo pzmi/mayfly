@@ -100,6 +100,10 @@ struct Script {
     after_refusal: Option<HostProbe>,
     /// Whether a held host is asked for a report ([`HoldWatch`]), a round being 5 s.
     asks: bool,
+    /// The host is short of memory from each clone to its VM's deletion, and shows room between: it
+    /// refuses every start, and its next report admits one more. The control plane's clock goes on by
+    /// a round's 5 s.
+    flaps: bool,
 }
 
 /// One session of `epoch` between everything mayfly does for a host and `dp`: a phase of
@@ -175,6 +179,9 @@ async fn session_of(
                         .unwrap_or_else(|e| panic!("{e}"));
                 }
                 let now = Millis::new(T0.get() + u64::try_from(round).unwrap_or(0) * 5_000);
+                if how.flaps {
+                    store.clock().advance(Millis::new(5_000));
+                }
                 if how.asks && watch.turn(reconciler.holds(&HostId::sample()), now).ask {
                     asks.send(holds::ask(&HostId::sample(), epoch, now))
                         .await
@@ -212,6 +219,19 @@ async fn session_of(
                             observation.kind,
                             ObservationKind::DirectiveRefused { .. }
                         ));
+                        if how.flaps {
+                            match observation.kind {
+                                ObservationKind::VmCloned { .. } => {
+                                    host_shows.set(short_of_memory());
+                                    // the listing looks at the host too, ahead of the start
+                                    asks.send(inventory(epoch, 1_000 + round))
+                                        .await
+                                        .unwrap_or_else(|e| panic!("{e}"));
+                                }
+                                ObservationKind::VmDeleted => host_shows.set(probe()),
+                                _ => {}
+                            }
+                        }
                         if refused == TRIES
                             && let Some(reading) = &how.after_refusal
                         {
@@ -361,6 +381,7 @@ fn should_place_a_vm_when_a_held_host_that_reports_nothing_more_is_asked() {
         let how = Script {
             after_refusal: Some(probe()),
             asks,
+            ..Script::default()
         };
         let seen = run(async {
             let mut dp = Dp::start_on(low.clone()).await;
@@ -379,6 +400,31 @@ fn should_place_a_vm_when_a_held_host_that_reports_nothing_more_is_asked() {
     assert_eq!((asked.0.clones, asked.0.vms_left), (1, 1), "{asked:?}");
     assert_eq!(asked.0.refused, TRIES, "{asked:?}");
     assert_eq!(asked.1, [Phase::Activating]);
+}
+
+#[test]
+fn should_try_ever_less_often_when_a_host_shows_room_and_refuses_each_start() {
+    // given: a host that shows room until it cloned a VM, and again once that is deleted
+    let journal = MemoryJournal::new();
+    let clock = FakeClock::at(T0);
+    let store = fleet::store(&journal, &clock);
+    let _world = one_job(&store);
+    let how = Script {
+        flaps: true,
+        ..Script::default()
+    };
+
+    // when: two minutes in rounds of 5 s
+    let seen = run(async {
+        let mut dp = Dp::start_on(probe()).await;
+        let readings = [probe(), probe()];
+        session_of(&store, &journal, EPOCH, &mut dp, &readings, &how).await
+    });
+
+    // then: a VM at once, one more, then one after 30 s and one after 1 min
+    let clones: Vec<usize> = seen.iter().map(|s| s.clones).collect();
+    assert_eq!(clones, [3, 4], "{seen:?}");
+    assert!(seen.iter().all(|s| s.starts == 0), "{seen:?}");
 }
 
 #[test]

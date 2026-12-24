@@ -309,10 +309,9 @@ impl GuestTransport for MemoryGuests {
         if guest.status != RunnerStatus::NotLaunched {
             return Ok(LaunchAnswer::Delivered);
         }
-        let config = self
-            .secrets
-            .take(launch, vm, instance_id)
-            .ok_or(VmError::Definite)?;
+        let Some(config) = self.secrets.take(launch, vm, instance_id) else {
+            return Ok(LaunchAnswer::ConfigAbsent);
+        };
         guest.delivered.push(config.expose().clone());
         if guest.fails_after_config {
             return Err(VmError::Ambiguous(Ambiguity::ProcessLost));

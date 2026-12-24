@@ -2246,6 +2246,7 @@ impl Daemon<'_> {
                 let mut done = false;
                 let mut held = false;
                 let mut hypervisor_refuses = false;
+                let mut expiries = crate::observe::Expiries::default();
                 loop {
                     let observation = tokio::select! {
                         biased;
@@ -2313,6 +2314,16 @@ impl Daemon<'_> {
                             );
                         }
                         hypervisor_refuses = refuses;
+                    }
+                    if expiries.first(&observation) {
+                        let expired =
+                            crate::observe::expired(self.store.journal(), &observation).await;
+                        tracing::warn!(
+                            directive = expired.directive,
+                            attempt = expired.attempt,
+                            pool = expired.pool,
+                            "directive_expired_before_its_start"
+                        );
                     }
                     // only what the inbox recorded may prove a VM absent (CP-06) or release a
                     // cleanup held for it

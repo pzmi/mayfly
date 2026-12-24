@@ -236,6 +236,10 @@ pub enum LaunchAnswer {
     /// lock is not held by its shim's child, or its instance id is not the recorded one.
     /// Nothing was delivered; answered `proof_mismatch`, which quarantines the attempt.
     IdentityRefused,
+    /// No config is held for this launch: none came, a new session emptied the store, or the one
+    /// held is for another VM. Nothing was delivered; answered `launch_config_absent`, which the
+    /// control plane does not count when an earlier session issued the config (CP-23).
+    ConfigAbsent,
 }
 
 /// The JIT configs held for delivery on the data plane, by handle (ADR 0014, ADR 0082): the
@@ -273,13 +277,13 @@ pub trait GuestTransport: Send + Sync {
     /// plane's [`LaunchSecrets`] and written only to the launcher's stdin (ADR 0038, ADR 0082),
     /// after checking, right before the delivery, that the VM's run lock is held by its shim's
     /// child (ADR 0037) and that its instance id is `instance_id` (ADR 0026); either mismatch
-    /// is [`LaunchAnswer::IdentityRefused`]. A launcher that already started a runner answers
+    /// is [`LaunchAnswer::IdentityRefused`]; with no config behind the handle for this VM it is
+    /// [`LaunchAnswer::ConfigAbsent`]. A launcher that already started a runner answers
     /// [`LaunchAnswer::Delivered`] without a second delivery. Pinned by the `GuestTransport`
     /// contract (`mayfly-testkit-data/src/guest_contract.rs`).
     ///
     /// # Errors
-    /// [`VmError`]: `Definite` when nothing was delivered (no config behind the handle, the
-    /// launcher refused), `Ambiguous` when it may have been, answered `RunnerLaunchUnknown`
+    /// [`VmError`]: `Definite` when nothing was delivered (the launcher refused), `Ambiguous` when it may have been, answered `RunnerLaunchUnknown`
     /// (I22).
     fn launch(
         &self,

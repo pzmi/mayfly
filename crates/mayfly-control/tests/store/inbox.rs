@@ -739,6 +739,7 @@ fn should_read_every_refusal_as_a_definite_no_when_it_is_mapped() {
         Wire::TargetAbsent,
         Wire::SafeMode,
         Wire::DeadlineExpired,
+        Wire::LaunchConfigAbsent,
         Wire::EffectFailed,
     ]
     .into_iter()
@@ -755,7 +756,8 @@ fn should_read_every_refusal_as_a_definite_no_when_it_is_mapped() {
             RefusalReason::ProofMismatch,
             RefusalReason::TargetAbsent,
             RefusalReason::SafeMode,
-            RefusalReason::EffectFailed,
+            RefusalReason::DeadlineExpired,
+            RefusalReason::LaunchConfigAbsent,
             RefusalReason::EffectFailed,
         ]
     );

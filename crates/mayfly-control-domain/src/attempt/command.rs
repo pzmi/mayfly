@@ -334,6 +334,12 @@ pub enum RefusalReason {
     TargetAbsent,
     /// The directive's epoch is not the current one (I09).
     StaleEpoch,
+    /// The deadline passed before the directive could start: nothing was tried (CP-23).
+    DeadlineExpired,
+    /// The data plane held no JIT config for the launch, so it delivered nothing (CP-23): lost
+    /// with the session that issued it, or by a fault of mayfly within one
+    /// (`pool::failures`, which tells them apart).
+    LaunchConfigAbsent,
     /// The effect failed (the clone failed, the guest was not ready by the deadline).
     EffectFailed,
 }

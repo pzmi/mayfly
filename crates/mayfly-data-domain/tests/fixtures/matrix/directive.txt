@@ -15,6 +15,7 @@ received x applied_an_unknown -> misfit not_running
 received x applied_a_fact -> misfit not_running
 received x failed -> misfit not_running
 received x identity_refused -> misfit not_running
+received x config_absent -> misfit not_running
 received x hypervisor_refused -> misfit not_running
 received x ambiguous_deadline -> misfit not_running
 received x ambiguous_process_lost -> misfit not_running
@@ -37,6 +38,7 @@ reobserving x applied_an_unknown -> misfit not_running
 reobserving x applied_a_fact -> misfit not_running
 reobserving x failed -> misfit not_running
 reobserving x identity_refused -> misfit not_running
+reobserving x config_absent -> misfit not_running
 reobserving x hypervisor_refused -> misfit not_running
 reobserving x ambiguous_deadline -> misfit not_running
 reobserving x ambiguous_process_lost -> misfit not_running
@@ -59,6 +61,7 @@ executing x applied_an_unknown -> misfit not_an_application
 executing x applied_a_fact -> misfit not_an_application
 executing x failed -> refused effect_failed
 executing x identity_refused -> refused proof_mismatch
+executing x config_absent -> refused launch_config_absent
 executing x hypervisor_refused -> refused insufficient_resources(macos_guests)
 executing x ambiguous_deadline -> unknown deadline
 executing x ambiguous_process_lost -> unknown process_lost
@@ -81,6 +84,7 @@ done x applied_an_unknown -> misfit settled
 done x applied_a_fact -> misfit settled
 done x failed -> misfit settled
 done x identity_refused -> misfit settled
+done x config_absent -> misfit settled
 done x hypervisor_refused -> misfit settled
 done x ambiguous_deadline -> misfit settled
 done x ambiguous_process_lost -> misfit settled
@@ -103,6 +107,7 @@ refused x applied_an_unknown -> misfit settled
 refused x applied_a_fact -> misfit settled
 refused x failed -> misfit settled
 refused x identity_refused -> misfit settled
+refused x config_absent -> misfit settled
 refused x hypervisor_refused -> misfit settled
 refused x ambiguous_deadline -> misfit settled
 refused x ambiguous_process_lost -> misfit settled
@@ -125,6 +130,7 @@ unknown x applied_an_unknown -> misfit settled
 unknown x applied_a_fact -> misfit settled
 unknown x failed -> misfit settled
 unknown x identity_refused -> misfit settled
+unknown x config_absent -> misfit settled
 unknown x hypervisor_refused -> misfit settled
 unknown x ambiguous_deadline -> misfit settled
 unknown x ambiguous_process_lost -> misfit settled

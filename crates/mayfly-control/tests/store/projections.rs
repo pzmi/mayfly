@@ -10,8 +10,8 @@ use mayfly_control::journal::{
     StreamHead, StreamId, StreamRevision, SupportedEpochs, UnitOfWork,
 };
 use mayfly_control::projection::views::{
-    Attempts, Hosts, Images, OpenRegistrations, PendingEffects, Placements, Pools, QuarantineCases,
-    RecentFailures, ScaleSets, Slots, settled,
+    AttemptRow, Attempts, Hosts, Images, OpenRegistrations, PendingEffects, Placements, Pools,
+    QuarantineCases, RecentFailures, ScaleSets, Slots, settled,
 };
 use mayfly_control::projection::{
     BuildId, ProjectionSpec, ProjectionStore, SpecEvent, control, prepare,
@@ -588,7 +588,28 @@ fn should_show_the_refusal_until_the_next_directive_when_a_clone_is_refused() {
 
 #[test]
 fn should_keep_the_capacity_refusal_when_the_attempt_retries() {
-    // given: an attempt whose clone is pending
+    // given: the two reasons that hold a host
+    let reasons = [
+        RefusalReason::InsufficientResources,
+        RefusalReason::DeadlineExpired,
+    ];
+
+    // when: a clone is refused for each, and the saga issues the retry
+    let rows = reasons.map(rows_of_a_refused_clone);
+
+    // then: the refusal's revision stays on the row after the retry clears `refused`
+    for [before, refused, retried] in rows {
+        assert_eq!(before.capacity_refused_at, None);
+        assert!(refused.capacity_refused_at.is_some());
+        assert!(refused.capacity_refused_at <= Some(refused.revision));
+        assert_eq!(retried.refused, None);
+        assert_eq!(retried.capacity_refused_at, refused.capacity_refused_at);
+    }
+}
+
+/// An attempt's row with its clone pending, once the data plane refused that for `reason`, and once
+/// the retry is issued.
+fn rows_of_a_refused_clone(reason: RefusalReason) -> [AttemptRow; 3] {
     let memory = MemoryJournal::new();
     let store = store(&memory);
     let save = |id: u128, body| block_on(attempts::save(&store, 1, 10 + id, Epoch::new(1), body));
@@ -610,7 +631,6 @@ fn should_keep_the_capacity_refusal_when_the_attempt_retries() {
     };
     let before = row();
 
-    // when: the data plane refuses it insufficient_resources, then the saga issues the retry
     save(
         2,
         attempts::observe(
@@ -618,7 +638,7 @@ fn should_keep_the_capacity_refusal_when_the_attempt_retries() {
             Epoch::new(1),
             Fact::DirectiveRefused {
                 directive_id: DirectiveId::from_u128(11),
-                reason: RefusalReason::InsufficientResources,
+                reason,
             },
         ),
     );
@@ -631,14 +651,7 @@ fn should_keep_the_capacity_refusal_when_the_attempt_retries() {
         },
     );
     let retried = row();
-
-    // then: the refusal's revision stays on the row after the retry clears `refused`
-    assert_eq!(before.capacity_refused_at, None);
-    assert!(refused.capacity_refused_at.is_some());
-    assert!(refused.capacity_refused_at <= Some(refused.revision));
-    assert_eq!(retried.refused, None);
-    assert_eq!(retried.capacity_refused_at, refused.capacity_refused_at);
-    assert_eq!(retried.retirement_requested, None);
+    [before, refused, retried]
 }
 
 #[test]

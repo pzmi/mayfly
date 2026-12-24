@@ -508,6 +508,28 @@ Without the file for a guest you pin a runner for, no job of that guest could ru
   `launchctl kickstart gui/$(id -u)/io.github.pzmi.mayfly`.
 - Built from source: run `cargo xtask guest-launchers`. On an Apple silicon Mac it builds both.
 
+## The log says `directive_expired_before_its_start`
+
+<!-- Pinned by:
+  the fields: crates/mayfly-composition/src/observe.rs::should_name_the_directive_the_attempt_and_the_pool_when_a_directive_expired
+  once until something is carried out:
+    crates/mayfly-composition/src/observe.rs::should_say_it_once_until_an_attempts_directive_is_done_when_directives_expire
+  no image is blamed:
+    crates/mayfly-control-domain/tests/attempt/failures.rs::should_count_nothing_when_the_last_try_expired_before_it_started
+  tried again, less often:
+    crates/mayfly-control/tests/store/reconciler.rs::should_try_a_pool_ever_less_often_when_its_host_refuses_every_start
+-->
+
+The host did not get to a step of a VM in time: `directive` says which (`clone_vm`, `start_vm`, ...),
+`attempt` and `pool` for whom. The Mac was asleep, overloaded or very slow. No image is blamed and
+nothing was started, so nothing has to be cleared.
+
+- **Once** may be a Mac that slept. Nothing to do; if it sleeps by itself, `mayfly doctor` says so.
+- **mayfly keeps trying, less often** the longer the host goes on refusing. The line comes once in a
+  session of the data plane, and again only after a VM's step was carried out, so its absence does not
+  mean that it stopped. If jobs wait, look at the Mac's load and close what else runs on it, or lower
+  `vm_slots`.
+
 ## `mayflyd` refuses its configuration or an image manifest
 
 <!-- Pinned by:

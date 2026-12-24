@@ -122,6 +122,19 @@ Decision 4 stands, with these refinements from building the program (ADR 0097):
 - The config "never reaches an environment" means no host child's and none in the guest but the
   runner's own.
 
+## Amended 2026-12-24 (orchestrator, CP-23): a launch with no config held has its own answer (proposed)
+
+The consequences above call a launch with no config held "a definite failure, which retires the
+attempt". It still is one and still retires the attempt. From protocol 1.7 the data plane refuses it
+`launch_config_absent`; an older session is written `effect_failed`, as before. The breaker counts
+it only when the config was issued in the launch's own session: one that an earlier session took with
+it says nothing about the image. Pinned by `mayfly-data`'s
+`tests/executor/effects.rs::should_refuse_launch_config_absent_when_no_config_is_held_for_the_launch`,
+`mayfly-protocol`'s `src/observation.rs::should_write_effect_failed_when_the_session_is_below_1_7` and
+`mayfly-control-domain`'s
+`tests/attempt/failures.rs::should_count_nothing_when_the_config_was_taken_in_an_earlier_session` and
+`should_count_a_failed_launch_when_the_config_is_absent_in_its_own_session`.
+
 ## Alternatives considered
 
 - The data plane compares the MAC with the one it last listed: a VM replaced under the same name

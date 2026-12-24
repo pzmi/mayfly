@@ -3,6 +3,8 @@
 //! (P15, CP-06). Each step is the command the saga, the registration manager or the inbox saves
 //! at that point; the policy itself is never played here.
 
+use std::collections::BTreeMap;
+
 use mayfly_control::delivery::{
     Consumer, ConsumerError, ConsumerName, Delivery, DeliveryKey, LeaseFence,
 };
@@ -22,8 +24,8 @@ use mayfly_control_domain::registration::{
 };
 use mayfly_control_domain::{Actor, Aggregate, Command};
 use mayfly_domain::{
-    AttemptId, CommandId, Deadline, DirectiveId, EventId, Generation, HostId, ImageDigest, Millis,
-    ObservationId, PoolName, ProviderInstanceId, Resources, Sample, SecretHandleId, Slot,
+    AttemptId, CommandId, Deadline, DirectiveId, Epoch, EventId, Generation, HostId, ImageDigest,
+    Millis, ObservationId, PoolName, ProviderInstanceId, Resources, Sample, SecretHandleId, Slot,
 };
 
 use crate::attempts::instance;
@@ -45,6 +47,8 @@ pub struct FailingAttempts {
     /// The store.
     pub store: FleetStore,
     minted: u128,
+    /// The run epoch of each attempt a later run adopted; [`EPOCH`] for the others.
+    epochs: BTreeMap<u128, Epoch>,
 }
 
 /// The digest of the pool's image `n`.
@@ -77,6 +81,7 @@ impl FailingAttempts {
             journal,
             clock,
             minted: 0,
+            epochs: BTreeMap::new(),
         };
         world.save::<Pool>(
             PoolName::sample().as_str(),
@@ -113,8 +118,12 @@ impl FailingAttempts {
     /// # Panics
     /// When it is refused or the store fails: the path is wrong, not the policy.
     pub fn save<A: Aggregate>(&mut self, instance: &str, actor: Actor, body: A::Body) {
+        self.save_in::<A>(EPOCH, instance, actor, body);
+    }
+
+    fn save_in<A: Aggregate>(&mut self, epoch: Epoch, instance: &str, actor: Actor, body: A::Body) {
         let id = CommandId::from_u128(self.mint());
-        let command = Command::new(id, self.store.clock().now(), EPOCH, actor, body);
+        let command = Command::new(id, self.store.clock().now(), epoch, actor, body);
         let outcome = block_on(self.store.execute::<A>(SaveRequest::new(instance, command)))
             .unwrap_or_else(|e| panic!("{e}"));
         assert!(matches!(outcome, Outcome::Accepted { .. }), "{outcome:?}");
@@ -125,7 +134,12 @@ impl FailingAttempts {
         let actor = Actor::Automation {
             policy: "attempt_saga",
         };
-        self.save::<Attempt>(&instance(n), actor, body);
+        self.save_in::<Attempt>(self.epoch(n), &instance(n), actor, body);
+    }
+
+    /// The run epoch attempt `n` is in.
+    fn epoch(&self, n: u128) -> Epoch {
+        self.epochs.get(&n).copied().unwrap_or(EPOCH)
     }
 
     fn registration(&mut self, n: u128, body: RegistrationCommand) {
@@ -148,14 +162,15 @@ impl FailingAttempts {
         directive_id
     }
 
-    /// Records `fact` of attempt `n`, observed in the run's epoch.
+    /// Records `fact` of attempt `n`, observed in its run's epoch.
     pub fn observe(&mut self, n: u128, fact: Fact) {
         let observation_id = ObservationId::from_u128(self.mint());
+        let epoch = self.epoch(n);
         self.attempt(
             n,
             AttemptCommand::RecordObservation(Observation {
                 observation_id,
-                epoch: EPOCH,
+                epoch,
                 generation: Generation::FIRST,
                 fact,
             }),
@@ -227,6 +242,32 @@ impl FailingAttempts {
             Fact::DirectiveRefused {
                 directive_id,
                 reason,
+            },
+        );
+    }
+
+    /// A booted attempt `n` prepared and activated, its runner's launch issued and not sent when a
+    /// restart orphans its config; the next run sends the launch without it, and the data plane
+    /// refuses that.
+    ///
+    /// # Panics
+    /// When the attempt was never started.
+    pub fn orphan_launch(&mut self, n: u128) {
+        let (directive_id, _) = self.launch(n);
+        let next = Epoch::new(self.epoch(n).get() + 1);
+        self.epochs.insert(n, next);
+        let inventory_ref = EventId::from_u128(self.mint());
+        self.save_in::<Attempt>(
+            next,
+            &instance(n),
+            Actor::Startup,
+            AttemptCommand::Adopt { inventory_ref },
+        );
+        self.observe(
+            n,
+            Fact::DirectiveRefused {
+                directive_id,
+                reason: RefusalReason::LaunchConfigAbsent,
             },
         );
     }

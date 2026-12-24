@@ -113,28 +113,29 @@ then, a model's task records the one it tried.
 | quarantine | `formal/quarantine.qnt` | the case a quarantined attempt opens, its escalation and an operator's resolution (P16), and the re-observation of unknown outcomes (P19), with the listings both rest on, complete or not, asked for or not, and restarts that forget them (dm §7, ADR 0025) | `quarantinedVmIsKept`, `resolvedOnlyByTheOperator`, `unknownLeavesOnObservation`, `releasedOnlyWhenAbsent`, `goneOnlyWhenAbsent`, `oneCasePerQuarantine`, `escalatesOnTime`, `asksBounded` | `step` | 10 steps | 407 s (Apalache, beside the `breaker` run; 4-CPU sandbox), no violation, simulation clean (about 83 s per seed) | CP-06b |
 | pace | `formal/pace.qnt` | how often a pool is tried again on a host that keeps refusing it (P5, CP-30): the host's hold for a newer report, each pool's wait by time, what lengthens and what ends it, a restart that forgets it (ADR 0024) | `triesArePaced`, `oneVmATry`, `triesAreFew`, `waitIsBounded`, `waitIsEarned`, `othersGoOn` | `step`, `rowStep` | 6 steps for `step`, 9 for `rowStep` | 1001 s for `step`, 1822 s for `rowStep`, about 19 min of CPU time for the longer (Apalache, two at a time, niced beside a landing gate, builds and tests; 4-CPU sandbox), no violation, simulation clean (at most 266 s per seed) | CP-30 |
 
-**The breaker policy** (CP-06a, P15) is `formal/breaker.qnt`: three attempts over two digests, a
-window of two ticks and a threshold of two. The world records why each attempt ended and keeps its
-own account of which failed (`g.truth`); the policy reads only the log and the registration, as
-the code does. `exitStep` follows one attempt's serving life, because an unbound exit is counted
-seven steps from its start, beyond `step`'s depth. The scenarios hold the
-CP-06 card's cases: an exit with no job bound counts after the 5-minute grace (owner,
-2026-12-22) and trips the breaker; a job read within the grace, a drain's retirement of an exited
-runner, a VM seen stopped and recovery's own retirement count nothing. So do, by the owner's
-decisions of 2026-12-23, a stage or a launch the host declined, a quarantined VM that vanishes and
-a failure first read more than a window after it happened; a launch that failed counts, and so does
-one of unknown outcome (`launchUnknown`) once its attempt is retired as leaked (`leakAsks`,
-`retires`) with no job known. A leaked config whose launch was answered counts nothing. A launch
-with no answer at all is not modelled here: its attempt cannot retire.
-`everyWindowTrips` therefore speaks of the failures read in time. Negative
-controls, each the real relation with one rule of the policy changed: `folded` (an exit anywhere
-in the folded state), `noJobCheck`, `every` (each failure of an attempt, not its first),
+**The breaker policy** (CP-06a, P15) is `formal/breaker.qnt`: three attempts over two digests, a window
+of two ticks and a threshold of two. The world records why each attempt ended and keeps its own account
+of which failed (`g.truth`); the policy reads only the log and the registration, as the code does.
+`exitStep` follows one attempt's serving life, because an unbound exit is counted seven steps from its
+start, beyond `step`'s depth. The scenarios hold the CP-06 card's cases: an exit with no job bound
+counts after the 5-minute grace (owner, 2026-12-22) and trips the breaker; a job read within the grace,
+a drain's retirement of an exited runner, a VM seen stopped and recovery's own retirement count nothing.
+So do, by the owner's decisions of 2026-12-23, a stage or a launch the host declined, a quarantined VM
+that vanishes and a failure first read more than a window after it happened; a launch that failed
+counts, and so does one of unknown outcome (`launchUnknown`) once its attempt is retired as leaked
+(`leakAsks`, `retires`) with no job known. A leaked config whose launch was answered counts nothing. A
+launch with no answer at all is not modelled here: its attempt cannot retire. By CP-23's reading of the
+same rules (the orchestrator's), a try whose deadline passed before it started counts nothing, nor does
+a launch whose config an earlier session took with it (`launchOrphaned`); one whose config was lost in
+its own session (`launchUnheld`) counts. `everyWindowTrips` therefore speaks of the failures read in
+time. Negative controls, each the real relation with one rule of the policy changed: `folded` (an exit
+anywhere in the folded state), `noJobCheck`, `every` (each failure of an attempt, not its first),
 `countFromArrival` (the window read from the failure delivered), `declinedCounts`, `anyTry` (a mixed
-budget counted for its earlier try), `noLaunch`, `declinedLaunch`, `noUnknown`, `anyLeak` (a leaked
-config counted whatever its launch), `heldVanish` and `anyAge`;
-`onlyPoolFailuresCount`, `countedAtMostOnce`, `tripsOnlyInsideOneWindow`, `everyWindowTrips` or
-`noOldFailureCounts` fails. The `mayfly-conformance` driver runs the
-real consumer over the real pool, attempt and registration aggregates.
+budget counted for its earlier try), `noLaunch`, `declinedLaunch`, `expiryCounts`, `anyUnheld`,
+`noUnheld`, `noUnknown`, `anyLeak` (a leaked config counted whatever its launch), `heldVanish` and
+`anyAge`; `onlyPoolFailuresCount`, `countedAtMostOnce`, `tripsOnlyInsideOneWindow`, `everyWindowTrips`
+or `noOldFailureCounts` fails. The `mayfly-conformance` driver runs the real consumer over the real
+pool, attempt and registration aggregates.
 
 **Quarantine and unknown outcomes** (CP-06b, P16, P19) are `formal/quarantine.qnt`. The world
 keeps whether each VM exists; the policies see it only through listings. Time reaches past the

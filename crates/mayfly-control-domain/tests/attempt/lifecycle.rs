@@ -819,6 +819,8 @@ fn should_record_no_vanish_when_the_refusal_is_not_a_recorded_vm_s_absence() {
         RefusalReason::ProofMismatch,
         RefusalReason::SafeMode,
         RefusalReason::StaleEpoch,
+        RefusalReason::DeadlineExpired,
+        RefusalReason::LaunchConfigAbsent,
         RefusalReason::InsufficientResources,
     ];
 

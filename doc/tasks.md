@@ -328,6 +328,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | VER-10 | Split the scheduling model, at its next growth or before GH-07 | CP-11 | opus | |
 | VER-11 | The test suite passes under umask 002 (absorbed by VER-12) | — | sonnet | |
 | VER-12 | The file and daemon tests pass as another user, behind a symlinked `TMPDIR` and under umask 002 | — | opus | |
+| VER-13 | A stale fake Tart says so itself | — | sonnet | |
 | SEC-01 | Threat model and secret-handling audit | RT-04, DP-05 | opus | |
 | OPS-01 | launchd service and foreground mode, install/uninstall, real `doctor` checks | RT-03 | sonnet | |
 | OPS-01C | A restart after a place was edited starts in the new places | OPS-01, CP-06 | opus | |
@@ -1544,11 +1545,10 @@ stream released (`mayfly-composition`'s
 `src/consume.rs::should_leave_no_lease_when_cancelled_during_a_catch_up`), unless it takes more than
 5 s.
 Limits: a job whose `JobStarted` and `JobCompleted` were both lost counts as an unbound exit; an
-attempt already on its way when the breaker trips still runs its course; `deadline_expired` and a
-launch whose config the data plane does not hold (the link lost it, its deadline passed, a restart
-emptied it) reach the attempt as `effect_failed`, so they count: the table of every reason and what
-follows from it is `crates/mayfly-control/tests/fixtures/refusals.txt` (CP-18); once an operator resolves a quarantine
-with a delete, a vanish counts again.
+attempt already on its way when the breaker trips still runs its course; once an operator resolves a
+quarantine with a delete, a vanish counts again. The table of every refusal reason and what follows from
+it is `crates/mayfly-control/tests/fixtures/refusals.txt` (CP-18); a directive that expired before it
+started, and a launch whose config a restart took, do not count (CP-23).
 As built (CP-06b): the durable consumer `quarantine_policy` (`mayfly_control::quarantine`) holds
 the lease and opens the case; the loop `mayfly_composition::attention` escalates (4 h, 24 h:
 OD9's recommendation, which the owner's decision does not restate) and asks for a listing while an
@@ -2634,28 +2634,52 @@ size, is released in the same pass when another host has room for it, and keeps 
 has; no job is given two VMs; a host that flaps does not make the reservation move back and forth.
 
 #### CP-23 A refusal of something never tried does not count
-Open; from CP-18's review; before HW-03. Cites: CP-06's rules 1 and 2, CP-18; ADR 0066; `doc/event-store.md`
-§6. The orchestrator's decision with an advisor (2026-12-24), reading the owner's rules: rule 1 for what was
-never tried, rule 2 for a launch that failed.
+Built; from CP-18's review; before HW-03. Cites: CP-06's rules 1 and 2, CP-18; ADRs 0066, 0082;
+`doc/event-store.md` §6. The orchestrator's decision with an advisor (2026-12-24), reading the owner's
+rules: rule 1 for what was never tried, rule 2 for a launch that failed.
 - `deadline_expired` does not count, and holds the host until a newer capacity report, as
-  `insufficient_resources` does. The protocol already has the reason; the inbox folds it into
-  `effect_failed`. A host whose directives always expire then admits nothing and trips nothing, so the
-  first one is a WARNING and a reason in `status` (CP-21).
-- A launch whose one-time config the data plane no longer holds does not count when the config was taken
-  in an earlier session (a restart or a lost link emptied it), and counts when it was taken in the same
+  `insufficient_resources` does; a pool it happens to again there is paced and tried with one VM at a
+  time (CP-30). Both read `capacity_refused_at` of the `attempts` projection, whose meaning so widens:
+  version 6. The protocol already had the reason; the inbox folded it into `effect_failed`. A host whose directives always expire admits
+  little and trips nothing, so the first one of each session is a WARNING,
+  `directive_expired_before_its_start`, with what the directive asked, its attempt and pool; in the same
+  session it is said again only after a directive of an attempt was carried out (`doc/runbook.md`). The reason in `status` is CP-21's.
+- A launch whose one-time config the data plane does not hold does not count when the config was issued
+  in an earlier session (a restart or a lost link emptied it), and counts when it was issued in the same
   one, where only a fault of mayfly explains it. The data plane says so with a new refusal,
   `launch_config_absent`, at protocol 1.7; a session below 1.7 is written `effect_failed`, as
-  `target_absent` was, and an older control plane counts it as today.
+  `target_absent` was, and an older control plane counts it as before.
+- Only the last try decides, as CP-06 has it: a start that failed and was then retried into an expired
+  deadline counts nothing. That cannot hide a broken image for ever: a try that expires ran nothing, so
+  once the host is in time again the image's last try fails by itself and counts.
 **Must land before the first tag.** Both add a value to the journal's `DirectiveRefused`, which an older
 build cannot read. ADR 0066 gives the reason one commit is enough: "No release has been cut, so no
 journal holds the old shape; after the first release such a change ships as prepare then activate."
-To check at intake: that the attempt's events say in which epoch the config was taken; if not, an
-optional field.
-Model: `formal/breaker.qnt` (`failureAt`).
-Accept: rows of both reasons in `refusals.txt`, walked; golden fixtures of both values;
-`DETERMINISM_CASES` extended. Tests: nothing counts when the last try expired before it started; the host
-is held after an expiry until a newer report; nothing counts for a config taken in an earlier session,
-and the launch counts for one taken in its own; `effect_failed` is written below 1.7.
+The epoch, checked at intake: no new field is needed. The broker binds a config to the epoch it was
+minted in, and each new epoch adopts the attempt, which records `JitHandleOrphaned` while no runner took
+the handle. An orphan after the last `JitHandleIssued` so means an earlier session
+(`pool::failures::config_orphaned`).
+Model: `formal/breaker.qnt` (`failureAt`; `launchUnheld`, `launchOrphaned`, `EXPIRED`), with two more
+regression traces.
+Limits: a placement reads both reasons by its own rule (CP-26); ADR 0082's consequence that a launch
+with no config held "is a definite failure" still holds, but the answer now has its own name, a
+dated note for the owner to accept.
+Tests: rows of both reasons in `refusals.txt`, walked; golden fixtures of both values;
+`mayfly-control-domain`'s
+`tests/attempt/failures.rs::should_count_nothing_when_the_last_try_expired_before_it_started`,
+`should_count_nothing_when_the_config_was_taken_in_an_earlier_session` and
+`should_count_a_failed_launch_when_the_config_is_absent_in_its_own_session`; `mayfly-control`'s
+`tests/store/reconciler.rs::should_hold_the_host_until_a_newer_report_when_a_directive_expired` and
+`should_try_a_pool_ever_less_often_when_its_host_refuses_every_start` (now for both reasons);
+`mayfly-data`'s
+`tests/executor/effects.rs::should_refuse_launch_config_absent_when_no_config_is_held_for_the_launch`;
+`mayfly-protocol`'s `src/observation.rs::should_write_effect_failed_when_the_session_is_below_1_7`;
+`mayfly-composition`'s
+`src/observe.rs::should_say_it_once_until_an_attempts_directive_is_done_when_directives_expire` and
+`should_name_the_directive_the_attempt_and_the_pool_when_a_directive_expired`.
+CP-30's pace got its test over both planes in the same commit; it refuses for want of room and shows nothing
+about this card's reasons:
+`tests/directive_loop/pressure.rs::should_try_ever_less_often_when_a_host_shows_room_and_refuses_each_start`.
 
 #### CP-24 A VM found gone after its job is no failure
 Open; from CP-18's review. Cites: P15; CP-06's rule 4. The orchestrator's decision with an advisor
@@ -2894,7 +2918,7 @@ Each is exhaustive, so the compiler asks for an arm, but not for one that agrees
 One table: each reason of `mayfly_protocol::RefusalReason` and of the attempt's own `RefusalReason`,
 with what it is read as, whether it counts for the breaker, whether it spends the retry budget, what
 it does to a cleanup and whether it holds the host.
-It names today's merges, which lose the cause: `deadline_expired` (nothing was tried) becomes
+It names the merges of its day, which lose the cause (CP-23 split two of them): `deadline_expired` (nothing was tried) becomes
 `effect_failed`, and so do the hypervisor's refusal of a macOS guest and a launch whose config the data
 plane no longer holds, already merged in the data plane, so all three count as failures of the image;
 `capacity_unknown` becomes `insufficient_resources`, and `protected_target` becomes `proof_mismatch`.
@@ -4788,6 +4812,15 @@ CPUs, not the five minutes aimed for: its length is that of the end-to-end and d
 a time (`processes` in `.config/nextest.toml`).
 A fourth condition came with IMG-01: two pipes leaked in at high descriptors. GitHub's runner leaves
 such pipes open in every step, and two tests of the launcher failed only there.
+
+#### VER-13 A stale fake Tart says so itself
+Open; found when CP-23 was rebased over IMG-01. The Tart adapter's tests run the `tart` binary that
+`mayfly-fake-tart` builds, found beside the test executable. A test run of that crate alone does not
+build it, so after a rebase an older one stays there: 45 image tests then failed for commands the old fake
+did not know, and passed once it was built again.
+Accept: the test support refuses a fake that was not built from the current sources, with one message that
+names the build command, or whatever runs the tests builds it first; the daemon's and the operator's
+tests, which start built binaries too, get the same; a test shows the refusal for a stale binary.
 
 #### SEC-01 Threat model and secret audit
 Cites: plan §13. `doc/security.md` (assets, actors, boundaries, mitigations with tests),

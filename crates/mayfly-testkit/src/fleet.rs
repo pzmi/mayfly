@@ -852,7 +852,10 @@ impl<'s> World<'s> {
         };
         if let Some(pending) = state.pending {
             let directive_id = pending.directive_id;
-            if refusal == Some(RefusalReason::InsufficientResources) {
+            if matches!(
+                refusal,
+                Some(RefusalReason::InsufficientResources | RefusalReason::DeadlineExpired)
+            ) {
                 self.refused_on.push(identity.host_id.clone());
             }
             let fact = match refusal {

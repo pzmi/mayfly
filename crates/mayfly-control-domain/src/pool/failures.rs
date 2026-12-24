@@ -10,10 +10,15 @@
 //!   last try (no room, safe mode, a stale epoch) nothing was tried and it is no failure (owner,
 //!   2026-12-23; the stale epoch is the implementer's reading). Only that last answer decides,
 //!   whatever the budget's earlier tries met. The hypervisor's refusal of a macOS guest is the
-//!   host's too: the data plane answers it `insufficient_resources` (CP-18). `deadline_expired`
-//!   reaches the attempt as `effect_failed`, so it counts;
+//!   host's too: the data plane answers it `insufficient_resources` (CP-18). So is
+//!   `deadline_expired`: the time ran out before anything started (CP-23, the orchestrator's
+//!   reading of the owner's rule);
 //! - `AttemptRetired{launch_refused}`: the runner's launch was tried and failed (owner,
-//!   2026-12-23), unless the host declined to try it, as above;
+//!   2026-12-23), unless the host declined to try it, as above. A launch whose one-time config
+//!   the data plane no longer held was not tried either (`launch_config_absent`, CP-23, the
+//!   orchestrator's reading): it does not count when a restart had orphaned the config, which
+//!   emptied the data plane's store with the session. Issued and lost in one session, only a
+//!   fault of mayfly explains it, so it counts, and the breaker ends the loop;
 //! - `AttemptRetired{jit_presumed_leaked}` of an attempt whose launch's outcome stayed unknown and
 //!   whose registration knows no job (owner, 2026-12-23): treated like the unbound exit below.
 //!   The launch stays recorded as unknown; what counts is that the attempt served no job. One
@@ -178,8 +183,10 @@ fn host_declined(before: &[AttemptEvent]) -> bool {
         Some(
             RefusalReason::InsufficientResources
             | RefusalReason::SafeMode
-            | RefusalReason::StaleEpoch,
+            | RefusalReason::StaleEpoch
+            | RefusalReason::DeadlineExpired,
         ) => true,
+        Some(RefusalReason::LaunchConfigAbsent) => config_orphaned(before),
         Some(
             RefusalReason::ProofMismatch
             | RefusalReason::TargetAbsent
@@ -187,6 +194,23 @@ fn host_declined(before: &[AttemptEvent]) -> bool {
         )
         | None => false,
     }
+}
+
+/// Whether the attempt's last JIT config was issued in an earlier session than the one `before`
+/// ends in. The broker binds a config to the epoch it was minted in, and every new epoch adopts
+/// the attempt, which records the orphan while no runner took the handle; so a launch refused with
+/// no orphan before it had its config issued in its own session. Pinned by
+/// `tests/attempt/failures.rs::should_count_nothing_when_the_config_was_taken_in_an_earlier_session`.
+fn config_orphaned(before: &[AttemptEvent]) -> bool {
+    before
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            AttemptEvent::JitHandleOrphaned(_) => Some(true),
+            AttemptEvent::JitHandleIssued(_) => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false)
 }
 
 /// Whether the launch's outcome was recorded unknown. A sent launch that a deadline or a restart

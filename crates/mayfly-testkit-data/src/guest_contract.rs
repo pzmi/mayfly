@@ -114,8 +114,8 @@ pub enum GuestCase {
     /// GT-06: a launch whose VM's instance id is not the recorded one is refused
     /// `IdentityRefused` and delivers nothing (ADR 0026, F39).
     ChangedMacRefused,
-    /// GT-07: a launch with no config behind its handle is `Definite` and delivers nothing.
-    MissingConfigDefinite,
+    /// GT-07: a launch with no config behind its handle is `ConfigAbsent` and delivers nothing.
+    MissingConfigAbsent,
     /// GT-08: the runner's exit is read from the launcher's status after a restart, and a
     /// launch repeated then is `Delivered` without a second delivery.
     StatusSurvivesRestart,
@@ -135,7 +135,7 @@ pub enum GuestCase {
     /// GT-13: a launcher that fails after the config reached its stdin is `Ambiguous`
     /// (`RunnerLaunchUnknown`, I22), never `Definite` or `Delivered`.
     FailureAfterConfigAmbiguous,
-    /// GT-14: a config held for another VM is not delivered: the launch is `Definite` and the
+    /// GT-14: a config held for another VM is not delivered: the launch is `ConfigAbsent` and the
     /// config discarded (ADR 0082).
     ConfigBoundToItsVm,
 }
@@ -149,7 +149,7 @@ impl GuestCase {
         Self::LaunchDeliversOnce,
         Self::ForeignLockRefused,
         Self::ChangedMacRefused,
-        Self::MissingConfigDefinite,
+        Self::MissingConfigAbsent,
         Self::StatusSurvivesRestart,
         Self::SecretNeverRecorded,
         Self::DiagnosticsBoundedRedacted,
@@ -169,7 +169,7 @@ impl GuestCase {
             Self::LaunchDeliversOnce => "GT-04",
             Self::ForeignLockRefused => "GT-05",
             Self::ChangedMacRefused => "GT-06",
-            Self::MissingConfigDefinite => "GT-07",
+            Self::MissingConfigAbsent => "GT-07",
             Self::StatusSurvivesRestart => "GT-08",
             Self::SecretNeverRecorded => "GT-09",
             Self::DiagnosticsBoundedRedacted => "GT-10",
@@ -274,7 +274,7 @@ async fn run_case<W: GuestWorld>(w: &mut W, case: GuestCase) -> Check {
         GuestCase::LaunchDeliversOnce => launch_delivers_once(w).await,
         GuestCase::ForeignLockRefused => identity_refused(w, |w| w.foreign_lock(1)).await,
         GuestCase::ChangedMacRefused => identity_refused(w, |w| w.change_mac(1)).await,
-        GuestCase::MissingConfigDefinite => missing_config_definite(w).await,
+        GuestCase::MissingConfigAbsent => missing_config_absent(w).await,
         GuestCase::StatusSurvivesRestart => status_survives_restart(w).await,
         GuestCase::SecretNeverRecorded => secret_never_recorded(w).await,
         GuestCase::DiagnosticsBoundedRedacted => diagnostics_bounded_redacted(w).await,
@@ -382,10 +382,14 @@ async fn identity_refused<W: GuestWorld>(w: &mut W, break_identity: impl Fn(&W))
     expect("deliveries", &w.delivered(1), &Vec::new())
 }
 
-async fn missing_config_definite<W: GuestWorld>(w: &mut W) -> Check {
+async fn missing_config_absent<W: GuestWorld>(w: &mut W) -> Check {
     let id = w.boot(1).await?;
     let got = w.transport().launch(&vm(1), &id, handle()).await;
-    expect("a launch with nothing held", &got, &Err(VmError::Definite))?;
+    expect(
+        "a launch with nothing held",
+        &got,
+        &Ok(LaunchAnswer::ConfigAbsent),
+    )?;
     expect("deliveries", &w.delivered(1), &Vec::new())
 }
 
@@ -516,7 +520,7 @@ async fn config_bound_to_its_vm<W: GuestWorld>(w: &mut W) -> Check {
     expect(
         "a launch of a config held for VM 2",
         &got,
-        &Err(VmError::Definite),
+        &Ok(LaunchAnswer::ConfigAbsent),
     )?;
     expect("deliveries", &w.delivered(1), &Vec::new())
 }
