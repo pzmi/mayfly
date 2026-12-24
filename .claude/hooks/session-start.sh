@@ -24,6 +24,10 @@ if [ -f rust-toolchain.toml ] || [ -f rust-toolchain ]; then
       exit 1
     fi
     echo "rust: $(rustc --version 2>/dev/null) (pinned by rust-toolchain.toml)"
+    # The in-guest launcher's target (stage guest-launcher).
+    if [ -d crates/mayfly-launcher ] && ! rustup target add aarch64-unknown-linux-musl >/dev/null 2>&1; then
+      echo "rust: could not add aarch64-unknown-linux-musl; the guest-launcher stage will fail"
+    fi
   else
     echo "rust: rustup missing; install it from https://rustup.rs, then run \`rustup toolchain install\`"
   fi

@@ -68,7 +68,11 @@ Coverage is live: `cargo xtask coverage [--changed-since REV]`, stages `coverage
 `formal-freshness` (regression traces regenerate byte for byte) and `conformance-replay`
 (seeded traces replayed against the Rust aggregates); `cargo xtask conformance [--model M]
 [--seed S] [--traces K] [--steps N]` repeats a run from its printed seed. Later tasks add stages
-(mutants VER-05, `contract-postgres` ES-09). `quick` is not `check`;
+(mutants VER-05, `contract-postgres` ES-09). `awkward-tests` runs the file and daemon tests as a
+non-root user with umask 002 and a linked temporary directory (VER-12); `guest-launcher` builds the
+static in-guest launcher and needs `rustup target add aarch64-unknown-linux-musl` (IMG-01). The
+full gate takes 30 to 60 minutes and its placement tests need 4 GiB of free disk.
+`quick` is not `check`;
 never report one as the other. A repeatable job becomes an `xtask` subcommand. A missing tool
 fails, never a skipped-but-green check. Run the gate in the foreground; commit only on green.
 **Never prefix a command with inline `MAYFLY_*`, `QUINT_SEED` or `PROPTEST_*` variables**; a
@@ -89,12 +93,14 @@ reviewable.
   the reverse; both meet only in `mayfly-domain` and `mayfly-protocol`, and only
   `mayfly-composition` sees both. The data plane names no journal type; the control plane names
   no process API, except the secrets adapter's `command` module, which runs `/usr/bin/security`
-  and `exec:` secret commands (ADR 0058). They talk only through protocol messages (`Directive`, `Observation`).
+  and `exec:` secret commands (ADR 0058). A third plane, `guest`, is `mayfly-launcher`, the program
+  inside a VM: it reaches no workspace crate and none reaches it (ADR 0097). The planes talk only through protocol messages (`Directive`, `Observation`).
 - **Pure crates** (`mayfly-domain`, `mayfly-protocol`, `mayfly-control-domain`,
   `mayfly-data-domain`): no `std::{fs,net,process,env}`, clock, randomness, Tokio, HTTP or SQL.
   Application crates take time and ids only through ports. `std::process` only in
-  `mayfly-adapter-tart` (Tart and the guest transport, ADR 0082), `mayfly-composition`, the secrets adapter's
-  `command` module (ADR 0058) and test tools; every child starts from a cleared environment plus
+  `mayfly-adapter-tart` (Tart and the guest transport, ADR 0082), `mayfly-composition` (`launchctl`
+  and `pmset` too, ADR 0095), the secrets adapter's `command` module (ADR 0058), `mayfly-launcher`
+  (ADR 0097) and test tools; every child starts from a cleared environment plus
   an explicit allowlist (ARCH-child-environment).
   Pure crates also use no std `HashMap`/`HashSet` (use `BTreeMap`/`BTreeSet`), no atomics,
   locks or interior-mutable statics, no `.elapsed()` (`[purity]` in `architecture.toml`). Each pure
@@ -113,7 +119,8 @@ reviewable.
   warnings; platform code by `#[cfg]` items or blocks, never a `cfg!(target_os…)` branch.
 - **A doc comment's behavioural claim names the test that pins it.** A promise a refactor could
   silently falsify (an ordering, an idempotency, a refusal, a bound) carries
-  `/// Pinned by: <test path>::<name>`.
+  `/// Pinned by: <test path>::<name>`. Every test a comment or document names must exist
+  (ARCH-test-reference): describe a planned, renamed or removed test in words.
 - **A claim about behaviour in the README, a runbook, `doc/security.md`, a commit body or a task
   report** (what is stored, refused, deleted, logged or sent) is checked against the code and
   names the test that pins it; one without a test is written as planned or a limitation.
@@ -159,7 +166,9 @@ reviewable.
 - **Effects** (plan §6, §3.2): state reflects an observed fact, never an attempted command.
   `Unknown` leaves only on an observation; a timeout never becomes success or `Deleted`, and
   **no one asserts an outcome**, the operator included: a provider that cannot answer leaves it
-  `Unknown`, reported as a provider limitation (ADR 0025). A retry
+  `Unknown`, reported as a provider limitation (ADR 0025). One exception (owner, 2026-12-24,
+  ADR 0095): `mayfly service install --replace --leave-vms` gives up a Tart folder that is gone for
+  good, and its VMs are recorded as lost, never as deleted (OPS-01C, planned). A retry
   reuses the same VM name and generation. Directives carry the host epoch; a stale one is refused.
   The scale-set listener acks a message only after its inbox record commits.
 - **Ownership** (plan §8.4, G4): a VM is deleted only with positive proof: journal record **and**
@@ -191,7 +200,11 @@ reviewable.
   supersedes one, in the same commit, with the rules, fixtures and tests that pin it. ADRs are
   decision records, not rules: never cite one as a reason not to do the better thing, never drift
   from one silently; propose the change on the record (a dated amendment or a superseding ADR)
-  and put it to the owner when it is theirs. Only the owner flips Proposed to Accepted or accepts
+  and put it to the owner when it is theirs. **Design questions go to an advisor first, not the
+  owner**, who prefers robust, user-friendly solutions even when they are larger to build (owner,
+  2026-12-24). The orchestrator settles them, records them as its own and reports them. The owner is
+  asked about money, publishing, credentials, real hardware, destructive steps, and loosening a
+  safety rule, a documented promise or one of their decisions. Only the owner flips Proposed to Accepted or accepts
   an amendment of an Accepted record. The ADR number is the decision id; no new D-ids.
 - **Philosophy** (`doc/philosophy.md`): every new feature, directive,
   command, default, metric, log field or dependency passes its decision test (§8). A conflict
@@ -224,6 +237,9 @@ reviewable.
 - **The sandbox runs as root; CI does not.** A test that touches file ownership, modes or
   permissions must also pass as a non-root user (root passes every ownership check): run it once
   under `setpriv --reuid=<uid> --regid=<gid> --clear-groups` before committing (SEC-02H).
+- Rebuild `mayfly-cli` and `mayfly-fake-tart` before running daemon or operator tests alone: they
+  start the built binaries. After a Quint version change run `npm ci --prefix formal` in every
+  worktree.
 - No macOS, no Tart. Docker only for the PostgreSQL contract stage and the store lab (images
   from `mirror.gcr.io`, pinned by digest; ADR 0035): start `dockerd` first, and a missing daemon
   fails the stage closed. Provider tests use the in-memory fake and `mayfly-fake-tart`;
@@ -232,11 +248,15 @@ reviewable.
   everything up to them and report them as pending.
 - Node (Quint) and the JVM (Apalache, Knossos for the store lab) are dev-time only; binaries
   never need them.
-- `gh` may be unavailable: use the GitHub MCP tools (`actions_list`, `actions_get`, `get_job_logs`).
+- GitHub: `gh api` (REST) where it is set up, since GraphQL and so `gh pr`/`gh run` are refused; else
+  the GitHub MCP tools (`actions_list`, `actions_get`, `get_job_logs`).
 - Hooks (each a no-op until its prerequisite exists): SessionStart installs the pinned toolchain
   and fetches crates (remote sessions); every edited `*.rs` is rustfmt'ed; Stop runs the fast gate
   when Rust, manifests, the policy or a model changed.
-- Temporary files go in the session scratchpad, never `/tmp` or the repo.
+- Temporary files go in the session scratchpad, never `/tmp` or the repo, each lane's in its own
+  subdirectory: two lanes once overwrote each other's commit message.
+- `land` cherry-picks the named commits only and stops on a conflict: rebase the lane onto
+  `origin/main` just before landing. Heavy work beside a gate runs under `nice`, one at a time.
 - Kill only PIDs you started, never by name pattern (`pkill -f`, `killall`). Never end a turn
   with the gate, a daemon or other work still running in the background.
 - **Never edit a worktree while its gate or `land` runs in it**; a change made under a running
