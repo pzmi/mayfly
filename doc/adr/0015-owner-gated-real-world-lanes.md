@@ -5,7 +5,8 @@ Date: 2026-11-09
 ## Status
 
 Accepted (owner, 2026-11-09); amended 2026-11-11 (by the owner, 2026-11-11: the real-Tart
-lane is `cargo xtask hw01` run from a terminal; `hardware.yml` is optional)
+lane is `cargo xtask hw01` run from a terminal; `hardware.yml` is optional);
+amendment proposed 2026-12-24 (the command runs in parts)
 
 ## Context
 
@@ -48,3 +49,23 @@ the report into fixtures and fixes.
 Reason: a runner registered on the owner's own Mac costs a standing service, a token and a
 workflow to maintain for a lane that runs a few times a year; a terminal command gives the same
 evidence with nothing left installed. The D14 row, foundation §7 and verification §2 follow.
+
+## Amended 2026-12-24 (planner, HW-01X): the command runs in parts (proposed)
+
+One run of everything takes long, downloads up to about 28 GB and writes its report only at its
+end. So the command takes the parts to run (`host`, `homes`, `linux`, `contracts`, `keychain`,
+`macos`, `service`); without one it lists them and starts nothing. Before a part starts it prints
+what the part does, makes, downloads and asks for, and what it costs as far as a Mac has measured
+it, and waits for a yes (`--yes` where there is no terminal). `service`, the one part that needs a
+password, is never part of `--all`.
+
+All parts share one report file of schema version 2: a run replaces its own parts' sections and
+marks those of another commit, and the file is replaced whole after every check, so that a cut-off
+run loses at most one check. Where the last run's directory is stays noted under `target/` until it
+is gone: a run that was not cleaned up stops the next one, and `cargo xtask hw01 --cleanup` finds it
+without a path. Images are deleted at the end unless `--keep-downloads` asks for them to stay; that
+run then has its directory in `~/mayfly-hw01-images`, where macOS deletes nothing, and they stay
+until `--cleanup`.
+
+What the lane promises does not change: its own `TART_HOME` for every call, deletion by its record
+alone, a redacted report that only the owner sends, and no agent running a real `tart`.

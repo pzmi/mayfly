@@ -158,26 +158,37 @@ pub enum Command {
         steps: u32,
     },
     /// The real-Tart checks, run by the owner from a terminal on a Mac with Tart 2.41.1 (HW-01X,
-    /// doc/hw01.md): a throwaway TART_HOME, images pinned by digest, a redacted JSON report.
-    /// Refuses to start off macOS.
+    /// doc/hw01.md), in parts. Without one it lists them and starts nothing. A throwaway TART_HOME,
+    /// images pinned by digest, one redacted JSON report. Runs on macOS only.
     Hw01 {
-        /// Also pull the pinned macOS image (tens of gigabytes) and run the macOS checks.
+        /// The parts to run, in any order.
+        #[arg(value_name = "PART")]
+        parts: Vec<crate::hw01::parts::Part>,
+        /// Every part but `service`.
+        #[arg(long)]
+        all: bool,
+        /// The part `macos` too (an image of tens of gigabytes).
         #[arg(long)]
         macos: bool,
-        /// Run the launchd check: boot the Linux image under a temporary LaunchDaemon as
-        /// `--service-user` (one sudo prompt).
+        /// The part `service` too.
         #[arg(long, requires = "service_user")]
         service_mode: bool,
-        /// An existing, dedicated user the LaunchDaemon runs as (never created or deleted).
-        #[arg(long, value_name = "USER", requires = "service_mode")]
+        /// An existing, dedicated user the part `service` runs a VM as (never created or deleted).
+        #[arg(long, value_name = "USER")]
         service_user: Option<String>,
-        /// Where to write the report (default: target/hw01-report.json).
+        /// Start without asking.
+        #[arg(long)]
+        yes: bool,
+        /// Leave the pulled images for the next run; `--cleanup` removes them.
+        #[arg(long)]
+        keep_downloads: bool,
+        /// The report, to which each run adds its parts (default: target/hw01-report.json).
         #[arg(long, value_name = "FILE")]
         report: Option<PathBuf>,
-        /// Only clean up an earlier run's directory (printed at its start) after a crash or a
-        /// second Ctrl-C: deletes exactly what its record names, then the directory.
-        #[arg(long, value_name = "RUN_DIR", conflicts_with_all = ["macos", "service_mode", "service_user", "report"])]
-        cleanup: Option<PathBuf>,
+        /// Only clean up the last run, after a crash, a second Ctrl-C or `--keep-downloads`, or the
+        /// run in RUN_DIR: deletes exactly what its record names, then its folder.
+        #[arg(long, value_name = "RUN_DIR", num_args = 0..=1, conflicts_with_all = ["parts", "all", "macos", "service_mode", "service_user", "yes", "keep_downloads", "report"])]
+        cleanup: Option<Option<PathBuf>>,
     },
     /// Install pinned dev tools.
     InstallTools {
@@ -398,21 +409,51 @@ mod tests {
     }
 
     #[test]
-    fn should_need_both_service_flags_when_hw01_service_mode_is_parsed() {
+    fn should_need_a_user_when_the_hw01_service_check_is_asked_for() {
         // given
         let parse = |args: &[&str]| Cli::try_parse_from(["xtask", "hw01"].iter().chain(args));
 
         // when
         let alone = parse(&["--service-mode"]);
-        let user_alone = parse(&["--service-user", "runner"]);
         let both = parse(&["--service-mode", "--service-user", "runner", "--macos"]);
 
         // then
-        assert!(alone.is_err() && user_alone.is_err());
-        assert!(parse(&["--cleanup", "/tmp/x", "--macos"]).is_err());
+        assert!(alone.is_err());
         assert!(matches!(
             both.unwrap().command,
-            Command::Hw01 { macos: true, service_mode: true, service_user: Some(ref u), report: None, cleanup: None } if u == "runner"
+            Command::Hw01 { macos: true, service_mode: true, service_user: Some(ref u), report: None, cleanup: None, .. } if u == "runner"
+        ));
+    }
+
+    #[test]
+    fn should_take_parts_or_a_cleanup_when_hw01_is_parsed() {
+        // given
+        use crate::hw01::parts::Part;
+        let parse = |args: &[&str]| Cli::try_parse_from(["xtask", "hw01"].iter().chain(args));
+
+        // when
+        let parts = parse(&["homes", "host", "--keep-downloads"]);
+        let last = parse(&["--cleanup"]);
+        let named = parse(&["--cleanup", "/tmp/x"]);
+
+        // then
+        assert!(parse(&["other"]).is_err());
+        assert!(parse(&["host", "--cleanup"]).is_err());
+        assert!(parse(&["--cleanup", "/tmp/x", "--macos"]).is_err());
+        assert!(matches!(
+            parts.unwrap().command,
+            Command::Hw01 { parts, keep_downloads: true, .. } if parts == [Part::Homes, Part::Host]
+        ));
+        assert!(matches!(
+            last.unwrap().command,
+            Command::Hw01 {
+                cleanup: Some(None),
+                ..
+            }
+        ));
+        assert!(matches!(
+            named.unwrap().command,
+            Command::Hw01 { cleanup: Some(Some(dir)), .. } if dir.as_os_str() == "/tmp/x"
         ));
     }
 

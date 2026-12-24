@@ -102,22 +102,32 @@ impl Finished {
         String::from_utf8_lossy(&self.stderr).trim().to_owned()
     }
 
-    /// Exit code (or how it ended) and stderr, bounded, for evidence.
-    pub fn summary(&self) -> String {
-        let how = match (self.code, self.timed_out, self.interrupted) {
+    /// The exit code, or how it ended.
+    pub fn how(&self) -> String {
+        match (self.code, self.timed_out, self.interrupted) {
             (_, true, _) => "killed at its deadline".to_owned(),
             (_, _, true) => "killed: interrupted".to_owned(),
             (Some(code), _, _) => format!("exit {code}"),
             (None, _, _) => "ended by a signal".to_owned(),
-        };
-        let err = self.err();
-        let err: String = err.chars().take(400).collect();
+        }
+    }
+
+    /// How it ended and all of its stderr. It is not shortened here: a name cut in two is not found
+    /// by the redaction any more, so the report shortens what was redacted.
+    pub fn summary(&self) -> String {
+        let (how, err) = (self.how(), self.err());
         if err.is_empty() {
             how
         } else {
             format!("{how}: {err}")
         }
     }
+}
+
+/// The last `most` lines of `text` that say something.
+pub fn last_lines(text: &str, most: usize) -> Vec<&str> {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines[lines.len().saturating_sub(most)..].to_vec()
 }
 
 fn drain(mut from: impl Read + Send + 'static, limit: usize) -> thread::JoinHandle<Vec<u8>> {
@@ -287,6 +297,24 @@ mod tests {
         // then
         assert_eq!(done.stdout.len(), 10);
         assert!(done.ok());
+    }
+
+    #[test]
+    fn should_keep_every_word_when_a_failure_is_summed_up() {
+        // given: more than a report keeps, which shortens only what was redacted
+        let said = "x".repeat(5000) + " the end";
+        let failed = Finished {
+            code: Some(1),
+            stderr: format!("{said}\n").into_bytes(),
+            ..Finished::default()
+        };
+
+        // when
+        let summary = failed.summary();
+
+        // then
+        assert_eq!(summary, format!("exit 1: {said}"));
+        assert_eq!(last_lines("a\n\nb\nc\n", 2), ["b", "c"]);
     }
 
     #[test]

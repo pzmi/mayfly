@@ -31,9 +31,14 @@ use serde_json::Value;
 use crate::child::{self, Call, Finished};
 
 use super::Env;
+use super::disk;
+use super::last::{self, Last};
+use super::parts::Part;
 use super::pins::Pins;
+use super::redact::Redactor;
 use super::registry::Registry;
-use super::report::CheckResult;
+use super::report::{Book, CheckResult, Section, State};
+use super::volume::{self, Left, Mounted};
 
 /// A short `tart` call (`get`, `list`, `set`, `stop`, `delete`).
 pub const SHORT: Duration = Duration::from_secs(120);
@@ -69,10 +74,30 @@ pub enum Entry {
     LaunchDaemon { label: String, plist: String },
     /// A directory outside the run directory, made with `sudo`.
     PrivilegedDir { path: String },
+    /// A second `TART_HOME` about to be made, in the run directory or on the run's volume.
+    Home { path: String },
+    /// A disk image about to be mounted at `mount`.
+    Volume { mount: String, image: String },
 }
 
 /// The prefix every privileged directory has; cleanup refuses any other.
 pub const PRIVILEGED_PREFIX: &str = "/private/tmp/mayfly-hw01-";
+
+/// What a run's directory is called: this, the run's id and a random word.
+const RUN_PREFIX: &str = "mayfly-hw01-";
+
+/// What the volume a run mounts is called: this and the run's id.
+pub const VOLUME_PREFIX: &str = "mayfly-hw01-";
+
+/// The file in a run's directory that its process holds locked.
+const LOCK: &str = "lock";
+
+/// The part that runs.
+struct Current {
+    part: Part,
+    started: Instant,
+    disk: disk::Watch,
+}
 
 /// A run in progress.
 pub struct Session<'e> {
@@ -86,13 +111,35 @@ pub struct Session<'e> {
     pub home: PathBuf,
     home_id: (u64, u64),
     record: Vec<Entry>,
+    /// How long the record's file is, in whole lines.
+    recorded: u64,
     children: BTreeMap<u32, Child>,
     /// Secrets the run made (keychain password and items), for the redactor.
     pub secrets: Vec<String>,
     /// The loopback registry, once started.
     pub registry: Option<Registry>,
-    /// Each check's verdict, in order.
+    /// The verdicts of the part that runs, in order.
     pub results: Vec<CheckResult>,
+    /// The report, once the run has one.
+    pub book: Option<Book>,
+    /// The checkout's commit and the programs' versions.
+    pub about: (String, BTreeMap<String, String>),
+    /// The `--service-user`, for the redactor.
+    pub service_user: Option<String>,
+    /// Whether the images an earlier run kept are in the home.
+    pub images_were_kept: bool,
+    /// The part that runs.
+    current: Option<Current>,
+    /// The sections of the parts that ran, for their leftovers.
+    done: Vec<(Part, Section)>,
+    /// Why the report could not be written, said once.
+    unwritten: Option<String>,
+    /// The run's other `TART_HOME`s.
+    homes: Vec<PathBuf>,
+    /// Where the run mounts its volume.
+    volumes: Vec<PathBuf>,
+    /// Held for as long as the run lives, so that no other process cleans it up meanwhile.
+    _lock: Lock,
     /// Set while cleaning up: calls are no longer cut short by the interruption.
     cleaning: bool,
     calm: AtomicBool,
@@ -163,28 +210,332 @@ fn mkdir_private(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("cannot chmod {}: {e}", path.display()))
 }
 
+/// Removes `folder` and the folders in it as far as they are empty: never a file, never through a
+/// link. Pinned by `hw01::session::tests::should_remove_no_file_when_an_empty_folder_is_removed`.
+pub fn remove_empty(folder: &Path) {
+    if !folder.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            remove_empty(&entry.path());
+        }
+    }
+    let _refused = fs::remove_dir(folder);
+}
+
 /// The parsed JSON of a call's stdout.
 pub fn json(done: &Finished) -> Option<Value> {
     serde_json::from_slice(&done.stdout).ok()
 }
 
+/// The record of the run in `run_dir`, and how many of its bytes are whole lines. A last line without
+/// its end was cut off by a crash or a full disk; what it names was then never made, since the line
+/// comes first. Pinned by
+/// `hw01::tests::should_clean_up_when_the_records_last_line_was_cut_off`.
+fn recorded(run_dir: &Path) -> Result<(Vec<Entry>, u64), String> {
+    let mut bytes = fs::read(run_dir.join("record.jsonl"))
+        .map_err(|e| format!("its record cannot be read ({e})"))?;
+    bytes.truncate(bytes.iter().rposition(|b| *b == b'\n').map_or(0, |n| n + 1));
+    let entries = bytes
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.trim_ascii().is_empty())
+        .map(serde_json::from_slice)
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("a line of its record is damaged ({e})"))?;
+    Ok((entries, bytes.len() as u64))
+}
+
+/// The references of the images the run in `run_dir` recorded: once it kept them, those it kept.
+///
+/// # Errors
+/// Its record cannot be read.
+pub fn recorded_images(run_dir: &Path) -> Result<Vec<String>, String> {
+    let image = |entry| match entry {
+        Entry::Image { reference } => Some(reference),
+        _ => None,
+    };
+    let (entries, _) = recorded(run_dir)?;
+    Ok(entries.into_iter().filter_map(image).collect())
+}
+
+/// The environment every `tart` child gets: `home`, and nothing of the caller's.
+fn tart_env_at(run_dir: &Path, home: &Path) -> Vec<(OsString, OsString)> {
+    vec![
+        ("TART_HOME".into(), home.as_os_str().to_owned()),
+        ("TART_NO_AUTO_PRUNE".into(), "1".into()),
+        ("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into()),
+        ("HOME".into(), run_dir.join("user").into_os_string()),
+    ]
+}
+
+/// The homes a contract suite made in `run_dir` (`ic/world-*/home`), besides the run's own, and the
+/// places that look like one and are not private folders of this user: a link among them could lead
+/// to someone's own VMs. Pinned by
+/// `hw01::tests::should_leave_foreign_vms_alone_when_a_link_to_them_is_in_the_runs_folder`.
+fn own_homes(run_dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let worlds = run_dir.join("ic");
+    if worlds.symlink_metadata().is_err() {
+        return (Vec::new(), Vec::new());
+    }
+    if private(&worlds).is_err() {
+        return (Vec::new(), vec![worlds]);
+    }
+    fs::read_dir(&worlds)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|world| world.path().join("home"))
+        .filter(|home| home.symlink_metadata().is_ok())
+        .partition(|home| {
+            home.parent().is_some_and(|world| private(world).is_ok()) && private(home).is_ok()
+        })
+}
+
+/// The file of the keychain a run makes, in its directory.
+pub const KEYCHAIN: &str = "hw01.keychain-db";
+
+/// The file of the disk image a run mounts, in its directory.
+pub const IMAGE: &str = "volume.sparseimage";
+
+/// Where the LaunchDaemon of the run `id` is, and its label.
+pub fn daemon(id: &str) -> (String, String) {
+    let label = format!("dev.mayfly.hw01.{id}");
+    (format!("/Library/LaunchDaemons/{label}.plist"), label)
+}
+
+/// Whether `id` is one [`super::run_id`] makes: eight hex digits.
+pub fn is_run_id(id: &str) -> bool {
+    id.len() == 8
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The run's id in the name of `run_dir`, when that is a name a run gives.
+fn id_of(run_dir: &Path) -> Result<String, String> {
+    let name = run_dir.file_name().unwrap_or_default().to_string_lossy();
+    name.strip_prefix(RUN_PREFIX)
+        .and_then(|rest| rest.split_once('-'))
+        .filter(|(id, word)| {
+            is_run_id(id) && word.len() == 6 && word.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+        .map(|(id, _)| id.to_owned())
+        .ok_or_else(|| {
+            format!(
+                "{} is not a run directory of hw01 ({RUN_PREFIX}<8 hex digits>-<6 letters or digits>)",
+                run_dir.display()
+            )
+        })
+}
+
+/// What a run puts into its directory; `security` and Finder add the names after them.
+const CONTENTS: [&str; 11] = [
+    "home",
+    "homes",
+    "ic",
+    "journal",
+    LOCK,
+    "logs",
+    "record.jsonl",
+    "registry",
+    "user",
+    IMAGE,
+    KEYCHAIN,
+];
+
+/// The first entry of `run_dir` that no run makes.
+fn stranger_in(run_dir: &Path, id: &str) -> Result<Option<String>, String> {
+    let entries = fs::read_dir(run_dir).map_err(|e| format!("{}: {e}", run_dir.display()))?;
+    let plist = format!("{}.plist", daemon(id).1);
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("{}: {e}", run_dir.display()))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let known = CONTENTS.contains(&name.as_str())
+            || name == plist
+            || name == ".DS_Store"
+            || name.starts_with(".fl")
+            || name.starts_with(KEYCHAIN);
+        if !known {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
+}
+
+/// `path` for a shell, whatever is in it: anyone can make a name in `/private/tmp`.
+fn quoted(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+}
+
+/// What to do by hand with the run in `run_dir` that no cleanup can replay, because of `why`: only
+/// the steps that apply, the VMs and the volume first. A folder is named for deletion only when it is
+/// the run's as far as can be told: its name, its owner and mode, and nothing in it that no run
+/// makes. Pinned by
+/// `hw01::tests::should_say_exactly_what_to_delete_when_a_run_cannot_be_replayed` and
+/// `hw01::tests::should_never_say_to_delete_a_folder_when_it_may_not_be_a_runs`.
+pub fn by_hand(env: &Env, run_dir: &Path, why: &str) -> String {
+    let mut steps = Vec::new();
+    let proven = id_of(run_dir).and_then(|id| {
+        private(run_dir)?;
+        match stranger_in(run_dir, &id)? {
+            None => Ok(id),
+            Some(name) => Err(format!(
+                "{} holds `{name}`, which no run makes, so it may not be a run's folder: look into it. If \
+                 it is one, move `{name}` elsewhere, and `cargo xtask hw01 --cleanup` says what to do",
+                run_dir.display()
+            )),
+        }
+    });
+    let id = match proven {
+        Ok(id) => id,
+        Err(doubt) => return format!("{doubt} ({why})"),
+    };
+    let (mut homes, _) = own_homes(run_dir);
+    homes.extend(Some(run_dir.join("home")).filter(|home| private(home).is_ok()));
+    for home in homes {
+        let of = format!("TART_HOME='{}' tart", home.display());
+        let args = ["list", "--format", "json", "--source", "local"];
+        let mut call = Call::new(&env.tart, &args, &tart_env_at(run_dir, &home), SHORT);
+        call.cwd = Some(run_dir.to_path_buf());
+        let answer = child::run(&call, &AtomicBool::new(false)).ok();
+        match answer.filter(Finished::ok).and_then(|done| json(&done)) {
+            Some(vms) => steps.extend(
+                vms.as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|vm| vm["Running"] == Value::Bool(true))
+                    .filter_map(|vm| vm["Name"].as_str())
+                    .map(|vm| format!("stop its VM: `{of} stop {vm}`")),
+            ),
+            None => steps.push(format!(
+                "see whether a VM of it still runs: `{of} list`; stop each that does: `{of} stop <name>`"
+            )),
+        }
+    }
+    if env.hdiutil.is_some() {
+        let mount = env.volumes.join(format!("{VOLUME_PREFIX}{id}"));
+        let stop = "if that fails, stop here and start again after a restart of the Mac";
+        match volume::state(env, &mount, &run_dir.join(IMAGE)) {
+            Mounted::No => {}
+            Mounted::As(at) if at.starts_with("/dev/") => steps.push(format!(
+                "unmount its disk image now, not after a restart, when {at} may be another disk: \
+                 `hdiutil detach {at}`; {stop}"
+            )),
+            Mounted::As(at) => steps.push(format!(
+                "unmount its volume: `hdiutil detach '{at}'`; {stop}"
+            )),
+            Mounted::Unknown(_) => steps.push(format!(
+                "see whether {0} is there, and if so `hdiutil detach '{0}'`; {stop}",
+                mount.display()
+            )),
+        }
+    }
+    let keychain = run_dir.join(KEYCHAIN);
+    if keychain.exists() {
+        steps.push(format!(
+            "delete its keychain: `security delete-keychain '{}'`",
+            keychain.display()
+        ));
+    }
+    let (plist, label) = daemon(&id);
+    if Path::new(&plist).exists() {
+        steps.push(format!(
+            "remove its service: `sudo launchctl bootout system/{label}; sudo rm -f {plist}`"
+        ));
+    }
+    let service = format!("{VOLUME_PREFIX}{id}-service.");
+    let tmp = Path::new(PRIVILEGED_PREFIX).parent();
+    for entry in tmp
+        .and_then(|tmp| fs::read_dir(tmp).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if entry.file_name().to_string_lossy().starts_with(&service) {
+            steps.push(format!(
+                "remove its service's folder: `sudo rm -rf {}`",
+                quoted(&entry.path())
+            ));
+        }
+    }
+    steps.push(format!("delete the folder {}", quoted(run_dir)));
+    let steps: Vec<String> = (steps.iter().enumerate())
+        .map(|(n, step)| format!("\n  {}. {step}", n + 1))
+        .collect();
+    format!(
+        "the run in {} cannot be cleaned up by itself: {why}. By hand, in this order:{}\nThen a new run \
+         can start.",
+        run_dir.display(),
+        steps.concat()
+    )
+}
+
+/// The lock of a run, given back when dropped. Closing the file alone would not do it while a child
+/// that another thread is starting holds a copy of it. Pinned by
+/// `hw01::session::tests::should_give_the_lock_back_when_a_copy_of_its_file_is_still_open`.
+struct Lock(fs::File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _closed_next = self.0.unlock();
+    }
+}
+
+/// Takes the lock of the run in `run_dir`.
+fn locked(run_dir: &Path) -> Result<Lock, String> {
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(run_dir.join(LOCK))
+        .map_err(|e| format!("cannot open the run's lock: {e}"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Lock(lock)),
+        Err(fs::TryLockError::WouldBlock) => Err(format!(
+            "the run in {} is still going, in another terminal: let it end, or press Ctrl-C there",
+            run_dir.display()
+        )),
+        Err(fs::TryLockError::Error(e)) => Err(format!("cannot lock the run: {e}")),
+    }
+}
+
+/// Removes `run_dir`, as far as that works, and the folder for kept images when it is the last there.
+fn remove_run_dir(env: &Env, run_dir: &Path) {
+    let _removed = fs::remove_dir_all(run_dir);
+    let kept_there = env.keep_parent.canonicalize();
+    if kept_there.is_ok_and(|parent| run_dir.parent() == Some(&parent)) {
+        let _only_when_empty = fs::remove_dir(&env.keep_parent);
+    }
+}
+
 impl<'e> Session<'e> {
     /// Makes the run directory and the home, checks they are private and not a home the caller
-    /// uses.
+    /// uses. A run that will `keep` its images has it in `env.keep_parent`, where macOS deletes
+    /// nothing, from its start: a home is not moved once Tart has written into it. Any other has it in
+    /// the temporary directory.
     ///
     /// # Errors
     /// Either could not be made, is not private, or is a caller's home.
-    pub fn create(env: &'e Env, pins: Pins) -> Result<Self, String> {
+    pub fn create(env: &'e Env, pins: Pins, keep: bool) -> Result<Self, String> {
+        let parent = if keep {
+            if env.keep_parent.symlink_metadata().is_err() {
+                mkdir_private(&env.keep_parent)?;
+            }
+            private(&env.keep_parent)?;
+            &env.keep_parent
+        } else {
+            &env.temp_parent
+        };
         // The temporary directory's real path, resolved once before anything is made: macOS
         // spells it under `/var`, a root-owned link to `/private/var`, and every path the run
         // checks and uses afterwards has no symlink component at all (`safe_ancestors` refuses
         // one). The run directory and its home are then real `0700` directories.
-        let parent = env
-            .temp_parent
+        let parent = parent
             .canonicalize()
-            .map_err(|e| format!("{}: {e}", env.temp_parent.display()))?;
+            .map_err(|e| format!("{}: {e}", parent.display()))?;
         let run_dir = tempfile::Builder::new()
-            .prefix(&format!("mayfly-hw01-{}-", env.run_id))
+            .prefix(&format!("{RUN_PREFIX}{}-", env.run_id))
             .tempdir_in(&parent)
             .map_err(|e| format!("cannot create the run directory: {e}"))?
             .keep();
@@ -202,81 +553,192 @@ impl<'e> Session<'e> {
                 || identity(caller).is_some() && identity(caller) == identity(&home)
         });
         if made.is_err() || caller.is_some() {
-            let _removed = fs::remove_dir_all(&run_dir);
+            remove_run_dir(env, &run_dir);
             return Err(made.err().unwrap_or_else(|| {
                 "the run's home would be a TART_HOME the caller uses".to_owned()
             }));
         }
-        let home_id = identity(&home).ok_or("the home vanished")?;
-        if let Some(hook) = &env.hooks.on_home {
-            hook(&home);
+        let ready = locked(&run_dir).and_then(|lock| {
+            fs::write(run_dir.join("record.jsonl"), "")
+                .map_err(|e| format!("cannot write the run record: {e}"))?;
+            let running = Last {
+                run_dir: run_dir.clone(),
+                kept: false,
+            };
+            last::save(&env.last, &running)?;
+            Self::over(env, pins, &run_dir, (Vec::new(), 0), lock)
+        });
+        match ready {
+            Ok(session) => {
+                if let Some(hook) = &env.hooks.on_home {
+                    hook(&session.home);
+                }
+                Ok(session)
+            }
+            Err(why) => {
+                remove_run_dir(env, &run_dir);
+                last::forget(&env.last, &run_dir);
+                Err(why)
+            }
         }
+    }
+
+    /// A session over the directories in `run_dir`, which are there.
+    fn over(
+        env: &'e Env,
+        pins: Pins,
+        run_dir: &Path,
+        (record, recorded): (Vec<Entry>, u64),
+        lock: Lock,
+    ) -> Result<Self, String> {
+        let home = run_dir.join("home");
+        let home_id = identity(&home).ok_or("the home vanished")?;
         Ok(Self {
             env,
             pins,
-            run_dir,
+            run_dir: run_dir.to_path_buf(),
             home,
             home_id,
-            record: Vec::new(),
+            record,
+            recorded,
             children: BTreeMap::new(),
             secrets: Vec::new(),
             registry: None,
             results: Vec::new(),
+            book: None,
+            about: Default::default(),
+            service_user: None,
+            images_were_kept: false,
+            current: None,
+            done: Vec::new(),
+            unwritten: None,
+            homes: Vec::new(),
+            volumes: Vec::new(),
+            _lock: lock,
             cleaning: false,
             calm: AtomicBool::new(false),
         })
+    }
+
+    /// A new run in the directory of an earlier one that kept its images (`--keep-downloads`).
+    ///
+    /// # Errors
+    /// As [`Self::resume`].
+    pub fn reuse(env: &'e Env, pins: Pins, run_dir: &Path) -> Result<Self, String> {
+        let mut session = Self::resume(env, pins, run_dir)?;
+        if !session.run_dir.join("logs").is_dir() {
+            mkdir_private(&session.run_dir.join("logs"))?;
+        }
+        // before anything is made: from here on it is a run to clean up
+        let running = Last {
+            run_dir: session.run_dir.clone(),
+            kept: false,
+        };
+        last::save(&env.last, &running)?;
+        session.images_were_kept = true;
+        if let Some(hook) = &env.hooks.on_home {
+            hook(&session.home);
+        }
+        Ok(session)
     }
 
     /// The run directory an earlier run left (a crash, a second Ctrl-C), with its record, for
     /// `hw01 --cleanup <run dir>`: nothing is made, only [`Self::cleanup`] runs.
     ///
     /// # Errors
-    /// Not a run directory of `hw01` (its name, its record, its home), or not private.
+    /// Not a run directory of `hw01`, not private, a run that is still going, or one whose record or
+    /// home is gone or damaged: then what to do [`by_hand`].
     pub fn resume(env: &'e Env, pins: Pins, run_dir: &Path) -> Result<Self, String> {
         let run_dir = run_dir
             .canonicalize()
             .map_err(|e| format!("{}: {e}", run_dir.display()))?;
-        let named = run_dir
-            .file_name()
-            .is_some_and(|n| n.to_string_lossy().starts_with("mayfly-hw01-"));
-        let home = run_dir.join("home");
-        if !named || !run_dir.join("record.jsonl").is_file() {
-            return Err(format!(
-                "{} is not a run directory of hw01 (mayfly-hw01-…, with record.jsonl)",
-                run_dir.display()
-            ));
-        }
+        // before anything is made in it, the lock included
+        id_of(&run_dir)?;
         private(&run_dir)?;
-        private(&home)?;
+        let lock = locked(&run_dir)?;
+        let record = recorded(&run_dir)
+            .and_then(|record| private(&run_dir.join("home")).map(|()| record))
+            .map_err(|why| by_hand(env, &run_dir, &why))?;
         // The working directory the `tart` children start in; a run that crashed early may not
         // have made it.
         if !run_dir.join("user").is_dir() {
             mkdir_private(&run_dir.join("user"))?;
         }
-        let text = fs::read_to_string(run_dir.join("record.jsonl"))
-            .map_err(|e| format!("cannot read the record: {e}"))?;
-        let record = text
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| {
-                serde_json::from_str(l).map_err(|e| format!("a record line is not valid: {e}"))
-            })
-            .collect::<Result<Vec<Entry>, String>>()?;
-        let home_id = identity(&home).ok_or("the home vanished")?;
-        Ok(Self {
-            env,
-            pins,
-            run_dir,
-            home,
-            home_id,
-            record,
-            children: BTreeMap::new(),
-            secrets: Vec::new(),
-            registry: None,
-            results: Vec::new(),
-            cleaning: false,
-            calm: AtomicBool::new(false),
-        })
+        Self::over(env, pins, &run_dir, record, lock)
+    }
+
+    /// Begins `part`: ends the one before it and gives the new one a section of its own, in the place
+    /// of what the report held of it.
+    pub fn begin(&mut self, part: Part) {
+        self.end_part(State::Finished);
+        self.env.tell(&format!("part {}", part.name()));
+        self.current = Some(Current {
+            part,
+            started: Instant::now(),
+            disk: disk::Watch::start(&self.run_dir),
+        });
+        self.save();
+    }
+
+    /// The section of the part that runs.
+    fn section(&self, current: &Current, state: State) -> Section {
+        Section {
+            commit: self.about.0.clone(),
+            versions: self.about.1.clone(),
+            state,
+            images_were_kept: self.images_were_kept,
+            seconds: current.started.elapsed().as_secs(),
+            disk_used_peak_bytes: current.disk.peak(),
+            checks: self.results.clone(),
+            leftovers: Vec::new(),
+        }
+    }
+
+    /// Writes `section` into the report, every string redacted.
+    fn write(&mut self, part: Part, section: &Section) {
+        let mut identity = self.env.identity.clone();
+        identity.service_user.clone_from(&self.service_user);
+        let redactor = Redactor::new(&identity, &self.run_dir, &self.secrets, &self.volumes);
+        let json = section.to_json(&redactor);
+        let Some(book) = &mut self.book else { return };
+        if let Err(why) = book.put(part, json)
+            && self.unwritten.is_none()
+        {
+            self.env.tell(&why);
+            self.unwritten = Some(why);
+        }
+    }
+
+    /// Writes what the part that runs has so far, after each check. Pinned by
+    /// `hw01::tests::should_have_written_every_earlier_check_when_a_run_is_cut_off`.
+    pub fn save(&mut self) {
+        if let Some(current) = &self.current {
+            let (part, section) = (current.part, self.section(current, State::Unfinished));
+            self.write(part, &section);
+        }
+    }
+
+    /// Ends the part that runs, with `state`.
+    pub fn end_part(&mut self, state: State) {
+        if let Some(current) = self.current.take() {
+            let section = self.section(&current, state);
+            self.write(current.part, &section);
+            self.done.push((current.part, section));
+            self.results.clear();
+        }
+    }
+
+    /// Writes what cleanup could not delete into the section of every part of this run. Gives those
+    /// parts, and why the report could not be written, if so.
+    pub fn close(&mut self, leftovers: &[String]) -> (Vec<Part>, Option<String>) {
+        let done = std::mem::take(&mut self.done);
+        for (part, section) in &done {
+            let mut section = section.clone();
+            section.leftovers = leftovers.to_vec();
+            self.write(*part, &section);
+        }
+        let parts = done.iter().map(|(part, _)| *part).collect();
+        (parts, self.unwritten.take())
     }
 
     /// `hw01-<run id>-<role>`: every VM this run makes is named so, and recorded.
@@ -301,41 +763,54 @@ impl<'e> Session<'e> {
 
     /// Announces `step` to the hook (tests) and stderr.
     pub fn step(&self, step: &str) {
-        eprintln!("hw01: {step}");
+        self.env.tell(step);
         if let Some(hook) = &self.env.hooks.on_step {
             hook(step, &self.home);
         }
     }
 
-    /// Appends `entry` to the record and syncs it before the caller creates what it names.
+    /// Tells the owner `text`, right before it matters: a command that uses `sudo`, a dialog.
+    pub fn say(&self, text: &str) {
+        self.env.tell(text);
+        if let Some(hook) = &self.env.hooks.on_say {
+            hook(text);
+        }
+    }
+
+    /// Appends `entry` to the record and syncs it before the caller creates what it names. A line that
+    /// could not be written whole is cut off again, now or before the next one. Pinned by
+    /// `hw01::tests::should_write_whole_lines_when_an_earlier_one_was_cut_off`.
     ///
     /// # Errors
     /// The record could not be written: the caller must not create anything.
     pub fn note(&mut self, entry: Entry) -> Result<(), String> {
-        let line = serde_json::to_string(&entry).map_err(|e| e.to_string())?;
+        let failed = |e: std::io::Error| format!("cannot write the run record: {e}");
+        let mut line = serde_json::to_string(&entry).map_err(|e| e.to_string())?;
+        line.push('\n');
         let mut file = fs::OpenOptions::new()
-            .create(true)
             .append(true)
             .open(self.run_dir.join("record.jsonl"))
-            .and_then(|mut f| {
-                writeln!(f, "{line}")?;
-                f.sync_data()?;
-                Ok(f)
-            })
-            .map_err(|e| format!("cannot write the run record: {e}"))?;
-        let _flushed = file.flush();
+            .map_err(failed)?;
+        let written = file
+            .set_len(self.recorded)
+            .and_then(|()| file.write_all(line.as_bytes()))
+            .and_then(|()| file.sync_data());
+        if let Err(e) = written {
+            let _tried_again_next_time = file.set_len(self.recorded);
+            return Err(failed(e));
+        }
+        self.recorded += line.len() as u64;
         self.record.push(entry);
         Ok(())
     }
 
     /// The environment every `tart` child gets: the run's home and nothing of the caller's.
     pub fn tart_env(&self) -> Vec<(OsString, OsString)> {
-        vec![
-            ("TART_HOME".into(), self.home.clone().into_os_string()),
-            ("TART_NO_AUTO_PRUNE".into(), "1".into()),
-            ("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into()),
-            ("HOME".into(), self.run_dir.join("user").into_os_string()),
-        ]
+        self.tart_env_at(&self.home)
+    }
+
+    fn tart_env_at(&self, home: &Path) -> Vec<(OsString, OsString)> {
+        tart_env_at(&self.run_dir, home)
     }
 
     /// The working directory every `tart` child starts in: the run's own, never the caller's, so
@@ -369,6 +844,58 @@ impl<'e> Session<'e> {
         let mut call = call;
         call.cwd.get_or_insert_with(|| self.tart_dir());
         child::run(&call, self.flag()).map_err(|e| format!("cannot run tart: {e}"))
+    }
+
+    /// Notes a second `TART_HOME` of the run, before it is made; it may stay missing.
+    ///
+    /// # Errors
+    /// It is not in the run's directory or on its volume, or could not be recorded.
+    pub fn add_home(&mut self, home: &Path) -> Result<(), String> {
+        let inside = (self.volumes.iter())
+            .chain([&self.run_dir])
+            .any(|root| home.starts_with(root) && home != root);
+        let plain = home
+            .components()
+            .all(|c| !matches!(c, std::path::Component::ParentDir));
+        if !inside || !plain {
+            return Err(format!("refused: {} is not the run's", home.display()));
+        }
+        self.note(Entry::Home {
+            path: home.display().to_string(),
+        })?;
+        self.homes.push(home.to_path_buf());
+        Ok(())
+    }
+
+    /// `tart args…` against `home`, one [`Self::add_home`] noted.
+    ///
+    /// # Errors
+    /// It is not one of them, or `tart` could not start.
+    pub fn tart_at(&self, home: &Path, args: &[&str]) -> Result<Finished, String> {
+        if !self.homes.iter().any(|own| own == home) {
+            return Err(format!("refused: {} is not the run's", home.display()));
+        }
+        let mut call = Call::new(&self.env.tart, args, &self.tart_env_at(home), SHORT);
+        call.cwd = Some(self.tart_dir());
+        child::run(&call, self.flag()).map_err(|e| format!("cannot run tart: {e}"))
+    }
+
+    /// Notes the volume the run mounts, from `image`, before it is mounted; where it will be.
+    ///
+    /// # Errors
+    /// Something is there already, or it could not be recorded.
+    pub fn add_volume(&mut self, image: &Path) -> Result<PathBuf, String> {
+        let name = format!("{VOLUME_PREFIX}{}", self.env.run_id);
+        let mount = self.env.volumes.join(name);
+        if mount.symlink_metadata().is_ok() {
+            return Err(format!("{} is there already", mount.display()));
+        }
+        self.note(Entry::Volume {
+            mount: mount.display().to_string(),
+            image: image.display().to_string(),
+        })?;
+        self.volumes.push(mount.clone());
+        Ok(mount)
     }
 
     /// `tart get <name> --format json`: (MAC, running), `None` when Tart says it does not exist.
@@ -593,12 +1120,10 @@ impl<'e> Session<'e> {
     /// The local VMs Tart lists in `home` (the run's own, or one of its contract worlds'), by
     /// name, and whether each runs.
     fn listed_in(&self, home: &Path) -> Vec<(String, bool)> {
-        let mut env = self.tart_env();
-        env[0].1 = home.as_os_str().to_owned();
         let mut call = Call::new(
             &self.env.tart,
             &["list", "--format", "json", "--source", "local"],
-            &env,
+            &self.tart_env_at(home),
             SHORT,
         );
         call.cwd = Some(self.tart_dir());
@@ -619,26 +1144,9 @@ impl<'e> Session<'e> {
 
     /// `tart args…` against `home`, one of the run's own homes.
     fn tart_in(&self, home: &Path, args: &[&str]) -> bool {
-        let mut env = self.tart_env();
-        env[0].1 = home.as_os_str().to_owned();
-        let mut call = Call::new(&self.env.tart, args, &env, SHORT);
+        let mut call = Call::new(&self.env.tart, args, &self.tart_env_at(home), SHORT);
         call.cwd = Some(self.tart_dir());
         child::run(&call, self.flag()).is_ok_and(|d| d.ok())
-    }
-
-    /// The homes a contract suite made inside the run directory (`ic/world-*/home`), besides
-    /// the run's own.
-    fn own_homes(&self) -> Vec<PathBuf> {
-        let mut homes = vec![self.home.clone()];
-        if let Ok(worlds) = fs::read_dir(self.run_dir.join("ic")) {
-            homes.extend(
-                worlds
-                    .flatten()
-                    .map(|w| w.path().join("home"))
-                    .filter(|h| h.is_dir() && h.starts_with(&self.run_dir)),
-            );
-        }
-        homes
     }
 
     /// The user's keychain search list, as `security list-keychains -d user` prints it.
@@ -657,29 +1165,27 @@ impl<'e> Session<'e> {
 
     /// Deletes exactly what the record names, newest first; then stops and deletes what a
     /// contract suite left in the run's own homes (reported, since the record does not name it),
-    /// then removes the run directory. Returns what it could not delete, and what it found
-    /// unrecorded.
-    pub fn cleanup(&mut self) -> Vec<String> {
+    /// then removes the run directory. With `keep_images` the pinned images that were pulled stay,
+    /// and the directory with them, for the next run; the whole directory stays while its disk image is
+    /// attached. A path in the record that no run writes is left alone. Returns what it could not
+    /// delete, and what it found unrecorded. Pinned by
+    /// `hw01::tests::should_touch_nothing_foreign_when_the_record_names_it`.
+    pub fn cleanup(&mut self, keep_images: bool) -> Vec<String> {
         self.cleaning = true;
         self.step("cleanup");
         let mut leftovers = Vec::new();
         let entries: Vec<Entry> = self.record.iter().rev().cloned().collect();
-        let sudo = self.env.sudo.clone();
-        let sudo_n = |args: &[&str]| -> bool {
-            sudo.as_ref().is_some_and(|sudo| {
-                let mut all = vec!["-n"];
-                all.extend_from_slice(args);
-                child::run(
-                    &Call::new(sudo, &all, &self.env.user_env, SHORT),
-                    &AtomicBool::new(false),
-                )
-                .is_ok_and(|d| d.ok())
-            })
-        };
         for entry in &entries {
             if let Entry::LaunchDaemon { label, plist } = entry {
-                let _out = sudo_n(&["launchctl", "bootout", &format!("system/{label}")]);
-                if Path::new(plist).exists() && !sudo_n(&["rm", "-f", plist]) {
+                let own = label.strip_prefix("dev.mayfly.hw01.").is_some_and(|id| {
+                    is_run_id(id) && (plist, label) == (&daemon(id).0, &daemon(id).1)
+                });
+                if !own {
+                    leftovers.push(format!("LaunchDaemon {plist}: no run made it; left alone"));
+                    continue;
+                }
+                let _out = self.sudo_n(&["launchctl", "bootout", &format!("system/{label}")]);
+                if Path::new(plist).exists() && !self.sudo_n(&["rm", "-f", plist]) {
                     leftovers.push(format!(
                         "LaunchDaemon {label}: sudo launchctl bootout system/{label}; sudo rm -f {plist}"
                     ));
@@ -747,7 +1253,12 @@ impl<'e> Session<'e> {
                 Err(why) => leftovers.push(format!("vm {name}: cannot be read ({why})")),
             }
         }
-        for entry in &entries {
+        let kept: Vec<Entry> = if keep_images {
+            self.pinned_images()
+        } else {
+            Vec::new()
+        };
+        for entry in entries.iter().filter(|entry| !kept.contains(entry)) {
             if let Entry::Image { reference } = entry {
                 // Already gone (a link deleted with its entry, a refused pull) is fine.
                 let _deleted = self.tart(&["delete", reference], SHORT);
@@ -785,6 +1296,9 @@ impl<'e> Session<'e> {
                             leftovers.push("the keychain search list was not restored".to_owned());
                         }
                     }
+                    Entry::Keychain { path } if Path::new(path) != self.run_dir.join(KEYCHAIN) => {
+                        leftovers.push(format!("keychain {path}: not the run's; left alone"));
+                    }
                     Entry::Keychain { path } => {
                         let deleted =
                             self.run(&self.user_call(&security, &["delete-keychain", path], SHORT));
@@ -799,15 +1313,35 @@ impl<'e> Session<'e> {
         for entry in &entries {
             if let Entry::PrivilegedDir { path } = entry {
                 let exact = path.starts_with(PRIVILEGED_PREFIX) && !path.contains("..");
-                if exact && Path::new(path).exists() && !sudo_n(&["rm", "-rf", path]) {
+                if exact && Path::new(path).exists() && !self.sudo_n(&["rm", "-rf", path]) {
                     leftovers.push(format!("directory {path}: sudo rm -rf {path}"));
+                }
+            }
+        }
+        let mut attached = false;
+        for entry in &entries {
+            if let Entry::Volume { mount, image } = entry {
+                match volume::unmount(self.env, &self.run_dir, Path::new(mount), Path::new(image)) {
+                    Left::Nothing => {}
+                    Left::Something(what) => leftovers.push(what),
+                    Left::Attached(what) => {
+                        attached = true;
+                        leftovers.push(what);
+                    }
                 }
             }
         }
         // What a contract suite left in the run's own homes: the record cannot name it, the
         // home is the run's, so it is stopped and deleted, and reported.
         if self.checked_home().is_ok() {
-            for home in self.own_homes() {
+            let (worlds, foreign) = own_homes(&self.run_dir);
+            leftovers.extend(foreign.iter().map(|place| {
+                format!(
+                    "{}: not a folder a run makes; nothing was deleted through it",
+                    place.display()
+                )
+            }));
+            for home in std::iter::once(self.home.clone()).chain(worlds) {
                 for (name, running) in self.listed_in(&home) {
                     if running {
                         let _stopped = self.tart_in(&home, &["stop", &name, "--timeout", "30"]);
@@ -827,16 +1361,94 @@ impl<'e> Session<'e> {
         }
         self.registry = None;
         self.step("remove-run-dir");
+        if attached {
+            leftovers.push(format!(
+                "run directory {}: it stays while its disk image is attached",
+                self.run_dir.display()
+            ));
+            return leftovers;
+        }
+        if !kept.is_empty() {
+            match self.keep(&kept) {
+                Ok(()) => return leftovers,
+                Err(why) => leftovers.push(format!("the images could not be kept: {why}")),
+            }
+        }
         if let Err(err) = fs::remove_dir_all(&self.run_dir) {
             leftovers.push(format!("run directory {}: {err}", self.run_dir.display()));
         }
+        remove_run_dir(self.env, &self.run_dir);
+        last::forget(&self.env.last, &self.run_dir);
         leftovers
+    }
+
+    /// The record's entries of the images `images.toml` pins, each once, as far as Tart still lists
+    /// them.
+    fn pinned_images(&self) -> Vec<Entry> {
+        let listed = self
+            .tart(&["list", "--source", "oci", "--format", "json"], SHORT)
+            .ok()
+            .and_then(|done| json(&done))
+            .unwrap_or(Value::Null);
+        let has = |reference: &str| {
+            (listed.as_array().into_iter().flatten()).any(|image| image["Name"] == reference)
+        };
+        [&self.pins.linux, &self.pins.macos]
+            .map(super::pins::Image::reference)
+            .into_iter()
+            .filter(|reference| has(reference))
+            .map(|reference| Entry::Image { reference })
+            .filter(|entry| self.record.contains(entry))
+            .collect()
+    }
+
+    /// Leaves `images` and their home in the run directory, and nothing else of the run.
+    fn keep(&self, images: &[Entry]) -> Result<(), String> {
+        let failed = |e: std::io::Error| e.to_string();
+        for entry in fs::read_dir(&self.run_dir).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            let name = entry.file_name();
+            if ["home", LOCK, "record.jsonl"]
+                .iter()
+                .any(|own| name == *own)
+            {
+                continue;
+            }
+            if entry.file_type().map_err(failed)?.is_dir() {
+                fs::remove_dir_all(entry.path()).map_err(failed)?;
+            } else {
+                fs::remove_file(entry.path()).map_err(failed)?;
+            }
+        }
+        let lines: Result<Vec<String>, _> = images.iter().map(serde_json::to_string).collect();
+        let lines = lines.map_err(|e| e.to_string())?.join("\n");
+        last::replace(
+            &self.run_dir.join("record.jsonl"),
+            format!("{lines}\n").as_bytes(),
+        )?;
+        let kept = Last {
+            run_dir: self.run_dir.clone(),
+            kept: true,
+        };
+        last::save(&self.env.last, &kept)
+    }
+
+    /// `sudo -n args…` while cleaning up, said first; whether it ran and exited 0.
+    fn sudo_n(&self, args: &[&str]) -> bool {
+        let Some(sudo) = &self.env.sudo else {
+            return false;
+        };
+        self.say(&format!("sudo, to clean up: {}", args.join(" ")));
+        let mut all = vec!["-n"];
+        all.extend_from_slice(args);
+        self.run(&Call::new(sudo, &all, &self.env.user_env, SHORT))
+            .is_ok_and(|d| d.ok())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Finished, is_missing_vm};
+    use super::{Finished, is_missing_vm, locked, remove_empty};
 
     fn answered(code: i32, stderr: &str) -> Finished {
         Finished {
@@ -846,6 +1458,48 @@ mod tests {
             timed_out: false,
             interrupted: false,
         }
+    }
+
+    #[test]
+    fn should_give_the_lock_back_when_a_copy_of_its_file_is_still_open() {
+        // given: a copy, as a child has between its fork and its exec
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lock = locked(dir.path()).expect("free");
+        let _copy = lock.0.try_clone().expect("a copy");
+        let while_held = locked(dir.path()).map(|_| ());
+
+        // when
+        drop(lock);
+
+        // then
+        assert!(while_held.is_err_and(|e| e.contains("still going")));
+        assert!(locked(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn should_remove_no_file_when_an_empty_folder_is_removed() {
+        // given
+        let dir = tempfile::tempdir().expect("tempdir");
+        let empty = dir.path().join("empty");
+        let holding = dir.path().join("holding");
+        std::fs::create_dir_all(empty.join("cache/a")).expect("folders");
+        std::fs::create_dir_all(holding.join("cache")).expect("folders");
+        std::fs::write(holding.join("vm"), "x").expect("a file");
+
+        let elsewhere = dir.path().join("elsewhere");
+        let link = dir.path().join("link");
+        std::fs::create_dir_all(elsewhere.join("empty")).expect("folders");
+        std::os::unix::fs::symlink(&elsewhere, &link).expect("a link");
+
+        // when
+        remove_empty(&link);
+        remove_empty(&empty);
+        remove_empty(&holding);
+
+        // then
+        assert!(!empty.exists());
+        assert!(elsewhere.join("empty").is_dir(), "not through a link");
+        assert!(holding.join("vm").is_file());
     }
 
     #[test]

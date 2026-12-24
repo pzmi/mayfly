@@ -39,9 +39,9 @@ pub struct Runner {
 /// Everything `images.toml` pins.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pins {
-    /// Always pulled.
+    /// Pulled by the parts `linux`, `contracts` and `service`.
     pub linux: Image,
-    /// Pulled only with `--macos`.
+    /// Pulled only by the part `macos`.
     pub macos: Image,
     /// The runner release.
     pub runner: Runner,

@@ -9,7 +9,7 @@
 //!   the directory it serves from (`blobs/sha256/<hex>`, `manifests/<repository>/<reference>`,
 //!   `xtask`'s `hw01::registry`), which the world writes to publish;
 //! - `MAYFLY_HW01_CONTRACT`: the Linux contract image, `<registry>/mayfly-contract@<digest>`;
-//! - `MAYFLY_HW01_CONTRACT_MACOS`: with `--macos`, the macOS one in the same repository (empty
+//! - `MAYFLY_HW01_CONTRACT_MACOS`: with the part `macos`, the macOS one in the same repository (empty
 //!   otherwise);
 //! - `MAYFLY_HW01_RUNNER`, `MAYFLY_HW01_RUNNER_SHA256_LINUX_ARM64`,
 //!   `MAYFLY_HW01_RUNNER_SHA256_OSX_ARM64`: the pinned runner and its packages' checksums, one
@@ -20,7 +20,7 @@
 //! `memorySize` moved by an amount derived from `content`: a new config blob, a new manifest and
 //! so a new digest, every disk chunk shared. Drift serves one content's manifest under the digest
 //! of another's. A case that names a macOS guest gets the macOS contract image when the run has
-//! one (`--macos`) and the Linux one otherwise; IC-14, which needs a macOS base beside a Linux
+//! one (the part `macos`) and the Linux one otherwise; IC-14, which needs a macOS base beside a Linux
 //! one, runs only with the macOS image and the osx-arm64 pin, and is reported `not_run` without
 //! them. The base's guest selects the runner pin (`ImageConfig::runners`, per platform).
 //!
@@ -82,7 +82,7 @@ fn runner_pins() -> BTreeMap<RunnerPlatform, String> {
     .collect()
 }
 
-/// The macOS contract image's digest, when the run built one (`--macos`) and pins the osx-arm64
+/// The macOS contract image's digest, when the run built one (the part `macos`) and pins the osx-arm64
 /// package; otherwise every case gets the Linux image.
 fn macos_contract() -> Option<String> {
     std::env::var("MAYFLY_HW01_CONTRACT_MACOS")
@@ -480,7 +480,7 @@ fn should_pass_the_image_store_contract_when_tart_is_real() {
             verdict(
                 case.id(),
                 "not_run",
-                "needs --macos (a macOS contract image beside the Linux one) and the osx-arm64 \
+                "needs the parts contracts and macos together (a macOS contract image beside the Linux one) and the osx-arm64 \
                  runner pin",
             );
             continue;

@@ -5607,7 +5607,9 @@ Cites: ver §2, §5; fnd §9; ADRs 0015, 0026, 0037, 0038, 0039, 0058, 0082, 008
 SEC-02, DP-04 and DP-07 notes under HW-01. The owner decided on 2026-11-11 that the real-Tart
 lane is one command the owner runs on their Mac from a checkout (Rust and Tart installed), with
 no self-hosted runner. Agents build and test it against fake-tart; no agent runs it on real
-Tart (CLAUDE.md). `cargo xtask hw01 [--macos] [--service-mode --service-user <user>] [--report
+Tart (CLAUDE.md). It now runs in parts, says beforehand what each does, adds to one report after
+each check and can keep the images (`doc/hw01.md`; ADR 0015's proposed amendment); below is the
+card as first built, `cargo xtask hw01 [--macos] [--service-mode --service-user <user>] [--report
 <file>]`:
 - **A throwaway home.** It creates a `TART_HOME` in a fresh temp dir (`0700`, checked as ADR 0087
   checks mayfly's private home) and passes it explicitly to every `tart` call; it never reads or
@@ -5672,20 +5674,34 @@ check` green.
 
 #### HW-01 (owner) Real Tart checks: run `cargo xtask hw01` and send the report
 Reworked by the owner's decision of 2026-11-11: no self-hosted runner. (owner) on the Mac, from a
-checkout at the commit to check, runs `cargo xtask hw01` (with `--macos` for the macOS image
-checks, `--service-mode --service-user <user>` for the launchd check) and sends the report back.
+checkout at the commit to check, runs the parts of `cargo xtask hw01`, `host homes` first, and
+sends the one report back (`doc/hw01.md`).
 Agents turn the report into fixtures and fixes, each in its own task; a `fail` or `not_run` stays
 listed here until a later report passes it. Before the first run, (owner) confirms the runner pin
 of `tools/hw01/images.toml` (`[runners."2.338.2"]` with its `linux-arm64` and `osx-arm64` package
 checksums, computed from github.com's release downloads and not yet cross-checked) against the
 v2.338.2 release page. `hardware.yml` is optional: should the owner register
-a self-hosted runner later, it runs the same command and uploads the report. What the command
-confirms, by the task that asked for it:
-OPS-01C: the two-home checks its card lists under "(owner, on the Mac)"; `cargo xtask hw01` does
-not run them yet.
-ES-14: the cost of one journal commit with `fullfsync` and `checkpoint_fullfsync` on and off (median,
-99th percentile, internal drive), and that a commit calls `fcntl(F_FULLFSYNC)`; `cargo xtask hw01` does
-not run it yet (`doc/hw01.md`).
+a self-hosted runner later, it runs the same command and uploads the report. What is asked and
+where it is answered ("planned": no part does it yet):
+
+| Task | What is asked | Where |
+|:--|:--|:--|
+| TART-01 | `tart --version` | `host` |
+| OPS-01 | `pmset -g custom` as printed and through `doctor`; `launchctl print` of an unknown job exits 113 | `host` |
+| ES-14 | what a journal commit costs with both full-flush settings on and off (median, 99th percentile) | `host` |
+| ES-14 | that a commit calls `fcntl(F_FULLFSYNC)` | by hand (`fs_usage`) |
+| OPS-01C | a missing home; `list` in a new home makes no `vms`, `create` does; two homes; a renamed home and its file identities; a home on an unmounted volume | `homes` |
+| OPS-01C | `tart stop` and `tart exec` on a running VM of a second and of a renamed home; that `tart pull` makes no `vms` | `linux` (planned) |
+| OPS-01C | launchd's retries on the mendable exits | `service` (planned) |
+| TART-01, DEC-01, DP-07 | the Tart command line, the run lock, the cache, `tart exec`, `install-runner` | `linux`, `macos` |
+| DP-04, DP-07 | the `VmProvider` and `ImageStore` contracts (IC-14 with `macos` too) | `contracts` |
+| SEC-02 | the `SecretProvider` contract and `security -w` | `keychain` |
+| DP-07 | a VM under a launchd daemon of a dedicated user | `service` |
+| IMG-01 | inherited descriptors, the exec's end, the config's bytes, an agent that is not up | `linux`, `macos` (planned) |
+| IMG-01 | `brew install`, then a start of `mayflyd` | by hand |
+| E2E-02 | what one `status` costs at 5, 2 and 1 s with two VMs | `linux` (planned) |
+
+In detail:
 DEC-01: also verifies `tart set --random-mac` and MAC read-back, `tart exec -i`, the run lock and
 its PID, shim survival across a daemon kill and `tart stop` semantics.
 SEC-02: also runs the generic `SecretProvider` contract (SP-01..SP-08) on the real Keychain

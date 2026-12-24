@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::Value;
 
+use super::last::{self, Last};
+use super::parts::Part;
 use super::redact::Identity;
 use super::session::Entry;
 use super::{Env, Hooks, Options, execute, supported};
@@ -68,6 +70,108 @@ fn pins(dir: &Path) -> PathBuf {
     path
 }
 
+/// An executable script at `path`, written by a child: a file this process had open for writing
+/// while another test's thread forked could not be run ("text file busy").
+fn script(path: &Path, text: &str) {
+    let mut write = Command::new("/bin/sh")
+        .args(["-c", r#"cat > "$0" && chmod 755 "$0""#])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("sh");
+    let mut stdin = write.stdin.take().expect("its stdin");
+    std::io::Write::write_all(&mut stdin, text.as_bytes()).expect("a script");
+    drop(stdin);
+    assert!(write.wait().expect("sh").success());
+}
+
+/// The programs a run uses besides `tart`, as scripts. `tart` is the fake, unless its `TART_HOME` is
+/// not in the run's folder or on its volume: then nothing runs, and `strays` names the call.
+fn programs(root: &Path) {
+    let scripts = [
+        (
+            "tart",
+            r#"case "$TART_HOME" in
+"$ROOT"/volumes/*) # nobody but root makes a folder beside the volumes
+  [ -d "${TART_HOME%/home}" ] || { echo "Error: Permission denied" >&2; exit 1; } ;;
+esac
+case "$TART_HOME" in
+*..*) ;;
+"$ROOT"/tmp/mayfly-hw01-*/* | "$ROOT"/mayfly-hw01-images/mayfly-hw01-*/* | \
+"$ROOT"/volumes/mayfly-hw01-*/*) exec "$FAKE" "$@" ;;
+esac
+echo "TART_HOME=$TART_HOME tart $*" >> "$ROOT/strays"
+exit 97"#,
+        ),
+        // the disk image is a folder, moved to where it is mounted: under its name, or the one in
+        // `other-name`; `busy` holds how often it cannot be unmounted yet
+        (
+            "hdiutil",
+            r#"echo "$*" >> "$ROOT/hdiutil.log"
+for last; do :; done
+case "$1" in
+create) mkdir "$last" "$last/content" && echo "$9" > "$last/name" ;;
+attach) at="$ROOT/volumes/$(cat "$ROOT/other-name" 2>/dev/null || cat "$last/name")"
+  [ ! -e "$at" ] && mv "$last/content" "$at" && echo "$last" > "$ROOT/attached" &&
+  echo "$at" > "$ROOT/mounted" && printf '/dev/disk9s1\tApple_APFS\t%s\n' "$at" ;;
+info) echo '<?xml version="1.0"?><plist version="1.0"><dict><key>images</key><array>'
+  [ ! -e "$ROOT/attached" ] || echo "<dict><key>image-path</key><string>$(cat "$ROOT/attached")</string>
+<key>system-entities</key><array><dict><key>dev-entry</key><string>/dev/disk9s1</string></dict>
+<dict><key>dev-entry</key><string>/dev/disk9</string></dict>
+$([ -e "$ROOT/no-mount-point" ] || echo "<dict><key>dev-entry</key><string>/dev/disk10s1</string>
+<key>mount-point</key><string>$(cat "$ROOT/mounted" 2>/dev/null)</string></dict>")</array></dict>"
+  [ ! -e "$ROOT/other-image" ] || echo "<dict><key>image-path</key><string>$ROOT/other.dmg</string>
+<key>system-entities</key><array><dict><key>dev-entry</key><string>/dev/disk9</string></dict></array></dict>"
+  echo '</array></dict></plist>' ;;
+detach) if [ -e "$ROOT/refuses-and-detaches" ]; then
+    rm "$ROOT/attached"; echo > "$ROOT/other-image"
+    echo 'hdiutil: detach timed out' >&2; exit 16
+  fi
+  busy=$(cat "$ROOT/busy" 2>/dev/null || echo 0)
+  if [ "$busy" -gt 0 ]; then
+    echo $((busy - 1)) > "$ROOT/busy"; echo 'hdiutil: detach failed - Resource busy' >&2; exit 16
+  fi
+  at=$(cat "$ROOT/mounted")
+  [ "$last" = /dev/disk9 ] || [ "$last" = "$at" ] || exit 1
+  mv "$at" "$(cat "$ROOT/attached")/content" && rm "$ROOT/attached" "$ROOT/mounted" ;;
+esac"#,
+        ),
+        (
+            "pmset",
+            "printf 'Battery Power:\n sleep 1 (sleep prevented by powerd)\nAC Power:\n sleep 0\n'",
+        ),
+        ("launchctl", "echo 'Could not find service' >&2; exit 113"),
+        (
+            "mayfly",
+            r#"[ "$*" = "doctor --json" ] || exit 64
+echo '{"checks": [{"name": "sleep", "verdict": "fail", "detail": "the host sleeps (Battery Power after 1 min)"}]}'
+exit 1"#,
+        ),
+        // `cargo test` prints what the journal's test prints; a build and a suite only succeed
+        (
+            "cargo",
+            r#"[ -n "$MAYFLY_HW01_JOURNAL_DIR" ] || exit 0
+[ -d "$MAYFLY_HW01_JOURNAL_DIR" ] || exit 1
+echo 'test append::tests::x ... hw01-case journal-commit-cost pass {"commits_each":500}'"#,
+        ),
+    ];
+    let bin = root.join("bin");
+    std::fs::create_dir(&bin).expect("bin");
+    for (name, body) in scripts {
+        let text = format!(
+            "#!/bin/sh
+ROOT='{}'
+FAKE='{}'
+echo \"$0 $*\" >> \"$ROOT/calls\"
+{body}
+",
+            root.display(),
+            fake_tart().display()
+        );
+        script(&bin.join(name), &text);
+    }
+}
+
 /// What a test captured at `remove-run-dir`: the record and the fake's invocation log.
 #[derive(Default)]
 struct Captured {
@@ -77,6 +181,9 @@ struct Captured {
 
 struct World {
     dir: tempfile::TempDir,
+    /// The directory's real path.
+    root: PathBuf,
+    said: Rc<RefCell<Vec<String>>>,
     caller_home: PathBuf,
     captured: Rc<RefCell<Captured>>,
     interrupt: Arc<AtomicBool>,
@@ -96,8 +203,13 @@ impl World {
             std::fs::set_permissions(above, std::os::unix::fs::PermissionsExt::from_mode(0o700))
                 .expect("a private folder");
         }
+        let root = dir.path().canonicalize().expect("a real path");
+        std::fs::create_dir(root.join("volumes")).expect("volumes");
+        programs(&root);
         Self {
             dir,
+            root,
+            said: Rc::new(RefCell::new(Vec::new())),
             caller_home,
             captured: Rc::new(RefCell::new(Captured::default())),
             interrupt: Arc::new(AtomicBool::new(false)),
@@ -139,33 +251,76 @@ impl World {
                 std::fs::write(home.join("faults.toml"), &faults).expect("faults");
             }
         };
+        let bin = self.root.join("bin");
+        let said = Rc::clone(&self.said);
         Env {
-            tart: fake_tart(),
-            cargo: PathBuf::from("/bin/true"),
+            tart: bin.join("tart"),
+            cargo: bin.join("cargo"),
+            mayfly: bin.join("mayfly"),
+            pmset: Some(bin.join("pmset")),
+            launchctl: Some(bin.join("launchctl")),
+            hdiutil: Some(bin.join("hdiutil")),
+            volumes: self.root.join("volumes"),
             security: None,
             sudo: None,
             repo: crate::repo::root(),
             pins: pins(self.dir.path()),
+            last: self.last(),
             temp_parent: self.dir.path().join("tmp"),
+            keep_parent: self.root.join("mayfly-hw01-images"),
+            out: RefCell::new(Box::new(std::io::sink())),
+            pause: std::time::Duration::ZERO,
             caller_homes: vec![self.caller_home.clone()],
             identity,
             user_env: vec![("PATH".into(), "/usr/bin:/bin".into())],
             interrupt: Arc::clone(&self.interrupt),
-            run_id: "t1".to_owned(),
+            run_id: "0a1b2c3d".to_owned(),
             hooks: Hooks {
                 on_home: Some(Box::new(on_home)),
                 on_step: Some(Box::new(on_step)),
+                on_say: Some(Box::new(move |text| {
+                    said.borrow_mut().push(text.to_owned())
+                })),
             },
         }
     }
 
+    /// Every part that needs no flag.
     fn options(&self) -> Options {
+        self.only(&[Part::Linux, Part::Contracts, Part::Keychain])
+    }
+
+    fn only(&self, parts: &[Part]) -> Options {
         Options {
-            macos: false,
-            service_user: None,
+            parts: parts.to_vec(),
             report: Some(self.dir.path().join("report.json")),
-            cleanup: None,
+            ..Options::default()
         }
+    }
+
+    fn last(&self) -> PathBuf {
+        self.dir.path().join("last.json")
+    }
+
+    fn written(&self) -> Value {
+        let text = std::fs::read(self.dir.path().join("report.json")).expect("the report");
+        serde_json::from_slice(&text).expect("JSON")
+    }
+
+    /// The run directories that are there.
+    fn run_dirs(&self) -> Vec<PathBuf> {
+        ["tmp", "mayfly-hw01-images"]
+            .iter()
+            .filter_map(|folder| std::fs::read_dir(self.root.join(folder)).ok())
+            .flatten()
+            .map(|entry| entry.expect("an entry").path())
+            .collect()
+    }
+
+    /// No `tart` was asked about a home that is not the run's.
+    fn assert_no_strays(&self) {
+        let strays = std::fs::read_to_string(self.root.join("strays")).unwrap_or_default();
+        assert_eq!(strays, "", "calls outside the run's homes");
     }
 
     /// The VM names the fake was asked to stop or delete.
@@ -196,10 +351,18 @@ impl World {
     }
 
     fn assert_clean(&self) {
+        let calls = std::fs::read_to_string(self.root.join("calls")).unwrap_or_default();
+        assert!(!calls.contains("-force"), "nothing is forced: {calls}");
         let left: Vec<_> = std::fs::read_dir(self.dir.path().join("tmp"))
             .expect("tmp")
             .collect();
         assert!(left.is_empty(), "the run directory is gone: {left:?}");
+        assert!(!self.last().exists(), "and nothing points to it");
+        let kept = self.root.join("mayfly-hw01-images");
+        assert!(!kept.exists(), "nor is there a folder for kept images");
+        let volumes = std::fs::read_dir(self.root.join("volumes")).expect("volumes");
+        assert_eq!(volumes.count(), 0, "nothing is mounted");
+        self.assert_no_strays();
         let caller = tart_in(&self.caller_home, &["get", "caller-vm", "--format", "json"]);
         assert!(caller.status.success(), "the caller's VM is untouched");
         let removed = self.removed();
@@ -242,10 +405,11 @@ fn image_name(entry: &Entry) -> Option<String> {
 }
 
 fn status(report: &Value, id: &str) -> (String, String) {
-    let check = report["checks"]
-        .as_array()
-        .expect("checks")
-        .iter()
+    let check = report["parts"]
+        .as_object()
+        .expect("parts")
+        .values()
+        .flat_map(|part| part["checks"].as_array().expect("checks"))
         .find(|c| c["id"] == id)
         .unwrap_or_else(|| panic!("no check {id}"));
     (
@@ -265,15 +429,22 @@ fn should_refuse_to_start_when_the_system_is_not_macos() {
     // then
     assert!(verdicts[0].is_err() && verdicts[1].is_err() && verdicts[2].is_ok());
     #[cfg(not(target_os = "macos"))]
-    assert_eq!(super::run(&Options::default()), 2);
+    {
+        let options = |parts: &[Part]| Options {
+            parts: parts.to_vec(),
+            yes: true,
+            ..Options::default()
+        };
+        assert_eq!(super::run(&options(&[Part::Host])), 2);
+        assert_eq!(super::run(&options(&[])), 0, "the list");
+    }
 }
 
 #[test]
 fn should_delete_exactly_the_record_when_a_check_fails_midway() {
     // given: the Linux base never boots
     let world = World::new();
-    let faults =
-        "[[rule]]\ncommand = \"run\"\nvm = \"hw01-t1-linux\"\naction = \"fail_before_effect\"\n";
+    let faults = "[[rule]]\ncommand = \"run\"\nvm = \"hw01-0a1b2c3d-linux\"\naction = \"fail_before_effect\"\n";
     let env = world.env(faults, Identity::default(), None);
 
     // when
@@ -286,13 +457,13 @@ fn should_delete_exactly_the_record_when_a_check_fails_midway() {
     assert_eq!(status(&outcome.report, "exec-guest").0, "not_run");
     let recorded = world.recorded(vm_name);
     assert!(
-        recorded.contains("hw01-t1-linux") && recorded.contains("mfb-contract"),
+        recorded.contains("hw01-0a1b2c3d-linux") && recorded.contains("mfb-contract"),
         "{recorded:?}"
     );
     let deleted: BTreeSet<String> = world
         .removed()
         .into_iter()
-        .filter(|n| !n.starts_with("hw01-t1-absent"))
+        .filter(|n| !n.starts_with("hw01-0a1b2c3d-absent"))
         // The planted VM goes only in the final sweep of the run's home, and is reported.
         .filter(|n| n != "foreign-vm")
         .collect();
@@ -319,18 +490,15 @@ fn should_clean_up_and_stop_its_vm_when_the_run_is_interrupted() {
 
     // then
     assert_eq!(outcome.code, 130);
-    assert_eq!(outcome.report["interrupted"], true);
+    let parts = &outcome.report["parts"];
+    assert_eq!(parts["linux"]["state"], "interrupted");
+    assert!(parts.get("contracts").is_none(), "it never began");
     assert_ne!(status(&outcome.report, "run-lock-holder").0, "not_run");
     assert_ne!(status(&outcome.report, "exec-guest").0, "pass", "cut short");
-    for id in [
-        "exec-interactive-redirected",
-        "vm-provider-contract",
-        "IC-01",
-        "launchd-service-mode",
-    ] {
+    for id in ["exec-interactive-redirected", "install-runner-linux"] {
         assert_eq!(status(&outcome.report, id).0, "not_run", "{id}");
     }
-    assert!(world.removed().contains("hw01-t1-linux"));
+    assert!(world.removed().contains("hw01-0a1b2c3d-linux"));
     assert_only_the_swept_foreign_vm(&outcome.leftovers);
     world.assert_clean();
 }
@@ -339,7 +507,7 @@ fn should_clean_up_and_stop_its_vm_when_the_run_is_interrupted() {
 fn should_report_the_image_store_contract_not_run_when_its_image_cannot_be_built() {
     // given: installing the test launcher into the contract source fails
     let world = World::new();
-    let faults = "[[rule]]\ncommand = \"exec\"\nvm = \"hw01-t1-contract\"\narg0 = \"sudo\"\n\
+    let faults = "[[rule]]\ncommand = \"exec\"\nvm = \"hw01-0a1b2c3d-contract\"\narg0 = \"sudo\"\n\
                   action = \"fail_before_effect\"\n";
     let env = world.env(faults, Identity::default(), None);
 
@@ -365,7 +533,7 @@ fn should_find_no_planted_identity_when_the_report_is_written() {
          8e:22:11:00:aa:01";
     let token = super::redact::planted_token();
     let faults = format!(
-        "[[rule]]\ncommand = \"get\"\nvm = \"hw01-t1-absent\"\naction = \"fail_before_effect\"\n\
+        "[[rule]]\ncommand = \"get\"\nvm = \"hw01-0a1b2c3d-absent\"\naction = \"fail_before_effect\"\n\
          exit_code = 2\nstderr = \"does not exist on {planted}\"\n\
          [[rule]]\ncommand = \"exec\"\narg0 = \"uname\"\njob_stdout = \"Linux {token}\"\n"
     );
@@ -376,6 +544,8 @@ fn should_find_no_planted_identity_when_the_report_is_written() {
         serial: Some("C02XK1ABJG5H".to_owned()),
         hardware_uuid: Some("A1B2C3D4-0000-1111-2222-333344445555".to_owned()),
         service_user: None,
+        volumes: vec!["Backup of Pat".to_owned()],
+        checkout: Vec::new(),
     };
     let env = world.env(&faults, identity, None);
 
@@ -403,7 +573,7 @@ fn should_find_no_planted_identity_when_the_report_is_written() {
     );
     assert!(written.contains("<home>/Library/x"), "{written}");
     assert!(
-        !super::redact::Redactor::new(&Identity::default(), world.dir.path(), &[])
+        !super::redact::Redactor::new(&Identity::default(), world.dir.path(), &[], &[])
             .text(&written)
             .contains(&token)
     );
@@ -426,14 +596,18 @@ fn should_delete_what_a_crashed_run_recorded_when_cleanup_replays_it() {
     // suite left in the run's home, and a VM in the caller's home
     let world = World::new();
     let env = world.env("", Identity::default(), None);
-    let run_dir = world.dir.path().join("tmp").join("mayfly-hw01-crashed");
+    let run_dir = world
+        .dir
+        .path()
+        .join("tmp")
+        .join("mayfly-hw01-0a1b2c3d-crashd");
     let home = run_dir.join("home");
     for dir in [&run_dir, &home] {
         std::fs::create_dir(dir).expect("mkdir");
         std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .expect("chmod");
     }
-    for name in ["hw01-t1-linux", "left-by-a-suite"] {
+    for name in ["hw01-0a1b2c3d-linux", "left-by-a-suite"] {
         assert!(
             tart_in(&home, &["create", name, "--linux"])
                 .status
@@ -442,15 +616,22 @@ fn should_delete_what_a_crashed_run_recorded_when_cleanup_replays_it() {
     }
     std::fs::write(
         run_dir.join("record.jsonl"),
-        "{\"kind\":\"vm\",\"name\":\"hw01-t1-linux\"}\n",
+        "{\"kind\":\"vm\",\"name\":\"hw01-0a1b2c3d-linux\"}\n",
     )
     .expect("record");
+    let crashed = Last {
+        run_dir: run_dir.clone(),
+        kept: false,
+    };
+    last::save(&env.last, &crashed).expect("the note of it");
 
-    // when
-    let code = super::clean_up(&env, &run_dir);
+    // when: no directory is named
+    let code = super::clean_up(&env, None);
 
     // then
     assert!(!run_dir.exists(), "the run directory is gone");
+    assert!(!env.last.exists(), "and nothing points to it");
+    assert_eq!(super::clean_up(&env, None), 0, "nothing is left to do");
     assert_eq!(
         code, 0,
         "the unrecorded VM was stopped and deleted, and reported"
@@ -472,9 +653,864 @@ fn should_refuse_a_directory_when_it_is_not_a_run_of_hw01() {
     std::fs::write(other.join("keep"), "x").expect("file");
 
     // when
-    let code = super::clean_up(&env, &other);
+    let code = super::clean_up(&env, Some(&other));
 
     // then
     assert_eq!(code, 2);
     assert!(other.join("keep").exists(), "nothing removed");
+}
+
+#[test]
+fn should_answer_every_check_when_the_parts_without_an_image_run() {
+    // given
+    let world = World::new();
+    let env = world.env("", Identity::default(), None);
+
+    // when
+    let outcome = execute(&env, &world.only(&[Part::Homes, Part::Host]));
+
+    // then
+    assert_eq!(
+        outcome.leftovers.len(),
+        1,
+        "the planted VM: {:?}",
+        outcome.leftovers
+    );
+    for id in [
+        "tart-version",
+        "sleep-settings",
+        "launchctl-unknown-job",
+        "journal-commit-cost",
+        "home-missing",
+        "home-new-makes-no-vms",
+        "homes-two",
+        "home-renamed",
+        "volume-unmounted",
+    ] {
+        assert_eq!(
+            status(&outcome.report, id).0,
+            "pass",
+            "{:#}",
+            outcome.report
+        );
+    }
+    let parts = &outcome.report["parts"];
+    let names: Vec<&String> = parts.as_object().expect("parts").keys().collect();
+    assert_eq!(names, ["homes", "host"], "no other part has a row");
+    assert_eq!(parts["host"]["state"], "finished");
+    let text = outcome.report.to_string();
+    assert!(
+        text.contains("sleep prevented by <program>"),
+        "as printed, but for the programs: {text}"
+    );
+    assert!(text.contains("commits_each"), "{text}");
+    assert_eq!(outcome.report, world.written());
+    assert!(world.recorded(image_name).is_empty(), "nothing was pulled");
+    let said = world.said.borrow();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("removable volume, allow it"), "{said:?}");
+    world.assert_clean();
+}
+
+#[test]
+fn should_go_on_with_the_other_homes_when_tart_answers_otherwise() {
+    // given: deleting a VM fails in the home where that is tried
+    let world = World::new();
+    let mut env = world.env("", Identity::default(), None);
+    let odd = world.root.join("bin/odd-tart");
+    let tart = world.root.join("bin/tart");
+    let text = format!(
+        "#!/bin/sh\ncase \"$1 $TART_HOME\" in \"delete \"*/homes/b) echo no >&2; exit 1 ;; esac\nexec '{}' \"$@\"\n",
+        tart.display()
+    );
+    script(&odd, &text);
+    env.tart = odd;
+
+    // when
+    let outcome = execute(&env, &world.only(&[Part::Homes]));
+
+    // then
+    assert_eq!(outcome.code, 1);
+    assert_eq!(status(&outcome.report, "homes-two").0, "fail");
+    for id in ["home-renamed", "volume-unmounted"] {
+        assert_eq!(status(&outcome.report, id).0, "pass", "{id}");
+    }
+    world.assert_clean();
+}
+
+#[test]
+fn should_unmount_its_volume_when_the_check_that_mounted_it_fails() {
+    // given: no VM can be made on the volume
+    let world = World::new();
+    let mut env = world.env("", Identity::default(), None);
+    let odd = world.root.join("bin/odd-tart");
+    let text = format!(
+        "#!/bin/sh\ncase \"$1 $TART_HOME\" in \"create \"*/volumes/*) exit 1 ;; esac\nexec '{}' \"$@\"\n",
+        world.root.join("bin/tart").display()
+    );
+    script(&odd, &text);
+    env.tart = odd;
+
+    // when
+    let outcome = execute(&env, &world.only(&[Part::Homes]));
+
+    // then
+    assert_eq!(status(&outcome.report, "volume-unmounted").0, "fail");
+    let log = std::fs::read_to_string(world.root.join("hdiutil.log")).expect("a log");
+    let verbs: Vec<&str> = log.lines().filter_map(|l| l.split(' ').next()).collect();
+    assert_eq!(
+        verbs,
+        ["create", "attach", "info", "info", "detach", "info"],
+        "{log}"
+    );
+    world.assert_clean();
+}
+
+#[test]
+fn should_mount_its_volume_again_when_tart_made_a_folder_in_its_place() {
+    // given: a Tart that can make folders where volumes are mounted
+    let world = World::new();
+    let mut env = world.env("", Identity::default(), None);
+    let odd = world.root.join("bin/odd-tart");
+    let text = format!(
+        "#!/bin/sh\ncase \"$TART_HOME\" in */volumes/*)\n  [ -d \"${{TART_HOME%/home}}\" ] || {{ mkdir -p \"$TART_HOME/cache\"; echo '[]'; exit 0; }} ;;\nesac\nexec '{}' \"$@\"\n",
+        world.root.join("bin/tart").display()
+    );
+    script(&odd, &text);
+    env.tart = odd;
+
+    // when
+    let outcome = execute(&env, &world.only(&[Part::Homes]));
+
+    // then: it is said, removed, and the volume is where it was
+    let part = &outcome.report["parts"]["homes"];
+    let check = part["checks"]
+        .as_array()
+        .and_then(|c| c.last())
+        .expect("a check");
+    assert_eq!(
+        (&check["id"], &check["status"]),
+        (&"volume-unmounted".into(), &"pass".into())
+    );
+    assert_eq!(check["evidence"][0]["unmounted"], "absent");
+    assert_eq!(check["evidence"][0]["after_list"]["folder"], true);
+    assert_eq!(
+        check["evidence"][1]["vms_while_unmounted"],
+        serde_json::json!([])
+    );
+    world.assert_clean();
+}
+
+#[test]
+fn should_have_written_every_earlier_check_when_a_run_is_cut_off() {
+    // given: what the file holds when a later check starts is what a crash would leave
+    let world = World::new();
+    let mut env = world.env("", Identity::default(), None);
+    let seen = Rc::new(RefCell::new(None));
+    let file = world.dir.path().join("report.json");
+    let on_step = env.hooks.on_step.take().expect("a hook");
+    let at = Rc::clone(&seen);
+    env.hooks.on_step = Some(Box::new(move |step, home| {
+        if step == "homes-two" {
+            let text = std::fs::read(&file).expect("a report");
+            let report: Value = serde_json::from_slice(&text).expect("a whole one");
+            *at.borrow_mut() = Some(report);
+        }
+        on_step(step, home);
+    }));
+
+    // when
+    let _outcome = execute(&env, &world.only(&[Part::Homes]));
+
+    // then
+    let report = seen.borrow().clone().expect("the check started");
+    super::report::validate(&report).expect("schema");
+    let homes = &report["parts"]["homes"];
+    assert_eq!(homes["state"], "unfinished");
+    let ids: Vec<&str> = homes["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .filter_map(|c| c["id"].as_str())
+        .collect();
+    assert_eq!(ids, ["home-missing", "home-new-makes-no-vms"]);
+}
+
+#[test]
+fn should_refuse_a_new_part_when_an_earlier_run_was_not_cleaned_up() {
+    // given
+    let world = World::new();
+    let env = world.env("", Identity::default(), None);
+    let run_dir = world.root.join("tmp/mayfly-hw01-crashed");
+    std::fs::create_dir(&run_dir).expect("mkdir");
+    let crashed = Last {
+        run_dir: run_dir.clone(),
+        kept: false,
+    };
+    last::save(&env.last, &crashed).expect("the note of it");
+
+    // when
+    let refused = super::prepare(&env, &world.only(&[Part::Homes])).map(|_| ());
+    let code = execute(&env, &world.only(&[Part::Homes])).code;
+    std::fs::remove_dir(&run_dir).expect("removed by hand");
+    let after = super::prepare(&env, &world.only(&[Part::Homes])).map(|_| ());
+
+    // then
+    let why = refused.expect_err("refused");
+    assert!(why.contains("cargo xtask hw01 --cleanup"), "{why}");
+    assert_eq!(code, 2);
+    assert_eq!(world.run_dirs().len(), 0, "nothing was made");
+    assert_eq!(after, Ok(()), "a folder that is gone stops nobody");
+}
+
+#[test]
+fn should_leave_a_run_alone_when_it_still_goes_on() {
+    // given: a run whose process lives
+    let world = World::new();
+    let env = world.env("", Identity::default(), None);
+    let pins = super::pins::load(&env.pins).expect("pins");
+    let session = super::session::Session::create(&env, pins, false).expect("a run");
+
+    // when
+    let code = super::clean_up(&env, None);
+
+    // then
+    assert_eq!(code, 2);
+    assert!(session.home.is_dir(), "untouched");
+}
+
+#[test]
+fn should_keep_only_the_images_for_the_next_run_when_asked_to() {
+    // given
+    let world = World::new();
+    let env = world.env("", Identity::default(), None);
+    let keep = Options {
+        keep_downloads: true,
+        ..world.only(&[Part::Linux])
+    };
+
+    // when: a run keeps them, and one that does not ask finds them and leaves them
+    let first = execute(&env, &keep);
+    let kept = world.run_dirs();
+    let note = last::load(&env.last).expect("a note");
+    let left: BTreeSet<String> = std::fs::read_dir(&kept[0])
+        .expect("the run directory")
+        .map(|e| {
+            e.expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    let vms = tart_in(&kept[0].join("home"), &["list", "--quiet"]);
+    let next = super::prepare(&env, &world.only(&[Part::Linux])).expect("it may start");
+    let second = execute(&env, &world.only(&[Part::Linux]));
+    let still = world.run_dirs();
+
+    // then: not where macOS deletes old files
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].parent(), Some(env.keep_parent.as_path()));
+    assert_eq!(
+        note,
+        Some(Last {
+            run_dir: kept[0].clone(),
+            kept: true
+        })
+    );
+    assert_eq!(
+        left,
+        ["home", "lock", "record.jsonl"].map(str::to_owned).into()
+    );
+    let vms = String::from_utf8_lossy(&vms.stdout).into_owned();
+    let lines: Vec<&str> = vms.lines().collect();
+    assert_eq!(lines.len(), 1, "the image and no VM: {vms}");
+    assert!(lines[0].starts_with("registry.example/linux"), "{vms}");
+    assert!(next.plan.contains("are used again"), "{}", next.plan);
+    let reused =
+        |outcome: &super::Outcome| outcome.report["parts"]["linux"]["images_were_kept"].as_bool();
+    assert_eq!((reused(&first), reused(&second)), (Some(false), Some(true)));
+    assert_eq!(still, kept, "only a cleanup removes them");
+    assert_eq!(super::clean_up(&env, None), 0);
+    world.assert_clean();
+}
+
+#[test]
+fn should_name_each_command_first_when_it_uses_sudo() {
+    // given: a sudo that notes its arguments and makes what `mktemp` would
+    let world = World::new();
+    let mut env = world.env("", Identity::default(), None);
+    let sudo = world.root.join("bin/sudo");
+    let text = format!(
+        "#!/bin/sh\necho \"$*\" >> '{}/sudo.log'\n[ \"$2\" != mktemp ]\n",
+        world.root.display()
+    );
+    script(&sudo, &text);
+    env.sudo = Some(sudo);
+    let options = Options {
+        service_user: Some("nobody".to_owned()),
+        ..world.only(&[])
+    };
+
+    // when
+    let outcome = execute(&env, &options);
+
+    // then: the folder was refused, so nothing after it ran
+    let log = std::fs::read_to_string(world.root.join("sudo.log")).expect("sudo ran");
+    let ran: Vec<&str> = log.lines().collect();
+    assert_eq!(ran.len(), 2, "{log}");
+    assert_eq!(ran[0], "-v");
+    let said = world.said.borrow();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].contains("password"), "{said:?}");
+    let command = ran[1].strip_prefix("-n ").expect("never asks by itself");
+    assert_eq!(
+        said[1],
+        format!("sudo, to make the service's folder: {command}")
+    );
+    assert_eq!(status(&outcome.report, "launchd-service-mode").0, "fail");
+    world.assert_clean();
+}
+
+#[test]
+fn should_list_every_part_and_start_nothing_when_none_is_named() {
+    // given
+    let pins = super::pins::load(&crate::repo::root().join("tools/hw01/images.toml"));
+
+    // when
+    let list = super::list(&pins.expect("the committed pins"));
+
+    // then
+    for part in super::parts::ALL {
+        assert!(list.contains(&format!("\n{}\n", part.name())), "{list}");
+    }
+    assert!(list.contains("cargo xtask hw01 host homes"), "{list}");
+}
+
+#[test]
+fn should_notice_when_tart_is_asked_about_a_home_that_is_not_the_runs() {
+    // given: a missing `TART_HOME`, the caller's own, and one reached from the run's folder
+    let world = World::new();
+    let tart = world.root.join("bin/tart");
+    let run = world.root.join("tmp/mayfly-hw01-x/../../caller-home");
+    let homes = [None, Some(world.caller_home.clone()), Some(run)];
+
+    // when
+    let codes = homes.map(|home| {
+        let mut call = Command::new(&tart);
+        call.env_remove("TART_HOME").arg("list");
+        call.envs(home.map(|home| ("TART_HOME", home)));
+        call.status().expect("the script").code()
+    });
+
+    // then
+    assert_eq!(codes, [Some(97); 3]);
+    let strays = std::fs::read_to_string(world.root.join("strays")).expect("noted");
+    assert_eq!(strays.lines().count(), 3, "{strays}");
+}
+
+/// A `tart` that runs `case` first, a shell `case` on `"$1 $TART_HOME"`, and else is the world's.
+fn odd_tart(world: &World, case: &str) -> PathBuf {
+    let odd = world.root.join("bin/odd-tart");
+    let text = format!(
+        "#!/bin/sh\ncase \"$1 $TART_HOME\" in {case} esac\nexec '{}' \"$@\"\n",
+        world.root.join("bin/tart").display()
+    );
+    script(&odd, &text);
+    odd
+}
+
+fn evidence(report: &Value, id: &str) -> Value {
+    let checks = report["parts"].as_object().expect("parts").values();
+    checks
+        .flat_map(|part| part["checks"].as_array().expect("checks"))
+        .find(|check| check["id"] == id)
+        .map_or(Value::Null, |check| check["evidence"].clone())
+}
+
+/// The directory of a run that crashed, with `record`, and the note of it.
+fn crashed(world: &World, record: Option<&str>) -> PathBuf {
+    let run_dir = world.root.join("tmp/mayfly-hw01-0a1b2c3d-crashd");
+    for dir in [&run_dir, &run_dir.join("home")] {
+        std::fs::create_dir(dir).expect("mkdir");
+        std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .expect("chmod");
+    }
+    if let Some(record) = record {
+        std::fs::write(run_dir.join("record.jsonl"), record).expect("record");
+    }
+    let last = Last {
+        run_dir: run_dir.clone(),
+        kept: false,
+    };
+    last::save(&world.last(), &last).expect("the note of it");
+    run_dir
+}
+
+/// What the owner reads, for a test to read.
+#[derive(Clone, Default)]
+struct Page(Rc<RefCell<Vec<u8>>>);
+
+impl std::io::Write for Page {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Page {
+    fn of(env: &Env) -> Self {
+        let page = Self::default();
+        *env.out.borrow_mut() = Box::new(page.clone());
+        page
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.borrow()).into_owned()
+    }
+}
+
+#[test]
+fn should_report_tarts_own_words_when_a_renamed_home_is_refused() {
+    // given: Tart fails in the home after its renaming, in one call in words and in one with an
+    // answer nobody expected
+    let world = World::new();
+    let mut env = world.env("", Identity::default(), None);
+    let case = "\"list \"*/homes/after) echo 'this home was moved' >&2; exit 3 ;;\n\
+                \"get \"*/homes/after) echo '{\"State\": \"odd\"}'; exit 0 ;;";
+    env.tart = odd_tart(&world, case);
+
+    // when
+    let outcome = execute(&env, &world.only(&[Part::Homes]));
+
+    // then
+    assert_eq!(status(&outcome.report, "home-renamed").0, "fail");
+    let said = &evidence(&outcome.report, "home-renamed")[0];
+    assert_eq!(
+        said["listed_after"]["answered"], "exit 3: this home was moved",
+        "{said:#}"
+    );
+    assert_eq!(said["vm"]["mac_same"], Value::Null, "not known: {said:#}");
+    assert_eq!(said["vm"]["get_said"][1]["printed"], "{\"State\": \"odd\"}");
+    assert_eq!(said["vm"]["device_and_inode_same"], true);
+    world.assert_clean();
+}
+
+#[test]
+fn should_clean_up_when_the_terminal_is_gone() {
+    // given: nobody reads what the run writes any more
+    let world = World::new();
+    let env = world.env("", Identity::default(), None);
+    let (reader, writer) = std::io::pipe().expect("a pipe");
+    drop(reader);
+    *env.out.borrow_mut() = Box::new(writer);
+
+    // when
+    let outcome = execute(&env, &world.only(&[Part::Homes]));
+    super::tell(&env, &outcome);
+
+    // then
+    assert_eq!(status(&outcome.report, "volume-unmounted").0, "pass");
+    world.assert_clean();
+}
+
+#[test]
+fn should_only_ask_for_the_end_when_the_terminal_hangs_up_twice() {
+    // given
+    let flag = Arc::new(AtomicBool::new(false));
+    super::handle_hangup(&flag).expect("a handler");
+    let hang_up = || signal_hook::low_level::raise(signal_hook::consts::SIGHUP).expect("sent");
+
+    // when: the handler has run when `raise` returns
+    hang_up();
+    hang_up();
+
+    // then: this process lives to say so
+    assert!(flag.load(Ordering::SeqCst));
+}
+
+#[test]
+fn should_leave_no_volume_when_ctrl_c_comes_while_it_is_mounted() {
+    // given: Ctrl-C is there before the first `hdiutil` call
+    let world = World::new();
+    let env = world.env("", Identity::default(), Some("volume-unmounted"));
+
+    // when
+    let outcome = execute(&env, &world.only(&[Part::Homes]));
+
+    // then: it was mounted whole, and unmounted
+    assert_eq!(outcome.code, 130);
+    let log = std::fs::read_to_string(world.root.join("hdiutil.log")).expect("a log");
+    assert!(log.contains("\nattach "), "{log}");
+    world.assert_clean();
+}
+
+#[test]
+fn should_unmount_its_volume_when_it_was_mounted_under_another_name() {
+    // given
+    let world = World::new();
+    let env = world.env("", Identity::default(), None);
+    std::fs::write(world.root.join("other-name"), "mayfly-hw01-0a1b2c3d 1").expect("a name");
+
+    // when
+    let outcome = execute(&env, &world.only(&[Part::Homes]));
+
+    // then: the report says where it was
+    let said = evidence(&outcome.report, "volume-unmounted").to_string();
+    assert!(
+        said.contains("not where its name says: /dev/disk9s1"),
+        "{said}"
+    );
+    world.assert_clean();
+}
+
+#[test]
+fn should_try_again_and_say_so_when_a_volume_is_in_use_at_first() {
+    // given
+    let world = World::new();
+    let env = world.env("", Identity::default(), None);
+    std::fs::write(world.root.join("busy"), "2").expect("busy");
+
+    // when
+    let outcome = execute(&env, &world.only(&[Part::Homes]));
+
+    // then
+    assert_eq!(status(&outcome.report, "volume-unmounted").0, "pass");
+    let refused = &evidence(&outcome.report, "volume-unmounted")[0]["unmount_refused"];
+    let busy = "exit 16: hdiutil: detach failed - Resource busy";
+    assert_eq!(*refused, serde_json::json!([busy, busy]));
+    let found = &evidence(&outcome.report, "volume-unmounted")[0]["found_by_its_image"];
+    assert_eq!(*found, true, "what a cleanup goes by");
+    world.assert_clean();
+}
+
+#[test]
+fn should_keep_the_run_until_its_image_is_detached_when_that_fails() {
+    // given: the volume stays in use for longer than the run tries
+    let world = World::new();
+    let env = world.env("", Identity::default(), None);
+    std::fs::write(world.root.join("busy"), "1000").expect("busy");
+
+    // when
+    let first = execute(&env, &world.only(&[Part::Homes]));
+    let kept = world.run_dirs();
+    let refused = super::prepare(&env, &world.only(&[Part::Homes])).map(|_| ());
+    let page = Page::of(&env);
+    let second = super::clean_up(&env, None);
+    let still = page.text();
+    std::fs::write(world.root.join("busy"), "0").expect("free");
+    let third = super::clean_up(&env, None);
+
+    // then: nothing it still needs was deleted, and the next cleanup knows of it
+    assert_eq!(kept.len(), 1);
+    let left = first.leftovers.join("\n");
+    let mount = world.root.join("volumes/mayfly-hw01-0a1b2c3d");
+    let still_there = format!("still mounted ({})", mount.display());
+    assert!(left.contains(&still_there), "{left}");
+    assert!(left.contains("--cleanup` again, now or later"), "{left}");
+    assert!(refused.is_err_and(|why| why.contains("--cleanup")));
+    assert_eq!(second, 1);
+    assert!(still.contains("NOT everything"), "{still}");
+    assert!(!still.contains("cleaned up"), "{still}");
+    assert_eq!(third, 0);
+    world.assert_clean();
+}
+
+#[test]
+fn should_clean_up_when_the_records_last_line_was_cut_off() {
+    // given: a crash, or a full disk, in the middle of a line, and of a letter
+    let world = World::new();
+    let env = world.env("", Identity::default(), None);
+    let run_dir = crashed(&world, None);
+    let home = run_dir.join("home");
+    let created = tart_in(&home, &["create", "hw01-0a1b2c3d-linux", "--linux"]);
+    assert!(created.status.success());
+    let mut record =
+        b"{\"kind\":\"vm\",\"name\":\"hw01-0a1b2c3d-linux\"}\n{\"kind\":\"vm\",\"na".to_vec();
+    record.push(0xC5);
+    std::fs::write(run_dir.join("record.jsonl"), record).expect("record");
+
+    // when
+    let code = super::clean_up(&env, None);
+
+    // then
+    assert_eq!(code, 0);
+    world.assert_clean();
+}
+
+#[test]
+fn should_write_whole_lines_when_an_earlier_one_was_cut_off() {
+    // given: what a full disk leaves of a line
+    let world = World::new();
+    let env = world.env("", Identity::default(), None);
+    let pins = super::pins::load(&env.pins).expect("pins");
+    let mut session = super::session::Session::create(&env, pins, false).expect("a run");
+    let vm = |name: &str| Entry::Vm {
+        name: name.to_owned(),
+    };
+    session.note(vm("a")).expect("noted");
+    let file = session.run_dir.join("record.jsonl");
+    let mut text = std::fs::read_to_string(&file).expect("the record");
+    let whole = text.clone();
+    text.push_str("{\"kind\":");
+    std::fs::write(&file, text).expect("half a line");
+
+    // when
+    session.note(vm("b")).expect("noted");
+
+    // then
+    let text = std::fs::read_to_string(&file).expect("the record");
+    let added = text.strip_prefix(&whole).expect("the first line stays");
+    assert_eq!(added, "{\"kind\":\"vm\",\"name\":\"b\"}\n");
+}
+
+#[test]
+fn should_say_exactly_what_to_delete_when_a_run_cannot_be_replayed() {
+    // given: macOS deleted the record of a run that has a VM running and its volume mounted
+    let world = World::new();
+    let mut env = world.env("", Identity::default(), None);
+    let run_dir = crashed(&world, None);
+    let home = run_dir.join("home");
+    let running = r#"[{"Name": "left", "Running": true}, {"Name": "idle", "Running": false}]"#;
+    let case = format!("\"list \"*-crashd/home) echo '{running}'; exit 0 ;;");
+    env.tart = odd_tart(&world, &case);
+    let image = run_dir.join("volume.sparseimage");
+    std::fs::write(world.root.join("attached"), image.display().to_string()).expect("attached");
+    std::fs::write(world.root.join("no-mount-point"), "").expect("attached only");
+    std::fs::write(&image, "").expect("an image");
+    let page = Page::of(&env);
+
+    // when
+    let code = super::clean_up(&env, None);
+    let there = home.is_dir();
+    std::fs::remove_dir_all(&run_dir).expect("deleted by hand");
+    let after = super::prepare(&env, &world.only(&[Part::Homes])).map(|_| ());
+
+    // then
+    let text = page.text();
+    assert_eq!(code, 2);
+    assert!(there, "nothing was deleted");
+    let steps: Vec<usize> = [
+        format!(
+            "1. stop its VM: `TART_HOME='{}' tart stop left`",
+            home.display()
+        ),
+        "2. unmount its disk image now, not after a restart, when /dev/disk9 may be another disk: \
+         `hdiutil detach /dev/disk9`; if that fails, stop here"
+            .to_owned(),
+        format!("3. delete the folder '{}'\n", run_dir.display()),
+    ]
+    .iter()
+    .filter_map(|step| text.find(step.as_str()))
+    .collect();
+    assert_eq!(steps.len(), 3, "{text}");
+    assert!(steps.is_sorted(), "{text}");
+    assert_eq!(after, Ok(()), "that was all there was to do");
+}
+
+#[test]
+fn should_leave_foreign_vms_alone_when_a_link_to_them_is_in_the_runs_folder() {
+    // given: the places a contract suite's homes have, as links to the caller's home
+    let world = World::new();
+    let env = world.env("", Identity::default(), None);
+    let run_dir = crashed(&world, Some(""));
+    let private = |dir: &Path| {
+        std::fs::create_dir(dir).expect("mkdir");
+        std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .expect("chmod");
+    };
+    let private_home = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    std::fs::set_permissions(&world.caller_home, private_home).expect("chmod");
+    let foreign = world.root.join("foreign");
+    private(&foreign);
+    let link = |to: &Path, at: &Path| std::os::unix::fs::symlink(to, at).expect("a link");
+    link(&world.caller_home, &foreign.join("home"));
+    private(&run_dir.join("ic"));
+    private(&run_dir.join("ic/world-0"));
+    link(&world.caller_home, &run_dir.join("ic/world-0/home"));
+    link(&foreign, &run_dir.join("ic/world-1"));
+    let page = Page::of(&env);
+
+    // when
+    let code = super::clean_up(&env, None);
+
+    // then: said, and only the links went
+    assert_eq!(code, 1);
+    let text = page.text();
+    let said = "not a folder a run makes; nothing was deleted through it";
+    assert_eq!(text.matches(said).count(), 2, "{text}");
+    world.assert_clean();
+}
+
+#[test]
+fn should_touch_nothing_foreign_when_the_record_names_it() {
+    // given: a record that names a keychain, a service and a disk image no run makes
+    let world = World::new();
+    let mut env = world.env("", Identity::default(), None);
+    for name in ["security", "sudo"] {
+        let text = format!(
+            "#!/bin/sh\necho \"{name} $*\" >> '{}/foreign.log'\n",
+            world.root.display()
+        );
+        script(&world.root.join("bin").join(name), &text);
+    }
+    env.security = Some(world.root.join("bin/security"));
+    env.sudo = Some(world.root.join("bin/sudo"));
+    let keychain = world.root.join("login.keychain-db");
+    std::fs::write(&keychain, "x").expect("a file");
+    let entries = [
+        Entry::Keychain {
+            path: keychain.display().to_string(),
+        },
+        Entry::LaunchDaemon {
+            label: "dev.mayfly.hw01.0a1b2c3d".to_owned(),
+            plist: keychain.display().to_string(),
+        },
+        Entry::Volume {
+            mount: env
+                .volumes
+                .join("mayfly-hw01-0a1b2c3d")
+                .display()
+                .to_string(),
+            image: world.root.join("foreign.dmg").display().to_string(),
+        },
+    ];
+    let foreign = world.root.join("foreign.dmg").display().to_string();
+    std::fs::write(world.root.join("attached"), foreign).expect("a foreign image, attached");
+    let lines = entries.map(|e| serde_json::to_string(&e).expect("a line") + "\n");
+    crashed(&world, Some(&lines.concat()));
+
+    // when
+    let code = super::clean_up(&env, None);
+
+    // then
+    assert_eq!(code, 1);
+    assert!(!world.root.join("foreign.log").exists(), "nothing was run");
+    assert!(!world.root.join("hdiutil.log").exists(), "nor asked");
+    assert!(keychain.exists());
+    world.assert_clean();
+}
+
+#[test]
+fn should_report_the_error_when_cargo_fails_after_many_lines() {
+    // given
+    let world = World::new();
+    let mut env = world.env("", Identity::default(), None);
+    env.cargo = world.root.join("bin/failing-cargo");
+    let text = "#!/bin/sh\nfor n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do\n\
+                echo \"   Compiling a-crate-with-quite-a-long-name-number-$n v1.0.0\" >&2; done\n\
+                echo 'error: linker `cc` not found' >&2; exit 101\n";
+    script(&env.cargo, text);
+
+    // when
+    let outcome = execute(&env, &world.only(&[Part::Host]));
+
+    // then
+    for id in ["sleep-settings", "journal-commit-cost"] {
+        assert_eq!(status(&outcome.report, id).0, "fail", "{id}");
+        let said = evidence(&outcome.report, id).to_string();
+        assert!(said.contains(": exit 101"), "{said}");
+        assert!(said.contains("error: linker `cc` not found"), "{said}");
+    }
+    world.assert_clean();
+}
+
+#[test]
+fn should_detach_nothing_more_when_the_image_went_although_hdiutil_refused() {
+    // given: a crash with the image attached, and an `hdiutil` that says no and detaches it, after
+    // which another disk gets its device
+    let world = World::new();
+    let env = world.env("", Identity::default(), None);
+    let run_dir = crashed(&world, None);
+    let volume = Entry::Volume {
+        mount: env
+            .volumes
+            .join("mayfly-hw01-0a1b2c3d")
+            .display()
+            .to_string(),
+        image: run_dir.join("volume.sparseimage").display().to_string(),
+    };
+    let line = serde_json::to_string(&volume).expect("a line") + "\n";
+    std::fs::write(run_dir.join("record.jsonl"), line).expect("record");
+    let image = run_dir.join("volume.sparseimage");
+    std::fs::write(&image, "").expect("an image");
+    std::fs::write(world.root.join("attached"), image.display().to_string()).expect("attached");
+    for mark in ["no-mount-point", "refuses-and-detaches"] {
+        std::fs::write(world.root.join(mark), "").expect("a mark");
+    }
+
+    // when
+    let code = super::clean_up(&env, None);
+
+    // then
+    assert_eq!(code, 0);
+    let log = std::fs::read_to_string(world.root.join("hdiutil.log")).expect("a log");
+    let calls: Vec<&str> = log.lines().collect();
+    assert_eq!(calls, ["info -plist", "detach /dev/disk9", "info -plist"]);
+    world.assert_clean();
+}
+
+#[test]
+fn should_detach_nothing_when_what_is_attached_is_not_known() {
+    // given: an answer without the list of images
+    let world = World::new();
+    let mut env = world.env("", Identity::default(), None);
+    let odd = world.root.join("bin/odd-hdiutil");
+    let text = format!(
+        "#!/bin/sh\necho \"$1\" >> '{}/odd.log'\necho '<plist><dict><key>x</key><true/></dict></plist>'\n",
+        world.root.display()
+    );
+    script(&odd, &text);
+    env.hdiutil = Some(odd);
+    let run_dir = crashed(&world, None);
+    let volume = Entry::Volume {
+        mount: env
+            .volumes
+            .join("mayfly-hw01-0a1b2c3d")
+            .display()
+            .to_string(),
+        image: run_dir.join("volume.sparseimage").display().to_string(),
+    };
+    let line = serde_json::to_string(&volume).expect("a line") + "\n";
+    std::fs::write(run_dir.join("record.jsonl"), line).expect("record");
+
+    // when
+    let code = super::clean_up(&env, None);
+
+    // then
+    assert_eq!(code, 1);
+    let log = std::fs::read_to_string(world.root.join("odd.log")).expect("a log");
+    assert_eq!(log, "info\n", "asked once, and nothing detached");
+    assert!(run_dir.is_dir(), "the image may be in use");
+}
+
+#[test]
+fn should_never_say_to_delete_a_folder_when_it_may_not_be_a_runs() {
+    // given: folders of the owner's own that are private and called like a run's, or hold more
+    let world = World::new();
+    let env = world.env("", Identity::default(), None);
+    let named = world.root.join("tmp/mayfly-hw01-my-notes");
+    let holding = world.root.join("tmp/mayfly-hw01-0a1b2c3d-abc123");
+    for folder in [&named, &holding] {
+        std::fs::create_dir(folder).expect("mkdir");
+        std::fs::set_permissions(folder, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .expect("chmod");
+        std::fs::write(folder.join("notes.txt"), "x").expect("a note");
+    }
+
+    for folder in [&named, &holding] {
+        let page = Page::of(&env);
+
+        // when
+        let code = super::clean_up(&env, Some(folder));
+
+        // then
+        let text = page.text();
+        assert_eq!(code, 2);
+        assert!(!text.contains("delete"), "{text}");
+    }
+    assert!(!named.join("lock").exists(), "nothing was made in it");
 }

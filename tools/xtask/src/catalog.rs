@@ -186,7 +186,7 @@ pub const CATALOG: &[Check] = &[
     row(
         "hw01",
         "hardware",
-        "cargo xtask hw01 [--macos] [--service-mode --service-user <USER>] [--report <FILE>] | cargo xtask hw01 --cleanup <RUN_DIR> (macOS only)",
+        "cargo xtask hw01 [PART]... [--all] [--service-user <USER>] [--yes] [--keep-downloads] [--report <FILE>] | cargo xtask hw01 --cleanup [RUN_DIR] (runs on macOS only)",
         "HW-01X",
         false,
     ),

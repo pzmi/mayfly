@@ -590,7 +590,9 @@ fn planned(unit: &UnitOfWork) -> Result<Appended, Stop> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
 
     use mayfly_control::journal::{
         AggregateName, CommandType, Decision, IntentDigest, NewEvent, NewReceipt, Payload,
@@ -600,6 +602,7 @@ mod tests {
 
     use super::*;
     use crate::hooks::NoHooks;
+    use crate::journal::{SqliteOptions, connect};
     use crate::schema::{MIGRATIONS, migrate};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -913,5 +916,79 @@ mod tests {
             "refused Storage(StorageError { code: \"revision_exhausted\" })"
         );
         assert!(conn.is_autocommit());
+    }
+
+    /// Asks for full flushes, or not, and gives what both settings then read as.
+    fn full_flushes(conn: &Connection, wanted: bool) -> (bool, bool) {
+        let to = i32::from(wanted);
+        conn.execute_batch(&format!(
+            "PRAGMA fullfsync = {to}; PRAGMA checkpoint_fullfsync = {to};"
+        ))
+        .unwrap_or_else(|e| panic!("{e}"));
+        let read = |pragma: &str| {
+            conn.query_row(pragma, [], |r| r.get(0))
+                .unwrap_or_else(|e| panic!("{e}"))
+        };
+        (
+            read("PRAGMA fullfsync"),
+            read("PRAGMA checkpoint_fullfsync"),
+        )
+    }
+
+    /// The median and the 99th percentile, in microseconds.
+    fn cost(mut took: Vec<Duration>) -> serde_json::Value {
+        took.sort_unstable();
+        let at = |percent: usize| {
+            let rank = (took.len() * percent).div_ceil(100).saturating_sub(1);
+            took.get(rank).map(Duration::as_micros)
+        };
+        serde_json::json!({"median_us": at(50), "p99_us": at(99)})
+    }
+
+    /// It asserts no time. With `MAYFLY_HW01_JOURNAL_DIR` set, as `cargo xtask hw01 host` sets it, it
+    /// makes enough commits in that folder to say what one costs, and prints that.
+    #[test]
+    fn should_append_and_commit_when_full_flushes_are_on_and_off() {
+        // given: the connection the daemon would have, on a file
+        let asked = std::env::var_os("MAYFLY_HW01_JOURNAL_DIR").map(PathBuf::from);
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let folder = asked.as_deref().unwrap_or_else(|| dir.path());
+        let conn = connect(
+            &folder.join("journal.sqlite"),
+            &SqliteOptions::new(Millis::new(1)),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        migrate(&conn, MIGRATIONS, None, Millis::new(1)).unwrap_or_else(|e| panic!("{e}"));
+        let (rounds, commits) = if asked.is_some() { (5, 100) } else { (1, 2) };
+
+        // when: by turns, so that a drive that slows down slows both
+        let (mut on, mut off) = (Vec::new(), Vec::new());
+        let mut id = 0;
+        for _ in 0..rounds {
+            for (wanted, took) in [(true, &mut on), (false, &mut off)] {
+                assert_eq!(full_flushes(&conn, wanted), (wanted, wanted));
+                for _ in 0..commits {
+                    id += 1;
+                    let s = stream(&format!("attempt-{id}"));
+                    let unit = appending(&s, ExpectedRevision::NoStream, id);
+                    let began = Instant::now();
+                    let got = append(&conn, &NoHooks, &unit);
+                    took.push(began.elapsed());
+                    got.unwrap_or_else(|e| panic!("{e:?}"));
+                }
+            }
+        }
+
+        // then
+        assert_eq!((on.len(), off.len()), (rounds * commits, rounds * commits));
+        if asked.is_some() {
+            let measured = serde_json::json!({
+                "build": if cfg!(debug_assertions) { "debug" } else { "release" },
+                "commits_each": on.len(),
+                "full_flushes_on": cost(on),
+                "full_flushes_off": cost(off),
+            });
+            println!("hw01-case journal-commit-cost pass {measured}");
+        }
     }
 }

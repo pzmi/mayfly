@@ -12,19 +12,22 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::child::{Call, Finished};
+use crate::child::{Call, Finished, last_lines};
 
+use super::parts::Part;
 use super::registry::{self, Registry};
 use super::report::{CheckResult, shape};
 use super::session::{
-    BOOT, CLONE, Entry, PRIVILEGED_PREFIX, SHORT, Session, TRANSFER, is_missing_vm, json,
+    BOOT, CLONE, Entry, KEYCHAIN, PRIVILEGED_PREFIX, SHORT, Session, TRANSFER, daemon,
+    is_missing_vm, json,
 };
+use super::{homes, host};
 
 /// Where every mayfly image keeps its launcher (ADR 0082).
 pub const LAUNCHER: &str = "/usr/local/libexec/mayfly/launcher";
 
 /// The Tart release this checkout supports (TART-01).
-const TART_VERSION: &str = "2.41.1";
+pub(super) const TART_VERSION: &str = "2.41.1";
 
 /// The IC cases of the `ImageStore` contract.
 pub const IC_CASES: [&str; 14] = [
@@ -57,11 +60,25 @@ struct ContractImage {
     source: String,
 }
 
-fn text(s: impl Into<String>) -> Value {
+pub(super) fn text(s: impl Into<String>) -> Value {
     Value::String(s.into())
 }
 
-fn check(
+/// An answer nobody expected, in its own words.
+pub(super) fn unexpected(done: &Finished) -> Value {
+    json!({"answered": done.summary(), "printed": done.out()})
+}
+
+/// What a call said, unless it was the `expected` answer: then nothing.
+fn said(call: &Result<Finished, String>, expected: bool) -> Value {
+    match call {
+        _ if expected => Value::Null,
+        Ok(done) => unexpected(done),
+        Err(why) => text(why.clone()),
+    }
+}
+
+pub(super) fn check(
     s: &mut Session<'_>,
     id: &str,
     task: &'static str,
@@ -75,6 +92,7 @@ fn check(
     s.step(id);
     let result = f(s);
     s.results.push(result);
+    s.save();
 }
 
 fn after<T>(
@@ -172,33 +190,76 @@ fn nonce() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Runs every check in order.
-pub fn all(s: &mut Session<'_>, macos: bool, service_user: Option<&str>) {
-    check(s, "tart-version", "TART-01", |s| {
-        match s.tart(&["--version"], SHORT) {
-            Ok(done) => CheckResult::verdict(
-                "tart-version",
-                "TART-01",
-                done.ok() && done.out() == TART_VERSION,
-                vec![
-                    text(done.summary()),
-                    json!({"printed": done.out(), "expected": TART_VERSION}),
-                ],
-            ),
-            Err(e) => CheckResult::fail("tart-version", "TART-01", vec![text(e)]),
+/// What more than one part needs, made by the first of them.
+#[derive(Default)]
+struct Shared {
+    pulled: Option<Result<Pulled, String>>,
+    contract: Option<Result<ContractImage, String>>,
+    base: Option<Result<String, String>>,
+    macos: Option<Result<String, String>>,
+}
+
+impl Shared {
+    fn pulled(&mut self, s: &mut Session<'_>) -> Result<Pulled, String> {
+        self.pulled.get_or_insert_with(|| pull_linux(s)).clone()
+    }
+
+    fn contract(&mut self, s: &mut Session<'_>) -> Result<ContractImage, String> {
+        let pulled = self.pulled(s);
+        self.contract
+            .get_or_insert_with(|| contract_image(s, &pulled))
+            .clone()
+    }
+}
+
+/// Runs the checks of `parts`, in order. A part that an interruption kept from starting leaves what
+/// the report holds of it.
+pub fn all(s: &mut Session<'_>, parts: &[Part], service_user: Option<&str>) {
+    let mut shared = Shared::default();
+    for part in parts {
+        if s.interrupted() {
+            return;
         }
-    });
-    let pulled = pull_linux(s);
-    let base = tart_basics(s, &pulled);
-    vm_provider_contract(s, &pulled);
-    let contract = contract_image(s, &pulled);
-    install_runner_linux(s, &contract);
-    registry_checks(s, &contract);
-    let macos_image = macos_checks(s, macos);
-    let macos_contract = macos_contract_image(s, &macos_image, &contract);
-    image_store_contract(s, &contract, macos_contract.as_ref().ok(), &pulled);
-    keychain(s);
-    service_mode(s, service_user, &base);
+        s.begin(*part);
+        match part {
+            Part::Host => host::checks(s),
+            Part::Homes => homes::checks(s),
+            Part::Linux => {
+                let pulled = shared.pulled(s);
+                shared.base = Some(tart_basics(s, &pulled));
+                let contract = shared.contract(s);
+                install_runner_linux(s, &contract);
+                registry_checks(s, &contract);
+            }
+            Part::Contracts => {
+                let pulled = shared.pulled(s);
+                vm_provider_contract(s, &pulled);
+                let contract = shared.contract(s);
+                // IC-14 wants a macOS base beside the Linux one
+                let macos = if parts.contains(&Part::Macos) {
+                    let pulled = pull_macos(s);
+                    shared.macos = Some(pulled.clone());
+                    macos_contract_image(s, &pulled, &contract).ok()
+                } else {
+                    None
+                };
+                image_store_contract(s, &contract, macos.as_ref(), &pulled);
+            }
+            Part::Keychain => keychain(s),
+            Part::Macos => {
+                let pulled = shared.macos.take().unwrap_or_else(|| pull_macos(s));
+                macos_checks(s, &pulled);
+            }
+            Part::Service => {
+                let pulled = shared.pulled(s);
+                let base = shared.base.take().unwrap_or_else(|| {
+                    let base = s.vm("linux");
+                    pulled.and_then(|p| s.clone_vm(&p.reference, &base, &[]).map(|_| base))
+                });
+                service_mode(s, service_user, &base);
+            }
+        }
+    }
 }
 
 fn pull_linux(s: &mut Session<'_>) -> Result<Pulled, String> {
@@ -240,6 +301,7 @@ fn pull_linux(s: &mut Session<'_>) -> Result<Pulled, String> {
                 text(done.summary()),
                 json!({"oci_names_for_the_repository": names}),
                 json!({"oci_entry_shape": entries.get(0).map(shape)}),
+                json!({"list_said": said(&listed, entries.is_array())}),
             ],
         )
     });
@@ -380,12 +442,13 @@ fn tart_basics(s: &mut Session<'_>, pulled: &Result<Pulled, String>) -> Result<S
             .ok()
             .and_then(json)
             .map(|v| v["Memory"].clone());
+        let get_said = said(&got, memory == Some(json!(2048)));
         CheckResult::verdict(
             "set-memory",
             "DP-04",
             set.as_ref().is_ok_and(Finished::ok) && memory == Some(json!(2048)),
             vec![
-                json!({"set": set.map(|d| d.summary()).unwrap_or_else(|e| e), "memory_after": memory}),
+                json!({"set": set.map(|d| d.summary()).unwrap_or_else(|e| e), "memory_after": memory, "get_said": get_said}),
             ],
         )
     });
@@ -445,7 +508,11 @@ fn tart_basics(s: &mut Session<'_>, pulled: &Result<Pulled, String>) -> Result<S
             "get-running",
             "TART-01",
             info["Running"] == json!(true),
-            vec![json!({"shape": shape(&info), "disk": info.get("Disk").map(shape)})],
+            vec![json!({
+                "shape": shape(&info),
+                "disk": info.get("Disk").map(shape),
+                "get_said": said(&got, info["Running"] == json!(true)),
+            })],
         )
     });
     after(s, &booted, "exec-guest", "DEC-01", |s, base| {
@@ -456,13 +523,16 @@ fn tart_basics(s: &mut Session<'_>, pulled: &Result<Pulled, String>) -> Result<S
         let failing = s.tart(&["exec", base, "false"], SHORT);
         let named = uname.as_ref().is_ok_and(|d| d.ok() && d.out() == "Linux");
         let passed_through = failing.as_ref().is_ok_and(|d| d.code == Some(1));
+        let uname_said = said(&uname, named);
         CheckResult::verdict(
             "exec-guest",
             "DEC-01",
             named && passed_through,
             vec![json!({
                 "uname": uname.map(|d| d.out()).unwrap_or_else(|e| e),
+                "uname_said": uname_said,
                 "guest_exit_1_passed_through": passed_through,
+                "false_said": said(&failing, passed_through),
             })],
         )
     });
@@ -563,6 +633,8 @@ fn list_get_json(s: &mut Session<'_>, base: &str) -> CheckResult {
         "TART-01",
         held,
         vec![json!({
+            "get_said": said(&got, info.is_object()),
+            "list_said": said(&listed, !entries.is_empty()),
             "get_shape": shape(&info),
             "list_entry_shape": entries.first().map(shape),
             "memory_mib": info["Memory"],
@@ -589,14 +661,20 @@ fn tail(done: &Finished) -> Vec<Value> {
         String::from_utf8_lossy(&done.stdout),
         String::from_utf8_lossy(&done.stderr)
     );
-    all.lines()
+    let found: Vec<Value> = all
+        .lines()
         .filter(|l| {
             l.contains("FAIL") || l.contains("VP-") || l.contains("SP-") || l.contains("panicked")
         })
         .rev()
         .take(20)
         .map(|l| text(l.trim()))
-        .collect()
+        .collect();
+    if found.is_empty() {
+        // it did not get as far as its tests
+        return last_lines(&all, 15).into_iter().map(text).collect();
+    }
+    found
 }
 
 fn vm_provider_contract(s: &mut Session<'_>, pulled: &Result<Pulled, String>) {
@@ -626,7 +704,7 @@ fn vm_provider_contract(s: &mut Session<'_>, pulled: &Result<Pulled, String>) {
             Ok(done) => {
                 let mut evidence = vec![json!({
                     "cases": "VP-01..VP-10, VP-13..VP-15, VP-17",
-                    "result": done.summary().lines().next().unwrap_or_default(),
+                    "result": done.how(),
                 })];
                 evidence.extend(tail(&done));
                 CheckResult::verdict("vm-provider-contract", "DP-04", done.ok(), evidence)
@@ -676,7 +754,7 @@ fn contract_image(
     let mut steps: Vec<Value> = Vec::new();
     after(s, pulled, "launcher-verify", "DP-05", |s, p| {
         let source = s.vm("contract");
-        let result = (|| -> Result<(String, Value), String> {
+        let result = (|| -> Result<(String, Value), Value> {
             s.clone_vm(&p.reference, &source, &[])
                 .map_err(|e| format!("clone: {e}"))?;
             s.boot(&source).map_err(|e| format!("boot: {e}"))?;
@@ -697,12 +775,12 @@ fn contract_image(
             let verified = claims["v"] == json!(1)
                 && claims["nonce"] == json!(nonce)
                 && claims["mac"].as_str() == Some(mac.as_str());
-            let evidence = json!({"exit": answer.code, "claims_shape": shape(&claims), "nonce_echoed": claims["nonce"] == json!(nonce), "mac_matches_tart": claims["mac"].as_str() == Some(mac.as_str()), "os": claims["os"]});
+            let evidence = json!({"said": if verified { Value::Null } else { unexpected(&answer) }, "exit": answer.code, "claims_shape": shape(&claims), "nonce_echoed": claims["nonce"] == json!(nonce), "mac_matches_tart": claims["mac"].as_str() == Some(mac.as_str()), "os": claims["os"]});
             s.halt(&source).map_err(|e| format!("stop: {e}"))?;
             if verified {
                 Ok((source.clone(), evidence))
             } else {
-                Err(format!("verify answered {evidence}"))
+                Err(json!({"verify_answered": evidence}))
             }
         })();
         match result {
@@ -716,8 +794,9 @@ fn contract_image(
                 CheckResult::pass("launcher-verify", "DP-05", vec![evidence])
             }
             Err(e) => {
-                built = Err(format!("the contract image was not built: {e}"));
-                CheckResult::fail("launcher-verify", "DP-05", vec![text(e)])
+                let why = e.as_str().unwrap_or("`verify` answered something else");
+                built = Err(format!("the contract image was not built: {why}"));
+                CheckResult::fail("launcher-verify", "DP-05", vec![e])
             }
         }
     });
@@ -754,7 +833,7 @@ fn contract_image(
     pushed
 }
 
-fn install_runner(s: &mut Session<'_>, vm: &str, os: &str) -> Result<Value, String> {
+fn install_runner(s: &mut Session<'_>, vm: &str, os: &str) -> Result<Value, Value> {
     let (version, sha) = s.pins.runner.for_os(os)?;
     let (version, sha) = (version.to_owned(), sha.to_owned());
     s.boot(vm).map_err(|e| format!("boot: {e}"))?;
@@ -765,11 +844,10 @@ fn install_runner(s: &mut Session<'_>, vm: &str, os: &str) -> Result<Value, Stri
     )?;
     let answer = json(&done).unwrap_or(Value::Null);
     let _stopped = s.halt(vm);
-    let evidence = json!({"exit": done.code, "answer": answer, "stderr": done.err().chars().take(300).collect::<String>()});
     if done.ok() && answer == json!({"v": 1, "runner_version": version}) {
-        Ok(evidence)
+        Ok(json!({"exit": done.code, "answer": answer, "stderr": done.err()}))
     } else {
-        Err(evidence.to_string())
+        Err(unexpected(&done))
     }
 }
 
@@ -785,7 +863,7 @@ fn install_runner_linux(s: &mut Session<'_>, contract: &Result<ContractImage, St
         }
         match install_runner(s, &vm, "linux") {
             Ok(evidence) => CheckResult::pass("install-runner-linux", "DP-07", vec![evidence]),
-            Err(e) => CheckResult::fail("install-runner-linux", "DP-07", vec![text(e)]),
+            Err(e) => CheckResult::fail("install-runner-linux", "DP-07", vec![e]),
         }
     });
 }
@@ -1039,7 +1117,15 @@ fn image_store_contract(
             ))
         })
         .collect();
-    let summary = done.map(|d| d.summary()).unwrap_or_else(|e| e);
+    // the suite writes much, and why it failed at the end
+    let mut silent = vec![text("the suite printed no verdict")];
+    match &done {
+        Ok(done) => {
+            silent.push(text(done.how()));
+            silent.extend(last_lines(&done.err(), 15).into_iter().map(text));
+        }
+        Err(why) => silent.push(text(why.clone())),
+    }
     for id in IC_CASES.iter().chain(["public-manifest-fetch"].iter()) {
         let result = match verdicts.get(*id) {
             Some((status, detail)) if status == "pass" => {
@@ -1049,11 +1135,7 @@ fn image_store_contract(
                 CheckResult::not_run(id, "DP-07", detail)
             }
             Some((_, detail)) => CheckResult::fail(id, "DP-07", vec![text(detail.clone())]),
-            None => CheckResult::fail(
-                id,
-                "DP-07",
-                vec![text(format!("the suite printed no verdict: {summary}"))],
-            ),
+            None => CheckResult::fail(id, "DP-07", silent.clone()),
         };
         s.results.push(result);
     }
@@ -1087,7 +1169,11 @@ fn keychain(s: &mut Session<'_>) {
         return;
     }
     s.step("keychain");
-    let path = s.run_dir.join("hw01.keychain-db").display().to_string();
+    s.say(
+        "the keychain part locks a keychain of its own and reads from it: if macOS shows a \
+         password dialog for hw01.keychain-db, press Cancel",
+    );
+    let path = s.run_dir.join(KEYCHAIN).display().to_string();
     let password = nonce();
     let value = nonce();
     s.secrets.extend([password.clone(), value.clone()]);
@@ -1170,7 +1256,7 @@ fn keychain(s: &mut Session<'_>) {
         "security-trailing-newline",
         "SEC-02",
         add.as_ref().is_ok_and(Finished::ok) && newline,
-        vec![json!({"exit": found.as_ref().ok().and_then(|d| d.code), "value_then_one_line_break": newline})],
+        vec![json!({"exit": found.as_ref().ok().and_then(|d| d.code), "value_then_one_line_break": newline, "add_said": said(&add, add.as_ref().is_ok_and(Finished::ok)), "said": said(&found, newline)})],
     ));
     let absent = sec(
         s,
@@ -1187,7 +1273,7 @@ fn keychain(s: &mut Session<'_>) {
         "security-absent-exit",
         "SEC-02",
         absent.as_ref().is_ok_and(|d| d.code == Some(44)),
-        vec![json!({"exit": absent.as_ref().ok().and_then(|d| d.code)})],
+        vec![json!({"exit": absent.as_ref().ok().and_then(|d| d.code), "said": said(&absent, false)})],
     ));
     let hex_service = format!("{service}-hex");
     let added = sec(
@@ -1218,8 +1304,9 @@ fn keychain(s: &mut Session<'_>) {
         "security-hex-output",
         "SEC-02",
         added.as_ref().is_ok_and(Finished::ok) && hex.as_ref().is_ok_and(|d| d.ok() && d.out() == "00ff41"),
-        vec![json!({"exit": hex.as_ref().ok().and_then(|d| d.code), "printed": hex.as_ref().map(|d| d.out()).unwrap_or_default()})],
+        vec![json!({"exit": hex.as_ref().ok().and_then(|d| d.code), "printed": hex.as_ref().map(|d| d.out()).unwrap_or_default(), "add_said": said(&added, added.as_ref().is_ok_and(Finished::ok)), "said": said(&hex, false)})],
     ));
+    s.say("the locked keychain is read now: Cancel, if a dialog comes");
     let locked = sec(s, &["lock-keychain", &path]).and_then(|_| {
         sec(
             s,
@@ -1231,7 +1318,7 @@ fn keychain(s: &mut Session<'_>) {
         "security-locked-exit",
         "SEC-02",
         locked.as_ref().is_ok_and(|d| matches!(d.code, Some(36 | 51))),
-        vec![json!({"exit": locked.as_ref().ok().and_then(|d| d.code), "timed_out": locked.as_ref().is_ok_and(|d| d.timed_out)})],
+        vec![json!({"exit": locked.as_ref().ok().and_then(|d| d.code), "timed_out": locked.as_ref().is_ok_and(|d| d.timed_out), "said": said(&locked, false)})],
     ));
     check(s, "secret-provider-contract", "SEC-02", |s| {
         let env = user_env_with(
@@ -1261,9 +1348,7 @@ fn keychain(s: &mut Session<'_>) {
         call.limit = 1 << 20;
         match s.run(&call) {
             Ok(done) => {
-                let mut evidence = vec![
-                    json!({"cases": "SP-01..SP-08", "result": done.summary().lines().next().unwrap_or_default()}),
-                ];
+                let mut evidence = vec![json!({"cases": "SP-01..SP-08", "result": done.how()})];
                 evidence.extend(tail(&done));
                 CheckResult::verdict("secret-provider-contract", "SEC-02", done.ok(), evidence)
             }
@@ -1279,7 +1364,7 @@ fn config_ecid(s: &Session<'_>, vm: &str) -> Option<Value> {
     config.get("ecid").cloned()
 }
 
-/// With `--macos`: the macOS image with the test launcher, pushed beside the Linux contract
+/// With the parts `macos` and `contracts` together: the macOS image with the test launcher, pushed beside the Linux contract
 /// image (tag `hw01-macos` of the same repository), so IC-14 has a macOS base beside a Linux one.
 /// Returns its digest.
 fn macos_contract_image(
@@ -1335,22 +1420,8 @@ fn macos_contract_image(
     built
 }
 
-fn macos_checks(s: &mut Session<'_>, macos: bool) -> Result<String, String> {
-    const IDS: [&str; 4] = [
-        "macos-pull",
-        "macos-random-serial",
-        "macos-exec-install-runner",
-        "hypervisor-limit",
-    ];
-    if !macos {
-        for (id, task) in IDS.iter().zip(["DP-07", "TART-01", "DP-07", "DP-04"]) {
-            s.results
-                .push(CheckResult::not_run(id, task, "needs --macos"));
-        }
-        return Err("needs --macos".to_owned());
-    }
-    let image = s.pins.macos.clone();
-    let reference = image.reference();
+fn pull_macos(s: &mut Session<'_>) -> Result<String, String> {
+    let reference = s.pins.macos.reference();
     let mut pulled: Result<String, String> = Err("the macOS image was not pulled".to_owned());
     check(s, "macos-pull", "DP-07", |s| {
         match s.pull(&reference, false) {
@@ -1363,10 +1434,14 @@ fn macos_checks(s: &mut Session<'_>, macos: bool) -> Result<String, String> {
             Err(e) => CheckResult::fail("macos-pull", "DP-07", vec![text(e)]),
         }
     });
+    pulled
+}
+
+fn macos_checks(s: &mut Session<'_>, pulled: &Result<String, String>) {
     let mut cloned: Result<String, String> = Err("the macOS image was not cloned".to_owned());
     after(
         s,
-        &pulled,
+        pulled,
         "macos-random-serial",
         "TART-01",
         |s, reference| {
@@ -1404,6 +1479,7 @@ fn macos_checks(s: &mut Session<'_>, macos: bool) -> Result<String, String> {
             .boot(vm)
             .and_then(|_| s.wait_guest(vm))
             .and_then(|()| install_launcher(s, vm))
+            .map_err(text)
             .and_then(|()| {
                 let _stopped = s.halt(vm);
                 install_runner(s, vm, "osx")
@@ -1411,10 +1487,10 @@ fn macos_checks(s: &mut Session<'_>, macos: bool) -> Result<String, String> {
         let _stopped = s.halt(vm);
         match result {
             Ok(evidence) => CheckResult::pass("macos-exec-install-runner", "DP-07", vec![evidence]),
-            Err(e) => CheckResult::fail("macos-exec-install-runner", "DP-07", vec![text(e)]),
+            Err(e) => CheckResult::fail("macos-exec-install-runner", "DP-07", vec![e]),
         }
     });
-    after(s, &pulled, "hypervisor-limit", "DP-04", |s, reference| {
+    after(s, pulled, "hypervisor-limit", "DP-04", |s, reference| {
         let vms: Vec<String> = (1..=3).map(|n| s.vm(&format!("limit-{n}"))).collect();
         for vm in &vms {
             if let Err(e) = s.clone_vm(reference, vm, &[]) {
@@ -1458,7 +1534,6 @@ fn macos_checks(s: &mut Session<'_>, macos: bool) -> Result<String, String> {
             })],
         )
     });
-    pulled
 }
 
 fn plist(label: &str, tart: &Path, user: &str, home: &str, vm: &str) -> String {
@@ -1488,7 +1563,7 @@ fn service_mode(s: &mut Session<'_>, user: Option<&str>, base: &Result<String, S
         s.results.push(CheckResult::not_run(
             "launchd-service-mode",
             "DP-07",
-            "needs --service-mode --service-user <user>",
+            "needs --service-user <user>",
         ));
         return;
     };
@@ -1515,12 +1590,14 @@ fn service_mode(s: &mut Session<'_>, user: Option<&str>, base: &Result<String, S
             {
                 return Err("the service user must not be the user running hw01".to_owned());
             }
+            s.say("sudo asks for your password now: it is needed to run a VM as another user");
             let mut ask = s.user_call(&sudo, &["-v"], Duration::from_secs(300));
             ask.foreground = true;
             if !s.run(&ask)?.ok() {
                 return Err("sudo was refused".to_owned());
             }
-            let sudo_n = |s: &Session<'_>, args: &[&str]| {
+            let sudo_n = |s: &Session<'_>, what: &str, args: &[&str]| {
+                s.say(&format!("sudo, to {what}: {}", args.join(" ")));
                 let mut all = vec!["-n"];
                 all.extend_from_slice(args);
                 s.run(&s.user_call(&sudo, &all, CLONE)).and_then(|d| {
@@ -1532,8 +1609,7 @@ fn service_mode(s: &mut Session<'_>, user: Option<&str>, base: &Result<String, S
                 })
             };
             let vm = s.vm("service");
-            let label = format!("dev.mayfly.hw01.{}", s.env.run_id);
-            let plist_path = format!("/Library/LaunchDaemons/{label}.plist");
+            let (plist_path, label) = daemon(&s.env.run_id);
             if Path::new(&plist_path).exists() {
                 return Err(format!(
                     "{plist_path} already exists; hw01 never replaces one"
@@ -1542,16 +1618,17 @@ fn service_mode(s: &mut Session<'_>, user: Option<&str>, base: &Result<String, S
             // mktemp makes the directory under a name nobody can have chosen; it is recorded the
             // moment its name is known (a crash in between leaves it, see doc/hw01.md).
             let template = format!("{PRIVILEGED_PREFIX}{}-service.XXXXXXXX", s.env.run_id);
-            let dir = sudo_n(s, &["mktemp", "-d", &template])?.out();
+            let dir = sudo_n(s, "make the service's folder", &["mktemp", "-d", &template])?.out();
             let tail = dir.strip_prefix(PRIVILEGED_PREFIX).unwrap_or_default();
             if tail.is_empty() || tail.contains('/') || dir.contains("..") || dir.contains('\n') {
                 return Err(format!("mktemp answered an unexpected path: {dir}"));
             }
             s.note(Entry::PrivilegedDir { path: dir.clone() })?;
-            sudo_n(s, &["chown", &user, &dir])?;
-            sudo_n(s, &["chmod", "0700", &dir])?;
+            sudo_n(s, "give it to the user", &["chown", &user, &dir])?;
+            sudo_n(s, "close it to others", &["chmod", "0700", &dir])?;
             sudo_n(
                 s,
+                "make its VM folder",
                 &[
                     "install",
                     "-d",
@@ -1564,8 +1641,16 @@ fn service_mode(s: &mut Session<'_>, user: Option<&str>, base: &Result<String, S
             )?;
             let source = s.home.join("vms").join(base).display().to_string();
             let target = format!("{dir}/vms/{vm}");
-            sudo_n(s, &["cp", "-c", "-R", &source, &target])?;
-            sudo_n(s, &["chown", "-R", &user, &target])?;
+            sudo_n(
+                s,
+                "copy the VM there",
+                &["cp", "-c", "-R", &source, &target],
+            )?;
+            sudo_n(
+                s,
+                "give the copy to the user",
+                &["chown", "-R", &user, &target],
+            )?;
             let local = s.run_dir.join(format!("{label}.plist"));
             fs::write(&local, plist(&label, &s.env.tart, &user, &dir, &vm))
                 .map_err(|e| e.to_string())?;
@@ -1575,6 +1660,7 @@ fn service_mode(s: &mut Session<'_>, user: Option<&str>, base: &Result<String, S
             })?;
             sudo_n(
                 s,
+                "put the service's file in place",
                 &[
                     "install",
                     "-o",
@@ -1587,7 +1673,11 @@ fn service_mode(s: &mut Session<'_>, user: Option<&str>, base: &Result<String, S
                     &plist_path,
                 ],
             )?;
-            sudo_n(s, &["launchctl", "bootstrap", "system", &plist_path])?;
+            sudo_n(
+                s,
+                "start the service",
+                &["launchctl", "bootstrap", "system", &plist_path],
+            )?;
             let tart = s.env.tart.display().to_string();
             let home_var = format!("TART_HOME={dir}");
             let started = Instant::now();
@@ -1595,6 +1685,7 @@ fn service_mode(s: &mut Session<'_>, user: Option<&str>, base: &Result<String, S
             while started.elapsed() < BOOT && !s.interrupted() {
                 let got = sudo_n(
                     s,
+                    "see whether the VM runs",
                     &[
                         "-u",
                         &user,
@@ -1620,12 +1711,17 @@ fn service_mode(s: &mut Session<'_>, user: Option<&str>, base: &Result<String, S
             }
             let _stopped = sudo_n(
                 s,
+                "stop the VM",
                 &["-u", &user, "/usr/bin/env", &home_var, &tart, "stop", &vm],
             );
-            let _out = sudo_n(s, &["launchctl", "bootout", &format!("system/{label}")]);
+            let _out = sudo_n(
+                s,
+                "unload the service",
+                &["launchctl", "bootout", &format!("system/{label}")],
+            );
             // Removed now, while sudo's credentials are fresh, so a crash later leaves no daemon
             // that loads at boot.
-            let _removed = sudo_n(s, &["rm", "-f", &plist_path]);
+            let _removed = sudo_n(s, "remove its file", &["rm", "-f", &plist_path]);
             if running {
                 Ok(json!({"ran_under_a_launch_daemon_without_a_gui_session": true}))
             } else {

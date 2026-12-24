@@ -229,7 +229,7 @@ fn setting(conn: &Connection, pragma: &str) -> Result<i64, OpenError> {
 /// the real effect (`doc/hw01.md`).
 ///
 /// Pinned by: `journal::tests::should_ask_for_full_flushes_when_any_connection_is_opened`.
-fn connect(path: &Path, options: &SqliteOptions) -> Result<Connection, OpenError> {
+pub(crate) fn connect(path: &Path, options: &SqliteOptions) -> Result<Connection, OpenError> {
     let conn = Connection::open(path).map_err(|e| open_error(&e))?;
     conn.busy_timeout(options.busy_timeout)
         .map_err(|e| open_error(&e))?;

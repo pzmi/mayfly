@@ -18,7 +18,7 @@ digest = "sha256:97166c84ea5f102be33d2959f70e83861a36bd749f1715ab669d93e6c9f3147
 size_bytes = 3058088661
 reason = "Ubuntu 24.04 arm64 with the Tart guest agent: small enough to pull on every run; the VmProvider contract's base, the run lock, tart exec and the test launcher's install-runner."
 
-# Pulled only with `--macos` (tens of gigabytes).
+# Pulled only by the part `macos` (tens of gigabytes).
 [images.macos]
 repository = "ghcr.io/cirruslabs/macos-sequoia-base"
 digest = "sha256:8386ef670c04b38e57bd0e97fe2cde6bc0598e1bcfba0212ecba1814e659a6b1"

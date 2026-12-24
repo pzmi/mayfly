@@ -1,49 +1,77 @@
 //! `cargo xtask hw01`: the real-Tart checks the owner runs from a terminal on their Mac (HW-01X,
 //! ADR 0015 as amended on 2026-11-11, `doc/hw01.md`).
 //!
+//! Its checks are in [`parts`], each of which runs alone, the short and safe ones first. Named
+//! without one it lists them and starts nothing. Before a part starts, the owner reads what it does,
+//! makes, downloads and asks for, and says yes.
+//!
 //! It refuses to start off macOS ([`supported`]). On a Mac it makes a throwaway run directory and
 //! `TART_HOME` (both `0700`, checked as ADR 0087 checks mayfly's private home, never `~/.tart` or
-//! the caller's `TART_HOME`), pulls the images `tools/hw01/images.toml` pins by digest, runs the
-//! checks of [`checks`] (the Tart CLI facts of DEC-01, DP-04, DP-07 and TART-01, the
-//! `VmProvider`, `SecretProvider` and `ImageStore` contracts, the Keychain facts of ADR 0058, and
-//! with `--macos` and `--service-mode` the macOS image and launchd checks), cleans up exactly what
-//! its record names ([`session`]), and writes a redacted JSON report ([`report`], [`redact`]).
+//! the caller's `TART_HOME`), pulls the images `tools/hw01/images.toml` pins by digest when a part
+//! needs them, runs the checks ([`host`], [`homes`], [`checks`]), writes a redacted JSON report after
+//! each one ([`report`], [`redact`]), and cleans up exactly what its record names ([`session`]).
+//! Where a run's directory is stays noted until it is gone ([`last`]), so `--cleanup` finds it.
 //!
 //! Agents never run it on real Tart: its steps are tested here on Linux against `mayfly-fake-tart`
 //! through [`execute`], which takes every program and host fact from an [`Env`].
 
 pub mod checks;
+pub mod disk;
+pub mod homes;
+pub mod host;
+pub mod last;
+pub mod parts;
 pub mod pins;
 pub mod redact;
 pub mod registry;
 pub mod report;
 pub mod session;
+pub mod volume;
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::{IsTerminal as _, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use serde_json::Value;
 
-use redact::{Identity, Redactor};
-use report::{Report, Status};
-use session::{SHORT, Session};
+use last::Last;
+use parts::{Kept, Part};
+use pins::Pins;
+use redact::Identity;
+use report::{Book, CheckResult, State};
+use session::{SHORT, Session, VOLUME_PREFIX};
 
 /// What the owner asked for.
 #[derive(Debug, Clone, Default)]
 pub struct Options {
-    /// Also pull the macOS image and run the macOS checks.
+    /// The parts to run, in any order.
+    pub parts: Vec<Part>,
+    /// Every part but `service`.
+    pub all: bool,
+    /// `--macos`: the macOS part too.
     pub macos: bool,
-    /// Run the launchd check as this existing, dedicated user.
+    /// Run the launchd part as this existing, dedicated user.
     pub service_user: Option<String>,
+    /// Start without asking.
+    pub yes: bool,
+    /// Leave the pulled images for the next run.
+    pub keep_downloads: bool,
     /// Where the report goes (default `target/hw01-report.json` in the checkout).
     pub report: Option<PathBuf>,
-    /// Only clean up this earlier run's directory (`--cleanup <run dir>`).
-    pub cleanup: Option<PathBuf>,
+    /// Only clean up an earlier run (`--cleanup`): the last one, or the one in the directory named.
+    pub cleanup: Option<Option<PathBuf>>,
+}
+
+impl Options {
+    fn selected(&self) -> Result<Vec<Part>, String> {
+        let user = self.service_user.as_deref();
+        parts::select(&self.parts, self.all, self.macos, user)
+    }
 }
 
 /// Called with the run's home once it exists.
@@ -52,13 +80,18 @@ pub type HomeHook = Box<dyn Fn(&Path)>;
 /// Called with each step's name and the run's home.
 pub type StepHook = Box<dyn Fn(&str, &Path)>;
 
-/// Test seams: called when the home exists, and at each step with the home.
+/// Called with what the owner is told right before it matters.
+pub type SayHook = Box<dyn Fn(&str)>;
+
+/// Test seams: called when the home exists, at each step with the home, and with each notice.
 #[derive(Default)]
 pub struct Hooks {
     /// After the home is made, before anything runs in it.
     pub on_home: Option<HomeHook>,
     /// At each step (check id, `cleanup`, `remove-run-dir`).
     pub on_step: Option<StepHook>,
+    /// At each [`Session::say`].
+    pub on_say: Option<SayHook>,
 }
 
 /// Every program and host fact a run uses.
@@ -67,22 +100,41 @@ pub struct Env {
     pub tart: PathBuf,
     /// `cargo`, for the contract suites.
     pub cargo: PathBuf,
+    /// The `mayfly` that `cargo` builds in the checkout.
+    pub mayfly: PathBuf,
+    /// `/usr/bin/pmset` (macOS only).
+    pub pmset: Option<PathBuf>,
+    /// `/bin/launchctl` (macOS only).
+    pub launchctl: Option<PathBuf>,
+    /// `/usr/bin/hdiutil` (macOS only).
+    pub hdiutil: Option<PathBuf>,
+    /// Where volumes are mounted: `/Volumes`.
+    pub volumes: PathBuf,
     /// `/usr/bin/security` (macOS only).
     pub security: Option<PathBuf>,
-    /// `/usr/bin/sudo` (macOS only; `--service-mode`).
+    /// `/usr/bin/sudo` (macOS only; the part `service`).
     pub sudo: Option<PathBuf>,
     /// The checkout.
     pub repo: PathBuf,
     /// The pins file.
     pub pins: PathBuf,
+    /// The file that says where the last run's directory is.
+    pub last: PathBuf,
     /// Where the run directory is made.
     pub temp_parent: PathBuf,
+    /// Where it is made when its images stay: `~/mayfly-hw01-images`. macOS deletes old files of the
+    /// temporary directory.
+    pub keep_parent: PathBuf,
     /// Homes the run must never use (`$TART_HOME`, `~/.tart`).
     pub caller_homes: Vec<PathBuf>,
     /// What the report must never contain.
     pub identity: Identity,
     /// The few variables `cargo`, `security` and `sudo` get.
     pub user_env: Vec<(OsString, OsString)>,
+    /// What the owner reads.
+    pub out: RefCell<Box<dyn Write>>,
+    /// The time between two tries to unmount a volume that is in use.
+    pub pause: Duration,
     /// Set by Ctrl-C, SIGTERM or SIGHUP.
     pub interrupt: Arc<AtomicBool>,
     /// Names this run's VMs (`hw01-<run id>-…`).
@@ -99,6 +151,10 @@ pub struct Outcome {
     pub code: i32,
     /// The redacted report, `Null` when the run could not start.
     pub report: Value,
+    /// Where the report is, when it could be written.
+    pub written: Option<PathBuf>,
+    /// The parts that ran.
+    pub ran: Vec<Part>,
     /// What cleanup could not delete.
     pub leftovers: Vec<String>,
 }
@@ -157,6 +213,13 @@ fn ioreg_value(text: &str, key: &str) -> Option<String> {
 }
 
 impl Env {
+    /// Says `text` to the owner. A terminal that is gone must not end the run before it cleaned up, as
+    /// `eprintln!` would. Pinned by
+    /// `tests::should_clean_up_when_the_terminal_is_gone`.
+    pub fn tell(&self, text: &str) {
+        let _nobody_reads = writeln!(self.out.borrow_mut(), "hw01: {text}");
+    }
+
     /// The host's programs and facts (macOS).
     ///
     /// # Errors
@@ -189,15 +252,38 @@ impl Env {
         .filter_map(|k| std::env::var_os(k).map(|v| (OsString::from(k), v)))
         .collect();
         let existing = |p: &str| Path::new(p).is_file().then(|| PathBuf::from(p));
+        let volumes = PathBuf::from("/Volumes");
+        // not the run's own, which the report names `$VOLUME`
+        let mounted = std::fs::read_dir(&volumes)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.starts_with(VOLUME_PREFIX))
+            .collect();
+        let mayfly = std::env::current_exe()
+            .map_err(|e| format!("where this program is: {e}"))?
+            .with_file_name("mayfly");
         let repo = crate::repo::root();
+        let checkout = [Some(repo.clone()), repo.canonicalize().ok()];
+        let checkout = checkout.into_iter().flatten();
         Ok(Self {
             tart,
             cargo: var("CARGO").map_or_else(|| PathBuf::from("cargo"), PathBuf::from),
+            mayfly,
+            pmset: existing("/usr/bin/pmset"),
+            launchctl: existing("/bin/launchctl"),
+            hdiutil: existing("/usr/bin/hdiutil"),
+            volumes,
             security: existing("/usr/bin/security"),
             sudo: existing("/usr/bin/sudo"),
             pins: repo.join("tools/hw01/images.toml"),
-            repo,
+            last: repo.join("target/hw01-run.json"),
             temp_parent: std::env::temp_dir(),
+            keep_parent: Path::new(home.as_deref().ok_or("HOME is not set")?)
+                .join("mayfly-hw01-images"),
+            out: RefCell::new(Box::new(std::io::stderr())),
+            pause: Duration::from_secs(2),
             caller_homes,
             identity: Identity {
                 hostnames,
@@ -206,7 +292,10 @@ impl Env {
                 serial: ioreg_value(&ioreg, "IOPlatformSerialNumber"),
                 hardware_uuid: ioreg_value(&ioreg, "IOPlatformUUID"),
                 service_user: None,
+                volumes: mounted,
+                checkout: checkout.map(|path| path.display().to_string()).collect(),
             },
+            repo,
             user_env,
             interrupt,
             run_id: run_id(),
@@ -215,83 +304,211 @@ impl Env {
     }
 }
 
-/// Ctrl-C, SIGTERM and SIGHUP set `flag` so the run stops its checks and cleans up; a second one
-/// while the flag is already set exits at once (cleanup is then left undone: run `hw01` again
-/// only after reading what the first run's stderr listed).
+/// Ctrl-C, SIGTERM and SIGHUP set `flag` so the run stops its checks and cleans up; a second Ctrl-C or
+/// SIGTERM exits at once (cleanup is then left undone, and the next run refuses to start until
+/// `hw01 --cleanup` did it).
 fn handle_signals(flag: &Arc<AtomicBool>) -> Result<(), String> {
-    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
-    for signal in [SIGINT, SIGTERM, SIGHUP] {
-        signal_hook::flag::register_conditional_shutdown(signal, 130, Arc::clone(flag))
+    use signal_hook::consts::{SIGINT, SIGTERM};
+    let asked = Arc::new(AtomicBool::new(false));
+    for signal in [SIGINT, SIGTERM] {
+        signal_hook::flag::register_conditional_shutdown(signal, 130, Arc::clone(&asked))
+            .and_then(|_| signal_hook::flag::register(signal, Arc::clone(&asked)))
             .and_then(|_| signal_hook::flag::register(signal, Arc::clone(flag)))
             .map_err(|e| format!("cannot handle signal {signal}: {e}"))?;
     }
-    Ok(())
+    handle_hangup(flag)
+}
+
+/// SIGHUP never exits at once: a terminal that is closed may send it twice, from the shell and from the
+/// system (assumed of macOS, not seen). Pinned by
+/// `tests::should_only_ask_for_the_end_when_the_terminal_hangs_up_twice`.
+fn handle_hangup(flag: &Arc<AtomicBool>) -> Result<(), String> {
+    signal_hook::flag::register(signal_hook::consts::SIGHUP, Arc::clone(flag))
+        .map(|_| ())
+        .map_err(|e| format!("cannot handle a closed terminal: {e}"))
 }
 
 /// `cargo xtask hw01`.
 pub fn run(options: &Options) -> i32 {
-    if let Err(err) = supported(std::env::consts::OS) {
-        eprintln!("xtask: {err}");
-        return 2;
+    let refused = |why: String| {
+        eprintln!("xtask: hw01: {why}");
+        2
+    };
+    let parts = match options.selected() {
+        Ok(parts) => parts,
+        Err(why) => return refused(why),
+    };
+    if parts.is_empty() && options.cleanup.is_none() {
+        return match pins::load(&crate::repo::root().join("tools/hw01/images.toml")) {
+            Ok(pins) => {
+                print!("{}", list(&pins));
+                0
+            }
+            Err(why) => refused(why),
+        };
+    }
+    if let Err(why) = supported(std::env::consts::OS) {
+        return refused(why);
     }
     let interrupt = Arc::new(AtomicBool::new(false));
-    if let Err(err) = handle_signals(&interrupt) {
-        eprintln!("xtask: {err}");
-        return 2;
-    }
-    let env = match Env::host(interrupt) {
+    let env = match Env::host(Arc::clone(&interrupt)) {
         Ok(env) => env,
-        Err(err) => {
-            eprintln!("xtask: {err}");
-            return 2;
-        }
+        Err(why) => return refused(why),
     };
     if let Some(run_dir) = &options.cleanup {
-        return clean_up(&env, run_dir);
+        if let Err(why) = handle_signals(&interrupt) {
+            return refused(why);
+        }
+        return clean_up(&env, run_dir.as_deref());
+    }
+    let ready = match prepare(&env, options) {
+        Ok(ready) => ready,
+        Err(why) => return refused(why),
+    };
+    env.tell(&format!("the plan\n\n{}", ready.plan));
+    let terminal = std::io::stdin().is_terminal();
+    let mut answers = std::io::stdin().lock();
+    let answer = parts::confirmed(
+        options.yes,
+        terminal,
+        &mut answers,
+        &mut *env.out.borrow_mut(),
+    );
+    match answer {
+        Ok(true) => {}
+        Ok(false) => {
+            env.tell("nothing was started");
+            return 0;
+        }
+        Err(why) => return refused(why),
+    }
+    // not before: until here nothing was made, and Ctrl-C at the question just ends the command
+    if let Err(why) = handle_signals(&interrupt) {
+        return refused(why);
     }
     let outcome = execute(&env, options);
-    let count = |status: &str| {
-        outcome.report["checks"]
-            .as_array()
-            .map_or(0, |c| c.iter().filter(|c| c["status"] == status).count())
-    };
-    eprintln!(
-        "hw01: {} pass, {} fail, {} not_run; send the report back (doc/hw01.md)",
-        count("pass"),
-        count("fail"),
-        count("not_run")
-    );
-    for leftover in &outcome.leftovers {
-        eprintln!("hw01: NOT deleted: {leftover}");
+    if outcome.report != Value::Null {
+        tell(&env, &outcome);
     }
     outcome.code
 }
 
-/// `hw01 --cleanup <run dir>`: replays an earlier run's record (after a crash or a second
-/// Ctrl-C), deleting exactly what it names and what its own homes still hold, then the
-/// directory; prints what it could not delete. Pinned by
+/// The parts and how to run them, for `cargo xtask hw01` alone. Pinned by
+/// `tests::should_list_every_part_and_start_nothing_when_none_is_named`.
+fn list(pins: &Pins) -> String {
+    format!(
+        "Checks of mayfly on a real Mac (doc/hw01.md). Each part runs alone; start with the first \
+         two:\n\n    cargo xtask hw01 host homes\n\n{}\n`--all` runs every part but `service`. \
+         Parts named in one command download an image once.\n",
+        parts::describe(&parts::ALL, pins)
+    )
+}
+
+/// A run that may start.
+struct Ready {
+    parts: Vec<Part>,
+    pins: Pins,
+    book: Book,
+    /// What an earlier run kept, which this one goes on keeping.
+    kept: Option<Kept>,
+    plan: String,
+}
+
+/// Everything that would stop a run, asked before anything is made: the parts, the pins, a report that
+/// cannot be added to, an earlier run that was not cleaned up, too little disk. Pinned by
+/// `tests::should_refuse_a_new_part_when_an_earlier_run_was_not_cleaned_up`.
+fn prepare(env: &Env, options: &Options) -> Result<Ready, String> {
+    let parts = options.selected()?;
+    let pins = pins::load(&env.pins)?;
+    let images = [("linux", &pins.linux), ("macos", &pins.macos)];
+    let images =
+        images.map(|(name, image)| (name, image.repository.as_str(), image.digest.as_str()));
+    let path = options
+        .report
+        .clone()
+        .unwrap_or_else(|| env.repo.join("target").join("hw01-report.json"));
+    let book = Book::open(path, &images)?;
+    let kept = match last::load(&env.last)? {
+        None => None,
+        Some(Last {
+            run_dir,
+            kept: true,
+        }) => Some(Kept {
+            images: session::recorded_images(&run_dir)
+                .map_err(|why| session::by_hand(env, &run_dir, &why))?,
+            bytes: disk::held(&run_dir),
+            folder: run_dir,
+        }),
+        Some(Last { run_dir, .. }) => {
+            return Err(format!(
+                "an earlier run in {} was not cleaned up, or still goes on in another terminal. \
+                 Once it has ended: `cargo xtask hw01 --cleanup`, then start again",
+                run_dir.display()
+            ));
+        }
+    };
+    let keep_in = options.keep_downloads.then_some(env.keep_parent.as_path());
+    let place = match (&kept, keep_in) {
+        (Some(kept), _) => kept.folder.as_path(),
+        // it may not be there yet
+        (None, Some(folder)) => folder.parent().unwrap_or(folder),
+        (None, None) => env.temp_parent.as_path(),
+    };
+    let free = disk::free(place);
+    parts::fits(&parts, &pins, free, kept.as_ref())?;
+    let plan = parts::plan(&parts, &pins, free, kept.as_ref(), keep_in);
+    Ok(Ready {
+        parts,
+        pins,
+        book,
+        kept,
+        plan,
+    })
+}
+
+/// `hw01 --cleanup [<run dir>]`: replays an earlier run's record (after a crash, a second Ctrl-C, or
+/// `--keep-downloads`), deleting exactly what it names and what its own homes still hold, then the
+/// directory; prints what it could not delete. Without a directory it is the last run's. Pinned by
 /// `tests::should_delete_what_a_crashed_run_recorded_when_cleanup_replays_it`.
-pub fn clean_up(env: &Env, run_dir: &Path) -> i32 {
-    let pins = match pins::load(&env.pins) {
-        Ok(pins) => pins,
-        Err(err) => {
-            eprintln!("xtask: hw01: {err}");
+pub fn clean_up(env: &Env, run_dir: Option<&Path>) -> i32 {
+    let resumed = (|| {
+        let run_dir = match run_dir {
+            Some(run_dir) => run_dir.to_path_buf(),
+            None => match last::load(&env.last)? {
+                Some(last) => last.run_dir,
+                None => return Ok(None),
+            },
+        };
+        Session::resume(env, pins::load(&env.pins)?, &run_dir).map(Some)
+    })();
+    let mut session = match resumed {
+        Ok(Some(session)) => session,
+        Ok(None) => {
+            env.tell("nothing to clean up: no earlier run left a folder");
+            return 0;
+        }
+        Err(why) => {
+            env.tell(&why);
             return 2;
         }
     };
-    let mut session = match Session::resume(env, pins, run_dir) {
-        Ok(session) => session,
-        Err(err) => {
-            eprintln!("xtask: hw01: {err}");
-            return 2;
-        }
-    };
-    let leftovers = session.cleanup();
+    let leftovers = session.cleanup(false);
     for leftover in &leftovers {
-        eprintln!("hw01: {leftover}");
+        env.tell(leftover);
     }
-    eprintln!("hw01: cleaned up {}", run_dir.display());
-    i32::from(leftovers.iter().any(|l| !l.contains("stopped and deleted")))
+    let whole = leftovers.iter().all(|leftover| is_swept(leftover));
+    let run_dir = session.run_dir.display();
+    env.tell(&if whole {
+        format!("cleaned up {run_dir}")
+    } else {
+        format!("NOT everything of {run_dir} was deleted: what is left is named above")
+    });
+    i32::from(!whole)
+}
+
+/// Whether a leftover is one that cleanup did delete and only reports, since no record named it.
+fn is_swept(leftover: &str) -> bool {
+    leftover.contains("stopped and deleted")
 }
 
 fn version_of(session: &Session<'_>, program: &str, args: &[&str]) -> Option<String> {
@@ -321,77 +538,65 @@ fn versions(session: &Session<'_>) -> BTreeMap<String, String> {
     );
     put("rustc", version_of(session, "rustc", &["--version"]));
     put("cargo", version_of(session, "cargo", &["--version"]));
-    let repo = session.env.repo.display().to_string();
-    put(
-        "mayfly",
-        version_of(session, "git", &["-C", &repo, "rev-parse", "HEAD"]),
-    );
     versions
 }
 
-fn write_report(path: &Path, report: &Value) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+/// The checkout's commit, `+changes` when it has any.
+fn commit(session: &Session<'_>) -> String {
+    let repo = session.env.repo.display().to_string();
+    let git = |args: &[&str]| {
+        let args: Vec<&str> = ["-C", &repo]
+            .into_iter()
+            .chain(args.iter().copied())
+            .collect();
+        let call = session.user_call(Path::new("git"), &args, SHORT);
+        session.run(&call).ok().filter(|d| d.ok()).map(|d| d.out())
+    };
+    let commit = git(&["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".to_owned());
+    match git(&["status", "--porcelain"]) {
+        Some(changes) if changes.is_empty() => commit,
+        _ => format!("{commit}+changes"),
     }
-    let text = serde_json::to_string_pretty(report).map_err(|e| e.to_string())?;
-    std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .and_then(|mut f| f.write_all(format!("{text}\n").as_bytes()))
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
-/// One whole run: the session, every check, cleanup, the report. Takes every program and fact
-/// from `env`, so it runs on Linux against fake-tart in tests.
+/// One whole run: the session, every check of the chosen parts, the report after each, cleanup.
+/// Takes every program and fact from `env`, so it runs on Linux against fake-tart in tests.
 pub fn execute(env: &Env, options: &Options) -> Outcome {
     let failed = |why: String| {
-        eprintln!("xtask: hw01: {why}");
+        env.tell(&why);
         Outcome {
             code: 2,
             report: Value::Null,
+            written: None,
+            ran: Vec::new(),
             leftovers: Vec::new(),
         }
     };
-    let pins = match pins::load(&env.pins) {
-        Ok(pins) => pins,
-        Err(err) => return failed(err),
+    let ready = match prepare(env, options) {
+        Ok(ready) => ready,
+        Err(why) => return failed(why),
     };
-    let images = vec![
-        (
-            "linux".to_owned(),
-            pins.linux.repository.clone(),
-            pins.linux.digest.clone(),
-        ),
-        (
-            "macos".to_owned(),
-            pins.macos.repository.clone(),
-            pins.macos.digest.clone(),
-        ),
-    ];
-    let mut session = match Session::create(env, pins) {
+    let session = match &ready.kept {
+        Some(kept) => Session::reuse(env, ready.pins, &kept.folder),
+        None => Session::create(env, ready.pins, options.keep_downloads),
+    };
+    let mut session = match session {
         Ok(session) => session,
-        Err(err) => return failed(err),
+        Err(why) => return failed(why),
     };
-    let run_dir = session.run_dir.clone();
-    eprintln!(
-        "hw01: run directory {} (its record: {}); after a crash or a second Ctrl-C, run \
-         `cargo xtask hw01 --cleanup {}`",
-        run_dir.display(),
-        run_dir.join("record.jsonl").display(),
-        run_dir.display()
-    );
-    let versions = versions(&session);
+    env.tell(&format!(
+        "run directory {}; after a crash or a second Ctrl-C, run `cargo xtask hw01 --cleanup`",
+        session.run_dir.display()
+    ));
+    session.about = (commit(&session), versions(&session));
+    session.service_user.clone_from(&options.service_user);
+    session.book = Some(ready.book);
     let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        checks::all(&mut session, options.macos, options.service_user.as_deref());
+        checks::all(&mut session, &ready.parts, options.service_user.as_deref());
     }));
     let interrupted = session.interrupted();
-    let leftovers = session.cleanup();
-    let mut results = std::mem::take(&mut session.results);
     if checked.is_err() {
-        results.push(report::CheckResult::fail(
+        session.results.push(CheckResult::fail(
             "hw01",
             "HW-01X",
             vec![Value::String(
@@ -399,60 +604,83 @@ pub fn execute(env: &Env, options: &Options) -> Outcome {
             )],
         ));
     }
-    let mut identity = env.identity.clone();
-    identity.service_user.clone_from(&options.service_user);
-    let redactor = Redactor::new(&identity, &run_dir, &session.secrets);
-    let report = Report {
-        versions,
-        options: BTreeMap::from([
-            ("macos".to_owned(), options.macos),
-            ("service_mode".to_owned(), options.service_user.is_some()),
-        ]),
-        images,
-        checks: results,
-        leftovers: leftovers.clone(),
-        interrupted,
-    };
-    let json = report.to_json(&redactor);
-    if let Err(err) = report::validate(&json) {
-        eprintln!("xtask: hw01: the report does not match its schema: {err}");
-        return Outcome {
-            code: 1,
-            report: json,
-            leftovers,
-        };
-    }
-    let path = options
-        .report
-        .clone()
-        .unwrap_or_else(|| env.repo.join("target").join("hw01-report.json"));
-    if let Err(err) = write_report(&path, &json) {
-        eprintln!("xtask: hw01: {err}");
+    session.end_part(if interrupted {
+        State::Interrupted
     } else {
-        eprintln!("hw01: report written to {}", path.display());
-    }
-    let any_failed = report.checks.iter().any(|c| c.status == Status::Fail)
-        || json["checks"]
-            .as_array()
-            .is_some_and(|c| c.iter().any(|c| c["status"] == "fail"));
-    for check in json["checks"].as_array().into_iter().flatten() {
-        eprintln!(
-            "hw01: {:<8} {}",
-            check["status"].as_str().unwrap_or_default(),
-            check["id"].as_str().unwrap_or_default()
-        );
-    }
+        State::Finished
+    });
+    let leftovers = session.cleanup(options.keep_downloads || ready.kept.is_some());
+    let (ran, unwritten) = session.close(&leftovers);
+    let book = session.book.take();
+    let report = book.as_ref().map_or(Value::Null, |b| b.report().clone());
+    let failures = results(&report, &ran)
+        .filter(|(status, _)| *status == "fail")
+        .count();
     let code = if interrupted {
         130
-    } else if any_failed || !leftovers.is_empty() {
+    } else if failures > 0 || !leftovers.is_empty() || unwritten.is_some() {
         1
     } else {
         0
     };
     Outcome {
         code,
-        report: json,
+        written: book
+            .filter(|_| unwritten.is_none() && !ran.is_empty())
+            .map(|b| b.path),
+        report,
+        ran,
         leftovers,
+    }
+}
+
+/// The status and id of each check of `parts` in `report`.
+fn results<'r>(report: &'r Value, parts: &'r [Part]) -> impl Iterator<Item = (&'r str, &'r str)> {
+    parts
+        .iter()
+        .filter_map(|part| report["parts"][part.name()]["checks"].as_array())
+        .flatten()
+        .filter_map(|check| Some((check["status"].as_str()?, check["id"].as_str()?)))
+}
+
+/// Says how a run ended: each check, what is left, and where the report is.
+fn tell(env: &Env, outcome: &Outcome) {
+    let mut counts = BTreeMap::from([("pass", 0), ("fail", 0), ("not_run", 0)]);
+    for (status, id) in results(&outcome.report, &outcome.ran) {
+        env.tell(&format!("{status:<8} {id}"));
+        if let Some(count) = counts.get_mut(status) {
+            *count += 1;
+        }
+    }
+    env.tell(&format!(
+        "{} pass, {} fail, {} not_run",
+        counts["pass"], counts["fail"], counts["not_run"]
+    ));
+    for leftover in &outcome.leftovers {
+        let not = if is_swept(leftover) {
+            ""
+        } else {
+            "NOT deleted: "
+        };
+        env.tell(&format!("{not}{leftover}"));
+    }
+    if let Ok(Some(Last {
+        run_dir,
+        kept: true,
+    })) = last::load(&env.last)
+    {
+        env.tell(&format!(
+            "the images stay in {}, {}; `cargo xtask hw01 --cleanup` removes them",
+            run_dir.display(),
+            parts::gigabytes(disk::held(&run_dir))
+        ));
+    }
+    if let Some(path) = &outcome.written {
+        env.tell(&format!(
+            "the report is {}. Nothing was sent: read it, then send that one file yourself \
+             (doc/hw01.md)",
+            path.display()
+        ));
     }
 }
 
