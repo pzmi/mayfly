@@ -1,0 +1,6 @@
+# A plain fsync does not reach the disk on macOS: std `File::sync_all` does (F_FULLFSYNC).
+# Pure crates have their own clippy.toml and no file access at all.
+disallowed-methods = [
+    { path = "rustix::fs::fsync", reason = "use std File::sync_all (F_FULLFSYNC on macOS)" },
+    { path = "rustix::fs::fdatasync", reason = "use std File::sync_data (F_FULLFSYNC on macOS)" },
+]

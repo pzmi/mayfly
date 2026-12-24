@@ -207,7 +207,7 @@ load or may not be trusted (`image_manifests` still opens the manifests it names
 |:--|:--|:--|
 | `service` | the plist names a program that is gone (a warning: not loaded, not as installed, or a log over 100 MiB) | the line says which |
 | `tart_version` | the Tart release is not one mayfly reads (not run as root) | install a supported one |
-| `tart_home` | not private to the user, a link, or its marker does not read | the line says which; for a link, set `tart_home` in the configuration to a real folder (on the other disk, if that is what the link was for): `mayflyd` follows no link at `tart_home`, `vms` or `cache` |
+| `tart_home` | not private to the user, a link, or its marker does not read | the line says which; for a link, set `tart_home` in the configuration to a real folder (on the other disk, if that is what the link was for): `mayflyd` follows no link at `tart_home`, `vms` or `cache`. A marker that is missing or cannot be written under a running `mayflyd` (an unmounted disk) stops it entering sessions (`epoch_floor_unusable` or `epoch_floor_not_raised`, with the path, once); it goes on by itself once the file reads and can be written again |
 | `disk` | less is free than `[host] reserve_disk_gib` | free space |
 | `memory` | the reserve and the smallest pool's VM exceed the host | a smaller pool or reserve |
 | `socket` | not a socket of mode 0600 in a private directory | restart `mayflyd` |

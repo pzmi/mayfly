@@ -68,3 +68,21 @@ Recorded from the KER-08 checkpoint review (KER-08F); the decision and its statu
 - The re-observation before a destructive effect compares the exact name, the generation and
   the instance id with the proof (`DataPlane::reobserved`; pinned by
   `tests/data_plane/executor.rs::should_refuse_proof_mismatch_when_the_reobserved_name_generation_or_instance_id_differs`).
+
+## Proposed amendment 2026-12-24 (planner, OPS-01C): a process never makes the floor file twice
+
+Not accepted. The floor file is created by a session's raise when it is missing. A data plane in
+its own process (ADR 0094) enters a session each time the control plane comes back, without the
+start-up refusal that a missing floor beside mayfly's VMs or bases gets, so a `TART_HOME` whose
+disk was unmounted mid-run would receive a new floor file in the empty mount point. Proposed: a
+process that has read or written the file never creates it again. A missing one fails the raise
+and no session is entered until it reads; the highest floor the process has seen stays the floor,
+and the file is read and replaced through one handle on its directory. A data plane in its own
+process also reads it before each hello: while it is away or does not read it asks for no session
+(the control plane would record a run and mint an epoch for each), and a file that returns with a
+higher floor is the floor it reports. Across a restart the
+start-up refusal holds, as before. Pinned by
+`crates/mayfly-adapter-tart/src/floor.rs::tests::should_not_make_the_floor_again_when_its_file_went_away`
+and `crates/mayfly-composition/tests/daemon.rs::roles::should_ask_for_no_session_until_the_floor_is_back_when_it_went_away_mid_run`.
+No model covers a floor file that goes missing: `formal/link.qnt` takes the floor as durable,
+which this keeps true.

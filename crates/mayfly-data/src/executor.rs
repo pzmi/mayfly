@@ -538,6 +538,12 @@ where
         &self.core.plane.ledger
     }
 
+    /// Takes a floor read since the start that is higher than the one held; a lower one changes
+    /// nothing.
+    pub fn raise_floor(&mut self, floor: Epoch) {
+        self.core.plane.raise_floor(floor);
+    }
+
     /// The domain state: the session, its table and the ledger.
     #[must_use]
     pub const fn plane(&self) -> &DataPlane {

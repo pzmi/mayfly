@@ -2401,8 +2401,9 @@ mod roles {
     use mayfly_domain::{HostId, ObservationId};
     use mayfly_protocol::{
         Capacity, CapacityReport, DirectiveKind, DirectiveRef, DirectiveSource as _, DirectiveTag,
-        HandshakeInitiator as _, Hello, ImageStoreListing, ListedBase, Observation,
-        ObservationKind, ObservationSink as _, RefusalReason, ResourceDimension, SUPPORTED,
+        HandshakeInitiator as _, HandshakeResponder as _, Hello, ImageStoreListing, ListedBase,
+        Mode, Observation, ObservationKind, ObservationSink as _, ObservationSource as _,
+        RefusalReason, ResourceDimension, SUPPORTED, Welcome,
     };
     use rustix::process::Signal;
     use tokio::io::AsyncReadExt as _;
@@ -2819,6 +2820,86 @@ mod roles {
             ),
             "{ended:?}"
         );
+    }
+
+    /// The floor the next hello at `listener` reports, welcomed at the epoch above it; `false`
+    /// beside it when the session then carries no report.
+    async fn welcomed_above_the_floor(listener: &LinkListener) -> (u64, bool) {
+        let host = HostId::new(HOST).expect("a host id");
+        let mut greeted = listener.greet(&host, Arc::new(JitBroker::new())).await;
+        let floor = greeted
+            .next_hello()
+            .await
+            .expect("its hello")
+            .epoch_floor
+            .get();
+        greeted
+            .welcome(Welcome {
+                epoch: Epoch::new(floor + 1),
+                mode: Mode::Normal,
+                accepted_version: SUPPORTED[0],
+                cp_clock: None,
+            })
+            .await
+            .expect("welcomed");
+        let (_directives, mut observations) = greeted.link.split().expect("a session");
+        (floor, observations.recv().await.is_ok())
+    }
+
+    #[test]
+    fn should_ask_for_no_session_until_the_floor_is_back_when_it_went_away_mid_run() {
+        // given: a data plane in a session, and several of its longest waits to watch it in
+        const QUIET: Duration = Duration::from_secs(12);
+        let world = World::new(true);
+        std::fs::write(world.state().join("host-id"), format!("{HOST}\n")).expect("the host id");
+        let marker = FloorFile::in_home(&world.tart_home()).path().to_path_buf();
+        let stops = Stops::default();
+        let force = stops.force.clone();
+
+        // when: the floor file goes away before the session ends, and a later one comes back
+        let script = async {
+            let listener = LinkListener::bind(&world.state().join(paths::LINK_SOCKET))
+                .expect("the control plane's socket");
+            let host = HostId::new(HOST).expect("a host id");
+            let sessions = async {
+                let mut greeted = listener.greet(&host, Arc::new(JitBroker::new())).await;
+                greeted.next_hello().await.expect("its hello");
+                greeted
+                    .welcome(Welcome {
+                        epoch: Epoch::new(1),
+                        mode: Mode::Normal,
+                        accepted_version: SUPPORTED[0],
+                        cp_clock: None,
+                    })
+                    .await
+                    .expect("welcomed");
+                let (directives, mut observations) = greeted.link.split().expect("a session");
+                observations.recv().await.expect("its report");
+                std::fs::remove_file(&marker).expect("the floor goes away");
+                drop((directives, observations));
+                // a real wait: nothing can signal that a connection is not coming
+                let next = listener.greet(&host, Arc::new(JitBroker::new()));
+                let asked = mayfly_testkit_shared::poll::within(QUIET, "another hello", next)
+                    .await
+                    .is_ok();
+                let made = marker.exists();
+                std::fs::write(&marker, r#"{"v":1,"epoch":7}"#).expect("a floor comes back");
+                (asked, made, welcomed_above_the_floor(&listener).await)
+            };
+            let seen = mayfly_testkit_shared::poll::within(BOUND, "two sessions", sessions).await;
+            force.cancel();
+            seen
+        };
+        let (ended, seen) = runtime().block_on(async {
+            tokio::join!(data_role::run(data_options(&world), stops, &|_| {}), script)
+        });
+
+        // then: the same process ran through, asked for nothing while the file was away, wrote
+        // no new floor, and reported the one that came back
+        assert!(ended.is_ok(), "{ended:?}");
+        assert_eq!(seen, Ok((false, false, (7, true))), "{seen:?}");
+        let floor = FloorFile::in_home(&world.tart_home()).stored();
+        assert_eq!(floor, Ok(Some(Epoch::new(8))));
     }
 
     #[test]

@@ -190,6 +190,20 @@ async fn sessions(
     let mut wire = Some(first);
     let served = async {
         loop {
+            // asked before the control plane is: a run is recorded and an epoch minted for every
+            // hello, and a disk that is away would have both at every retry
+            match floor.check() {
+                // a file that returns with a higher floor is reported as it reads, or every
+                // welcome below it would be refused until a restart
+                Ok(stored) => stored.into_iter().for_each(|floor| exec.raise_floor(floor)),
+                Err(_) => {
+                    wire = None;
+                    if !pace.wait(stop.cancelled()).await {
+                        return Ok(());
+                    }
+                    continue;
+                }
+            }
             let next = match wire.take() {
                 Some(wire) => Some(wire),
                 None => connected(&socket, &mut pace, &mut stop).await,
@@ -215,6 +229,9 @@ async fn sessions(
                     }
                     tracing::warn!("control_plane_session_ended");
                 }
+                // the floor file could not be raised: it warned why, once, and the next session
+                // is tried, so a disk that is back needs no restart
+                Err(EnterError::Floor(_)) => {}
                 Err(EnterError::Link(LinkError::Closed | LinkError::Transport(_))) => {
                     tracing::warn!("control_plane_did_not_welcome");
                 }

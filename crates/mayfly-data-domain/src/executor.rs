@@ -385,6 +385,13 @@ pub struct DataPlane {
 }
 
 impl DataPlane {
+    /// Takes `floor`, read since the start, when it is higher than the one held: the floor
+    /// never goes down (ADR 0026). Pinned by
+    /// `tests/data_plane/executor.rs::should_keep_the_higher_floor_when_a_floor_is_read_again`.
+    pub fn raise_floor(&mut self, floor: Epoch) {
+        self.floor = self.floor.max(floor);
+    }
+
     /// A data plane after a start: no session, the persisted floor, a ledger to rebuild.
     #[must_use]
     pub const fn start(host_id: HostId, floor: Epoch, ledger: Ledger) -> Self {

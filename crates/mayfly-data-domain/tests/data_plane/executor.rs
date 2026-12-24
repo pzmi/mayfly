@@ -1264,3 +1264,18 @@ fn should_answer_nothing_as_the_hosts_when_the_hypervisor_refused_no_start_of_th
     assert_eq!(got, Stimulus::Failed);
     assert_eq!(dp.ledger.hypervisor_refusal, None);
 }
+
+#[test]
+fn should_keep_the_higher_floor_when_a_floor_is_read_again() {
+    // given: a data plane started under a floor
+    let mut dp = DataPlane::start(host(), EPOCH, ledger(roomy()));
+
+    // when: a lower floor is read, then a higher one
+    dp.raise_floor(Epoch::new(1));
+    let after_lower = dp.floor;
+    dp.raise_floor(Epoch::new(EPOCH.get() + 3));
+
+    // then
+    assert_eq!(after_lower, EPOCH);
+    assert_eq!(dp.floor, Epoch::new(EPOCH.get() + 3));
+}
