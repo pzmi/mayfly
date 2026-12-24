@@ -254,6 +254,14 @@ pub enum ServiceError {
     Busy,
     /// An `env:` secret reference: the service's environment holds no secret.
     EnvironmentSecret,
+    /// The operator socket would be where this shell's environment says, not under the state
+    /// directory.
+    SocketFromEnvironment {
+        /// The socket the environment gives.
+        socket: PathBuf,
+        /// The configuration that names no `state_dir`.
+        config: PathBuf,
+    },
     /// A directory the daemon could not use.
     Directory {
         /// The directory.
@@ -333,7 +341,9 @@ impl ServiceError {
     pub const fn exit_code(&self) -> u8 {
         match self {
             Self::Config(e) => e.exit_code(),
-            Self::EnvironmentSecret | Self::SocketTooLong(_) => crate::exit_code::CONFIG_INVALID,
+            Self::EnvironmentSecret
+            | Self::SocketTooLong(_)
+            | Self::SocketFromEnvironment { .. } => crate::exit_code::CONFIG_INVALID,
             _ => crate::exit_code::FAILED,
         }
     }
@@ -356,10 +366,10 @@ impl std::fmt::Display for ServiceError {
             }
             Self::VmsUnknown { why, at, config } => write!(
                 f,
-                "the mayflyd of state_dir {state} could not be asked about its VMs ({why}), so some may be running. If it is not running: put state_dir {state} and tart_home {} back in {}, run `mayfly --config {} service install`, then `launchctl kickstart gui/$(id -u)/{LABEL}`, then `mayfly --socket {} host drain`. Or pass --leave-vms to go on and leave whatever runs",
+                "the mayflyd of state_dir {state} could not be asked about its VMs ({why}), so some may be running. If it is not running: put state_dir {state} and tart_home {} back in {}, run `{}`, then `launchctl kickstart gui/$(id -u)/{LABEL}`, then `mayfly --socket {} host drain`. If that install is refused like this too, naming another state_dir, neither daemon answers and putting values back will not end it: run it with --leave-vms. --leave-vms goes on without asking: whatever VMs run under a mayflyd that does not answer are left running, and nothing manages or removes them",
                 at.tart_home.display(),
                 config.display(),
-                trusted_file::shell_quoted(config),
+                replace_command(config),
                 trusted_file::shell_quoted(&at.socket),
                 state = at.state_dir.display(),
             ),
@@ -368,6 +378,12 @@ impl std::fmt::Display for ServiceError {
             ),
             Self::EnvironmentSecret => f.write_str(
                 "github.private_key: an `env:` reference cannot be used by the service, whose environment holds no secret: use `keychain:`, `file:` or `exec:`",
+            ),
+            Self::SocketFromEnvironment { socket, config } => write!(
+                f,
+                "the operator socket would be {}, a place taken from this shell's environment (TMPDIR, when the path under the state directory is too long), which launchd need not give the service: name a `state_dir` in {} whose path is short enough for its mayfly.sock, then install",
+                socket.display(),
+                config.display()
             ),
             Self::Directory { path, why } => {
                 write!(f, "{}: mayflyd could not use this directory: {why}", path.display())
@@ -638,7 +654,8 @@ struct Plan {
 
 /// What `request` would install, once what can be told without starting the daemon is in
 /// order: the configuration as `mayflyd` loads it for this user, a `state_dir` and
-/// `TART_HOME` it can use, a socket path that fits, no `env:` secret, and the programs there.
+/// `TART_HOME` it can use, a socket path that fits and does not come from the environment, no
+/// `env:` secret, and the programs there.
 /// The App key, GitHub, the journal and the metrics port are only a start's to judge.
 fn preflight(request: &Request, env: &PlatformEnv) -> Result<Plan, ServiceError> {
     if request.uid == 0 {
@@ -653,6 +670,14 @@ fn preflight(request: &Request, env: &PlatformEnv) -> Result<Plan, ServiceError>
     let places = paths::whereabouts(loaded.config.state_dir.as_deref(), &loaded.places, env);
     if !paths::fits(&places.socket) {
         return Err(ServiceError::SocketTooLong(places.socket));
+    }
+    // no `state_dir` named and the default too long, or in a runtime directory: the job's
+    // environment need not give the same place, and `mayflyd` would refuse it for ever
+    if places.socket != places.state_dir.join(paths::SOCKET) {
+        return Err(ServiceError::SocketFromEnvironment {
+            socket: places.socket,
+            config: request.config.clone(),
+        });
     }
     // a missing TART_HOME below a usable state directory is mayflyd's to make
     let home = &loaded.places.tart_home;
@@ -773,13 +798,25 @@ fn still(plist: &Path, expected: &str) -> Result<(), ServiceError> {
     }
 }
 
+/// Links `temp` to `plist` and drops the staged name. The plist is placed once the link is
+/// made: a staged name that stays is no failure, which would take away the record of a plist
+/// that launchd will load; a later command removes it, the record proving it. Pinned by
+/// `tests::should_count_the_plist_as_placed_when_the_staged_name_cannot_be_removed`.
+fn link(
+    temp: &Path,
+    plist: &Path,
+    unstage: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    fs::hard_link(temp, plist).map(|()| drop(unstage(temp)))
+}
+
 /// Puts the new plist at `plist`. A replacement renames over the old one; a first install links,
 /// which unlike a rename never writes over a file that appeared meanwhile.
 fn place(temp: &Path, plist: &Path, replacing: bool) -> Result<(), ServiceError> {
     let placed = if replacing {
         fs::rename(temp, plist)
     } else {
-        fs::hard_link(temp, plist).and_then(|()| fs::remove_file(temp))
+        link(temp, plist, |staged| fs::remove_file(staged))
     };
     placed.map_err(io_error(plist))
 }
@@ -1135,4 +1172,29 @@ pub fn inspect(home: &Path, uid: u32, launchd: &mut dyn Launchd) -> Result<State
         }
         Found::File(_) | Found::Other => State::NotOurs(record.plist),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_count_the_plist_as_placed_when_the_staged_name_cannot_be_removed() {
+        // given
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let (temp, plist) = (dir.path().join("staged"), dir.path().join("plist"));
+        fs::write(&temp, "the plist").unwrap_or_else(|e| panic!("{e}"));
+
+        // when
+        let placed = link(&temp, &plist, |_| {
+            Err(io::ErrorKind::PermissionDenied.into())
+        });
+
+        // then
+        assert!(placed.is_ok(), "{placed:?}");
+        assert_eq!(
+            fs::read_to_string(&plist).ok().as_deref(),
+            Some("the plist")
+        );
+    }
 }

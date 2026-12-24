@@ -924,7 +924,7 @@ fn should_name_the_way_out_when_each_refusal_is_printed() {
                 at: at(),
                 config: path(),
             },
-            "put state_dir /s x and tart_home /s x/tart back in /p, run `mayfly --config '/p' service install`",
+            "put state_dir /s x and tart_home /s x/tart back in /p, run `mayfly --config '/p' service install --replace`",
         ),
         (
             ServiceError::RecordOwner {
@@ -1644,6 +1644,85 @@ fn should_ask_the_old_places_when_an_install_died_after_the_new_plist_was_placed
 
     // then
     case.then_refuses_to_abandon_them();
+}
+
+/// The text between `from` and `to` in a refusal.
+fn between<'a>(said: &'a str, from: &str, to: &str) -> &'a str {
+    let after = said.split_once(from).map(|(_, after)| after);
+    after
+        .and_then(|after| after.split_once(to))
+        .map_or_else(|| panic!("no `{from}` in: {said}"), |(found, _)| found)
+}
+
+#[test]
+fn should_end_in_a_service_when_the_printed_advice_is_followed_after_a_cut_off_install() {
+    // given: a death after the new plist was placed, and no daemon answering anywhere
+    let mut case = Move::new();
+    let staged = case.staged_record();
+    case.launchd.on_bootout = Some(Box::new(move || {
+        ok(std::fs::create_dir_all(&staged));
+    }));
+    assert!(case.world.install(&mut case.launchd).is_err());
+    ok(std::fs::remove_dir(case.staged_record()));
+    (case.launchd.loaded, case.launchd.on_bootout) = (false, None);
+    case.world.vms = Err("no answer".to_owned());
+    case.world.request.replace = true;
+    let new = case.world.dir.path().join("state2");
+
+    // when: each refusal's advice is followed
+    let first = case.world.install(&mut case.launchd);
+    let first = first.expect_err("the old daemon is silent").to_string();
+    let old = between(&first, "put state_dir ", " and tart_home ").to_owned();
+    case.world.edit_config(
+        &format!("state_dir = \"{}\"", new.display()),
+        &format!("state_dir = \"{old}\""),
+    );
+    assert!(first.contains("service install --replace`"), "{first}");
+    let second = case.world.install(&mut case.launchd);
+    let second = second
+        .expect_err("the new daemon is silent too")
+        .to_string();
+    assert!(second.contains("run it with --leave-vms"), "{second}");
+    case.world.request.leave_vms = true;
+    let last = case.world.install(&mut case.launchd);
+
+    // then
+    assert!(
+        second.contains(&format!("state_dir {}", new.display())),
+        "{second}"
+    );
+    assert!(last.is_ok(), "{last:?}");
+    assert_eq!(case.places(), [case.world.state()]);
+}
+
+#[test]
+fn should_refuse_to_install_when_the_socket_would_come_from_the_environment() {
+    // given: no `state_dir` named, and an environment that says where the socket goes: the
+    // runtime directory here, TMPDIR on macOS when the default path is too long
+    let world = World::new();
+    world.edit_config(
+        &format!("state_dir = \"{}\"\n", world.state().display()),
+        "",
+    );
+    let env = PlatformEnv {
+        home: Some(world.request.home.clone()),
+        xdg_runtime_dir: Some(world.dir.path().join("run")),
+        ..PlatformEnv::default()
+    };
+
+    // when
+    let installed = service::install(&world.request, &env, &mut Fake::default(), &|socket| {
+        world.vms(socket)
+    });
+
+    // then
+    let error = installed.expect_err("a socket of the shell's");
+    assert_eq!(error.exit_code(), 78);
+    assert!(
+        error.to_string().contains("name a `state_dir` in "),
+        "{error}"
+    );
+    assert!(world.files().is_empty());
 }
 
 #[test]

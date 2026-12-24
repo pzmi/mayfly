@@ -4239,9 +4239,9 @@ Note (RT-02): a P24 stop takes up to 25 s for the loops and 5 s for the runtime
 (`daemon::SHUTDOWN_DEADLINE`, `RUNTIME_SHUTDOWN`), so the plist's `ExitTimeOut` is at least 30 s;
 the plist passes `--config`, which `mayflyd` requires.
 
-**As built** (ADR 0095, accepted by the owner 2026-12-23): `mayfly service install|uninstall`
+**As built** (ADR 0095, decisions 1 to 4 accepted by the owner 2026-12-23): `mayfly service install|uninstall`
 (with `--leave-vms`), `mayflyd --launchd` with `--installed-state-dir|-tart-home|-socket` (the
-orchestrator's choice, ADR 0095 decision 10, not put to the owner), the plist golden
+orchestrator's choice, ADR 0095 decision 10, put to the owner 2026-12-24, not answered yet), the plist golden
 (`crates/mayfly-composition/tests/fixtures/service/`), the log not rotated (a documented
 limitation), `ExitTimeOut` 45 s. `doctor`'s host checks are `operator/host_checks.rs` with their
 JSON golden (`tests/fixtures/doctor/host-healthy.json`). Softnet is not checked; the App's

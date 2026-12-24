@@ -363,42 +363,61 @@ fn arguments(plist: &Path) -> Vec<String> {
 
 #[test]
 fn should_start_nothing_when_the_configuration_has_left_the_installed_places() {
-    // given: installed, then `state_dir` edited and the job restarted as launchd would
+    // given: installed, then one place at a time moved: `state_dir` or `tart_home` edited, and
+    // the socket, which follows one of them or the environment, as the job's argument
     let service = Service::new();
     service.install(false);
     let config = service.dir.path().join("config.toml");
     let old = service.dir.path().join("state");
     let new = service.dir.path().join("state2");
     let text = std::fs::read_to_string(&config).expect("the config");
-    write(
-        &config,
-        &text.replace(
-            &format!("state_dir = \"{}\"", old.display()),
-            &format!("state_dir = \"{}\"", new.display()),
-        ),
-        0o644,
+    let another_state = text.replace(
+        &format!("state_dir = \"{}\"", old.display()),
+        &format!("state_dir = \"{}\"", new.display()),
     );
-    let tart = service.dir.path().join("bin");
+    let another_home = service.dir.path().join("tart2");
+    let another_tart_home = format!(
+        "{text}\n[provider]\ntart_home = \"{}\"\n",
+        another_home.display()
+    );
+    let installed = arguments(&service.plist());
+    let mut another_socket = installed.clone();
+    let at = another_socket
+        .iter()
+        .position(|argument| argument == "--installed-socket")
+        .expect("the flag");
+    another_socket[at + 1] = service.dir.path().join("s").display().to_string();
+    let restart = |edited: &str, args: &[String]| {
+        write(&config, edited, 0o644);
+        command("mayflyd")
+            .env("PATH", service.dir.path().join("bin"))
+            .env("HOME", service.dir.path().join("home"))
+            .args(args)
+            .output()
+            .expect("run mayflyd")
+    };
 
     // when
-    let restarted = command("mayflyd")
-        .env("PATH", &tart)
-        .env("HOME", service.dir.path().join("home"))
-        .args(arguments(&service.plist()))
-        .output()
-        .expect("run mayflyd");
+    let restarted = [
+        restart(&another_tart_home, &installed),
+        restart(&text, &another_socket),
+        restart(&another_state, &installed),
+    ];
     let removed = service.uninstall_with(false);
 
     // then: a proven refusal that names the way out, with nothing made in the new place
-    let said = stderr(&restarted);
-    assert_eq!(restarted.status.code(), Some(0), "{said}");
-    assert!(
-        said.contains("the service was installed for state_dir "),
-        "{said}"
-    );
-    assert!(said.contains("service install --replace"), "{said}");
-    assert!(said.contains("(exit 78 without --launchd)"), "{said}");
-    assert!(!new.exists() && !old.join("mayfly.lock").exists(), "{said}");
+    for restarted in &restarted {
+        let said = stderr(restarted);
+        assert_eq!(restarted.status.code(), Some(0), "{said}");
+        assert!(
+            said.contains("the service was installed for state_dir "),
+            "{said}"
+        );
+        assert!(said.contains("service install --replace"), "{said}");
+        assert!(said.contains("(exit 78 without --launchd)"), "{said}");
+    }
+    assert!(!new.exists() && !another_home.exists());
+    assert!(!old.join("mayfly.lock").exists());
     // and uninstall, with nothing answering in the old place, changes nothing and says where
     assert_eq!(removed.0, 1, "{}", removed.1);
     assert!(

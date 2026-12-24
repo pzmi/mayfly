@@ -23,7 +23,9 @@ in at the screen (auto-login for an unattended host).
    state directory, by default the one a terminal run uses
    (`~/Library/Application Support/mayfly`), and whether a `mayflyd` was seen running. It refuses
    what it can tell `mayflyd` would refuse, and writes over nothing it did not write. Stop a
-   `mayflyd` started by hand first.
+   `mayflyd` started by hand first. With a very long home directory the default operator socket
+   moves below `TMPDIR`, which launchd need not share: install refuses that, and you name a
+   short `state_dir`.
 3. `mayfly --config <config> doctor`. Run over SSH it does not prove that the service's login
    session reaches the Keychain.
 
@@ -58,7 +60,9 @@ looks at it in the same instant: start it again.
 new `mayflyd` adopts the running VMs. If `state_dir`, `tart_home` or the socket change, also by
 an edit of the same file, it could not, so the command is refused while the old daemon has VMs
 or cannot be asked: drain it first with the command the refusal prints,
-`mayfly --socket '<its socket>' host drain`, or pass `--leave-vms`.
+`mayfly --socket '<its socket>' host drain`, or pass `--leave-vms`. After an install that was
+cut short, two places are on record and, with no daemon answering in either, each refusal names
+the other: `--leave-vms` ends that, and leaves whatever VMs run there unmanaged.
 
 **After editing `state_dir` or `tart_home`** run that command before anything restarts
 `mayflyd`. The plist names the places it was installed for, and a `mayflyd` started by the

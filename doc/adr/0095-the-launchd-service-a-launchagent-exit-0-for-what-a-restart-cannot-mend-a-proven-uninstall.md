@@ -6,11 +6,13 @@ Date: 2026-12-23
 
 Accepted (owner, 2026-12-23): decisions 1 to 4. The owner was asked about the label, the state
 directory, staying stopped after a proven refusal and uninstalling while jobs run. Decisions 5 to
-9 are the implementation's, and decision 10 is the choice of the orchestrator that ran OPS-01;
-none of those was put to the owner.
+9 are the implementation's and were not put to the owner. Decision 10 is the choice of the
+orchestrator that ran OPS-01; it was put to the owner on 2026-12-24 and is not answered yet.
 
 Amends ADR 0031 decision 1 ("No flag changes the daemon's semantics between the two"):
-`--launchd` changes what one end of the process reports.
+`--launchd` changes what one end of the process reports. Decision 10's `--installed-*`
+arguments also change what the daemon does because of a flag (given them, it refuses a
+configuration that resolves elsewhere), part of what was put to the owner and is not answered.
 Amends ADR 0091 decision 5 (see its amendment of 2026-12-23).
 
 ## Context
@@ -96,10 +98,11 @@ process group. A VM's `tart run` runs under its shim in the shim's own session (
     places with one function (`paths::whereabouts`) and compare the paths as the configuration
     writes them (it refuses relative ones): nothing is looked up on disk, so a volume not
     mounted yet is not a mismatch and stays retried. **Not seen:** a link above the state
-    directory or `TART_HOME` that is pointed elsewhere. **One case depends on the
-    environment:** when the default socket path is too long (a long `HOME`), it is below
-    `TMPDIR`; an install run with another `TMPDIR` than launchd gives the job writes a socket
-    the daemon does not resolve, and it stays stopped. Naming `state_dir` avoids it.
+    directory or `TART_HOME` that is pointed elsewhere. **One case would depend on the
+    environment, and install refuses it:** when no `state_dir` is named and the default socket
+    path is too long (a long `HOME`), the default is below `TMPDIR`, which the installing shell
+    and launchd's job need not share, so the daemon could refuse for ever. Install says to name
+    a `state_dir`.
 
 ## Consequences
 
