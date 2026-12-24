@@ -1,7 +1,9 @@
-//! Running `tart`, `security`, `cargo` and the other children of a run: argv only (never a
-//! shell), an explicit environment (the caller's is cleared), each child in its own process group
-//! so Ctrl-C reaches `hw01` and not the child, a deadline after which the whole group is killed,
-//! and output kept to a bound while the rest is drained and dropped.
+//! Running one child within bounds, for `hw01` (`tart`, `security`, `cargo` and the others) and
+//! `release-check` (the `mayflyd` it packed): argv only (never a shell), an explicit environment
+//! (the caller's is cleared), each child in its own process group so Ctrl-C reaches this program
+//! and not the child, a deadline after which the whole group is killed, and output kept to a bound
+//! while the rest is drained and dropped. The gate's stages, which print as they go and have no
+//! deadline, run through `process`.
 
 use std::ffi::OsString;
 use std::io::{Read, Write};

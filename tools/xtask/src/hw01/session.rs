@@ -28,9 +28,10 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::child::{self, Call, Finished};
+
 use super::Env;
 use super::pins::Pins;
-use super::proc::{self, Call, Finished};
 use super::registry::Registry;
 use super::report::CheckResult;
 
@@ -367,7 +368,7 @@ impl<'e> Session<'e> {
         self.checked_home()?;
         let mut call = call;
         call.cwd.get_or_insert_with(|| self.tart_dir());
-        proc::run(&call, self.flag()).map_err(|e| format!("cannot run tart: {e}"))
+        child::run(&call, self.flag()).map_err(|e| format!("cannot run tart: {e}"))
     }
 
     /// `tart get <name> --format json`: (MAC, running), `None` when Tart says it does not exist.
@@ -466,7 +467,7 @@ impl<'e> Session<'e> {
             what: format!("tart run {name}"),
         })?;
         let log = self.run_dir.join("logs").join(format!("{name}.log"));
-        let child = proc::spawn(
+        let child = child::spawn(
             &self.env.tart,
             &["run", "--no-graphics", name],
             &self.tart_env(),
@@ -553,7 +554,7 @@ impl<'e> Session<'e> {
             }
             thread::sleep(Duration::from_millis(100));
         }
-        proc::kill_group(child);
+        child::kill_group(child);
         self.children.remove(&id);
         true
     }
@@ -585,7 +586,7 @@ impl<'e> Session<'e> {
     /// # Errors
     /// The program could not start.
     pub fn run(&self, call: &Call) -> Result<Finished, String> {
-        proc::run(call, self.flag())
+        child::run(call, self.flag())
             .map_err(|e| format!("cannot run {}: {e}", call.program.display()))
     }
 
@@ -601,7 +602,7 @@ impl<'e> Session<'e> {
             SHORT,
         );
         call.cwd = Some(self.tart_dir());
-        proc::run(&call, self.flag())
+        child::run(&call, self.flag())
             .ok()
             .and_then(|d| json(&d))
             .and_then(|v| v.as_array().cloned())
@@ -622,7 +623,7 @@ impl<'e> Session<'e> {
         env[0].1 = home.as_os_str().to_owned();
         let mut call = Call::new(&self.env.tart, args, &env, SHORT);
         call.cwd = Some(self.tart_dir());
-        proc::run(&call, self.flag()).is_ok_and(|d| d.ok())
+        child::run(&call, self.flag()).is_ok_and(|d| d.ok())
     }
 
     /// The homes a contract suite made inside the run directory (`ic/world-*/home`), besides
@@ -668,7 +669,7 @@ impl<'e> Session<'e> {
             sudo.as_ref().is_some_and(|sudo| {
                 let mut all = vec!["-n"];
                 all.extend_from_slice(args);
-                proc::run(
+                child::run(
                     &Call::new(sudo, &all, &self.env.user_env, SHORT),
                     &AtomicBool::new(false),
                 )

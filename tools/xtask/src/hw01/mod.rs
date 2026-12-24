@@ -14,7 +14,6 @@
 
 pub mod checks;
 pub mod pins;
-pub mod proc;
 pub mod redact;
 pub mod registry;
 pub mod report;

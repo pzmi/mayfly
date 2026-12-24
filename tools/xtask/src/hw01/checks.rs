@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::proc::{Call, Finished};
+use crate::child::{Call, Finished};
+
 use super::registry::{self, Registry};
 use super::report::{CheckResult, shape};
 use super::session::{

@@ -16,6 +16,7 @@ mod architecture;
 mod awkward;
 mod catalog;
 mod check;
+mod child;
 mod cli;
 mod conformance;
 mod coverage;

@@ -19,8 +19,8 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 
 use super::{LINUX, MACOS, TARGETS, archive_name, brew, inventory, version};
+use crate::child::{self, Call};
 use crate::guest_launcher::{self, FOLDER};
-use crate::hw01::proc::{self, Call};
 use crate::launcher_revision;
 use crate::repo;
 
@@ -313,7 +313,7 @@ fn finds_its_launchers(top: &Path, target: &str, within: Duration) -> Result<(),
             within,
         );
         let ended =
-            proc::run(&call, &AtomicBool::new(false)).map_err(|e| format!("mayflyd: {e}"))?;
+            child::run(&call, &AtomicBool::new(false)).map_err(|e| format!("mayflyd: {e}"))?;
         if ended.timed_out {
             return Err(format!(
                 "the extracted mayflyd was killed: it had not ended after {} s: {}",
