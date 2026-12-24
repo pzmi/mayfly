@@ -9,7 +9,8 @@
 //! they start write their profiles through `LLVM_PROFILE_FILE`), within the same `ci` profile's
 //! bound of four 30 s periods per test. The documentation examples stay on `cargo test --doc`,
 //! which nextest does not run. `awkward-tests` then repeats the tests that touch the operating
-//! system as another user, under another umask and behind a linked `TMPDIR` (see `awkward`).
+//! system as another user, under another umask, behind a linked `TMPDIR` and with two pipes leaked
+//! in (see `awkward`).
 
 use crate::process::{Stage, finish, run_report};
 use crate::{awkward, tools};

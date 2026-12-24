@@ -70,11 +70,12 @@ Rules across levels:
 5. **Nothing skips.** A test that cannot run its environment fails. The real-Tart and live-GitHub
    tests live in their own test binaries selected only by the hardware lane; run without their
    environment they fail, never pass empty.
-6. **A test depends on no user, umask or `TMPDIR` of its own.** `awkward-tests`
+6. **A test depends on no user, umask, `TMPDIR` or closed descriptors of its own.** `awkward-tests`
    (`tools/xtask/src/awkward.rs`, VER-12) runs every package but the ones it lists as touching no
    file, once more: as a user other than root, under umask 002, with `TMPDIR` behind a link root
-   owns, all in one run. A condition that cannot be made fails the stage by its name, and so does
-   a test that started without them. xtask's own tests then run under umask 002 alone. A test
+   owns and with two pipes open at high descriptors, as GitHub's runner leaves them, all in one
+   run. A condition that cannot be made fails the stage by its name, and so does
+   a test that started without them. xtask's own tests then run under umask 002 and with the pipes. A test
    world comes from `mayfly_testkit_shared::world::private_tempdir`, private whatever the umask,
    and a world that runs VMs under the fake `tart` holds a `leash`, so none outlives a test
    process that was killed.

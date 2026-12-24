@@ -217,8 +217,8 @@ jobs:
           job: e2e
           tools: cargo-nextest
 
-      # awkward-tests runs the file, process and daemon tests again, under umask 002 and behind a
-      # link root owns (made with the runner's passwordless sudo); a condition that cannot be made
+      # awkward-tests runs the file, process and daemon tests again, under umask 002, behind a
+      # link root owns (made with the runner's passwordless sudo) and with two leaked pipes; a condition that cannot be made
       # fails it.
       - name: End to end, then the awkward environment
         run: cargo xtask check --only e2e-tests,awkward-tests

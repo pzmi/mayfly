@@ -4647,12 +4647,14 @@ As built: one run makes all three conditions at once (`awkward-tests`, `tools/xt
 the run with umask 022 was done by hand and is green too. Every package runs but the ones listed
 there with a reason, and a test fails when a listed one starts to touch files. The runner notes each
 test's start, and fewer notes than tests fail the stage. `xtask`'s own tests need the developer's
-toolchain, so they run after the others as the same user under umask 002 alone, without the ones
+toolchain, so they run after the others as the same user under umask 002, without the ones
 that check the whole tree or a scanner (about six seconds). The fake VMs of a test that is killed
 now end with it (`world::leash`), and the stage fails when a process still names its directory; it
 kills only those the run started. The run takes 310 to 440 s warm beside other build lanes on the four
 CPUs, not the five minutes aimed for: its length is that of the end-to-end and daemon tests, two at
 a time (`processes` in `.config/nextest.toml`).
+A fourth condition came with IMG-01: two pipes leaked in at high descriptors. GitHub's runner leaves
+such pipes open in every step, and two tests of the launcher failed only there.
 
 #### SEC-01 Threat model and secret audit
 Cites: plan §13. `doc/security.md` (assets, actors, boundaries, mitigations with tests),

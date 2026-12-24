@@ -328,12 +328,27 @@ fn run(command: &mut Command) {
     assert!(status.success(), "{command:?}");
 }
 
-/// Runs `program` with nothing on its stdin and an environment of nothing but a coverage run's
+/// Closes every descriptor above 2 and becomes the program its arguments name. Whoever runs the tests
+/// can have leaked some into them (GitHub's runner leaves two pipes open in every step), and they
+/// would reach the launcher as a guest agent's do. `bash`, as `sh` may know no descriptor above 9;
+/// without its start-up files, which it reads when its stdin is a socket, and without the variables
+/// it adds.
+const WITHOUT_DESCRIPTORS: &str = r#"
+for fd in /dev/fd/*; do
+  fd=${fd##*/}
+  if [ "$fd" -gt 2 ]; then eval "exec $fd>&-"; fi
+done
+exec /usr/bin/env -u PWD -u OLDPWD -u SHLVL -u _ "$0" "$@"
+"#;
+
+/// Runs `program` with no descriptor but its three streams, nothing on its stdin and an environment of nothing but a coverage run's
 /// profile path. The only place these tests clear an environment: an instrumented launcher without
 /// that path writes its profile into the directory the test runs in, which is the source tree.
 fn bare_command(program: &Path) -> Command {
-    let mut command = Command::new(program);
+    let mut command = Command::new("/bin/bash");
     command
+        .args(["--norc", "--noprofile", "-c", WITHOUT_DESCRIPTORS])
+        .arg(program)
         .env_clear()
         .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
         .stdin(Stdio::null())

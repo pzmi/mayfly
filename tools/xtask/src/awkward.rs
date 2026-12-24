@@ -1,12 +1,13 @@
 //! The `awkward-tests` stage (VER-12): the tests that touch the operating system, run once more
 //! in the surroundings a test tends to forget.
 //!
-//! The other stages run as whoever started them, with their umask and `TMPDIR`. A test that
+//! The other stages run as whoever started them, with their umask, `TMPDIR` and descriptors. A test that
 //! passes there can still depend on being root (root passes every ownership check), on umask 022
-//! (under 002 every directory a test makes is open to its group, which mayfly refuses) or on a
-//! `TMPDIR` without links (on macOS `/tmp` and `/var` are links root owns). This stage makes
-//! all three true in one run: another user than root, umask 002, and a `TMPDIR` reached through
-//! a link root owns. One run is enough because no condition hides another: each adds a refusal
+//! (under 002 every directory a test makes is open to its group, which mayfly refuses), on a
+//! `TMPDIR` without links (on macOS `/tmp` and `/var` are links root owns), or on being given no
+//! descriptor but its three streams (GitHub's runner leaves two pipes open in every step). This stage
+//! makes all four true in one run: another user than root, umask 002, a `TMPDIR` reached through
+//! a link root owns, and two pipes at the descriptors [`LEAKED`]. One run is enough because no condition hides another: each adds a refusal
 //! or takes a privilege away, and a failure names the path or the call it happened on.
 //!
 //! **A condition that cannot be made fails the stage by its name**, and [`judge`] checks all of
@@ -18,6 +19,8 @@
 //!   `setpriv`; started as anyone else, that user is kept.
 //! - *The link*: root makes it itself; another user takes `/tmp` where that is already such a
 //!   link (macOS), else asks `sudo -n`.
+//! - *The pipes*: a shell opens them and becomes `cargo`; they go down to the tests as they do in
+//!   CI, and the runner refuses to start a test that did not get them.
 //! - *Reading the build*: where a directory above the checkout or the target directory is
 //!   closed to the other user, the run gets a mount namespace of its own, in which that directory
 //!   holds only what the run needs. No mode, owner or mount outside the namespace changes.
@@ -26,7 +29,7 @@
 //! runner notes each start, and fewer notes than tests fail the stage.
 //!
 //! What runs is everything but [`LEFT_OUT`], so a new crate is in without anyone remembering it.
-//! xtask's own tests then run under umask 002 alone ([`XTASK_FILTER`]).
+//! xtask's own tests then run under umask 002 and with the pipes alone ([`XTASK_FILTER`]).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -43,11 +46,15 @@ use crate::repo;
 pub const NAME: &str = "awkward-tests";
 
 /// The stage's display, equal to its catalog command.
-pub const DISPLAY: &str = "cargo nextest run --workspace --locked --no-fail-fast -E <all but awkward::LEFT_OUT>, as a user other than root, with umask 002 and TMPDIR behind a link root owns";
+pub const DISPLAY: &str = "cargo nextest run --workspace --locked --no-fail-fast -E <all but awkward::LEFT_OUT>, as a user other than root, with umask 002, TMPDIR behind a link root owns and two pipes leaked in";
 
 /// The user and group the tests run as when the stage is started as root: `nobody`, which owns
 /// nothing here.
 const OTHER_USER: u32 = 65534;
+
+/// The descriptors of the two leaked pipes: as high as the ones GitHub's runner was seen to leak, out
+/// of the way of what a test opens itself.
+const LEAKED: [u32; 2] = [142, 145];
 
 /// How long processes of the run may take to end after the last test.
 const SETTLE: Duration = Duration::from_secs(5);
@@ -69,7 +76,7 @@ struct LeftOut {
 const LEFT_OUT: &[LeftOut] = &[
     LeftOut {
         package: "xtask",
-        why: "runs the developer's own cargo, rustc, git and scanners, which another user cannot; its tests run after this under umask 002 alone",
+        why: "runs the developer's own cargo, rustc, git and scanners, which another user cannot; its tests run after this under umask 002 and with the pipes",
         but: None,
     },
     LeftOut {
@@ -112,6 +119,26 @@ const LEFT_OUT: &[LeftOut] = &[
 /// The stage, for `test::stages`.
 pub fn stage() -> Stage {
     Stage::in_process(NAME, DISPLAY, run).needs("cargo-nextest")
+}
+
+/// `program` with the pipes [`LEAKED`] open in it. `bash`, which gets there without a process in
+/// between, and as `sh` may know no descriptor above 9. Nobody writes to them.
+fn leaking(program: &Path) -> Command {
+    let [one, other] = LEAKED;
+    let script = format!("exec {one}< <(:) {other}< <(:)\nexec \"$0\" \"$@\"");
+    let mut command = Command::new("/bin/bash");
+    command
+        .args(["--norc", "--noprofile", "-c", &script])
+        .arg(program);
+    command
+}
+
+/// The lines that refuse to start anything without the pipes [`LEAKED`].
+fn need_pipes() -> String {
+    let [one, other] = LEAKED;
+    format!(
+        "[ -p /dev/fd/{one} ] && [ -p /dev/fd/{other} ] || {{ echo 'the condition \"two leaked pipes\" does not hold' >&2; exit 1; }}\n"
+    )
 }
 
 /// The nextest filter: everything but [`LEFT_OUT`].
@@ -159,7 +186,8 @@ fn try_run() -> Result<i32, String> {
     Ok(code)
 }
 
-/// The run under every condition, then xtask's own tests under umask 002 alone, as this user:
+/// The run under every condition, then xtask's own tests under umask 002 and with the pipes, as this
+/// user:
 /// the developer's toolchain is readable to nobody else. Both run, whatever the first finds.
 fn both_passes(at: &Surroundings) -> Result<i32, String> {
     let seen = probe(at.command(Path::new("/bin/sh")).arg(&at.runner), PROBE)?;
@@ -172,7 +200,7 @@ fn both_passes(at: &Surroundings) -> Result<i32, String> {
         &at.dir.path().join("starts"),
     );
 
-    let mut shell = Command::new("/bin/sh");
+    let mut shell = leaking(Path::new("/bin/sh"));
     let seen = probe(shell.arg(&at.umask_runner), "umask")?;
     if !is_002(seen.trim()) {
         return Err(format!(
@@ -180,7 +208,7 @@ fn both_passes(at: &Surroundings) -> Result<i32, String> {
             seen.trim()
         ));
     }
-    let mut own = Command::new("cargo");
+    let mut own = leaking(Path::new("cargo"));
     own.current_dir(repo::root());
     let starts = at.dir.path().join("xtask-starts");
     let second = nextest(&mut own, XTASK_FILTER, &at.umask_runner, &starts);
@@ -319,6 +347,7 @@ const PROBE: &str = r#"set -eu
 echo "uid $(id -u)"
 echo "umask $(umask)"
 echo "tmpdir $(cd "$TMPDIR" && pwd -P)"
+for fd in /dev/fd/*; do if [ -p "$fd" ]; then echo "pipe ${fd##*/}"; fi; done
 mkdir "$TMPDIR/probe"
 rmdir "$TMPDIR/probe"
 cat Cargo.toml > /dev/null
@@ -352,6 +381,11 @@ fn judge(seen: &str, real: &Path) -> Result<(), String> {
             "TMPDIR behind a link root owns (it leads to {tmpdir}, not {})",
             real.display()
         ));
+    }
+    for fd in LEAKED {
+        if !seen.lines().any(|line| line == format!("pipe {fd}")) {
+            wrong.push(format!("a leaked pipe at descriptor {fd}"));
+        }
     }
     if wrong.is_empty() {
         Ok(())
@@ -451,9 +485,9 @@ impl Surroundings {
     /// `program` in the checkout, inside the mount namespace when one is needed.
     fn command(&self, program: &Path) -> Command {
         let mut command = match &self.namespace {
-            None => Command::new(program),
+            None => leaking(program),
             Some(script) => {
-                let mut command = Command::new("unshare");
+                let mut command = leaking(Path::new("unshare"));
                 command
                     .args(["--mount", "/bin/sh"])
                     .arg(script)
@@ -521,7 +555,7 @@ fn runner_script(variable: &str, starts: &Path, home: &Path, tmpdir: &Path, root
     } else {
         String::new()
     };
-    let note = note_start(starts);
+    let note = note_start(starts) + &need_pipes();
     let home = quoted(home);
     let tmpdir = quoted(tmpdir);
     format!(
@@ -529,10 +563,10 @@ fn runner_script(variable: &str, starts: &Path, home: &Path, tmpdir: &Path, root
     )
 }
 
-/// The script xtask's own tests run through: this user, umask 002, and a `TMPDIR` in the run's
+/// The script xtask's own tests run through: this user, umask 002, the pipes, and a `TMPDIR` in the run's
 /// directory, by which a process they leave behind is found.
 fn umask_runner_script(variable: &str, starts: &Path, tmpdir: &Path) -> String {
-    let note = note_start(starts);
+    let note = note_start(starts) + &need_pipes();
     let tmpdir = quoted(tmpdir);
     format!(
         "#!/bin/sh\nset -eu\n{note}umask 002\nunset {variable}\nexport TMPDIR={tmpdir} TMP={tmpdir} TEMP={tmpdir}\nexec \"$@\"\n"
@@ -835,7 +869,7 @@ mod tests {
     fn should_name_each_condition_that_does_not_hold_when_the_probe_answers() {
         // given
         let real = Path::new("/private/run/real");
-        let good = "uid 65534\numask 0002\ntmpdir /private/run/real\n";
+        let good = "uid 65534\numask 0002\ntmpdir /private/run/real\npipe 1\npipe 142\npipe 145\n";
         let cases = [
             (
                 "uid 0\numask 0002\ntmpdir /private/run/real\n",
@@ -850,6 +884,10 @@ mod tests {
                 "TMPDIR behind a link root owns",
             ),
             ("", "a user other than root (uid not told); umask 002"),
+            (
+                "uid 501\numask 002\ntmpdir /private/run/real\npipe 142\n",
+                "a leaked pipe at descriptor 145",
+            ),
         ];
 
         // when
@@ -861,6 +899,45 @@ mod tests {
         for (answer, (_, name)) in refused.iter().zip(cases) {
             let message = answer.as_ref().expect_err("refused");
             assert!(message.contains(name), "{message}");
+        }
+    }
+
+    #[test]
+    fn should_hand_the_pipes_down_and_refuse_a_start_without_them_when_a_runner_starts() {
+        // given: both runners, with a file of their own for the starts
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (starts, tmpdir) = (dir.path().join("starts"), dir.path());
+        let scripts = [
+            runner_script("RUNNER", &starts, tmpdir, tmpdir, false),
+            umask_runner_script("RUNNER", &starts, tmpdir),
+        ];
+        let sees = r#"for fd in /dev/fd/*; do if [ -p "$fd" ]; then echo "${fd##*/}"; fi; done"#;
+
+        // when
+        let ran = scripts.map(|script| {
+            let runner = dir.path().join("runner");
+            std::fs::write(&runner, script).expect("written");
+            // this test may have been given such pipes itself
+            let mut closed = Command::new("/bin/bash");
+            closed.args(["-c", "exec 142<&- 145<&-; exec \"$0\" \"$@\"", "/bin/sh"]);
+            [leaking(Path::new("/bin/sh")), closed].map(|mut shell| {
+                let out = shell
+                    .arg(&runner)
+                    .args(["/bin/sh", "-c", sees])
+                    .output()
+                    .expect("it runs");
+                let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+                (out.status.success(), text(&out.stdout), text(&out.stderr))
+            })
+        });
+
+        // then
+        for [with, without] in ran {
+            let seen: Vec<&str> = with.1.lines().collect();
+            assert!(with.0, "{}", with.2);
+            assert!(seen.contains(&"142") && seen.contains(&"145"), "{seen:?}");
+            assert!(!without.0);
+            assert!(without.2.contains("two leaked pipes"), "{}", without.2);
         }
     }
 
@@ -1001,7 +1078,7 @@ mod tests {
         let text = umask_runner_script("CARGO_TARGET_X_RUNNER", &starts, dir.path());
         std::fs::write(&script, text).expect("the runner");
         let run = |args: &[&str]| {
-            let mut command = Command::new("/bin/sh");
+            let mut command = leaking(Path::new("/bin/sh"));
             command
                 .arg(&script)
                 .args(["/bin/sh", "-c", "umask; echo $TMPDIR"]);

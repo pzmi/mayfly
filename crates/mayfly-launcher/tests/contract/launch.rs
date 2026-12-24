@@ -121,12 +121,11 @@ fn should_name_a_leaked_descriptor_in_the_log_when_the_exec_was_given_one() {
 
     // then
     let log = world.exec(&["diagnostics"], b"").stdout;
-    let named = log
-        .lines()
-        .find_map(|line| line.strip_prefix("launcher: inherited descriptors: ["))
-        .is_some_and(|list| list.trim_end_matches(']').split(", ").any(|fd| fd == "9"));
     assert_eq!(status.code(), Some(0));
-    assert!(named, "{log}");
+    assert!(
+        log.starts_with("launcher: inherited descriptors: [9]\n"),
+        "{log}"
+    );
 }
 
 #[test]
@@ -403,7 +402,7 @@ fn should_record_127_and_say_why_when_the_runner_cannot_be_started() {
         "{\"v\":1,\"state\":\"exited\",\"code\":127}\n"
     );
     assert!(
-        log.contains("launcher: run.sh could not be started: "),
+        log.starts_with("launcher: run.sh could not be started: "),
         "{log}"
     );
 }
