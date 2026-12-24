@@ -4,6 +4,7 @@ use std::fs::{File, Permissions};
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
+use std::process::Command;
 
 use tempfile::TempDir;
 
@@ -79,6 +80,95 @@ fn shipped_file(path: &Path, text: &str) -> io::Result<()> {
 /// Any I/O error of writing the file.
 pub fn guests_without_launcher(tart_home: &Path) -> io::Result<()> {
     std::fs::write(tart_home.join("guest.toml"), "launcher = \"absent\"\n")
+}
+
+/// Makes `folder` one that `mayflyd --guest-launchers` takes, with the built launcher `program` for
+/// Linux guests, as itself says its revision and SHA-256, and `mayfly-fake-tart`'s guests in
+/// `tart_home` ones that run it (`launcher = "real"`, Linux only). No macOS guest has a launcher
+/// there, so the configuration may pin no runner for one.
+///
+/// # Errors
+/// Any I/O error of writing the files, or a program that does not answer `version`.
+pub fn real_launcher(folder: &Path, tart_home: &Path, program: &Path) -> io::Result<()> {
+    let said = Command::new(program)
+        .arg("version")
+        .env_clear()
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
+        .output()?;
+    let said: serde_json::Value = serde_json::from_slice(&said.stdout)?;
+    let file = folder.join("linux-arm64/launcher");
+    std::fs::create_dir_all(folder.join("linux-arm64"))?;
+    std::fs::copy(program, &file)?;
+    std::fs::set_permissions(&file, Permissions::from_mode(0o644))?;
+    let list = format!(
+        "schema = 1\nrevision = {}\n\n[sha256]\nlinux-arm64 = {}\n",
+        said["launcher"], said["sha256"]
+    );
+    shipped_file(&folder.join("launchers.toml"), &list)?;
+    std::fs::write(tart_home.join("guest.toml"), "launcher = \"real\"\n")
+}
+
+/// Hands out the image's runner package for whatever is asked, to the path after `--output`.
+const CURL: &str = r#"#!/bin/sh
+root=${0%/usr/bin/curl}
+while [ "$1" != --output ]; do shift; done
+exec /bin/cp "$root/package.tar.gz" "$2"
+"#;
+
+/// A runner package of `version` that mayfly's launcher installs when its checksum is the pinned one:
+/// `run` as its `run.sh`, and whatever `more` adds to its folder.
+///
+/// # Errors
+/// Any I/O error of writing its files, or of `tar`.
+pub fn runner_package(
+    version: &str,
+    run: &str,
+    more: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<Vec<u8>> {
+    let made = private_tempdir()?;
+    let (runner, package) = (made.path().join("runner"), made.path().join("package"));
+    program(&runner.join("run.sh"), run)?;
+    program(
+        &runner.join("bin/Runner.Listener"),
+        &format!("#!/bin/sh\necho {version}\n"),
+    )?;
+    more(&runner)?;
+    let packed = Command::new("tar")
+        .arg("-czf")
+        .arg(&package)
+        .arg("-C")
+        .arg(&runner)
+        .arg(".")
+        .status()?;
+    if !packed.success() {
+        return Err(io::Error::other("tar made no package"));
+    }
+    std::fs::read(package)
+}
+
+/// Puts into the fake guests' `image` (`$TART_HOME/image-root`) what mayfly's launcher runs in a
+/// guest, and `package`, which `curl` hands out there.
+///
+/// # Errors
+/// Any I/O error of writing them.
+pub fn guest_programs(image: &Path, package: &[u8]) -> io::Result<()> {
+    program(&image.join("usr/bin/curl"), CURL)?;
+    program(
+        &image.join("usr/bin/tar"),
+        "#!/bin/sh\nPATH=/usr/bin:/bin exec tar \"$@\"\n",
+    )?;
+    program(&image.join("bin/sync"), "#!/bin/sh\n")?;
+    std::fs::write(image.join("package.tar.gz"), package)
+}
+
+/// Writes an executable. The fake runs a copy of it that another process made, so none that is
+/// still open for writing in some child of this one.
+fn program(path: &Path, script: &str) -> io::Result<()> {
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    std::fs::write(path, script)?;
+    std::fs::set_permissions(path, Permissions::from_mode(0o755))
 }
 
 #[cfg(test)]

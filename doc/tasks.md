@@ -5138,8 +5138,10 @@ the launcher's file where the build puts it. They hold the injection, `setup`, `
 launch through the adapter's own transport; how a job ended, read through `status`; a second launch,
 answered `launched`; a clone of a used guest, refused as a base and for a launch; and `stop`, which
 leaves no supervisor and no runner (`crates/mayfly-adapter-tart/tests/tart/guest/real.rs` and
-`images/real.rs`). `release-check` starts the `mayflyd` of the archive it packed, which has to find its
-launchers there (`tools/xtask/src/release/package.rs`).
+`images/real.rs`). One job runs through the built `mayflyd` with it, to the runner's exit code
+(`crates/mayfly-cli/tests/e2e_mayflyd/real_launcher.rs`). `release-check` starts the `mayflyd` of the archive it packed, which has to find its
+launchers there (`tools/xtask/src/release/package.rs`). The packaging needs no part of its own: it
+came with the fifth.
 
 Open: the hardware checks, a real guest and a real runner first, and the macOS archive with both
 launchers, which has not been built. The `IMG-01` entry of `release-blockers.toml` stays until the

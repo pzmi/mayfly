@@ -9,6 +9,7 @@
 //!   reassigned jobs, declined offers, refused assignments.
 //! - `lost_base` (OPS-01C): a base deleted by hand under a running daemon, and a listing that
 //!   keeps failing across a restart.
+//! - `real_launcher` (IMG-01): one job with mayfly's own launcher in the guest.
 //! - `terminal_stop` (RT-05b): Ctrl-C over an idle runner, a prepared VM and a busy runner.
 //!
 //! One binary, so its modules share one `harness`.
@@ -32,11 +33,12 @@
 //! stop` when the world is dropped and their shims waited for (`harness::Reaped`).
 //!
 //! The binaries are found next to this test executable's directory, where a workspace build
-//! puts them (`cargo build -p mayfly-cli -p mayfly-fake-tart` at least).
+//! puts them (`cargo build -p mayfly-cli -p mayfly-fake-tart -p mayfly-launcher` at least).
 #![cfg(target_os = "linux")]
 
 mod harness;
 mod lost_base;
+mod real_launcher;
 mod scale_set;
 mod terminal_stop;
 mod walking_skeleton;

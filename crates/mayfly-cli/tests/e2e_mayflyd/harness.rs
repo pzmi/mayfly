@@ -55,6 +55,9 @@ pub const APP_CLIENT_ID: &str = "Iv1.0123456789abcdef";
 /// The repository path the registry publishes the image under.
 pub const IMAGE_NAME: &str = "mayfly/runner";
 
+/// The runner version the pool's manifest pins.
+const RUNNER_VERSION: &str = "2.330.0";
+
 /// The guest launcher's path in a runner image (the guest contract of DP-05,
 /// `mayfly_adapter_tart::guest::LAUNCHER`): the program a launch `exec`s, which fake-tart's rule
 /// gives a job.
@@ -78,7 +81,7 @@ pub fn sibling(name: &str) -> PathBuf {
         .join(name);
     assert!(
         path.is_file(),
-        "{} is not built: `cargo build -p mayfly-cli -p mayfly-fake-tart`",
+        "{} is not built: `cargo build -p mayfly-cli -p mayfly-fake-tart -p mayfly-launcher`",
         path.display()
     );
     path
@@ -334,7 +337,7 @@ impl World {
         std::fs::write(
             world.manifest(),
             format!(
-                "schema = 1\nprovider = \"tart\"\nos = \"linux\"\narch = \"arm64\"\nsource = \"{repository}@{digest}\"\nrevision = 1\n\n[runner]\nversion = \"2.330.0\"\nsha256 = \"{runner}\"\n\n[launcher]\nsha256 = \"{launcher}\"\n\n[capabilities]\nguest_agent = true\n",
+                "schema = 1\nprovider = \"tart\"\nos = \"linux\"\narch = \"arm64\"\nsource = \"{repository}@{digest}\"\nrevision = 1\n\n[runner]\nversion = \"{RUNNER_VERSION}\"\nsha256 = \"{runner}\"\n\n[launcher]\nsha256 = \"{launcher}\"\n\n[capabilities]\nguest_agent = true\n",
                 digest = image.digest(),
                 runner = "c".repeat(64),
                 launcher = "d".repeat(64),
@@ -399,6 +402,43 @@ max_running = {max_running}
         std::fs::write(world.tart_home().join("faults.toml"), runner + setup.faults)
             .expect("fake-tart's rules");
         world
+    }
+
+    /// Gives the guests mayfly's own launcher, run by fake-tart as a guest's program, and a runner
+    /// package whose `run.sh` is `run`; before [`World::start`]. The setup has no `job_ms`: a rule
+    /// for the emulated launcher is refused there.
+    pub fn with_the_real_launcher(self, run: &str) -> Self {
+        let home = self.tart_home();
+        std::fs::remove_dir_all(self.path("launchers")).expect("the emulated launchers");
+        mayfly_testkit_shared::world::real_launcher(
+            &self.path("launchers"),
+            &home,
+            &sibling("launcher"),
+        )
+        .expect("the launcher");
+        let image = home.join("image-root");
+        let package = mayfly_testkit_shared::world::runner_package(RUNNER_VERSION, run, |_| Ok(()))
+            .expect("a runner package");
+        mayfly_testkit_shared::world::guest_programs(&image, &package)
+            .expect("the guests' programs");
+        let sum = Command::new("sha256sum")
+            .arg(image.join("package.tar.gz"))
+            .output()
+            .expect("sha256sum");
+        let sum = String::from_utf8(sum.stdout).expect("text");
+        let manifest = std::fs::read_to_string(self.manifest()).expect("the manifest");
+        std::fs::write(
+            self.manifest(),
+            manifest.replace(&"c".repeat(64), &sum[..64]),
+        )
+        .expect("the package's checksum");
+        self
+    }
+
+    /// The runner's folder in the guest `vm`, when fake-tart's guests have files.
+    pub fn runner_dir(&self, vm: &str) -> PathBuf {
+        let guest = self.tart_home().join("guests").join(vm);
+        guest.join("usr/local/var/mayfly/runner")
     }
 
     pub fn path(&self, name: &str) -> PathBuf {

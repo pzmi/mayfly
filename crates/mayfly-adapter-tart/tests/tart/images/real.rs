@@ -3,21 +3,15 @@
 //! `install-runner` run there for real. Only what is outside the guest is made up: `curl` hands
 //! out a package of the world's, whose runner is a shell script.
 
-use std::os::unix::fs::PermissionsExt as _;
 use std::process::Command;
+
+use mayfly_testkit_shared::world::{guest_programs, runner_package};
 
 use super::*;
 use crate::support::sibling;
 
 /// The runner's place in a guest.
 pub const RUNNER_DIR: &str = "usr/local/var/mayfly/runner";
-
-/// Copies the image's package to the path after `--output`.
-const CURL: &str = r#"#!/bin/sh
-root=${0%/usr/bin/curl}
-while [ "$1" != --output ]; do shift; done
-exec /bin/cp "$root/package.tar.gz" "$2"
-"#;
 
 /// Notes its supervisor and itself in `pids` and the SHA-256 of the config it was given in
 /// `received`, a line for each start. It ends with the code in `exit-code` when that file is there,
@@ -44,35 +38,15 @@ fn revision() -> u32 {
 
 /// A runner package that the launcher installs when its checksum is the pinned one, with whatever
 /// `more` adds to its folder.
-fn package(more: impl FnOnce(&Path)) -> Vec<u8> {
-    let made = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
-    let (runner, package) = (
-        made.path().join("runner"),
-        made.path().join("package.tar.gz"),
-    );
+fn package(more: impl FnOnce(&Path) -> std::io::Result<()>) -> Vec<u8> {
     let run = RUN.replace("@TEST@", &std::process::id().to_string());
-    program(&runner.join("run.sh"), &run);
-    program(
-        &runner.join("bin/Runner.Listener"),
-        &format!("#!/bin/sh\necho {RUNNER}\n"),
-    );
-    more(&runner);
-    let packed = Command::new("tar")
-        .arg("-czf")
-        .arg(&package)
-        .arg("-C")
-        .arg(&runner)
-        .arg(".")
-        .status()
-        .expect("tar runs");
-    assert!(packed.success());
-    std::fs::read(package).expect("the package")
+    runner_package(RUNNER, &run, more).expect("a package")
 }
 
 /// A world whose images hold what the launcher runs in a guest, and whose store ships the real
 /// launcher and pins the package that `curl` hands out.
 pub fn world() -> ImageTartWorld {
-    let package = package(|_| {});
+    let package = package(|_| Ok(()));
     let sha256 = sha256_hex(&package);
 
     let launcher = std::fs::read(sibling("launcher")).expect("the launcher");
@@ -89,23 +63,8 @@ pub fn world() -> ImageTartWorld {
     let world = ImageTartWorld::configured(images, "launcher = \"real\"\n");
     enter_a_session(&world.fake.home());
 
-    let image = world.fake.home().join("image-root");
-    program(&image.join("usr/bin/curl"), CURL);
-    program(
-        &image.join("usr/bin/tar"),
-        "#!/bin/sh\nPATH=/usr/bin:/bin exec tar \"$@\"\n",
-    );
-    program(&image.join("bin/sync"), "#!/bin/sh\n");
-    std::fs::write(image.join("package.tar.gz"), package).expect("the package");
+    guest_programs(&world.fake.home().join("image-root"), &package).expect("the guests' programs");
     world
-}
-
-/// Writes an executable. The fake runs a copy of it that another process made, so none that is
-/// still open for writing in some child of this one.
-fn program(path: &Path, script: &str) {
-    std::fs::create_dir_all(path.parent().expect("a parent")).expect("directories");
-    std::fs::write(path, script).expect("a program");
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("its mode");
 }
 
 /// Makes the image `content` with a Linux guest and its base.
@@ -159,7 +118,7 @@ fn should_make_no_base_when_the_real_launcher_fetched_another_runner_than_the_pi
     // that nothing except its checksum can refuse it
     let world = world();
     let package = world.fake.home().join("image-root/package.tar.gz");
-    let another = self::package(|runner| std::fs::write(runner.join("more"), "").expect("a file"));
+    let another = self::package(|runner| std::fs::write(runner.join("more"), ""));
     std::fs::write(package, another).expect("another package");
 
     // when
