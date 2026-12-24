@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use mayfly_control::delivery::{
@@ -33,6 +34,7 @@ use mayfly_testkit::clock::{FakeClock, SeededRng};
 use mayfly_testkit::journal::MemoryJournal;
 
 use crate::attempts::{EPOCH, Harness, harness, stream};
+use crate::recovery_kit::path;
 
 /// The link's sending half: records each frame, or never completes a send while `blocked`.
 #[derive(Debug, Clone, Default)]
@@ -166,6 +168,70 @@ fn should_stamp_the_session_epoch_when_a_pending_directive_is_sent() {
         .filter(|e| matches!(e, AttemptEvent::DirectiveSent(..)))
         .count();
     assert_eq!(recorded, 1);
+}
+
+/// Attempt `n` driven along `path`, its last directive pending.
+fn driven(h: &Harness, n: u128, path: Vec<mayfly_control_domain::attempt::AttemptCommand>) {
+    h.start(n);
+    for (step, command) in (0_u128..).zip(path) {
+        block_on(save(&h.store, n, 0x9000 + n * 0x100 + step, EPOCH, command));
+    }
+}
+
+#[test]
+fn should_hold_starts_and_launches_and_send_the_rest_when_starts_are_held() {
+    // given: a clone, a start, a guest verification, a launch and a delete pending, each on an
+    // attempt of its own, and starts held as while recovery only cleans up
+    let h = harness();
+    let pending = |mut to: Vec<_>, n: u128, k: u128| {
+        to.push(path::issue(n, k));
+        to
+    };
+    driven(&h, 1, path::cloning(1));
+    driven(&h, 2, pending(path::booting(2), 2, 2));
+    driven(&h, 3, pending(path::verifying(3), 3, 3));
+    driven(&h, 4, pending(path::jit_issued(4), 4, 5));
+    driven(&h, 5, path::deleting(5));
+    let link = Link::default();
+    let hold = Arc::new(AtomicBool::new(true));
+    let sink = sink(&h, &link, &h.sessions).holding_starts(Arc::clone(&hold));
+    let last = |n| {
+        relayed(&h, n)
+            .pop()
+            .unwrap_or_else(|| panic!("attempt {n}"))
+    };
+    let starts: Vec<_> = (1..=4).map(last).collect();
+
+    // when: each delivered, then the held ones again once the hold is lifted
+    let held: Vec<_> = starts
+        .iter()
+        .map(|d| block_on(sink.send(d.clone())))
+        .collect();
+    let deleted = block_on(sink.send(last(5)));
+    let unsent = (1..=4).all(|n| h.state(n).pending.is_some_and(|p| !p.sent));
+    hold.store(false, Ordering::Release);
+    let lifted: Vec<_> = starts.into_iter().map(|d| block_on(sink.send(d))).collect();
+
+    // then: held unsent, so with no deadline running; the delete went out meanwhile
+    assert_eq!(held, vec![Err(SinkError::new("recovery_incomplete")); 4]);
+    assert_eq!(deleted, Ok(()));
+    assert!(unsent);
+    assert_eq!(lifted, vec![Ok(()); 4]);
+    let sent: Vec<_> = link.sent().iter().map(|d| d.kind.clone()).collect();
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [
+                DirectiveKind::DeleteVm { .. },
+                DirectiveKind::CloneVm { .. },
+                DirectiveKind::StartVm { .. },
+                DirectiveKind::VerifyGuest { .. },
+                DirectiveKind::LaunchRunner { .. },
+            ]
+        ),
+        "{sent:?}"
+    );
+    assert_eq!(sink.stats().held_start, 4);
 }
 
 #[test]

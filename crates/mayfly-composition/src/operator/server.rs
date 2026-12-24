@@ -310,6 +310,8 @@ pub struct Service<'a, J, C, R, N> {
     pub sizing: &'a SizingReport,
     /// `true` once the current run reported its ready line.
     pub ready: &'a watch::Sender<bool>,
+    /// Whether the run only cleans up: [`super::wire::RunStatus::cleanup`].
+    pub cleanup: &'a watch::Sender<bool>,
     /// The store notifier's follow channel (`crate::supervise::Notifier::follow`).
     pub follow: &'a broadcast::Sender<Committed>,
     /// Who may ask.
@@ -602,7 +604,7 @@ where
         Answer::served(&Status {
             host: self.host.as_str().to_owned(),
             version: self.version.to_owned(),
-            run: status::run(&run, *self.ready.borrow()),
+            run: status::run(&run, *self.ready.borrow(), *self.cleanup.borrow()),
             sizing: status::sizing(self.sizing),
             unmeasured_images: self.sizing.unmeasured_images.clone(),
             pools: status::pools(&view),

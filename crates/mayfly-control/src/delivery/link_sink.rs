@@ -22,6 +22,21 @@
 //! [`SinkError`] `cleanup_held`, so the relay keeps its checkpoint, and the delete goes out on a
 //! redelivery after `CleanupReleased` (if it is still pending then). A delete the link already
 //! took before the hold is beyond it: the adoption records it `Unknown`.
+//!
+//! **Nothing starts before recovery completed** (OPS-01C, `formal/recovery.qnt`'s
+//! `noCloneBeforeComplete`): while the run only cleans up, a `CloneVm`, `StartVm`,
+//! `VerifyGuest` or `LaunchRunner` is not sent; the sink answers [`SinkError`]
+//! `recovery_incomplete`. Unsent, none has a deadline or times out. A stop, a delete and a
+//! diagnostics export go out, each attempt's stream on its own.
+//!
+//! A launch held this way was issued by an earlier run (no JIT config is minted before recovery
+//! completes), so its config handle was orphaned by the adoption: sent afterwards, it is
+//! refused for the config's absence, which counts for nothing (pinned by
+//! `crates/mayfly-control-domain/tests/attempt/failures.rs::should_count_nothing_when_the_config_was_taken_in_an_earlier_session`),
+//! and the registration manager retires the runner (P13).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mayfly_control_domain::attempt::{
     Attempt, AttemptCommand, DirectiveKind as Decided, Identity, Outcome,
@@ -91,6 +106,9 @@ pub struct SinkStats {
     pub held: u64,
     /// Not sent because the attempt's cleanup is held (CP-04C).
     pub held_cleanup: u64,
+    /// Clones, starts, guest verifications and launches not sent because recovery has not
+    /// completed (OPS-01C).
+    pub held_start: u64,
 }
 
 /// The directive relay's sink over a link's sending half `L`, reading attempts and recording
@@ -104,6 +122,8 @@ pub struct LinkSink<'s, J, C, R, N, L, T, D> {
     timeouts: DirectiveTimeouts,
     send_deadline: Millis,
     stats: std::sync::Mutex<SinkStats>,
+    /// While set, nothing that makes or starts a VM is sent ([`LinkSink::holding_starts`]).
+    hold_starts: Option<Arc<AtomicBool>>,
 }
 
 impl<J, C, R, N, L, T, D> std::fmt::Debug for LinkSink<'_, J, C, R, N, L, T, D> {
@@ -219,7 +239,17 @@ where
             timeouts: config.timeouts,
             send_deadline: send_deadline(config.send, delivery),
             stats: std::sync::Mutex::new(SinkStats::default()),
+            hold_starts: None,
         }
+    }
+
+    /// Holds every `CloneVm`, `StartVm`, `VerifyGuest` and `LaunchRunner` while `hold` reads
+    /// `true`; a stop, a delete and a diagnostics export pass. Pinned by
+    /// `tests/store/link_sink.rs::should_hold_starts_and_launches_and_send_the_rest_when_starts_are_held`.
+    #[must_use]
+    pub fn holding_starts(mut self, hold: Arc<AtomicBool>) -> Self {
+        self.hold_starts = Some(hold);
+        self
     }
 
     /// The deadline each send gets.
@@ -289,6 +319,20 @@ where
         if state.cleanup_held {
             self.count(|s| s.held_cleanup += 1);
             return Err(SinkError::new("cleanup_held"));
+        }
+        if matches!(
+            directive.kind,
+            Decided::CloneVm
+                | Decided::StartVm
+                | Decided::VerifyGuest
+                | Decided::LaunchRunner { .. }
+        ) && self
+            .hold_starts
+            .as_ref()
+            .is_some_and(|hold| hold.load(Ordering::Acquire))
+        {
+            self.count(|s| s.held_start += 1);
+            return Err(SinkError::new("recovery_incomplete"));
         }
         let session = self
             .sessions

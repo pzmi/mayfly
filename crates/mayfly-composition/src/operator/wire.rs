@@ -255,6 +255,13 @@ pub struct RunStatus {
     /// `phase` reads `operating` as soon as recovery completed, before the consumers and the
     /// terms pass that `ready` also waits for, so wait on `ready`, never on `phase`.
     pub ready: bool,
+    /// `true` while recovery waits for the image listing alone: **finished VMs are being cleaned
+    /// up; nothing is admitted**. Set once the attempt saga and the directive relay first caught
+    /// up, and `false` once recovery completed. Left out of the answer while `false`, so an
+    /// absent field means: not in that state, or an older `mayflyd`.
+    /// Pinned by `crates/mayfly-cli/tests/e2e_mayflyd/lost_base.rs::should_delete_the_finished_vm_and_admit_nothing_when_the_images_cannot_be_listed`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cleanup: bool,
     /// Why the host is in safe mode (`epoch_below_floor`, `unknown_event_kind`,
     /// `verification_failed`, `crash_loop`), or `null` when it is not.
     pub safe_mode: Option<String>,

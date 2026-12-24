@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::harness::{Events, Reaped, World};
 use crate::scale_set::{ALLOWED, Waiting, await_runner, finish, setup};
+use crate::walking_skeleton::HungClone;
 
 /// The local image base's name in the world's `TART_HOME`, and every name `tart list` shows that
 /// is not an attempt's VM (the base and the pulled image).
@@ -182,6 +183,173 @@ fn should_name_the_failing_image_listing_until_it_answers_when_recovery_waits_fo
     assert!(after["hosts"][0]["failing_listing"].is_null(), "{after}");
     let stopped = daemon.terminate();
     drop(reaped);
+    assert_eq!(stopped.code, Some(0), "SIGTERM is a clean stop");
+}
+
+#[test]
+fn should_delete_the_finished_vm_and_admit_nothing_when_the_images_cannot_be_listed() {
+    // given: a runner launched and not yet taken, mayflyd killed, its VM stopped since, and a
+    // `tart list --source oci` that fails
+    let world = World::new(&setup(Flow::Direct, 1, ALLOWED));
+    let reaped = Reaped(&world);
+    let first = world.start();
+    world.github.queue(1, "site", "push", "");
+    let launched = world.await_events(
+        world.budget.waits(),
+        "a runner launched, in mayfly events",
+        |events| events.attempts().values().any(|h| h.has("runner_launched")),
+    );
+    let vm = launched
+        .attempts()
+        .into_values()
+        .find_map(|h| h.vm.clone())
+        .expect("its VM");
+    first.kill();
+    world.tart(&["stop", &vm]);
+    let faults = world.tart_home().join("faults.toml");
+    let rules = std::fs::read_to_string(&faults).expect("fake-tart's rules");
+    write_faults(
+        &world,
+        &format!(
+            "{rules}\n[[rule]]\nid = \"oci-list-fails\"\ncommand = \"list\"\narg0 = \"oci\"\naction = \"fail_before_effect\"\n"
+        ),
+    );
+
+    // when: it starts again
+    let mut daemon = world.start_unready();
+    poll::wait_until(world.budget.waits(), "the stopped VM deleted", || {
+        !world.vms().contains(&vm)
+    });
+    let mut status = Value::Null;
+    poll::wait_until(
+        world.budget.waits(),
+        "the cleanup, in mayfly status",
+        || {
+            status = world.status();
+            status["run"]["cleanup"] == true
+        },
+    );
+    write_faults(&world, &rules);
+    daemon.ready(world.budget.waits());
+    let after = world.status();
+
+    // then: deleted while nothing was admitted, and the run completed once the images listed
+    assert_eq!(status["run"]["ready"], false, "{status}");
+    assert_eq!(status["hosts"][0]["admission_open"], false, "{status}");
+    assert!(after["run"]["cleanup"].is_null(), "{after}");
+    assert_eq!(after["hosts"][0]["admission_open"], true, "{after}");
+    let stopped = daemon.terminate();
+    drop(reaped);
+    assert_eq!(stopped.code, Some(0), "SIGTERM is a clean stop");
+}
+
+#[test]
+fn should_hold_the_next_start_when_the_images_cannot_be_listed() {
+    // given: one runner launched, a second attempt's clone held once it has cloned, then
+    // mayflyd killed, the first VM stopped since, and a `tart list --source oci` that fails
+    let world = World::new(&setup(Flow::Direct, 2, ALLOWED));
+    let reaped = Reaped(&world);
+    let first = world.start();
+    world.github.queue(1, "site", "push", "");
+    let launched = world.await_events(
+        world.budget.waits(),
+        "a runner launched, in mayfly events",
+        |events| events.attempts().values().any(|h| h.has("runner_launched")),
+    );
+    let finished = launched
+        .attempts()
+        .into_values()
+        .find_map(|h| h.vm.clone())
+        .expect("its VM");
+    let faults = world.tart_home().join("faults.toml");
+    let rules = std::fs::read_to_string(&faults).expect("fake-tart's rules");
+    write_faults(
+        &world,
+        &format!(
+            "{rules}\n[[rule]]\nid = \"attempt-clone-hangs\"\ncommand = \"clone\"\ntimes = 1\naction = \"hang_after_effect\"\n"
+        ),
+    );
+    world.github.queue(2, "site", "push", "");
+    let (mut hung, argv) = HungClone::landed(&world);
+    let second = argv.get(2).cloned().unwrap_or_default();
+    let cloning = world.await_events(
+        world.budget.waits(),
+        "the held clone's send recorded (`directive_sent`), in mayfly events",
+        |events| {
+            events
+                .attempts()
+                .values()
+                .any(|h| h.vm.as_deref() == Some(second.as_str()) && h.has("directive_sent"))
+        },
+    );
+    let attempt = cloning
+        .attempts()
+        .into_iter()
+        .find_map(|(id, h)| (h.vm.as_deref() == Some(second.as_str())).then_some(id))
+        .expect("the second attempt");
+    first.kill();
+    hung.end();
+    world.tart(&["stop", &finished]);
+    write_faults(
+        &world,
+        &format!(
+            "{rules}\n[[rule]]\nid = \"oci-list-fails\"\ncommand = \"list\"\narg0 = \"oci\"\naction = \"fail_before_effect\"\n"
+        ),
+    );
+
+    // when: it starts again, the first VM is deleted and the second attempt's start is issued,
+    // and only then are the images listed
+    let mut daemon = world.start_unready();
+    let stream = format!("attempt-{attempt}");
+    let issued = |events: &Events| {
+        events
+            .0
+            .iter()
+            .filter(|e| e["stream"] == stream.as_str() && e["kind"] == "directive_issued")
+            .count()
+    };
+    let waiting = world.await_events(
+        world.budget.waits(),
+        "the second attempt's start issued, in mayfly events",
+        |events| issued(events) == 2,
+    );
+    poll::wait_until(world.budget.waits(), "the stopped VM deleted", || {
+        !world.vms().contains(&finished)
+    });
+    let held = world.effects("vm_started");
+    write_faults(&world, &rules);
+    daemon.ready(world.budget.waits());
+    let events = world.await_events(
+        world.budget.waits(),
+        "the second attempt's VM booted, in mayfly events",
+        |events| events.has(&attempt, "vm_booted"),
+    );
+    let stopped = daemon.terminate();
+    drop(reaped);
+
+    // then: the start went out only once recovery had completed, and no failure was counted
+    // against the pool
+    assert_eq!(issued(&waiting), 2);
+    assert!(!held.contains(&second), "{held:?}");
+    // `mayfly events` groups by stream, so the order across streams is read from the store's
+    // clock
+    let second_of = |kind: &str, stream: &str| {
+        events
+            .0
+            .iter()
+            .filter(|e| {
+                e["kind"] == kind && e["stream"].as_str().is_some_and(|s| s.starts_with(stream))
+            })
+            .filter_map(|e| e["recorded_at"].as_u64())
+            .nth(1)
+    };
+    let completed = second_of("recovery_completed", "hostrun-");
+    let sent = second_of("directive_sent", &stream);
+    assert!(
+        completed.is_some() && completed <= sent,
+        "{completed:?} {sent:?}"
+    );
+    assert_eq!(events.payloads("attempt_failure_counted").count(), 0);
     assert_eq!(stopped.code, Some(0), "SIGTERM is a clean stop");
 }
 

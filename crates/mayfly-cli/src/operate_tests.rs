@@ -97,6 +97,7 @@ fn status() -> Status {
             epoch: 3,
             phase: "operating".to_owned(),
             ready: false,
+            cleanup: false,
             safe_mode: Some("epoch_below_floor".to_owned()),
         },
         sizing: vec![
@@ -512,6 +513,28 @@ fn should_report_each_check_when_doctor_meets_a_daemon_in_trouble() {
     // an unloadable configuration and no HOME: nowhere to look for the socket
     assert_eq!(homeless.0, USAGE);
     drop(canned.requests());
+}
+
+#[test]
+fn should_say_it_is_cleaning_up_when_recovery_waits_for_the_images() {
+    // given
+    let mut waiting = status();
+    waiting.run.phase = "recovering".to_owned();
+    waiting.run.cleanup = true;
+    waiting.run.safe_mode = None;
+    let canned = Canned::new(vec![vec![served!(waiting)]]);
+
+    // when
+    let (code, out, _) = run(&canned.target(), &Request::Status, false);
+
+    // then
+    assert_eq!(code, 0);
+    assert!(
+        out.starts_with(
+            "host h1  mayflyd 9.9.9  run 2 epoch 3 recovering not ready (cleaning up, nothing is admitted)\n"
+        ),
+        "{out}"
+    );
 }
 
 #[test]

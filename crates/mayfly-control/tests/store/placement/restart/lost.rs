@@ -8,6 +8,9 @@ use mayfly_control_domain::operations::hostrun::SafeModeReason;
 use mayfly_protocol::{DirectiveRef, Hello, ProtocolVersion};
 
 use super::*;
+use crate::recovery_kit::{other_instance, path};
+use mayfly_control_domain::attempt::Attempt;
+use mayfly_domain::{AttemptId, ProviderInstanceId};
 
 /// The materialisation `directive` of `first`'s run answered, and the manager's pass that
 /// reads the placement as standing on its base.
@@ -89,6 +92,151 @@ fn should_wait_when_the_recovery_listing_carries_no_image_store() {
         }
     );
     assert_eq!(phase(&store), PlacementPhase::Materialised);
+}
+
+/// Attempt 1 on a lease of the sample host, its VM cloned: the first run's work in flight.
+/// Returns its id and its VM's name.
+fn cloned_attempt(store: &FleetStore, world: &mut World<'_>) -> (AttemptId, String) {
+    let id = AttemptId::from_u128(1);
+    world.apply_terms(&pool());
+    let terms_revision = world
+        .host(&HostId::sample())
+        .pool_terms
+        .get(&pool())
+        .map_or(0, |t| t.revision);
+    let saga = Actor::Automation {
+        policy: "attempt_saga",
+    };
+    world
+        .command::<Host>(
+            HostId::sample().as_str(),
+            Actor::Automation {
+                policy: "reconciler",
+            },
+            HostCommand::ReserveSlot(ReserveSlot {
+                attempt_id: id,
+                pool: pool(),
+                os: GuestOs::Linux,
+                resources: Resources::new(4 << 30, 50 << 30),
+                terms_revision,
+            }),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(world.start(&HostId::sample(), id));
+    for command in path::booting(1) {
+        world
+            .command::<Attempt>(&id.to_string(), saga, command)
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+    let state = block_on(store.load::<Attempt>(&id.to_string())).unwrap_or_else(|e| panic!("{e}"));
+    let name = state
+        .identity
+        .map(|identity| identity.vm_name.to_string())
+        .unwrap_or_default();
+    (id, name)
+}
+
+/// A complete inventory of the running VM `name`, without the image store.
+fn listing_vm(n: u128, name: &str) -> Observation {
+    let mut listing = later(inventory(n, &[name], None));
+    if let ObservationKind::Inventory { vms, .. } = &mut listing.kind {
+        for vm in vms {
+            vm.instance_id = Some(ProviderInstanceId::sample());
+            vm.running = true;
+        }
+    }
+    listing
+}
+
+fn attempt_events(journal: &MemoryJournal, id: AttemptId) -> usize {
+    block_on(journal.read_stream(&stream(&format!("attempt-{id}")), None, None))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .len()
+}
+
+fn admits(store: &FleetStore) -> bool {
+    block_on(store.load::<Host>(HostId::sample().as_str()))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .gate
+        .is_open()
+}
+
+#[test]
+fn should_complete_without_a_second_classification_when_the_images_are_listed_later() {
+    // given: a recovery that adopted an attempt and waits for the image listing alone
+    let journal = MemoryJournal::new();
+    let clock = FakeClock::at(T0);
+    let store = first_run_store(&journal, &clock);
+    let mut world = world(&store);
+    built(&first_run(&store, &journal));
+    let (id, vm) = cloned_attempt(&store, &mut world);
+    let (index, sessions) = (PlacementIndex::default(), HostSessions::new());
+    let startup = restarted(&store, &journal, &index, &sessions);
+    let saga = AttemptSaga::new(&store, sessions.clone(), SagaConfig::default());
+    let waiting = block_on(startup.recover(&listing_vm(0x50, &vm), &BTreeMap::new(), &saga))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let recorded = attempt_events(&journal, id);
+    let closed = !admits(&store);
+
+    // when: a listing without the image store, an incomplete one, then one with it that shows
+    // another VM under the attempt's name, which a second classification would quarantine
+    let unlisted = block_on(startup.complete_placements(&later(inventory(0x52, &[], None))));
+    let incomplete = block_on(
+        startup.complete_placements(&later(crate::recovery_kit::incomplete(0x53, NEW_RUN))),
+    );
+    let mut replaced = listing_vm(0x54, &vm);
+    if let ObservationKind::Inventory { vms, image_store } = &mut replaced.kind {
+        for listed in vms {
+            listed.instance_id = Some(other_instance());
+        }
+        *image_store = Some(store_listing(&[ImageDigest::sample()], &[(BASE, None)]));
+    }
+    let listed = block_on(startup.complete_placements(&replaced));
+    // then: only the last completes it, with the first pass's counts and nothing written
+    let still = Recovery::Waiting {
+        waiting: Vec::new(),
+        images: true,
+    };
+    assert_eq!(waiting, still);
+    assert_eq!(unlisted.ok(), Some(still.clone()));
+    assert_eq!(incomplete.ok(), Some(still));
+    assert!(
+        matches!(&listed, Ok(Recovery::Completed(r)) if r.counts.adopted == 1 && r.counts.quarantined == 0),
+        "{listed:?}"
+    );
+    assert_eq!(attempt_events(&journal, id), recorded);
+    assert!(closed && admits(&store));
+}
+
+#[test]
+fn should_report_safe_mode_when_it_is_entered_while_the_images_are_unlisted() {
+    // given: a recovery that waits for the image listing alone
+    let journal = MemoryJournal::new();
+    let clock = FakeClock::at(T0);
+    let store = first_run_store(&journal, &clock);
+    let _world = world(&store);
+    built(&first_run(&store, &journal));
+    let (index, sessions) = (PlacementIndex::default(), HostSessions::new());
+    let startup = restarted(&store, &journal, &index, &sessions);
+    let saga = AttemptSaga::new(&store, sessions.clone(), SagaConfig::default());
+    let _waiting =
+        block_on(startup.recover(&later(inventory(0x50, &[], None)), &BTreeMap::new(), &saga))
+            .unwrap_or_else(|e| panic!("{e}"));
+
+    // when: a kind this build cannot decode is met, and the images are still not listed
+    let _ = block_on(enter_safe_mode(
+        &store,
+        &sessions,
+        &HostId::sample(),
+        NEW_RUN,
+        SafeModeReason::UnknownEventKind,
+    ))
+    .unwrap_or_else(|e| panic!("{e}"));
+    let next = block_on(startup.complete_placements(&later(inventory(0x51, &[], None))));
+
+    // then: the wait ends, and nothing is admitted
+    assert!(matches!(next, Ok(Recovery::SafeMode { .. })), "{next:?}");
+    assert!(!admits(&store));
 }
 
 #[test]

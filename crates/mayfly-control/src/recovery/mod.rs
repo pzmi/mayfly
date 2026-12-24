@@ -53,6 +53,13 @@
 //!   `tests/store/recovery.rs::should_keep_admission_closed_when_a_listed_vm_says_nothing_yet`);
 //!   the next pass of the same [`Startup`] keeps what this one did.
 //!
+//! **Without the image listing** (OPS-01C; the model's `cleaning` phase). A host with a
+//! materialised placement does not complete on an inventory that lacks the image store. Once
+//! every attempt was classified and only that listing is missing, [`Recovery::Waiting`] says
+//! `images` alone: the daemon then runs the attempt saga and the directive relay, so finished
+//! VMs are deleted, and passes later inventories to [`Startup::complete_placements`] instead,
+//! which completes with the counts of that one classification.
+//!
 //! Two rows have no command to issue yet and are reported for the operator instead:
 //! `DeleteLeaked` (a terminal attempt's VM is present; no attempt command deletes for a closed
 //! case) and `Report` (a name no attempt records). `SuspendCleanup` (a pending delete of a VM
@@ -593,33 +600,87 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Startup<'s, J, C, R, N>
         recovered.counts.reported = count(recovered.reported.len());
         recovered.decisions = decisions.into_iter().map(|(id, _, d)| (id, d)).collect();
         *self.lock() = recovered.clone();
-        // a session too old to carry the listing is not waited for: it never answers one
+        let images = self.waits_for_images(inventory);
+        if images || !waiting.is_empty() {
+            return Ok(Recovery::Waiting { waiting, images });
+        }
+        self.complete(epoch, run.run_no, recovered).await
+    }
+
+    /// Finishes a recovery whose every attempt was classified and that waited for the image
+    /// listing alone (`Waiting` with no `waiting` and `images`): the run's one classification
+    /// stands, so this reads only whether `inventory` now lists the images, and then records
+    /// `CompleteRecovery` with the counts of that pass and opens admission. The inventory itself
+    /// is the inbox's to record, and it is recorded before this call, so a base it shows gone is
+    /// noted first. Pinned by
+    /// `tests/store/placement/restart/lost.rs::should_complete_without_a_second_classification_when_the_images_are_listed_later`.
+    ///
+    /// Safe mode, entered meanwhile, is read first: any complete inventory then ends the wait as
+    /// [`Recovery::SafeMode`], with the images or without, and nothing is written. Pinned by
+    /// `tests/store/placement/restart/lost.rs::should_report_safe_mode_when_it_is_entered_while_the_images_are_unlisted`.
+    ///
+    /// # Errors
+    /// [`StartupError`]: a store fault.
+    pub async fn complete_placements(
+        &self,
+        inventory: &Observation,
+    ) -> Result<Recovery, StartupError> {
+        let still = Recovery::Waiting {
+            waiting: Vec::new(),
+            images: true,
+        };
+        if !matches!(inventory.kind, ObservationKind::Inventory { .. }) {
+            return Ok(still);
+        }
+        let run = self.hostrun().await?;
+        if let Some(safe) = run.safe_mode {
+            return Ok(Recovery::SafeMode {
+                cause: safe_cause(safe.reason),
+                attempts: Vec::new(),
+                names: Vec::new(),
+            });
+        }
+        if self.waits_for_images(inventory) {
+            return Ok(still);
+        }
+        let recovered = self.lock().clone();
+        self.complete(run.epoch, run.run_no, recovered).await
+    }
+
+    /// Whether recovery cannot complete on `inventory` for want of its image listing: the host
+    /// has a materialised placement and the listing is missing. A session too old to carry it is
+    /// not waited for: it never answers one.
+    fn waits_for_images(&self, inventory: &Observation) -> bool {
         let lists_images = self
             .accepted
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .is_none_or(|version| version >= IMAGE_LISTING);
-        let unlisted = lists_images
+        lists_images
             && matches!(
                 inventory.kind,
                 ObservationKind::Inventory {
                     image_store: None,
                     ..
                 }
-            );
-        let images = unlisted
+            )
             && self
                 .placements
                 .standing_on(&self.config.host)
                 .iter()
-                .any(|p| p.materialised);
-        if images || !waiting.is_empty() {
-            return Ok(Recovery::Waiting { waiting, images });
-        }
+                .any(|p| p.materialised)
+    }
+
+    async fn complete(
+        &self,
+        epoch: Epoch,
+        run_no: u64,
+        recovered: Recovered,
+    ) -> Result<Recovery, StartupError> {
         self.host_run(
             epoch,
             b"complete",
-            run.run_no,
+            run_no,
             HostRunCommand::CompleteRecovery {
                 counts: recovered.counts,
             },

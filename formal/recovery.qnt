@@ -113,6 +113,9 @@ module recovery {
   pure val MINTED = "minted"
   pure val WELCOMED = "welcomed"
   pure val INVENTORIED = "inventoried"
+  /// Every record is classified and only the image listing is missing: finished VMs are cleaned
+  /// up, nothing is cloned and admission stays closed (OPS-01C).
+  pure val CLEANING = "cleaning"
   pure val OPERATING = "operating"
   /// Terminal mode's graceful stop (RT-05a): after recovery, until every record settled.
   pure val STOPPING = "stopping"
@@ -202,6 +205,8 @@ module recovery {
     safe: bool,
     // the last inventory: complete or not, and what it listed
     invOk: bool,
+    // and whether it listed the image store
+    invImages: bool,
     inv: int -> Vm,
     // the old home, not abandoned, could not be listed when that inventory was taken
     invUnlisted: bool,
@@ -267,6 +272,12 @@ module recovery {
     // pending abandonment ended other than lost by it, or a VM only in the abandoned home was
     // deleted
     abandonedMisrecorded: bool,
+    // a clone was issued before recovery completed
+    cloneBeforeComplete: bool,
+    // admission opened on an inventory without an image listing
+    admittedWithoutImages: bool,
+    // a record was classified twice in one run, or outside the run's one classification
+    reclassified: bool,
     // the heads the plan was drawn from, advanced by its own writes only: what a bound plan
     // must still see (KER-10F)
     ownHeads: int -> int,
@@ -569,7 +580,7 @@ module recovery {
       spared' = Set(),
       left' = Set(),
       net' = frames,
-      daemon' = { phase: DOWN, epoch: NONE, safe: false, invOk: false, inv: EMPTY_INV,
+      daemon' = { phase: DOWN, epoch: NONE, safe: false, invOk: false, invImages: true, inv: EMPTY_INV,
                invUnlisted: false, strayDone: false },
       dp' = { session: fl, safe: false },
       plan' = { phase: "none", heads: STREAMS.mapBy(_ => 0), ep: 0, inv: EMPTY_INV,
@@ -586,6 +597,7 @@ module recovery {
         absenceFromIncomplete: false, admittedOnIncomplete: false, planUnbound: false,
         outcomeWithoutIntent: false, ackWithoutRecord: false, stopExitUnsettled: false,
         absenceWhileUnlisted: false, actedOutsideListingHome: false, abandonedMisrecorded: false,
+        cloneBeforeComplete: false, admittedWithoutImages: false, reclassified: false,
         ownHeads: STREAMS.mapBy(_ => 0),
       },
     }
@@ -646,7 +658,7 @@ module recovery {
     floor' = floor,
     world' = world,
     net' = net,
-    daemon' = { ...daemon, phase: OPENED, safe: false, invOk: false, inv: EMPTY_INV,
+    daemon' = { ...daemon, phase: OPENED, safe: false, invOk: false, invImages: true, inv: EMPTY_INV,
                 invUnlisted: false, strayDone: false },
     dp' = dp,
     plan' = plan,
@@ -703,19 +715,25 @@ module recovery {
 
   /// The data plane's inventory: `tart list` in every remaining home, each shim's lock and
   /// `exit.json`. An incomplete one (a failed or unparseable listing, a home that cannot be read,
-  /// a name in two homes) is a fault and lists nothing; it is never absence.
-  action inventoryWith(complete: bool): bool = {
+  /// a name in two homes) is a fault and lists nothing; it is never absence. `images`: the image
+  /// store was listed too. A complete inventory of the VMs without it is a fault for I11: the run
+  /// may classify and clean up on it, and may not complete.
+  action inventoryListing(complete: bool, images: bool): bool = {
     val whole = complete and listable(old, world)
     all {
-      Set(WELCOMED, INVENTORIED, OPERATING, STOPPING).contains(daemon.phase),
-      // during recovery a complete inventory is taken once; again only after an incomplete one
-      daemon.phase != INVENTORIED or not(daemon.invOk) or daemon.safe,
-      commit(if (not(whole)) "fault"
-             else if (Set(OPERATING, STOPPING).contains(daemon.phase) or daemon.safe) "env"
+      Set(WELCOMED, INVENTORIED, CLEANING, OPERATING, STOPPING).contains(daemon.phase),
+      // during recovery a complete inventory is taken once; again only after an incomplete one,
+      // of the VMs or of the images
+      daemon.phase != INVENTORIED or not(daemon.invOk) or not(daemon.invImages) or daemon.safe,
+      commit(if (not(whole) or not(images)) "fault"
+             else if (Set(CLEANING, OPERATING, STOPPING).contains(daemon.phase) or daemon.safe) "env"
              else "pipeline",
         j,
-        { ...daemon, phase: if (daemon.phase == WELCOMED) INVENTORIED else daemon.phase,
+        { ...daemon, phase: if (daemon.phase == WELCOMED
+                                or (daemon.phase == CLEANING and daemon.safe and whole))
+                              INVENTORIED else daemon.phase,
           invOk: whole,
+          invImages: images,
           inv: if (whole) NAMES.mapBy(n => if (listedIn(old, world.get(n))) world.get(n) else NO_VM)
                else EMPTY_INV,
           invUnlisted: homeUnlisted(old) },
@@ -723,13 +741,25 @@ module recovery {
     }
   }
 
+  action inventoryWith(complete: bool): bool = inventoryListing(complete, true)
+
   action inventory = {
     nondet complete = Set(true, false).oneOf()
-    inventoryWith(complete)
+    // most listings carry the images, so that a walk still completes
+    nondet image = Set(1, 2, 3).oneOf()
+    inventoryListing(complete, image != 3)
   }
 
   /// Classify one record by the decision table and record the decision (one append each).
-  action classifyWith(a: int, view: str): bool = {
+  action classifyWith(a: int, view: str): bool = all {
+    daemon.phase == INVENTORIED,
+    not(daemon.safe),
+    j.recs.get(a).seen != daemon.epoch,
+    classifyAt(a, view),
+  }
+
+  /// The classification of `classifyWith` without its guards: the controls take it as it is.
+  action classifyAt(a: int, view: str): bool = {
     val r = j.recs.get(a)
     val vm = daemon.inv.get(a)
     val pending = abandonPending(old, j)
@@ -737,9 +767,6 @@ module recovery {
     val r2 = apply(r, d, vm, daemon.epoch)
     val j2 = { ...j, recs: j.recs.set(a, r2), heads: if (r2 == r) j.heads else bump(j.heads, a) }
     all {
-      daemon.phase == INVENTORIED,
-      not(daemon.safe),
-      r.seen != daemon.epoch,
       j' = j2,
       daemon' = daemon, backup' = backup, floor' = floor, world' = world, net' = net, dp' = dp,
       plan' = plan, gh' = gh,
@@ -757,6 +784,7 @@ module recovery {
           abandonedMisrecorded: g.abandonedMisrecorded or misread(pending, d, r, vm),
           epochUsedAboveFloor: g.epochUsedAboveFloor or (r2.epoch > floor),
           quarantinedDeleted: g.quarantinedDeleted or notKept(r, d, vm, pending),
+          reclassified: g.reclassified or r.seen == daemon.epoch or daemon.phase != INVENTORIED,
           busyRetiredWhileRunning: g.busyRetiredWhileRunning or retiredWhileServing(r, d, vm, view),
         },
         if (d == WAIT) "env" else if (d == ABANDON) "abandonment" else "observation",
@@ -792,13 +820,45 @@ module recovery {
     classifyStrayWith(view)
   }
 
-  /// `CompleteRecovery`: admission opens, then the GitHub sessions.
-  action complete = all {
+  /// The classification is done and the images could not be listed: the attempts are settled and
+  /// only `CompleteRecovery` waits, so the saga deletes what is finished.
+  action beginCleanup = all {
     daemon.phase == INVENTORIED,
     not(daemon.safe),
     daemon.invOk,
+    not(daemon.invImages),
     daemon.strayDone,
     ATTEMPTS.forall(a => j.recs.get(a).seen == daemon.epoch),
+    commit("env", j, { ...daemon, phase: CLEANING }, g),
+  }
+
+  /// Safe mode entered while cleaning up (a stored kind this build cannot decode, met by a
+  /// save): effects are held at once, and the next complete inventory, with or without the
+  /// images, ends the wait in safe mode.
+  action safeModeWhileCleaning = all {
+    daemon.phase == CLEANING,
+    not(daemon.safe),
+    j' = { ...j, safe: true },
+    daemon' = { ...daemon, safe: true },
+    dp' = { ...dp, safe: true },
+    backup' = backup, floor' = floor, world' = world, net' = net, plan' = plan, gh' = gh,
+    old' = old, spared' = spared, left' = left,
+    g' = ghostAfter(g, "fault", j, j),
+  }
+
+  /// `CompleteRecovery`: admission opens, then the GitHub sessions.
+  action complete = all {
+    Set(INVENTORIED, CLEANING).contains(daemon.phase),
+    not(daemon.safe),
+    daemon.invOk,
+    daemon.invImages,
+    daemon.strayDone,
+    ATTEMPTS.forall(a => j.recs.get(a).seen == daemon.epoch),
+    completeAt,
+  }
+
+  /// The completion without its guards: the controls take it as it is.
+  action completeAt = all {
     // every record was seen, so an abandonment is recorded, with the recovery that did it
     j' = { ...j, abandonRecorded: old.abandoned }, backup' = backup, floor' = floor,
     world' = world, net' = net,
@@ -810,7 +870,8 @@ module recovery {
     left' = if (abandonPending(old, j))
               left.union(ATTEMPTS.filter(n => inOldHome(world.get(n))).exclude(spared))
             else left,
-    g' = ghostAfter({ ...g, admittedOnIncomplete: g.admittedOnIncomplete or not(daemon.invOk) },
+    g' = ghostAfter({ ...g, admittedOnIncomplete: g.admittedOnIncomplete or not(daemon.invOk),
+                      admittedWithoutImages: g.admittedWithoutImages or not(daemon.invImages) },
                     "pipeline", j, j),
   }
 
@@ -824,13 +885,28 @@ module recovery {
     else if (r.phase == RETIRING or r.phase == DELETING) DELETE_VM
     else NO_DIRECTIVE
 
-  /// `IssueNext`: `DirectiveIssued`, sent under the current session; its reply is lost.
+  /// Recovery has completed in this run.
+  val completed = Set(OPERATING, STOPPING).contains(daemon.phase)
+
+  /// `IssueNext`: `DirectiveIssued`, sent under the current session; its reply is lost. While
+  /// the run cleans up, a clone waits for the completion (the adapter holds the start, the
+  /// guest's verification and the runner's launch too; this model has none of those), and safe
+  /// mode, entered meanwhile, holds everything.
   action issueNextWith(a: int): bool = {
+    val d = nextDirective(j.recs.get(a))
+    all {
+      not(daemon.safe),
+      completed or (daemon.phase == CLEANING and d == DELETE_VM),
+      issueAt(a),
+    }
+  }
+
+  /// The issue without its phase guard: the controls take it as it is.
+  action issueAt(a: int): bool = {
     val r = j.recs.get(a)
     val d = nextDirective(r)
     val frame = { epoch: daemon.epoch, name: a, kind: d, proof: r.instance }
     all {
-      Set(OPERATING, STOPPING).contains(daemon.phase),
       d != NO_DIRECTIVE,
       j' = { ...j, recs: j.recs.set(a, { ...r, pending: d, unknown: true,
                                          phase: if (d == DELETE_VM) DELETING else r.phase }),
@@ -849,6 +925,7 @@ module recovery {
       g' = { ...ghostAfter(g, "saga", j, j),
              deleteWithoutProof: g.deleteWithoutProof
                or (d == DELETE_VM and (r.instance == NONE)),
+             cloneBeforeComplete: g.cloneBeforeComplete or (d == CLONE_VM and not(completed)),
              effectInSafe: g.effectInSafe or daemon.safe,
              destructiveInSafe: g.destructiveInSafe or daemon.safe,
              epochUsedAboveFloor: g.epochUsedAboveFloor or daemon.epoch > floor,
@@ -940,7 +1017,9 @@ module recovery {
       else if (vm.instance == r.instance) { ...r, pending: NO_DIRECTIVE, unknown: false }
       else { ...r, phase: QUARANTINED, pending: NO_DIRECTIVE, unknown: false }
     all {
-      Set(OPERATING, STOPPING).contains(daemon.phase),
+      Set(CLEANING, OPERATING, STOPPING).contains(daemon.phase),
+      // an abandonment is recorded only by the completion, and until then an absence is its own
+      not(daemon.phase == CLEANING and abandonPending(old, j)),
       daemon.invOk,
       r.unknown,
       commit("observation", { ...j, recs: j.recs.set(a, r2), heads: bump(j.heads, a) }, daemon,
@@ -1313,7 +1392,7 @@ module recovery {
     daemon.phase == STOPPING,
     ATTEMPTS.forall(a => settled(j.recs.get(a))),
     j' = j, backup' = backup, floor' = floor, world' = world, net' = net,
-    daemon' = { phase: DOWN, epoch: NONE, safe: false, invOk: false, inv: EMPTY_INV,
+    daemon' = { phase: DOWN, epoch: NONE, safe: false, invOk: false, invImages: true, inv: EMPTY_INV,
                 invUnlisted: false, strayDone: false },
     dp' = dp, plan' = plan, gh' = gh, old' = old, spared' = spared, left' = left,
     g' = { ...ghostAfter(g, "env", j, j),
@@ -1375,7 +1454,7 @@ module recovery {
     ATTEMPTS.forall(a => settled(j.recs.get(a))
                       or Set(RETIRING, DELETING).contains(j.recs.get(a).phase)),
     j' = j, backup' = backup, floor' = floor, world' = world, net' = net,
-    daemon' = { phase: DOWN, epoch: NONE, safe: false, invOk: false, inv: EMPTY_INV,
+    daemon' = { phase: DOWN, epoch: NONE, safe: false, invOk: false, invImages: true, inv: EMPTY_INV,
                 invUnlisted: false, strayDone: false },
     dp' = dp, plan' = plan, gh' = gh, old' = old, spared' = spared, left' = left,
     g' = { ...ghostAfter(g, "env", j, j),
@@ -1393,7 +1472,7 @@ module recovery {
   action crash = all {
     daemon.phase != DOWN,
     j' = j, backup' = backup, floor' = floor, world' = world, net' = net,
-    daemon' = { phase: DOWN, epoch: NONE, safe: false, invOk: false, inv: EMPTY_INV,
+    daemon' = { phase: DOWN, epoch: NONE, safe: false, invOk: false, invImages: true, inv: EMPTY_INV,
              invUnlisted: false, strayDone: false },
     dp' = dp, plan' = plan, gh' = gh, old' = old, spared' = spared, left' = left,
     g' = ghostAfter(g, "fault", j, j),
@@ -1505,7 +1584,8 @@ module recovery {
   // ---- the relations ------------------------------------------------------------------------
 
   action pipeline = any {
-    start, verify, mint, welcome, inventory, classifyRecord, classifyStray, complete,
+    start, verify, mint, welcome, inventory, classifyRecord, classifyStray, beginCleanup,
+    complete,
   }
 
   action step = any {
@@ -1516,6 +1596,7 @@ module recovery {
     observe,
     github,
     planStep,
+    safeModeWhileCleaning,
     crash,
     restore,
     worldChange,
@@ -1532,6 +1613,7 @@ module recovery {
     issueNext,
     dpExecute,
     observe,
+    safeModeWhileCleaning,
     crash,
     restore,
     worldChange,
@@ -1546,6 +1628,7 @@ module recovery {
     pipeline,
     planStep,
     github,
+    safeModeWhileCleaning,
     crash,
     restore,
     worldChange,
@@ -1578,7 +1661,8 @@ module recovery {
       not(daemon.invOk) or not(daemon.strayDone)
         or ATTEMPTS.exists(a => j.recs.get(a).seen != daemon.epoch)
         or ATTEMPTS.forall(a => j.recs.get(a).seen == daemon.epoch)
-    else Set(OPENED, VERIFIED, WELCOMED).contains(daemon.phase)
+    // another listing is always possible
+    else Set(OPENED, VERIFIED, WELCOMED, CLEANING).contains(daemon.phase)
 
   /// I11 (bounded): a fault-free start completes within the pipeline's length, every record
   /// classified, and a start the journal trusts never stalls before admission opens. A graceful
@@ -1659,6 +1743,17 @@ module recovery {
   /// it into a listed home. mayfly never removes either.
   val givenUpNeverDeleted = spared.union(left).forall(n => world.get(n).exists)
 
+  /// noCloneBeforeComplete: no clone goes out before the run's recovery completed, the cleanup
+  /// included. Reservations and grants are not actions of this model: they need admission open,
+  /// which only `complete` gives.
+  val noCloneBeforeComplete = not(g.cloneBeforeComplete)
+
+  /// admissionNeedsImageListing: admission never opens on an inventory without the image listing.
+  val admissionNeedsImageListing = not(g.admittedWithoutImages)
+
+  /// classifiedOncePerRun: a run classifies each record once, and none once it cleans up.
+  val classifiedOncePerRun = not(g.reclassified)
+
   val allInvariants = and {
     i04UnrecognisedNeverDeleted,
     i05BaseNeverDeletable,
@@ -1680,6 +1775,9 @@ module recovery {
     actOnlyInTheListingHome,
     abandonedIsLostNeverDeleted,
     givenUpNeverDeleted,
+    noCloneBeforeComplete,
+    admissionNeedsImageListing,
+    classifiedOncePerRun,
   }
 
   // ---- scenarios (`quint test`) -------------------------------------------------------------
@@ -1695,6 +1793,96 @@ module recovery {
   /// The rest of a healthy start.
   action finish(v1: str, v2: str): bool =
     classifyWith(1, v1).then(classifyWith(2, v2)).then(classifyStrayWith("unreachable")).then(complete)
+
+  /// A start that classified every record on a VM inventory without the image listing.
+  action classifiedWithoutImages(r2: Record): bool =
+    initWith(recWith(DELETING, 1), r2, stopped(1), R_ABSENT, R_ABSENT, 1, true, Set())
+      .then(start).then(verify).then(mint).then(welcome)
+      .then(inventoryListing(true, false))
+      .then(classifyWith(1, "absent")).then(classifyWith(2, "unreachable"))
+      .then(classifyStrayWith("unreachable"))
+
+  // OPS-01C: the images cannot be listed. The finished VM is deleted, the retried clone and the
+  // admission wait, and the listing that brings the images completes the same classification.
+  run cleanupGoesOnWhileImagesAreUnlistedTest = {
+    val delete = { epoch: 2, name: 1, kind: DELETE_VM, proof: 1 }
+    classifiedWithoutImages(recWith(CLONING, 2))
+      .then(beginCleanup)
+      .then(issueNextWith(1))
+      .then(dpExecuteWith(delete, false, 1))
+      .expect(not(world.get(1).exists))
+      .then(inventoryListing(true, false))
+      .then(observeWith(1))
+      .expect(j.recs.get(1).phase == DELETED and daemon.phase == CLEANING and allInvariants)
+      .then(inventoryWith(true))
+      .then(complete)
+      .then(issueNextWith(2))
+      .expect(daemon.phase == OPERATING and allInvariants)
+  }
+
+  run noCompletionWithoutTheImageListingTest =
+    classifiedWithoutImages(recWith(DELETED, 2)).then(complete.fail())
+
+  run noCleanupBeforeEveryRecordIsClassifiedTest =
+    initWith(recWith(DELETING, 1), recWith(DELETED, 2), stopped(1), R_ABSENT, R_ABSENT, 1, true, Set())
+      .then(start).then(verify).then(mint).then(welcome)
+      .then(inventoryListing(true, false))
+      .then(beginCleanup.fail())
+
+  run noSecondClassificationWhileCleaningUpTest =
+    classifiedWithoutImages(recWith(DELETED, 2)).then(beginCleanup)
+      .then(classifyWith(1, "absent").fail())
+
+  run noCloneWhileCleaningUpTest =
+    classifiedWithoutImages(recWith(CLONING, 2)).then(beginCleanup).then(issueNextWith(2).fail())
+
+  // Incomplete while cleaning up: nothing is read from it.
+  run noObservationOnAnIncompleteListingWhileCleaningUpTest =
+    classifiedWithoutImages(recWith(DELETED, 2)).then(beginCleanup)
+      .then(issueNextWith(1))
+      .then(inventoryWith(false))
+      .then(observeWith(1).fail())
+
+  run safeModeWhileCleaningUpEndsTheWaitTest =
+    classifiedWithoutImages(recWith(DELETED, 2)).then(beginCleanup)
+      .then(safeModeWhileCleaning)
+      .then(inventoryListing(true, false))
+      .expect(daemon.phase == INVENTORIED and daemon.safe and dp.safe and allInvariants)
+
+  run noDeleteOnceSafeModeIsEnteredWhileCleaningUpTest =
+    classifiedWithoutImages(recWith(DELETED, 2)).then(beginCleanup)
+      .then(safeModeWhileCleaning)
+      .then(issueNextWith(1).fail())
+
+  // Negative control: a clone sent while the run cleans up.
+  run cloneWhileCleaningUpViolatesTest =
+    classifiedWithoutImages(recWith(CLONING, 2)).then(beginCleanup).then(issueAt(2))
+      .expect(not(noCloneBeforeComplete))
+
+  // Negative control: a completion on an inventory without the image listing.
+  run completionWithoutTheImageListingViolatesTest =
+    classifiedWithoutImages(recWith(DELETED, 2)).then(completeAt)
+      .expect(not(admissionNeedsImageListing))
+
+  // Negative control: a second classification of a record while cleaning up.
+  run secondClassificationViolatesTest =
+    classifiedWithoutImages(recWith(DELETED, 2)).then(beginCleanup).then(classifyAt(1, "absent"))
+      .expect(not(classifiedOncePerRun))
+
+  // An abandonment is recorded by the completion only, so until then an absence is its own and
+  // no observation reads one.
+  run noObservationUnderAPendingAbandonmentWhileCleaningUpTest = {
+    initHomes(recWith(DELETING, 1), recWith(DELETED, 2), stopped(1), R_ABSENT, R_ABSENT, 1, true,
+              Set(), { unlisted: false, abandoned: true, back: false })
+      .then(start).then(verify).then(mint).then(welcome)
+      .then(inventoryListing(true, false))
+      .then(classifyWith(1, "absent")).then(classifyWith(2, "unreachable"))
+      .then(classifyStrayWith("unreachable")).then(beginCleanup)
+      .then(issueNextWith(1))
+      .then(worldChangeWith(1, "vanish", 1))
+      .then(inventoryListing(true, false))
+      .then(observeWith(1).fail())
+  }
 
   // plan §10 "Listening/Busy | running, shim alive | online/busy": adopt and monitor.
   run busyAdoptedTest = {

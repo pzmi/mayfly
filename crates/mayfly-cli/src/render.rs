@@ -84,7 +84,13 @@ fn done(out: &mut dyn Write, line: &str) -> Option<()> {
 }
 
 fn status(s: &Status, out: &mut dyn Write) {
-    let ready = if s.run.ready { "ready" } else { "not ready" };
+    let ready = if s.run.ready {
+        "ready"
+    } else if s.run.cleanup {
+        "not ready (cleaning up, nothing is admitted)"
+    } else {
+        "not ready"
+    };
     let _ = write!(
         out,
         "host {}  mayflyd {}  run {} epoch {} {} {ready}",

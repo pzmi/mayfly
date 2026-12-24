@@ -50,12 +50,12 @@ fn setup(demand: Demand, faults: &'static str) -> Setup {
 /// [`HungClone::end`] runs or the guard is dropped (a test that panicked first), then waited for
 /// until it is gone or a zombie its new parent reaps, within the test's cleanup budget. Test
 /// support that keeps a live child stops it.
-struct HungClone(Option<rustix::process::Pid>, Budget);
+pub(crate) struct HungClone(Option<rustix::process::Pid>, Budget);
 
 impl HungClone {
     /// Waits for the `attempt-clone-hangs` fault to hold the attempt's clone; the clone and its
     /// argv.
-    fn landed(world: &World) -> (Self, Vec<String>) {
+    pub(crate) fn landed(world: &World) -> (Self, Vec<String>) {
         let mut held = None;
         poll::wait_until(
             world.budget.waits(),
@@ -92,7 +92,7 @@ impl HungClone {
         (hung, argv)
     }
 
-    fn end(&mut self) {
+    pub(crate) fn end(&mut self) {
         let Some(pid) = self.0.take() else {
             return;
         };

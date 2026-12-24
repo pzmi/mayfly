@@ -4974,8 +4974,18 @@ Eight commits, each safe alone:
    host has a materialised placement, unless its session is older than the listing (1.5). While it
    waits it says so (`recovery_waits_for_image_listing`) every five minutes, and `status`
    (`failing_listing`) and `doctor` (`listing`) name the host, the listing and since when, after
-   recovery too. A digest no pool pins is neither pulled nor built. Open: while recovery waits, no
-   consumer runs, so finished VMs are not cleaned up either.
+   recovery too. A digest no pool pins is neither pulled nor built.
+   **Cleanup while it waits** (the orchestrator's choice with an advisor, 2026-12-24; model
+   first: `formal/recovery.qnt`'s `cleaning` phase). With every attempt classified and only the
+   image listing missing, the attempt saga and the directive relay run, so finished VMs are
+   deleted and held cleanups reconsidered; `CloneVm`, `StartVm`, `VerifyGuest` and
+   `LaunchRunner` are held at the link sink (safe mode entered meanwhile ends the wait), and
+   `CompleteRecovery`, admission, the placement relay, the terms pass and the ready line wait.
+   The attempt pass does not run again: the first listing with the images completes recovery with
+   that pass's counts (`Startup::complete_placements`). `status` says `run.cleanup`. An
+   incomplete inventory of the VMs stays fully closed. The quarantine and attention consumers
+   still start with recovery. For commit 6: while cleaning up, no observation may read an absence
+   under a pending abandonment, which only the completion records (the model's `observe`).
 5. Adapter: a composite over one `TartProvider` and guest transport per home (clones to the
    current home; an operation acts only where exactly one home lists the name, every home
    readable), an ordered list of shim directories, a base registry per home (restored on a move

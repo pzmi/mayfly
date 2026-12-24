@@ -39,7 +39,7 @@ pub(crate) fn code<T: serde::Serialize>(value: &T) -> String {
 /// The run's part of a status. Pinned by
 /// `tests::should_name_the_phase_and_the_safe_mode_reason_when_a_run_is_mapped`.
 #[must_use]
-pub fn run(state: &HostRunState, ready: bool) -> RunStatus {
+pub fn run(state: &HostRunState, ready: bool, cleanup: bool) -> RunStatus {
     let phase = match state.phase {
         RunPhase::NotStarted => "not_started",
         RunPhase::Starting => "starting",
@@ -53,6 +53,7 @@ pub fn run(state: &HostRunState, ready: bool) -> RunStatus {
         epoch: state.epoch.get(),
         phase: phase.to_owned(),
         ready,
+        cleanup: cleanup && !ready && state.safe_mode.is_none(),
         safe_mode: state.safe_mode.map(|safe| {
             match safe.reason {
                 SafeModeReason::EpochBelowFloor => "epoch_below_floor",
@@ -746,10 +747,10 @@ mod tests {
             ..HostRunState::initial()
         };
 
-        // when
-        let mapped = run(&state, false);
+        // when: the cleanup was still marked as safe mode was entered
+        let mapped = run(&state, false, true);
 
-        // then
+        // then: safe mode holds every delete, so nothing is cleaned up
         assert_eq!(
             mapped,
             RunStatus {
@@ -757,6 +758,7 @@ mod tests {
                 epoch: 5,
                 phase: "recovering".to_owned(),
                 ready: false,
+                cleanup: false,
                 safe_mode: Some("epoch_below_floor".to_owned()),
             }
         );

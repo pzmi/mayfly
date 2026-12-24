@@ -25,7 +25,15 @@
 //! 6. An inventory is asked for at once (`ReportInventory`, sent on the link outside the
 //!    journal: a read with no effect, ADR 0091 decision 4), and every inventory goes to
 //!    [`Startup::recover`] (the same `Startup` for every pass of the run, CP-04) until it
-//!    completes, which opens admission, or reports safe mode.
+//!    completes, which opens admission, or reports safe mode. **While only the image listing
+//!    is missing** (OPS-01C: every attempt classified, a base placed), the saga's deadline
+//!    timer, the attempt saga and the directive relay already run, so finished VMs are
+//!    deleted; the link sink holds `CloneVm`, `StartVm`, `VerifyGuest` and `LaunchRunner`;
+//!    held cleanups are reconsidered; and each later inventory is recorded and passed to
+//!    [`Startup::complete_placements`] instead, which completes recovery once the images are
+//!    listed, or reports safe mode. `status` says `run.cleanup` meanwhile. Pinned by
+//!    `crates/mayfly-cli/tests/e2e_mayflyd/lost_base.rs::should_delete_the_finished_vm_and_admit_nothing_when_the_images_cannot_be_listed`
+//!    and `should_hold_the_next_start_when_the_images_cannot_be_listed` beside it.
 //! 7. Once recovery completes, the saga's deadline timer, the reconciler and the image
 //!    placement manager start, and the durable consumers catch up, each with its own worker
 //!    (`catch_up` per consumer, ES-05): the attempt saga, the directive relay and the placement
@@ -149,6 +157,7 @@ use std::ffi::OsString;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mayfly_adapter_host::{HostConfig as ProbeConfig, OsProbe, ProviderView, ReadFailed, VmShape};
@@ -1300,6 +1309,8 @@ struct Daemon<'a> {
     /// `true` from just before a run's ready line until the next run starts: `status`'s
     /// `run.ready`.
     readied: watch::Sender<bool>,
+    /// `true` while the run only cleans up: `status`'s `run.cleanup`.
+    cleanup: watch::Sender<bool>,
     /// The GitHub client, the scale-set directory, the reaper's desk and the listeners' leases,
     /// kept across runs (RT-07).
     github: GithubSide,
@@ -1550,6 +1561,7 @@ async fn run_control_plane(
         store_clock: AnchoredStoreClock::now_anchored(),
         sizing,
         readied: watch::channel(false).0,
+        cleanup: watch::channel(false).0,
         github: GithubSide::new(github),
         job_end: seams.job_end,
         unsaved: seams.unsaved.clone(),
@@ -1564,6 +1576,7 @@ async fn run_control_plane(
         version: &daemon.version,
         sizing: &daemon.sizing,
         ready: &daemon.readied,
+        cleanup: &daemon.cleanup,
         follow: &daemon.notifier.follow,
         operators: Operators::this_user(),
         reaper: &daemon.github.reaper,
@@ -1690,6 +1703,7 @@ impl Daemon<'_> {
                 return Ok(());
             }
             self.readied.send_replace(false);
+            self.cleanup.send_replace(false);
             let mut root = shutdown.signal();
             let bounded = async {
                 root.cancelled().await;
@@ -2150,15 +2164,20 @@ impl Daemon<'_> {
             index.clone(),
         );
         let asks = directives.clone();
-        let relay = DirectiveRelay::new(LinkSink::new(
-            &self.store,
-            directives,
-            SystemClock,
-            self.details.clone(),
-            sessions.clone(),
-            SinkConfig::default(),
-            &self.delivery,
-        ));
+        // set while the run only cleans up: nothing that makes or starts a VM goes out
+        let starts_held = Arc::new(AtomicBool::new(false));
+        let relay = DirectiveRelay::new(
+            LinkSink::new(
+                &self.store,
+                directives,
+                SystemClock,
+                self.details.clone(),
+                sessions.clone(),
+                SinkConfig::default(),
+                &self.delivery,
+            )
+            .holding_starts(Arc::clone(&starts_held)),
+        );
         let reconciler = Reconciler::new(
             &self.store,
             &self.journal,
@@ -2186,6 +2205,9 @@ impl Daemon<'_> {
         terms.set_safe_mode(mode == Mode::Safe);
         let run = Shutdown::new();
         let (recovered_tx, recovered) = watch::channel(None::<Mode>);
+        // set when recovery waits for the image listing alone: the saga and the directive relay
+        // then run, to clean up what is finished
+        let (cleaning_tx, cleaning) = watch::channel(false);
         // set once the ready line is out: the terms policy's loop starts only then, so its
         // passes never race the ready line's own pass on the host stream
         let (readied_tx, readied) = watch::channel(false);
@@ -2244,6 +2266,8 @@ impl Daemon<'_> {
             let terms = &terms;
             async move {
                 let mut done = false;
+                // every attempt is classified, and only the image listing is missing
+                let mut cleaning = false;
                 let mut held = false;
                 let mut hypervisor_refuses = false;
                 let mut expiries = crate::observe::Expiries::default();
@@ -2266,11 +2290,18 @@ impl Daemon<'_> {
                         ObservationKind::Inventory { .. }
                             | ObservationKind::InventoryIncomplete { .. }
                     );
-                    if is_inventory && !done {
+                    if is_inventory && !done && !cleaning {
                         let mut waits = None;
                         match startup.recover(&observation, empty, saga).await {
-                            Ok(Recovery::Waiting { images, .. }) => {
+                            Ok(Recovery::Waiting { images, waiting }) => {
                                 waits = Some(images);
+                                if images && waiting.is_empty() {
+                                    cleaning = true;
+                                    // cleanups it holds are reconsidered by the listings to come
+                                    held = true;
+                                    starts_held.store(true, Ordering::Release);
+                                    cleaning_tx.send_replace(true);
+                                }
                                 // every inventory asks again
                                 if images && self.listings.say_waiting(self.store.clock().now()) {
                                     tracing::warn!("recovery_waits_for_image_listing");
@@ -2300,7 +2331,7 @@ impl Daemon<'_> {
                         self.listings.observed(&observation.kind, now, waits);
                         continue;
                     }
-                    if is_inventory {
+                    if is_inventory && !cleaning {
                         let now = self.store.clock().now();
                         self.listings.observed(&observation.kind, now, None);
                     }
@@ -2344,6 +2375,41 @@ impl Daemon<'_> {
                             Err(_) => tracing::warn!("held_cleanup_not_reconsidered"),
                         }
                     }
+                    // the listing that brings the images completes the recovery, its losses
+                    // recorded first
+                    if is_inventory && cleaning {
+                        let mode = match startup.complete_placements(&observation).await {
+                            Ok(Recovery::Completed(recovered)) => {
+                                for name in &recovered.reported {
+                                    tracing::warn!(vm = name.as_str(), "unrecorded_vm_reported");
+                                }
+                                Some(Mode::Normal)
+                            }
+                            Ok(Recovery::SafeMode { .. }) => {
+                                reconciler.set_safe_mode(true);
+                                manager.set_safe_mode(true);
+                                terms.set_safe_mode(true);
+                                Some(Mode::Safe)
+                            }
+                            Ok(Recovery::Waiting { .. }) => None,
+                            Err(error) => {
+                                run.cancel();
+                                return Err(DaemonError::Startup(error));
+                            }
+                        };
+                        let now = self.store.clock().now();
+                        let waits = Some(mode.is_none());
+                        self.listings.observed(&observation.kind, now, waits);
+                        if let Some(mode) = mode {
+                            done = true;
+                            cleaning = false;
+                            starts_held.store(false, Ordering::Release);
+                            self.cleanup.send_replace(false);
+                            let _ = recovered_tx.send(Some(mode));
+                        } else if self.listings.say_waiting(now) {
+                            tracing::warn!("recovery_waits_for_image_listing");
+                        }
+                    }
                 }
             }
         };
@@ -2351,16 +2417,46 @@ impl Daemon<'_> {
         let consume = {
             let mut cancel = run.signal();
             let mut recovered = recovered.clone();
+            let mut cleaning = cleaning.clone();
             let (saga, relay, placement_relay) = (&saga, &relay, &placement_relay);
             let (saga_worker, relay_worker, placement_worker) =
                 (&saga_worker, &relay_worker, &placement_worker);
             let terms = &terms;
             async move {
-                tokio::select! {
+                let cleans = tokio::select! {
                     () = cancel.cancelled() => return,
                     // `Ok` only: a run whose recovery failed drops the sender, and an `Err` here must
                     // not read as recovered (no ready, no consumer); the run's cancel ends this loop.
-                    Ok(_) = recovered.wait_for(Option::is_some) => {}
+                    Ok(_) = recovered.wait_for(Option::is_some) => false,
+                    Ok(_) = cleaning.wait_for(|c| *c) => true,
+                };
+                // recovery waits for the image listing alone: the saga and the directive relay
+                // clean up until it completes. Nothing else is consumed, and the sink holds what starts a VM
+                if cleans {
+                    let cleanup = || async {
+                        let saga_ok = saga_worker.catch_up(saga).await.is_ok();
+                        let relay_ok = relay_worker.catch_up(relay).await.is_ok();
+                        saga_ok && relay_ok
+                    };
+                    if !until_caught_up(cleanup, tokio::time::sleep, &mut cancel).await {
+                        return;
+                    }
+                    // one task with the loop that completes recovery, so this cannot set it late
+                    if recovered.borrow().is_none() {
+                        self.cleanup.send_replace(true);
+                    }
+                    let notifier = &self.notifier;
+                    let mut sagas = Consuming::new(saga_worker, saga, &notifier.saga).await;
+                    let mut relays = Consuming::new(relay_worker, relay, &notifier.relay).await;
+                    loop {
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => return,
+                            Ok(_) = recovered.wait_for(Option::is_some) => break,
+                            wake = sagas.woken() => sagas.turn(wake).await,
+                            wake = relays.woken() => relays.turn(wake).await,
+                        }
+                    }
                 }
                 let catch_up = || async {
                     let saga_ok = saga_worker.catch_up(saga).await.is_ok();
@@ -2459,11 +2555,13 @@ impl Daemon<'_> {
         let timeouts = {
             let mut cancel = run.signal();
             let mut recovered = recovered.clone();
+            let mut cleaning = cleaning.clone();
             let saga = &saga;
             async move {
                 tokio::select! {
                     () = cancel.cancelled() => return,
                     Ok(_) = recovered.wait_for(Option::is_some) => {}
+                    Ok(_) = cleaning.wait_for(|c| *c) => {}
                 }
                 loop {
                     let wait = saga.next_due().map_or(COARSE, |due| {
@@ -2680,6 +2778,8 @@ impl Daemon<'_> {
             unknown,
             serve_github
         );
+        // a run that ended while it cleaned up cleans up nothing any more
+        self.cleanup.send_replace(false);
         if matches!(ended, Ok(RunEnd::Shutdown)) {
             self.end_run(epoch).await;
         }
