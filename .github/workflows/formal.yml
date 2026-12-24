@@ -27,12 +27,15 @@ env:
 jobs:
   # One job per model of MODELS (tools/xtask/src/formal.rs), in parallel, each running that
   # model's bounded relations two at a time and then its simulation, so each fits its own
-  # timeout. A timeout is about three times the model's last measured run with its setup
+  # timeout. A row with a `step` runs that relation alone: pace's do not fit one job together.
+  # A timeout is about three times the model's last measured run with its setup
   # (doc/formal-models.md): event_store's storeOnlyStep alone took about 78 minutes at depth 4
-  # in the sandbox. An xtask test keeps this list equal to MODELS (formal_verify.rs,
-  # should_verify_every_model_in_its_own_job_when_the_formal_workflow_is_read).
+  # in the sandbox. Pace's 240 minutes rest on no such measurement, as none was made on a quiet
+  # machine: rowStep took 142 minutes of CPU time, 159 in all, in the loaded sandbox. The first
+  # weekly run sets the number. An xtask test keeps each relation in exactly one row:
+  # should_verify_every_relation_in_one_job_when_the_formal_workflow_is_read (formal_verify.rs).
   verify:
-    name: Formal verification (${{ matrix.model }})
+    name: Formal verification (${{ matrix.model }}${{ matrix.step && format(' {0}', matrix.step) }})
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
@@ -62,7 +65,14 @@ jobs:
           - model: quarantine
             timeout: 120
           - model: pace
-            timeout: 120
+            step: step
+            timeout: 240
+          - model: pace
+            step: rowStep
+            timeout: 240
+          - model: pace
+            step: launchStep
+            timeout: 240
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -100,7 +110,7 @@ jobs:
       # simulation is printed; QUINT_SEED=<seed> cargo xtask formal-verify --model <model>
       # repeats it. A missing JVM or Apalache fails here with what to install, never a skip.
       - name: Verify
-        run: cargo xtask formal-verify --model ${{ matrix.model }}
+        run: cargo xtask formal-verify --model ${{ matrix.model }} ${{ matrix.step && format('--step {0}', matrix.step) }}
 
       # The log of every run, Apalache's run directories with a counterexample as ITF and TLA+
       # when it found one, and the ITF trace of a failing simulation.
@@ -108,7 +118,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: formal-verify-${{ matrix.model }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: formal-verify-${{ matrix.model }}${{ matrix.step && format('-{0}', matrix.step) }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: target/formal-verify/
           if-no-files-found: warn
           retention-days: 30

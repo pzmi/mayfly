@@ -1,8 +1,9 @@
-//! `cargo xtask formal-verify [--model <name>]`: the deep lane for the Quint models
+//! `cargo xtask formal-verify [--model <name> [--step <relation>]]`: the deep lane for the Quint models
 //! (verification.md section 6.3, foundation.md section 9). It is not part of `check`: Apalache is
 //! a JVM tool and its runs take minutes to hours, so `.github/workflows/formal.yml` runs it
-//! weekly and by hand only (owner, 2026-11-10), one job per model (`--model`), each with a
-//! timeout sized to its relations.
+//! weekly and by hand only (owner, 2026-11-10), one job per model (`--model`), or per step
+//! relation of a model whose relations do not fit one job together (`--step`), each with a
+//! timeout sized to what it runs.
 //!
 //! - `formal-verify-bounded`: `quint verify` (Apalache, symbolic bounded model checking) of
 //!   each model's `allInvariants` under each of its step relations, to the depth in
@@ -189,7 +190,12 @@ pub const BOUNDED: &[Bound] = &[
     Bound {
         file: "pace.qnt",
         step: "rowStep",
-        steps: 9,
+        steps: 8,
+    },
+    Bound {
+        file: "pace.qnt",
+        step: "launchStep",
+        steps: 8,
     },
 ];
 
@@ -249,10 +255,25 @@ pub fn stages() -> Vec<Stage> {
     ]
 }
 
-/// The model file `--model` chose, set once by [`run`] before the stages run (an in-process
+/// What one invocation verifies: a model, and one of its step relations or all of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Choice {
+    file: &'static str,
+    step: Option<&'static str>,
+}
+
+impl Choice {
+    /// Whether the run of `file` under `step` is part of it. Pinned by
+    /// `should_run_only_the_chosen_relation_when_a_step_is_named`.
+    fn covers(self, file: &str, step: &str) -> bool {
+        self.file == file && self.step.is_none_or(|only| only == step)
+    }
+}
+
+/// What `--model` and `--step` chose, set once by [`run`] before the stages run (an in-process
 /// stage is a plain function, as the simulation's seed is read through [`seed`]); unset, every
 /// model of [`MODELS`] runs.
-static ONLY: OnceLock<&'static str> = OnceLock::new();
+static ONLY: OnceLock<Choice> = OnceLock::new();
 
 /// The file of the registered model `name` names, with or without `.qnt`. Pinned by
 /// `should_find_the_registered_model_when_one_is_named`.
@@ -274,18 +295,39 @@ fn model_file(name: &str) -> Result<&'static str, String> {
         })
 }
 
-/// Whether `file`'s runs are part of this invocation.
-fn selected(file: &str) -> bool {
-    ONLY.get().is_none_or(|only| *only == file)
+/// The registered model `model` names, and its step relation `step`. Pinned by
+/// `should_run_only_the_chosen_relation_when_a_step_is_named`.
+fn choice(model: &str, step: Option<&str>) -> Result<Choice, String> {
+    let file = model_file(model)?;
+    let steps = MODELS
+        .iter()
+        .find(|m| m.file == file)
+        .map_or(&[][..], |m| m.steps);
+    let step = match step {
+        None => None,
+        Some(name) => Some(steps.iter().copied().find(|s| *s == name).ok_or_else(|| {
+            format!(
+                "{file} has no step relation '{name}'; its relations are {}",
+                steps.join(", ")
+            )
+        })?),
+    };
+    Ok(Choice { file, step })
 }
 
-/// Runs `formal-verify`, of every model or of the one `model` names, and returns the exit code
-/// (2 for a model that is not registered).
-pub fn run(model: Option<&str>) -> i32 {
+/// Whether the run of `file` under `step` is part of this invocation.
+fn selected(file: &str, step: &str) -> bool {
+    ONLY.get().is_none_or(|only| only.covers(file, step))
+}
+
+/// Runs `formal-verify`, of every model or of the one `model` names, under all its step
+/// relations or the one `step` names, and returns the exit code (2 for a model or a relation
+/// that is not registered).
+pub fn run(model: Option<&str>, step: Option<&str>) -> i32 {
     if let Some(name) = model {
-        match model_file(name) {
-            Ok(file) => {
-                let _ = ONLY.set(file);
+        match choice(name, step) {
+            Ok(chosen) => {
+                let _ = ONLY.set(chosen);
             }
             Err(err) => {
                 eprintln!("xtask: formal-verify: {err}");
@@ -592,7 +634,7 @@ fn bounded() -> i32 {
         Err(err) => return fail(&err),
     };
     let mut jobs = Vec::new();
-    for bound in BOUNDED.iter().filter(|b| selected(b.file)) {
+    for bound in BOUNDED.iter().filter(|b| selected(b.file, b.step)) {
         match invariants_of(&ctx.formal, bound.file) {
             Ok(invariants) => jobs.push(Job { bound, invariants }),
             Err(err) => return fail(&err),
@@ -704,14 +746,23 @@ fn simulate() -> i32 {
         seed()
     );
     let mut runs = Vec::new();
-    for model in MODELS.iter().filter(|m| selected(m.file)) {
+    for model in MODELS {
+        let chosen: Vec<&str> = model
+            .steps
+            .iter()
+            .copied()
+            .filter(|step| selected(model.file, step))
+            .collect();
+        if chosen.is_empty() {
+            continue;
+        }
         let invariants = match invariants_of(&formal, model.file) {
             Ok(invariants) => invariants,
             Err(err) => return fail(&err),
         };
-        for step in model.steps {
+        for step in chosen {
             for seed in &seeds {
-                runs.push((model.file, *step, invariants.clone(), seed.clone()));
+                runs.push((model.file, step, invariants.clone(), seed.clone()));
             }
         }
     }
@@ -799,8 +850,33 @@ mod tests {
             "{unknown}"
         );
         assert!(
-            selected("lifecycle.qnt"),
+            selected("lifecycle.qnt", "step"),
             "nothing chosen: every model runs"
+        );
+    }
+
+    #[test]
+    fn should_run_only_the_chosen_relation_when_a_step_is_named() {
+        // given
+        // when
+        let one = choice("pace", Some("rowStep")).unwrap();
+        let all = choice("pace", None).unwrap();
+        let unknown = choice("pace", Some("serveStep")).unwrap_err();
+
+        // then
+        let covered = |c: Choice| -> Vec<(&str, &str)> {
+            BOUNDED
+                .iter()
+                .map(|b| (b.file, b.step))
+                .filter(|(file, step)| c.covers(file, step))
+                .collect()
+        };
+        assert_eq!(covered(one), [("pace.qnt", "rowStep")]);
+        let pace = ["step", "rowStep", "launchStep"].map(|step| ("pace.qnt", step));
+        assert_eq!(covered(all), pace);
+        assert!(
+            unknown.contains("'serveStep'") && unknown.contains("step, rowStep, launchStep"),
+            "{unknown}"
         );
     }
 
@@ -839,7 +915,7 @@ mod tests {
     }
 
     #[test]
-    fn should_verify_every_model_in_its_own_job_when_the_formal_workflow_is_read() {
+    fn should_verify_every_relation_in_one_job_when_the_formal_workflow_is_read() {
         // given
         let job = &formal_workflow()["jobs"]["verify"];
 
@@ -847,9 +923,16 @@ mod tests {
         let include = job["strategy"]["matrix"]["include"]
             .as_vec()
             .expect("a matrix of models");
-        let models: Vec<&str> = include
+        let covered: Vec<(&str, &str)> = include
             .iter()
-            .map(|row| row["model"].as_str().expect("a model"))
+            .flat_map(|row| {
+                let model = row["model"].as_str().expect("a model");
+                let chosen = choice(model, row["step"].as_str()).expect("a registered run");
+                MODELS
+                    .iter()
+                    .flat_map(|m| m.steps.iter().map(|step| (m.file, *step)))
+                    .filter(move |(file, step)| chosen.covers(file, step))
+            })
             .collect();
         let timeouts: Vec<i64> = include
             .iter()
@@ -863,11 +946,11 @@ mod tests {
             .collect();
 
         // then
-        let registered: Vec<&str> = MODELS
+        let registered: Vec<(&str, &str)> = MODELS
             .iter()
-            .map(|m| m.file.trim_end_matches(".qnt"))
+            .flat_map(|m| m.steps.iter().map(|step| (m.file, *step)))
             .collect();
-        assert_eq!(models, registered, "one job per registered model, in order");
+        assert_eq!(covered, registered, "each relation in one job, in order");
         assert!(
             timeouts.iter().all(|t| (10..=360).contains(t)),
             "{timeouts:?}"
@@ -878,7 +961,10 @@ mod tests {
         );
         assert_eq!(job["strategy"]["fail-fast"].as_bool(), Some(false));
         assert!(
-            runs.contains(&"cargo xtask formal-verify --model ${{ matrix.model }}"),
+            runs.contains(
+                &"cargo xtask formal-verify --model ${{ matrix.model }} \
+                  ${{ matrix.step && format('--step {0}', matrix.step) }}"
+            ),
             "{runs:?}"
         );
     }

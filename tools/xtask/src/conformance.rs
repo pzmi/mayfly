@@ -63,7 +63,7 @@ pub const DRIVEN: &[Driven] = &[
     Driven {
         name: "pace",
         init: "init",
-        steps: &["step", "rowStep"],
+        steps: &["step", "rowStep", "launchStep"],
     },
 ];
 

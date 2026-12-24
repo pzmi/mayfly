@@ -101,6 +101,8 @@ fn lease(n: u128, pool_name: &str, stage: RunnerStage) -> LeaseView {
         stage,
         image: Some(ImageDigest::sample()),
         refusal: None,
+        launch_refusal: None,
+        unanswered: false,
         retiring: false,
         prepared_at: None,
     }
@@ -480,6 +482,192 @@ fn should_try_the_pool_again_at_once_when_a_vm_that_was_tried_became_prepared() 
     // then: what was tried ends the pace, what was there before does not
     assert_eq!([refused, older, running], [0, 1, 1]);
     assert_eq!([at_once, since], [0, 0]);
+}
+
+/// A pool with three jobs whose launches were refused twice, the second 30 s ago, a runner launched
+/// before that beside them; and VM 4 of it at `stage`, started since.
+fn after_refused_launches(stage: RunnerStage) -> Passes {
+    let mut passes = Passes::of_two_pools();
+    passes.inputs.pools = vec![PoolView {
+        scale_set: linux("big", Some(4)).scale_set,
+        ..one_job("big")
+    }];
+    let older = lease(1, "big", RunnerStage::Busy);
+    for n in [2, 3] {
+        // its launch is refused, and so is the first try to delete its VM, before any pass
+        let mut refused = lease(n, "big", RunnerStage::Ending);
+        (refused.launch_refusal, refused.refusal) = (Some(7), Some(9));
+        passes.inputs.hosts[0].leases = vec![older.clone(), refused];
+        let _ = passes.pass();
+        passes.reports += 1;
+        passes.inputs.hosts[0].report = Some(report(passes.reports, 64, 8));
+    }
+    passes.wait(30);
+    passes.inputs.hosts[0].leases = vec![older, lease(4, "big", stage)];
+    passes
+}
+
+#[test]
+fn should_keep_the_pace_when_a_vm_became_prepared_after_a_refused_launch() {
+    // given: a VM on its way, Prepared, granted, or about to be launched
+    let stages = [
+        RunnerStage::Preparing,
+        RunnerStage::Prepared,
+        RunnerStage::Granted,
+        RunnerStage::Activating,
+    ];
+
+    // when
+    let reserved = stages.map(|stage| after_refused_launches(stage).reserved().len());
+
+    // then: it stays the one tried
+    assert_eq!(reserved, [0; 4]);
+}
+
+#[test]
+fn should_end_the_pace_of_a_refused_launch_when_a_runner_was_launched_since() {
+    // given: a VM Prepared after two refused launches, without a job for 5 min or launched
+    let mut quiet = after_refused_launches(RunnerStage::Prepared);
+    quiet.wait(5 * 60 - 1);
+    let _ = quiet.pass();
+    let just_before = quiet.inputs.memory.paces.len();
+    quiet.wait(1);
+
+    // when
+    let _ = quiet.pass();
+    let after = [RunnerStage::Listening, RunnerStage::Busy].map(|stage| {
+        let mut passes = after_refused_launches(stage);
+        let reserved = passes.reserved().len();
+        (passes.inputs.memory.paces.len(), reserved)
+    });
+
+    // then: at once, for every waiting job but the one a listening runner takes
+    assert_eq!([just_before, quiet.inputs.memory.paces.len()], [1, 0]);
+    assert_eq!(after, [(0, 3), (0, 4)]);
+}
+
+#[test]
+fn should_try_the_next_vm_when_the_launch_of_the_last_is_unanswered() {
+    // given: two launches of "big" refused, a third VM activating, and "lin" refused over and over,
+    // which keeps the pace of "big" from ever going quiet
+    let mut passes = Passes::of_two_pools();
+    for n in [1, 2] {
+        let mut refused = lease(n, "big", RunnerStage::Ending);
+        (refused.launch_refusal, refused.refusal) = (Some(7), Some(7));
+        passes.inputs.hosts[0].leases = vec![refused];
+        let _ = passes.pass();
+        passes.reports += 1;
+        passes.inputs.hosts[0].report = Some(report(passes.reports, 64, 8));
+    }
+    passes.wait(30);
+    let mut third = lease(3, "big", RunnerStage::Activating);
+    passes.inputs.pools[0] = linux("big", Some(3));
+    let mut held_back = Vec::new();
+    for n in 10..14 {
+        let mut other = lease(n, "lin", RunnerStage::Ending);
+        other.refusal = Some(7);
+        passes.inputs.hosts[0].leases = vec![third.clone(), other];
+        let _ = passes.pass();
+        passes.wait(30);
+        let _ = passes.pass();
+        passes.reports += 1;
+        passes.inputs.hosts[0].report = Some(report(passes.reports, 64, 8));
+        passes.wait(150);
+        passes.inputs.hosts[0].leases = vec![third.clone()];
+        held_back.extend(passes.reserved().into_iter().filter(|p| p == "big"));
+    }
+
+    // when: the launch stays unanswered; the next VM is on its way; that one is retired
+    third.unanswered = true;
+    passes.inputs.hosts[0].leases = vec![third.clone()];
+    let big = |passes: &mut Passes| {
+        let reserved = passes.reserved();
+        reserved.iter().filter(|p| *p == "big").count()
+    };
+    let unanswered = big(&mut passes);
+    let mut next = lease(4, "big", RunnerStage::Prepared);
+    passes.inputs.hosts[0].leases = vec![third.clone(), next.clone()];
+    let beside_the_next = big(&mut passes);
+    next.retiring = true;
+    passes.inputs.hosts[0].leases = vec![third, next];
+    let once_retired = big(&mut passes);
+
+    // then: 12 min of none, then one VM after the other
+    assert_eq!(held_back, Vec::<String>::new());
+    assert_eq!((unanswered, beside_the_next, once_retired), (1, 0, 1));
+}
+
+#[test]
+fn should_read_a_refused_launch_once_when_the_cleanup_of_its_vm_is_refused_later() {
+    // given: a launch refused and read, and its pace ended by a runner launched since
+    let mut passes = Passes::of_two_pools();
+    let mut refused = lease(1, "big", RunnerStage::Ending);
+    (refused.launch_refusal, refused.refusal) = (Some(7), Some(7));
+    passes.inputs.hosts[0].leases = vec![refused.clone()];
+    let _ = passes.pass();
+    passes.inputs.hosts[0].leases = vec![refused.clone(), lease(2, "big", RunnerStage::Busy)];
+    let _ = passes.pass();
+    let ended = passes.inputs.memory.paces.len();
+
+    // when: the delete of its VM is refused
+    refused.refusal = Some(9);
+    passes.inputs.hosts[0].leases[0] = refused;
+    let _ = passes.pass();
+
+    // then: that begins a pace, but not one of a launch
+    let paces = passes.inputs.memory.paces.into_values();
+    let of_a_launch: Vec<bool> = paces.map(|p| p.launch.is_some()).collect();
+    assert_eq!((ended, of_a_launch), (0, vec![false]));
+}
+
+#[test]
+fn should_grant_every_prepared_vm_when_a_launch_was_refused() {
+    // given: a pool whose launches were refused twice, the second time just now, so that it waits and
+    // the host is held, with two more of its VMs Prepared by then and jobs for both
+    let mut passes = after_refused_launches(RunnerStage::NotStarted);
+    let mut refused = lease(5, "big", RunnerStage::Ending);
+    (refused.launch_refusal, refused.refusal) = (Some(7), Some(7));
+    passes.inputs.hosts[0].leases = vec![
+        refused,
+        lease(6, "big", RunnerStage::Prepared),
+        lease(7, "big", RunnerStage::Prepared),
+    ];
+
+    // when
+    let commands = passes.pass();
+
+    // then
+    let granted: Vec<_> = commands
+        .iter()
+        .filter_map(|c| match c {
+            PassCommand::Activate { attempt_id, .. } => Some(*attempt_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(granted, [6, 7].map(AttemptId::from_u128));
+    assert!(reserves(&commands).is_empty());
+    assert_eq!(passes.inputs.memory.held.len(), 1);
+}
+
+#[test]
+fn should_keep_the_pace_of_a_launch_when_a_refused_start_is_carried_out_after_all() {
+    // given: a launch refused; then a VM whose start was refused, tried again and Prepared before
+    // the next pass
+    let mut passes = after_refused_launches(RunnerStage::NotStarted);
+    let mut again = lease(4, "big", RunnerStage::Prepared);
+    again.refusal = Some(5);
+    passes.inputs.hosts[0].leases = vec![again.clone()];
+
+    // when: a pass reads that; and one, once its launch was refused, tried again and got through
+    let _ = passes.pass();
+    let prepared = passes.inputs.memory.paces.len();
+    again.stage = RunnerStage::Listening;
+    (again.launch_refusal, again.refusal) = (Some(8), Some(8));
+    passes.inputs.hosts[0].leases = vec![again];
+    let _ = passes.pass();
+
+    // then
+    assert_eq!((prepared, passes.inputs.memory.paces.len()), (1, 0));
 }
 
 #[test]

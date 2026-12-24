@@ -20,7 +20,7 @@ use mayfly_control::queries;
 use mayfly_control::store::Outcome;
 use mayfly_control::store::{AggregateStore, NoNotifier, SaveRequest, stream_of};
 use mayfly_control_domain::attempt::{
-    AttemptCommand, Fact, GuestOs, RefusalReason, VanishDiscovery,
+    AttemptCommand, Fact, GuestFacts, GuestOs, RefusalReason, VanishDiscovery,
 };
 use mayfly_control_domain::capacity::ReportedCapacity;
 use mayfly_control_domain::host::{
@@ -31,7 +31,7 @@ use mayfly_control_domain::pool::{Pool, PoolEvent};
 use mayfly_control_domain::{Actor, Command, ControlAggregates, DeterminismCases, Expect, replay};
 use mayfly_domain::{
     AttemptId, CommandId, Deadline, DirectiveId, Epoch, EventId, Millis, PoolName,
-    ProviderInstanceId, Resources, Sample,
+    ProviderInstanceId, Resources, Sample, SecretHandleId,
 };
 use mayfly_testkit::clock::{FakeClock, SeededRng};
 use mayfly_testkit::contracts::projections::{
@@ -605,6 +605,91 @@ fn should_keep_the_capacity_refusal_when_the_attempt_retries() {
         assert_eq!(retried.refused, None);
         assert_eq!(retried.capacity_refused_at, refused.capacity_refused_at);
     }
+}
+
+#[test]
+fn should_tell_a_launch_from_a_start_or_cleanup_when_each_is_refused() {
+    // given: a clone refused once, the VM Prepared, its activation begun and the config issued
+    let memory = MemoryJournal::new();
+    let store = store(&memory);
+    let epoch = Epoch::new(1);
+    let mut id = 0;
+    let mut save = |body| {
+        id += 1;
+        let saved = block_on(attempts::save(&store, 1, id, epoch, body));
+        assert!(matches!(saved, Outcome::Accepted { .. }), "{saved:?}");
+        let rows = block_on(queries::all_rows::<Attempts, _>(&memory));
+        let rows = rows.unwrap_or_else(|e| panic!("{e}"));
+        rows.into_iter()
+            .map(|(_, row)| (row.capacity_refused_at, row.launch_refused_at, row.revision))
+            .next()
+            .unwrap_or_else(|| panic!("no attempts row"))
+    };
+    let directive = DirectiveId::from_u128;
+    let issue = |n| AttemptCommand::IssueNext {
+        directive_id: directive(n),
+        deadline: Deadline::at(Millis::new(1)),
+    };
+    let expired = |n| {
+        let fact = Fact::DirectiveRefused {
+            directive_id: directive(n),
+            reason: RefusalReason::DeadlineExpired,
+        };
+        attempts::observe(n, epoch, fact)
+    };
+    let verified = |n| {
+        let fact = Fact::GuestVerified {
+            directive_id: directive(n),
+            facts: GuestFacts {
+                os: GuestOs::Macos,
+                uptime: Millis::new(1_000),
+            },
+        };
+        attempts::observe(n, epoch, fact)
+    };
+    let _ = save(attempts::start(1));
+    let _ = save(issue(11));
+    let start = save(expired(11));
+    let cloned = Fact::VmCloned {
+        directive_id: directive(12),
+        instance_id: ProviderInstanceId::sample(),
+    };
+    let booted = Fact::VmBooted {
+        directive_id: directive(13),
+    };
+    for body in [
+        issue(12),
+        attempts::observe(12, epoch, cloned),
+        issue(13),
+        attempts::observe(13, epoch, booted),
+        issue(14),
+        verified(14),
+        AttemptCommand::BeginActivation {
+            grant_ref: EventId::from_u128(1),
+        },
+        issue(15),
+        verified(15),
+        AttemptCommand::RecordJitHandle {
+            handle_id: SecretHandleId::from_u128(1),
+            registration_ref: EventId::from_u128(2),
+        },
+        issue(16),
+    ] {
+        let _ = save(body);
+    }
+
+    // when: the launch expires, then the first directive of the cleanup
+    let launch = save(expired(16));
+    let _ = save(issue(17));
+    let cleanup = save(expired(17));
+
+    // then
+    assert!(start.0.is_some());
+    assert_eq!(start.1, None);
+    assert!(launch.0 > start.0);
+    assert_eq!(launch.1, launch.0);
+    assert!(cleanup.0 > launch.0);
+    assert_eq!(cleanup.1, launch.1);
 }
 
 /// An attempt's row with its clone pending, once the data plane refused that for `reason`, and once

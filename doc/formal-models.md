@@ -60,12 +60,14 @@ regression traces. `formal.yml`'s weekly `conformance` job runs `cargo xtask con
 only on its schedule and by hand (owner, 2026-11-10: "We want to run it on a weekly ci only"),
 never on a push or a pull request: a change to a model is verified by dispatching the workflow, or
 by running its model locally. The workflow runs one job per model of `MODELS`, in parallel, each
-`cargo xtask formal-verify --model <name>` with a timeout of about three times the model's measured
-time below (20 min for `smoke`; 45 for `link` and `scaleset`; 120 for `lifecycle` and
+`cargo xtask formal-verify --model <name>`, and for `pace` one per step relation
+(`--model pace --step <relation>`), whose three do not fit one job. A job's timeout is about three
+times the model's measured time below (20 min for `smoke`; 45 for `link` and `scaleset`; 120 for `lifecycle` and
 `registration`, which GH-12 brings to about 36 and 39 min in all, measured in the sandbox beside
 other runs; 210 for `scheduling`; 150 for `recovery`; 300 for `event_store`, whose `storeOnlyStep`
-alone took about 78 min); an xtask test keeps the matrix equal to `MODELS` and the triggers to the
-schedule and dispatch. Its logs, Apalache's run directories (a counterexample as ITF and TLA+) and
+alone took about 78 min). `pace`'s 240 min per job rest on no measurement of a quiet machine, as there
+is none; the first weekly run sets them. An xtask test keeps each registered relation in exactly one
+row of the matrix and the triggers to the schedule and dispatch. Its logs, Apalache's run directories (a counterexample as ITF and TLA+) and
 the ITF trace of a failing simulation are kept in `target/formal-verify/` and uploaded when a run
 fails.
 
@@ -111,7 +113,7 @@ then, a model's task records the one it tried.
 | image_store | `formal/image_store.qnt` | one image base on one host as the data plane's image store keeps it (ADR 0087): its registry entry and state machine (Reserved, Cloning, Customizing, Verifying, Ready, Retiring, Quarantined), the VM Tart lists under its name, job clones and the clone intents recorded before them, a crash between any two steps with recovery by observation, and the writers mayfly does not control (a foreign VM under the name, a look-alike in the base's place, a modified disk), and the control plane's view of its `MaterialiseImage` resolved from the image listing (DP-08), and an image or a materialised base gone afterwards, recorded lost, pulled and materialised again (OPS-01C) | `cloneAllowedOnlyWhenOwnedReadyIntact` (CloneAllowed ⇒ Owned ∧ Ready ∧ IntegrityValid), `deleteAllowedOnlyWhenOwnedStoppedFree` (DeleteAllowed ⇒ Owned ∧ Stopped ∧ NoUnresolvedDependents, never Quarantined), `clonesRecorded`, `materialisedOnlyFromReady`, `noDirectiveWhileUnknown`, `noSentDirectiveOutlivesItsRun` (in a trusted run, a directive sent in an older run is never in flight: DP-08's decision B; a run in safe mode, `newSafeRun`, records nothing), `baseLostOnlyWhenGone`, `noFailureFromALostHome`, `clonedOnlyWithItsLauncher` (every job clone comes from a base that holds the launcher its record names, IMG-01) | `step` | 10 steps | 9 s, then 12 s for the stage once `recoverStop` and the Quarantined guard joined, 9 s once eviction became two steps (Apalache, beside another lane's build; 4-CPU sandbox, measured at DP-07); simulation about 32 s per seed of 5000 traces of 50 steps; at DP-08 (five more actions) not re-verified by Apalache in the lane (the weekly `formal.yml` run measures it), `quint test` of its 24 scenarios under a second and simulations of 5000 traces of 50 steps clean; at DP-08's restart (decision B: `issueHeld`, `send`, `newRun`, `newSafeRun`) not re-verified by Apalache in the lane, `quint test` of its 30 scenarios (TypeScript backend) under a second and a simulation of 3000 traces of 50 steps of `allInvariants` clean; at OPS-01C (the loss of an image or base) Apalache clean at `step` 10 and `lossStep` 9 and the long simulation clean (95 s and 370 s for the two stages, on one CPU beside another lane's gate); a loss recorded takes more steps than either bound, so only the scenarios (53, under a few seconds) and simulation reach it; at IMG-01 (`installLauncher`) Apalache clean at the same bounds (107 s for both) and the long simulation clean (507 s), on one CPU beside another gate; 56 scenarios | DP-07, DP-08, OPS-01C, IMG-01 |
 | breaker | `formal/breaker.qnt` | the breaker policy (P15): what of an attempt's history is a pool failure, the consumer that counts it once whatever is delivered again or out of order, the pool's window and threshold per digest, and the operator's reset (dm §7) | `countedAtMostOnce`, `onlyPoolFailuresCount`, `noOldFailureCounts`, `tripsOnlyInsideOneWindow`, `everyWindowTrips`, `breakerBounded` | `step`, `exitStep` | 5 steps for `step`, 8 for `exitStep` | 762 s for `step`, 1547 s for `exitStep` (Apalache, run two at a time beside the `quarantine` run; 4-CPU sandbox), no violation, simulation clean; state 6 of `step` alone took over 30 min without finishing; with the owner's counting rules of 2026-12-23, the unknown launch included, 3625 s and 3569 s (two at a time beside builds and tests), no violation, simulation clean, about 88 s and 22 s per seed | CP-06a |
 | quarantine | `formal/quarantine.qnt` | the case a quarantined attempt opens, its escalation and an operator's resolution (P16), and the re-observation of unknown outcomes (P19), with the listings both rest on, complete or not, asked for or not, and restarts that forget them (dm §7, ADR 0025) | `quarantinedVmIsKept`, `resolvedOnlyByTheOperator`, `unknownLeavesOnObservation`, `releasedOnlyWhenAbsent`, `goneOnlyWhenAbsent`, `oneCasePerQuarantine`, `escalatesOnTime`, `asksBounded` | `step` | 10 steps | 407 s (Apalache, beside the `breaker` run; 4-CPU sandbox), no violation, simulation clean (about 83 s per seed) | CP-06b |
-| pace | `formal/pace.qnt` | how often a pool is tried again on a host that keeps refusing it (P5, CP-30): the host's hold for a newer report, each pool's wait by time, what lengthens and what ends it, a restart that forgets it (ADR 0024) | `triesArePaced`, `oneVmATry`, `triesAreFew`, `waitIsBounded`, `waitIsEarned`, `othersGoOn` | `step`, `rowStep` | 6 steps for `step`, 9 for `rowStep` | 1001 s for `step`, 1822 s for `rowStep`, about 19 min of CPU time for the longer (Apalache, two at a time, niced beside a landing gate, builds and tests; 4-CPU sandbox), no violation, simulation clean (at most 266 s per seed) | CP-30 |
+| pace | `formal/pace.qnt` | how often a pool is tried again on a host that keeps refusing it (P5, CP-30): the host's hold for a newer report, each pool's wait by time, what lengthens and what ends it, a restart that forgets it (ADR 0024) | `triesArePaced`, `oneVmATry`, `triesAreFew`, `waitIsBounded`, `waitIsEarned` (and `othersGoOn`, which follows from it) | `step`, `rowStep`, `launchStep` | 6 steps for `step`, 8 for `rowStep` and `launchStep` | 59 min for `step`, 159 for `rowStep`, 104 for `launchStep`; of CPU time 46, 142 and 87 (Apalache, two at a time, niced, 4-CPU sandbox under a load of 9 to 11), no violation, simulation clean | CP-30, CP-23F |
 
 **The breaker policy** (CP-06a, P15) is `formal/breaker.qnt`: three attempts over two digests, a window
 of two ticks and a threshold of two. The world records why each attempt ended and keeps its own account
@@ -148,24 +150,47 @@ that lists the VM, an incomplete listing believed, a case opened without its rec
 escalation before its time. The `mayfly-conformance` driver runs the real policies, commands and
 listings.
 
-**A host that keeps refusing** (CP-30, P5) is `formal/pace.qnt`: six attempts of two pools on one host,
-a tick of 30 s. It has the time that `formal/scheduling.qnt` lacks, and none of its capacity: it narrows
+**A host that keeps refusing** (CP-30, P5) is `formal/pace.qnt`: six attempts of two pools on one host, a
+tick of 30 s. Time only moves forward: a clock set back is not modelled, and
+`pace.rs::should_hold_nothing_back_when_the_clock_is_set_back_before_the_refusal` covers it. It has the time that `formal/scheduling.qnt` lacks, and none of its capacity: it narrows
 that model's guards and adds no reservation or start. The ghost counts the refused tries in a row by
 itself, each attempt carrying the row it was started in, and the invariants compare the policy's memory
-with that count, and `waitIsEarned` also that a pace is there exactly as long as its row. Negative controls, each the real relation with one rule changed: a report that ends
-every hold (the code before), a step for each refusal, no bound, a success ignored, one on a second try
-ignored, all VMs at once, and a quiet pace kept, which the next hold for another pool brings back
-(`keepingAQuietPaceIsCaughtTest`), each caught by `triesArePaced`, `triesAreFew`, `waitIsEarned`,
-`waitIsBounded` or `oneVmATry`; and a wait for the whole host, which a scenario shows to stop a pool
-that was refused nothing. `works` happens once here, while the code reads a VM's stage on every pass:
-that a VM already at work ends no pace is `tests/reconcile.rs`'s to show. The `mayfly-conformance`
-driver runs the real pass, `reconcile::plan_pass`, after every step, and compares how many VMs it
-reserves. `rowStep` is one pool's row alone (one pool, four attempts, no restart, and no step of 2 min):
-it reaches a second VM started beside the one of a third try, nine steps from the start. The full `step`
-took 4369 s of a loaded machine to 8 steps and does not reach that; it is verified to 6 steps, and what
-this gives up, two pools or a restart in the seventh and eighth step, is left to the simulation, which
-runs both relations to 50 steps, and to the scenarios. Neither bound reaches the 2 min wait, which takes
-a fourth refused try: only the scenarios and the simulation cover it.
+with that count, and `waitIsEarned` also that a pace is there exactly as long as its row. Negative
+controls, each the real relation with one rule changed: a report that ends every hold (the code before),
+a step for each refusal, no bound, a success ignored, one on a second try ignored, all VMs at once, a
+Prepared VM that ends the pace of a refused launch (CP-23F), and a quiet pace kept, which the next hold
+for another pool brings back (`keepingAQuietPaceIsCaughtTest`), each caught by `triesArePaced`,
+`triesAreFew`, `waitIsEarned`, `waitIsBounded` or `oneVmATry`; and a wait for the whole host, which stops
+a pool that was refused nothing (the second part of `waitIsBounded`). The outcome of an attempt may also stay unknown
+for good (`unanswered`, CP-17): it is no try under way, and `anUnansweredLaunchDoesNotBarTheNextTryTest` shows
+what waiting for it (`SILENCE_HOLDS`) would do beside a pool refused throughout. `works` happens once
+here, while the code reads a VM's stage on every pass: that a VM already at work ends no pace is
+`tests/reconcile.rs`'s to show. The
+`mayfly-conformance` driver runs the real pass, `reconcile::plan_pass`, after every step, and compares
+how many VMs it reserves. `launchStep` is `rowStep` for launches: each VM is Prepared in one step with
+its start, and only launches are refused. `rowStep` is one pool's row alone (one pool, four attempts, no
+restart, and no step of 2 min). Both begin a row with one more step, `firstTryRefused` (CP-23F): the first
+VM started, at work (for `launchStep`) and refused at once. It is exactly the three steps it stands for
+(`theFirstTryAtOnceIsItsThreeStepsTest`), which stay in the relation, so it adds no state and brings each
+later one two steps nearer. So 8 steps reach what took 9 without it: a second VM started beside the one of
+a third try, and one step more. (A run of `rowStep` to 9 steps, without the shortcut and stopped by us
+after 2 h 51 min, had finished states 0 to 8 and six of eight checks at state 9, with no violation.)
+The full `step` is verified to 6 steps, the fewest that show `PREPARED_ENDS`. What that gives up, two
+pools or a restart in the seventh and eighth step, is left to the simulation, which runs every relation
+to 50 steps, and to the scenarios. Neither bound
+reaches the 2 min wait, which takes a fourth refused try: only the scenarios and the simulation cover it.
+The fewest steps from `init` within which each fault shows, and so what the bounds would catch:
+
+| Fault | `rowStep`, `launchStep` (to 8) | `step` (to 6) |
+|:--|:--|:--|
+| all VMs at once (`ALL_AT_ONCE`) | 7 (9 without `firstTryRefused`) | no |
+| a report ends every hold (`REPORT_ENDS`) | 5 | no |
+| a Prepared VM ends a launch's pace (`PREPARED_ENDS`) | no | 6 |
+| a success ignored (`SUCCESS_IGNORED`), one on a second try (`SECOND_TRY_IGNORED`), a step for each refusal (`EACH_REFUSAL`) | 2 | not measured |
+| a quiet pace kept (`QUIET_KEPT`) | 2 | not measured |
+| no longest wait (`NO_BOUND`) | no: scenarios and simulation only | no |
+| the whole host waits (`WHOLE_HOST`) | 4 | 6 |
+| an unknown outcome is waited for (`SILENCE_HOLDS`) | no: the shortest path we know takes 10 | no |
 
 **Terminal mode's graceful stop** (RT-05a, RT-05b, ADR 0031's amendments) is in
 `formal/recovery.qnt`, the model of one host's runs across restarts: a run phase `stopping`

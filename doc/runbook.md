@@ -535,7 +535,7 @@ Without the file for a guest you pin a runner for, no job of that guest could ru
   no image is blamed:
     crates/mayfly-control-domain/tests/attempt/failures.rs::should_count_nothing_when_the_last_try_expired_before_it_started
   tried again, less often:
-    crates/mayfly-control/tests/store/reconciler.rs::should_try_a_pool_ever_less_often_when_its_host_refuses_every_start
+    crates/mayfly-control/tests/store/reconciler.rs::should_try_a_pool_ever_less_often_when_its_host_refuses_every_try
 -->
 
 The host did not get to a step of a VM in time: `directive` says which (`clone_vm`, `start_vm`, ...),

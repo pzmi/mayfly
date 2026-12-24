@@ -1181,8 +1181,8 @@ fn should_release_an_unstarted_lease_and_refuse_its_late_start_when_the_release_
 }
 
 /// The tries, each the second it began and its VMs, within 15 min for eight jobs on a host that shows
-/// room for all, takes every clone and refuses its start with `reason`.
-fn tries_on_a_host_that_refuses(reason: RefusalReason) -> Vec<(u64, usize)> {
+/// room for all and refuses each directive of a VM `at` a phase with `reason`.
+fn tries_on_a_host_that_refuses(at: Phase, reason: RefusalReason) -> Vec<(u64, usize)> {
     let journal = MemoryJournal::new();
     let clock = FakeClock::at(T0);
     let store = store(&journal, &clock);
@@ -1212,7 +1212,7 @@ fn tries_on_a_host_that_refuses(reason: RefusalReason) -> Vec<(u64, usize)> {
         tries.push(((clock.now().get() - T0.get()) / 1_000, vms.len()));
         for attempt in vms {
             while world.attempt(attempt).phase != Phase::Closed {
-                let refusal = (world.attempt(attempt).phase == Phase::Booting).then_some(reason);
+                let refusal = (world.attempt(attempt).phase == at).then_some(reason);
                 world.progress(attempt, refusal);
                 let _ = pass();
             }
@@ -1223,21 +1223,23 @@ fn tries_on_a_host_that_refuses(reason: RefusalReason) -> Vec<(u64, usize)> {
 }
 
 #[test]
-fn should_try_a_pool_ever_less_often_when_its_host_refuses_every_start() {
-    // given: a host short of room, and one where every directive expires before it starts (CP-23)
-    let reasons = [
-        RefusalReason::InsufficientResources,
-        RefusalReason::DeadlineExpired,
+fn should_try_a_pool_ever_less_often_when_its_host_refuses_every_try() {
+    // given: a host short of room, one where every start expires before it began (CP-23), and one
+    // that boots each VM and then lets every step of its activation expire (CP-23F)
+    let hosts = [
+        (Phase::Booting, RefusalReason::InsufficientResources),
+        (Phase::Booting, RefusalReason::DeadlineExpired),
+        (Phase::Activating, RefusalReason::DeadlineExpired),
     ];
 
-    for reason in reasons {
+    for (at, reason) in hosts {
         // when
-        let tries = tries_on_a_host_that_refuses(reason);
+        let tries = tries_on_a_host_that_refuses(at, reason);
 
         // then: twice all eight VMs, then one at a time
         let paced = [30, 90, 210, 330, 450, 570, 690, 810].map(|second| (second, 1));
-        assert_eq!(tries[..2], [(0, 8), (0, 8)], "{reason:?}");
-        assert_eq!(tries[2..], paced, "{reason:?}");
+        assert_eq!(tries[..2], [(0, 8), (0, 8)], "{at:?} {reason:?}");
+        assert_eq!(tries[2..], paced, "{at:?} {reason:?}");
     }
 }
 

@@ -375,7 +375,7 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier, P: ProjectionStore>
     /// When the timer next makes a pass due: at once before the first pass, else one interval
     /// after the last, or as soon as a pool held back on a host may be tried there again (CP-30).
     /// Pinned by
-    /// `tests/store/reconciler.rs::should_try_a_pool_ever_less_often_when_its_host_refuses_every_start`.
+    /// `tests/store/reconciler.rs::should_try_a_pool_ever_less_often_when_its_host_refuses_every_try`.
     #[must_use]
     pub fn next_due(&self) -> Millis {
         let timing = self.lock();
@@ -1089,6 +1089,18 @@ fn stage_of(attempt: Option<&AttemptRow>, slot: &SlotRow, has_job: bool) -> Runn
     }
 }
 
+/// Whether the attempt waits for the answer to a directive that no listing gives (CP-17): a
+/// verification or a launch, its outcome unknown. That of a clone, a start, a stop or a delete the
+/// next listing settles; an export of diagnostics comes after the runner. Pinned by
+/// `tests::should_be_unanswered_only_when_no_listing_answers_the_unknown_directive`.
+fn unanswered(row: &AttemptRow) -> bool {
+    row.pending_unknown
+        && matches!(
+            row.pending.as_deref(),
+            Some("verify_guest" | "launch_runner")
+        )
+}
+
 /// What a lease counts against capacity, as `Host` counts it (`Lease::holds`): a VM's slot,
 /// macOS-guest slot and resources, and only its disk once it is a stopped quarantined lease.
 fn holds_of(slot: &SlotRow) -> Footprint {
@@ -1140,6 +1152,8 @@ pub fn inputs_of(
                                 ),
                                 image: attempt.map(|a| a.image_digest.clone()),
                                 refusal: attempt.and_then(|a| a.capacity_refused_at),
+                                launch_refusal: attempt.and_then(|a| a.launch_refused_at),
+                                unanswered: attempt.is_some_and(unanswered),
                                 retiring: attempt.is_some_and(|a| a.retirement_requested.is_some()),
                                 prepared_at: attempt.and_then(|a| a.prepared_at),
                             }
@@ -1254,6 +1268,7 @@ mod tests {
             refused: None,
             vm_gone: None,
             capacity_refused_at: None,
+            launch_refused_at: None,
             retirement_requested: None,
             prepared_at: None,
             revision: 0,
@@ -1271,6 +1286,32 @@ mod tests {
             phase: phase.to_owned(),
             holds: None,
         }
+    }
+
+    #[test]
+    fn should_be_unanswered_only_when_no_listing_answers_the_unknown_directive() {
+        // given: each directive, and whether no listing answers it
+        let table = [
+            ("clone_vm", false),
+            ("start_vm", false),
+            ("verify_guest", true),
+            ("launch_runner", true),
+            ("export_diagnostics", false),
+            ("stop_vm", false),
+            ("delete_vm", false),
+        ];
+        let row = |tag: &str, pending_unknown| AttemptRow {
+            pending: Some(tag.to_owned()),
+            pending_unknown,
+            ..attempt_in("activating")
+        };
+
+        // when: its outcome is unknown, or it is only sent
+        let unknown = table.map(|(tag, _)| (tag, unanswered(&row(tag, true))));
+        let sent = table.map(|(tag, _)| unanswered(&row(tag, false)));
+
+        // then
+        assert_eq!((unknown, sent), (table, [false; 7]));
     }
 
     #[test]

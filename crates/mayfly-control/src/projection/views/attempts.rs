@@ -76,6 +76,11 @@ pub struct AttemptRow {
     /// before version 4, read as none.
     #[serde(default)]
     pub capacity_refused_at: Option<u64>,
+    /// The same of its activation alone: the revision of the latest such refusal of a launch, or of
+    /// the verification right before it, which a refused cleanup of the VM does not cover (CP-23F).
+    /// Absent from rows written before version 7, read as none.
+    #[serde(default)]
+    pub launch_refused_at: Option<u64>,
     /// The retirement requested and not yet confirmed or withdrawn (the attempt's
     /// `retirement_requested`): the reconciler neither asks again nor counts the attempt
     /// (CP-03F). Absent from rows written before version 4, read as none.
@@ -111,8 +116,9 @@ impl ProjectionSpec for Attempts {
     /// 2: the row's `desync` (DEC-07); 3: `refused` and `vm_gone` (CP-03); 4:
     /// `capacity_refused_at` and `retirement_requested` (CP-03F); 5: `prepared_at` (CP-09);
     /// compatible additions; 6: `capacity_refused_at` is also set by a `deadline_expired`
-    /// refusal (CP-23), a change of meaning.
-    const VERSION: u32 = 6;
+    /// refusal (CP-23), a change of meaning; 7: `launch_refused_at` (CP-23F), a compatible
+    /// addition.
+    const VERSION: u32 = 7;
     const SUBSCRIBES: &'static [EventKind] = <AttemptEvent as EventSet>::KINDS;
     type Source = Attempt;
     type Row = AttemptRow;
@@ -129,6 +135,7 @@ impl ProjectionSpec for Attempts {
                 row.refused = refused(before, event);
                 row.vm_gone = vm_gone(before, after.phase);
                 row.capacity_refused_at = capacity_refused_at(before, event, at);
+                row.launch_refused_at = launch_refused_at(before, &row);
                 row.prepared_at = prepared_at(before, event, after.phase, at);
                 row
             })
@@ -164,6 +171,21 @@ fn capacity_refused_at(
             ..
         }) => Some(at.revision.get()),
         _ => before.and_then(|row| row.capacity_refused_at),
+    }
+}
+
+/// The revision of the latest refusal of `row`'s activation among those that hold the host: what
+/// [`capacity_refused_at`] made of an event that found the attempt activating, carried otherwise.
+/// Pinned by
+/// `tests/store/projections.rs::should_tell_a_launch_from_a_start_or_cleanup_when_each_is_refused`.
+fn launch_refused_at(before: Option<&AttemptRow>, row: &AttemptRow) -> Option<u64> {
+    let before = before?;
+    if before.phase == phase_code(Phase::Activating)
+        && row.capacity_refused_at != before.capacity_refused_at
+    {
+        row.capacity_refused_at
+    } else {
+        before.launch_refused_at
     }
 }
 
@@ -287,6 +309,7 @@ fn attempt_row(state: &AttemptState, at: EventMeta) -> Option<AttemptRow> {
         refused: None,
         vm_gone: None,
         capacity_refused_at: None,
+        launch_refused_at: None,
         retirement_requested: state.retirement_requested,
         prepared_at: None,
         revision: at.revision.get(),

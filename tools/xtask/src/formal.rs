@@ -98,7 +98,7 @@ pub const MODELS: &[Model] = &[
     },
     Model {
         file: "pace.qnt",
-        steps: &["step", "rowStep"],
+        steps: &["step", "rowStep", "launchStep"],
     },
 ];
 

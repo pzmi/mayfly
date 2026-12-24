@@ -62,6 +62,7 @@ fn attempt(id: u128, pool_name: &str, phase: &str) -> AttemptRow {
         refused: None,
         vm_gone: None,
         capacity_refused_at: None,
+        launch_refused_at: None,
         retirement_requested: None,
         prepared_at: None,
         revision: 1,

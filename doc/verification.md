@@ -50,7 +50,7 @@ points here.
 | **Integration** | `crates/mayfly-adapter-*/tests/`, `crates/mayfly-composition/tests/` | real SQLite files, real processes (fake-tart, fake-github), tempdirs, port 0, `poll` | < 5 min | `integration-tests` | the reason is an OS or library fact: SQL, fsync, process groups, signals, sockets, JSON from a binary |
 | **E2E** | `crates/mayfly-cli/tests/e2e_*/` | built `mayflyd` and `mayfly`, fake-tart, fake-github, `assert_cmd` | < 5 min | `e2e-tests` | the promise is a process boundary: CLI, exit codes, startup, restart, the walking skeleton |
 | **Conformance** | `formal/` + `crates/mayfly-conformance` (§6) | Quint (pinned), ITF traces, real code behind drivers | < 10 min per push | `formal-*`, `conformance-*` | a model step must equal what production does |
-| **Formal verify** | `formal/` via `cargo xtask formal-verify [--model <name>]` (§6.3) | Apalache (pinned) | per model, its `formal.yml` job's timeout (up to 300 min for `event_store`) | weekly / by hand | an invariant must hold for every behaviour to a bound |
+| **Formal verify** | `formal/` via `cargo xtask formal-verify [--model <name> [--step <relation>]]` (§6.3) | Apalache (pinned) | per model, its `formal.yml` job's timeout (up to 300 min for `event_store`) | weekly / by hand | an invariant must hold for every behaviour to a bound |
 | **Fault lab** | `tools/faultlab` (§8) | the binaries, fake-tart, fake-github, signals | ≤ 5 min per scenario | weekly, release | a claim is about what clients observed under crashes and lost replies |
 | **Architecture** | `tools/xtask` + fixtures (fnd §3) | `cargo metadata`, `syn` | < 60 s | `architecture` | the rule is structural: edges, purity, naming, single append path |
 | **Mutation / fuzz** | `cargo xtask mutants-curated`, `mutation`, `fuzz` (§9, §10) | source patches, `cargo-mutants`, `cargo-fuzz` on the pinned nightly | per lane | nightly, weekly | the question is whether the tests can fail, or a parser survives hostile input |
@@ -316,7 +316,8 @@ counterexample only when Quint reports a violation; any other failure (JVM, time
 is `HARNESS_ERROR`, never a pass. A seeded false invariant per model is a negative control that
 must be reported as violated. The lane runs **weekly and by hand only** (owner, 2026-11-10: "We
 want to run it on a weekly ci only"), never on a push or a pull request: `formal.yml` runs one
-job per model (`cargo xtask formal-verify --model <name>`), in parallel, each with a timeout
+job per model (`cargo xtask formal-verify --model <name>`), or per step relation where a model's do
+not fit one job (`--step <relation>`), in parallel, each with a timeout
 sized to its relations' bounded depths in `doc/formal-models.md`. The per-push part of §6 stays
 in `ci.yml`'s `formal` job (`formal-typecheck`, `formal-test`). A change to a model is verified
 by running its job by hand (`workflow_dispatch`) or the same command locally.

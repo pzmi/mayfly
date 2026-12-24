@@ -11,8 +11,11 @@
 //!
 //! - A tick is 30 s. The model's `FIRST`, `MAX` and `QUIET` are 1, 4 and 10 ticks:
 //!   [`mayfly_control_domain::pace`]'s constants, whose own tests pin them.
-//! - A started attempt is a preparing lease, one that worked a prepared one; `ends` releases the
-//!   lease. A refusal is a new refusal revision on the lease, and a report the next report id.
+//! - A started attempt is a preparing lease, one that worked a prepared one, one whose runner was
+//!   launched a listening one; `boots` is a start and a VM Prepared before the next pass. `ends`
+//!   releases the lease. A refusal is a new refusal revision on the lease, of its launch once it is
+//!   prepared, and a report the next report id. `firstTryRefused` is those three stimuli of attempt 1
+//!   of pool "a", whatever the picks, with a pass after each.
 //! - Each pool has two jobs more than VMs, on a host with room for all: only the refusals keep a
 //!   pass from reserving, and only the pace keeps it to one VM.
 //! - `known`, the pace's `held` and the ghosts are not compared; what they decide is.
@@ -180,6 +183,42 @@ impl<P: Rules> PaceDriver<P> {
         Ok(())
     }
 
+    /// A VM of `name` that a pass reserved, as attempt `n`.
+    fn starts(&mut self, n: u128, name: PoolName, stage: RunnerStage) -> Result<(), DriverError> {
+        if !self.reserved.contains(&name) {
+            return Err(DriverError::Harness(format!("no VM planned for {name}")));
+        }
+        self.leases.insert(
+            n,
+            LeaseView {
+                attempt_id: AttemptId::from_u128(n),
+                pool: name,
+                holds: Footprint::vm(GuestOs::Linux, VM),
+                quarantined: false,
+                stage,
+                image: Some(ImageDigest::sample()),
+                refusal: None,
+                launch_refusal: None,
+                unanswered: false,
+                retiring: false,
+                prepared_at: None,
+            },
+        );
+        Ok(())
+    }
+
+    fn refused(&mut self, n: u128) -> Result<(), DriverError> {
+        self.revision += 1;
+        let revision = self.revision;
+        let lease = self.lease(n)?;
+        lease.unanswered = false;
+        lease.refusal = Some(revision);
+        if lease.stage == RunnerStage::Prepared {
+            lease.launch_refusal = Some(revision);
+        }
+        Ok(())
+    }
+
     fn lease(&mut self, n: u128) -> Result<&mut LeaseView, DriverError> {
         self.leases
             .get_mut(&n)
@@ -192,6 +231,20 @@ fn int(v: Option<&Value>, name: &str) -> Result<i128, DriverError> {
         .ok_or_else(|| DriverError::BadRead(format!("no integer {name}")))
 }
 
+/// The stage of attempt `n` in the model's `attempts`: a VM still to become Prepared, or one that is.
+fn stage_of(attempts: &Value, n: i128) -> Result<RunnerStage, DriverError> {
+    let Value::Map(attempts) = attempts else {
+        return Err(bad("attempts is no map"));
+    };
+    let attempt = attempts.iter().find(|(id, _)| id.as_int() == Some(n));
+    let phase = attempt.and_then(|(_, a)| a.field("phase").and_then(text));
+    match phase {
+        Some("started") => Ok(RunnerStage::Preparing),
+        Some("worked") => Ok(RunnerStage::Prepared),
+        other => Err(bad(&format!("attempt {n} starts in no phase: {other:?}"))),
+    }
+}
+
 fn text(v: &Value) -> Option<&str> {
     match v {
         Value::Str(text) => Some(text),
@@ -201,8 +254,9 @@ fn text(v: &Value) -> Option<&str> {
 
 impl<P: Rules> Driver for PaceDriver<P> {
     const MODEL: &'static str = "pace";
-    /// None: the picks say it all.
-    const MODEL_READS: &'static [&'static str] = &[];
+    /// Which kind of VM `firstTryRefused` starts, which is no pick: the environment's choice, like
+    /// the refusal. The picks say all else.
+    const MODEL_READS: &'static [&'static str] = &["attempts"];
 
     fn expected(state: &State) -> Result<Observation, DriverError> {
         let var = |name: &str| {
@@ -230,9 +284,13 @@ impl<P: Rules> Driver for PaceDriver<P> {
                 _ => Err(bad(name)),
             };
             let known = set("known")?;
+            let launch = pace.field("launch").and_then(Value::as_bool);
+            let launch = launch.ok_or_else(|| bad("launch"))?;
             let under_way = attempts.iter().any(|(id, a)| {
+                let phase = a.field("phase").and_then(text);
                 a.field("pool").and_then(text) == Some(POOLS[i])
-                    && a.field("phase").and_then(text) == Some("started")
+                    && (phase == Some("started") || (launch && phase == Some("worked")))
+                    && a.field("silent").and_then(Value::as_bool) == Some(false)
                     && !known.contains(id)
             });
             let seen_held = int(pace.field("held"), "held")?;
@@ -260,33 +318,35 @@ impl<P: Rules> Driver for PaceDriver<P> {
         };
         match action {
             "init" | "tinit" => {}
-            "starts" => {
+            "starts" | "boots" => {
                 let n = attempt()?;
                 let name = pool(text(step.pick("pool")?).ok_or_else(|| bad("pool"))?)?;
-                if !self.reserved.contains(&name) {
-                    return Err(DriverError::Harness(format!("no VM planned for {name}")));
-                }
-                self.leases.insert(
-                    n,
-                    LeaseView {
-                        attempt_id: AttemptId::from_u128(n),
-                        pool: name,
-                        holds: Footprint::vm(GuestOs::Linux, VM),
-                        quarantined: false,
-                        stage: RunnerStage::Preparing,
-                        image: Some(ImageDigest::sample()),
-                        refusal: None,
-                        retiring: false,
-                        prepared_at: None,
-                    },
-                );
+                let stage = if action == "boots" {
+                    RunnerStage::Prepared
+                } else {
+                    RunnerStage::Preparing
+                };
+                self.starts(n, name, stage)?;
             }
-            "refused" => {
-                self.revision += 1;
-                let revision = self.revision;
-                self.lease(attempt()?)?.refusal = Some(revision);
+            "firstTryRefused" => {
+                let stage = stage_of(step.after.read("attempts")?, 1)?;
+                self.starts(1, pool(POOLS[0])?, stage)?;
+                self.pass()?;
+                self.refused(1)?;
+                self.pass()?;
+                self.report += 1;
             }
-            "works" => self.lease(attempt()?)?.stage = RunnerStage::Prepared,
+            "refused" => self.refused(attempt()?)?,
+            "works" | "runs" => {
+                let lease = self.lease(attempt()?)?;
+                lease.unanswered = false;
+                lease.stage = if action == "works" {
+                    RunnerStage::Prepared
+                } else {
+                    RunnerStage::Listening
+                };
+            }
+            "unanswered" => self.lease(attempt()?)?.unanswered = true,
             "ends" => {
                 let n = attempt()?;
                 let _ = self.lease(n)?;

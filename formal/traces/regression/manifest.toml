@@ -42,7 +42,9 @@
 # `heldAtRestartSentUnderNewRun`); the image store has no driver yet, so they are decoded and
 # checked, not replayed. The breaker's are `breaker_traces` in `formal/breaker.qnt` and the
 # quarantine's `quarantine_traces` in `formal/quarantine.qnt` (CP-06), and those of a host that
-# refuses `pace_traces` in `formal/pace.qnt` (CP-30), all with a driver.
+# refuses `pace_traces` in `formal/pace.qnt` (CP-30), all with a driver. Two of the pace's are no
+# scripts but seeded runs of its own relations `rowStep` and `launchStep` (`main = "pace"`): they
+# take `firstTryRefused`, which no script has (CP-23F). Their seeds are chosen for that.
 # Every
 # `*.itf.json` here has exactly one entry.
 
@@ -1075,4 +1077,44 @@ init = "tinit"
 step = "heldForAnother"
 max_steps = 20
 seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "pace-launchesRefused.itf.json"
+model = "pace.qnt"
+main = "pace_traces"
+init = "tinit"
+step = "launchesRefused"
+max_steps = 25
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "pace-launchesUnanswered.itf.json"
+model = "pace.qnt"
+main = "pace_traces"
+init = "tinit"
+step = "launchesUnanswered"
+max_steps = 21
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "pace-rowStep.itf.json"
+model = "pace.qnt"
+main = "pace"
+init = "init"
+step = "rowStep"
+max_steps = 12
+seed = "0x3"
+invariant = "allInvariants"
+
+[[trace]]
+file = "pace-launchStep.itf.json"
+model = "pace.qnt"
+main = "pace"
+init = "init"
+step = "launchStep"
+max_steps = 12
+seed = "0xd"
 invariant = "allInvariants"

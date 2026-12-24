@@ -69,7 +69,9 @@ fn main() -> ExitCode {
         Command::Doctor { json, all } => tools::doctor(*json, *all),
         Command::FormalTypecheck => formal::run_stage("formal-typecheck"),
         Command::FormalTest => formal::run_stage("formal-test"),
-        Command::FormalVerify { model } => formal_verify::run(model.as_deref()),
+        Command::FormalVerify { model, step } => {
+            formal_verify::run(model.as_deref(), step.as_deref())
+        }
         Command::Conformance {
             model,
             seed,

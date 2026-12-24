@@ -259,6 +259,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | CP-21 | `mayfly status` and `doctor` say why a job waits | CP-16 | opus | |
 | CP-22 | A reservation that cannot start is released at once when another host has room, model first | CP-16 | opus | |
 | CP-23 | A refusal of something never tried does not count for the breaker, model first; before the first tag | CP-18, CP-20 | opus | |
+| CP-23F | A VM that boots does not end the pace of a launch refused, model first | CP-23, CP-30 | opus | |
 | CP-24 | A VM found gone after its job is no failure of the image, model first | CP-18 | opus | |
 | CP-25 | A cleanup the host declines waits instead of quarantining, model first | CP-18, CP-20 | opus | |
 | CP-26 | An image placement the host declines waits for room, model first; before the first tag | CP-18, CP-20, CP-23 | opus | |
@@ -361,7 +362,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | HW-01 | (owner) Run `cargo xtask hw01` on the owner's Mac and send the report | HW-01X | sonnet | |
 | GH-00 | (owner) Live remainder of the scale-set spec, folded into HW-02 | GH-00R, GH-03 | sonnet | |
 | HW-02 | (owner) Live GitHub scale set on a disposable organisation | GH-04, HW-01, GH-00, IMG-01 | sonnet | |
-| HW-03 | (owner) Canary next to Tartelet, then cutover | E2E-02, HW-02, OPS-03, OPS-12, CP-11, CP-16, CP-19, CP-20, CP-21, CP-23, CP-26, CP-27, CP-30; CP-06 and CP-12 before the cutover | sonnet | |
+| HW-03 | (owner) Canary next to Tartelet, then cutover | E2E-02, HW-02, OPS-03, OPS-12, CP-11, CP-16, CP-17, CP-19, CP-20, CP-21, CP-23, CP-26, CP-27, CP-30; CP-06 and CP-12 before the cutover | sonnet | |
 
 ## Tasks
 
@@ -2666,7 +2667,8 @@ rules: rule 1 for what was never tried, rule 2 for a launch that failed.
   version 6. The protocol already had the reason; the inbox folded it into `effect_failed`. A host whose directives always expire admits
   little and trips nothing, so the first one of each session is a WARNING,
   `directive_expired_before_its_start`, with what the directive asked, its attempt and pool; in the same
-  session it is said again only after a directive of an attempt was carried out (`doc/runbook.md`). The reason in `status` is CP-21's.
+  session it is said again only after a directive of an attempt was carried out (`doc/runbook.md`). The
+  reason in `status` is CP-21's.
 - A launch whose one-time config the data plane does not hold does not count when the config was issued
   in an earlier session (a restart or a lost link emptied it), and counts when it was issued in the same
   one, where only a fault of mayfly explains it. The data plane says so with a new refusal,
@@ -2693,7 +2695,7 @@ Tests: rows of both reasons in `refusals.txt`, walked; golden fixtures of both v
 `should_count_nothing_when_the_config_was_taken_in_an_earlier_session` and
 `should_count_a_failed_launch_when_the_config_is_absent_in_its_own_session`; `mayfly-control`'s
 `tests/store/reconciler.rs::should_hold_the_host_until_a_newer_report_when_a_directive_expired` and
-`should_try_a_pool_ever_less_often_when_its_host_refuses_every_start` (now for both reasons);
+`should_try_a_pool_ever_less_often_when_its_host_refuses_every_try` (now for both reasons);
 `mayfly-data`'s
 `tests/executor/effects.rs::should_refuse_launch_config_absent_when_no_config_is_held_for_the_launch`;
 `mayfly-protocol`'s `src/observation.rs::should_write_effect_failed_when_the_session_is_below_1_7`;
@@ -2703,6 +2705,59 @@ Tests: rows of both reasons in `refusals.txt`, walked; golden fixtures of both v
 CP-30's pace got its test over both planes in the same commit; it refuses for want of room and shows nothing
 about this card's reasons:
 `tests/directive_loop/pressure.rs::should_try_ever_less_often_when_a_host_shows_room_and_refuses_each_start`.
+
+#### CP-23F A VM that boots does not end the pace of a refused launch
+Built; from CP-23's review. Cites: CP-23, CP-30; P5. CP-23 took expired launches from the breaker, and
+CP-30's pace ended with each VM that became Prepared. A host in time for every boot and for no launch
+so went round at the speed of its boots, and each round cost a VM and a runner's registration at GitHub.
+The rules, the orchestrator's choice (2026-12-24), not the owner's (`mayfly_control_domain::pace`):
+- once a launch was refused, or the verification right before it, for want of room or time, no VM that
+  becomes Prepared ends the pool's pace there. A runner launched since does, whenever its VM was started,
+  and so do 5 min without a hold, as before;
+- the one VM tried at a time is under way until its runner is launched. One whose launch or verification
+  has an unknown outcome is not waited for: it may stay so for good (CP-17), and the refusals of
+  another pool keep the 5 min from passing meanwhile. Nor is one whose retirement was
+  requested;
+- the pace limits new VMs only: those that were Prepared by then are all still granted to waiting jobs, at
+  once, though the host is held for a report or the pool waits, and the first of them to be launched ends
+  the pace;
+- a start refused in between lengthens the wait and keeps this; a refused stop or delete is no launch
+  (`launch_refused_at` of the `attempts` projection, version 7).
+What it costs a healthy pool:
+- launches that expired by chance, as on a Mac that slept, are one refused try however many there were:
+  the pool waits for the next report, then starts whatever that has room for, as before;
+- only if the next try's launch expires too does it wait 30 s and then try one VM at a time. With jobs
+  waiting that lasts until the first launch gets through: about one boot and one launch if the next one
+  does, and as many of both, with the waits between, as launches are refused or their outcome is unknown;
+- where the outcome of every verification stays unknown, or the answer to every launch never arrives,
+  the pool's VMs are tried one after the other, each once the last one's outcome is unknown. They stop
+  when such attempts hold every slot the pool may have, or number its waiting jobs plus `min_prepared`,
+  whichever is first: that is the limit then, not the pace, and they serve no job. Until CP-17 ends those
+  attempts, this rule so helps only the jobs beyond the number of stuck attempts. A launch that overran
+  its deadline is not such a one: its attempt retires, and the breaker stops the image after three;
+- without a job nothing is launched, so the pool keeps the one VM it tried, below its `min_prepared` too,
+  until 5 min passed without a hold. Every hold of the host begins those 5 min again, whichever pool it
+  is for: while another pool there is refused again and again, this one stays at one VM. That is
+  acceptable: such a pool has no job waiting,
+  the first one that comes takes the Prepared VM and its launch ends the pace, and preparing more VMs on
+  a host that twice launched none is what this rule is to stop. Nothing shows it yet; CP-21 does.
+Model: `formal/pace.qnt` (`runs`, `late`, `unanswered`, `launchStep`; the controls `PREPARED_ENDS` and
+`SILENCE_HOLDS`; `anUnansweredLaunchDoesNotBarTheNextTryTest` with a second pool refused throughout).
+`waitIsBounded` refuses a policy that waits for an unknown one. Nothing there bounds how long any other
+try is under way: one without a job is not launched at all.
+Tests: `mayfly-control-domain`'s
+`src/pace.rs::should_stay_the_pace_of_a_launch_when_a_start_is_refused_next`,
+`tests/reconcile.rs::should_keep_the_pace_when_a_vm_became_prepared_after_a_refused_launch`,
+`should_end_the_pace_of_a_refused_launch_when_a_runner_was_launched_since`,
+`should_keep_the_pace_of_a_launch_when_a_refused_start_is_carried_out_after_all`,
+`should_try_the_next_vm_when_the_launch_of_the_last_is_unanswered`,
+`should_grant_every_prepared_vm_when_a_launch_was_refused`,
+`should_read_a_refused_launch_once_when_the_cleanup_of_its_vm_is_refused_later`; `mayfly-control`'s
+`tests/store/projections.rs::should_tell_a_launch_from_a_start_or_cleanup_when_each_is_refused` and
+`tests/store/reconciler.rs::should_try_a_pool_ever_less_often_when_its_host_refuses_every_try` (now
+also for a host that lets only the activation expire) and
+`src/reconciler.rs::should_be_unanswered_only_when_no_listing_answers_the_unknown_directive`;
+`mayfly-conformance`'s `tests/pace.rs::should_diverge_when_a_prepared_vm_ends_the_pace_of_a_refused_launch`.
 
 #### CP-24 A VM found gone after its job is no failure
 Open; from CP-18's review. Cites: P15; CP-06's rule 4. The orchestrator's decision with an advisor
@@ -2880,7 +2935,7 @@ Tests: `mayfly-control-domain`'s
 `should_not_forget_the_pace_when_the_host_was_held_for_long`,
 `should_count_a_first_refusal_when_another_pool_was_refused_after_a_quiet_time`,
 `should_read_the_same_when_refused_attempts_come_in_another_order`; `mayfly-control`'s
-`tests/store/reconciler.rs::should_try_a_pool_ever_less_often_when_its_host_refuses_every_start` (eight
+`tests/store/reconciler.rs::should_try_a_pool_ever_less_often_when_its_host_refuses_every_try` (eight
 jobs: two rounds of eight VMs at once, then eight single VMs in 15 min; without the pace the loop has no pause at all);
 `mayfly-conformance`'s `tests/pace.rs`.
 
@@ -2896,7 +2951,7 @@ window and a start grace last as long as they say when it is set back or forward
 a test on a fake clock.
 
 #### CP-17 A launch nobody answers does not hold its slot for good
-Open; found in CP-06's review. Cites: ADR 0025; plan §6, §10; `attempt/decide.rs`, `evolve.rs`;
+Open; found in CP-06's review; before HW-03. Cites: ADR 0025; plan §6, §10; `attempt/decide.rs`, `evolve.rs`;
 CP-06's rule 5. An attempt whose launch was sent and never answered keeps its slot after its VM has
 stopped, until someone removes the VM; the removal then counts as a failure of the image.
 Facts, read in the code on 2026-12-23:
@@ -2910,7 +2965,10 @@ Facts, read in the code on 2026-12-23:
   (`decide_vm_observed_stopped`). `VerifyGuest` and `ExportDiagnostics` read the same way;
 - one that no longer shows the VM records `VmVanished` and ends the attempt. It is not quarantined, so
   the breaker counts that vanish (`pool::first_failure`), whoever removed the VM. The owner's rule 4
-  does not cover it: that one is about a quarantined VM.
+  does not cover it: that one is about a quarantined VM;
+- (2026-12-25, CP-23F) the reconciler counts such an attempt as the runner of one waiting job
+  (`demand::shortfall` takes the activating ones off), so with one job waiting no other VM is started for
+  it, whatever the pace says. A VM whose verification is unanswered counts as one on its way, likewise.
 
 What a stopped VM proves is the question. It proves that no runner runs in it now, not that none ran:
 the launch stays recorded as unknown, and nothing may read it as failed or as done (ADR 0025). A fix
@@ -5857,7 +5915,9 @@ Order (owner, 2026-12-22): the watched canary may start before CP-06; the cutove
 its breaker exists, an image whose runner crashes at launch is started again without limit (GH-12).
 CP-12 was also required before the cutover, and is built.
 Depends on CP-21: the operator must see why a job waits. Depends on CP-20: a report lost
-to a failed save must not leave the host unused. Depends on CP-23, CP-26 and CP-27: a busy or briefly
+to a failed save must not leave the host unused. Depends on CP-17: a launch or a
+verification whose outcome is never learned must not hold its slot, and the job it was to serve, for good.
+Depends on CP-23, CP-26 and CP-27: a busy or briefly
 full host must neither block a healthy image nor lose a new one. Depended on CP-16 too (the owner agreed,
 2026-12-23) and on CP-19, both built: a host under memory pressure is given no VM, and a restarted
 mayfly follows its new reports.

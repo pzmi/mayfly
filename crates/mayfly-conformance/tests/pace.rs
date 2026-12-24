@@ -87,6 +87,19 @@ impl Rules for QuietKept {
     }
 }
 
+/// A VM that became Prepared ends the pace after a refused launch too: the pass before CP-23F.
+struct PreparedEndsAll;
+
+impl Rules for PreparedEndsAll {
+    fn pass(inputs: &PassInputs) -> Pass {
+        let mut inputs = inputs.clone();
+        for pace in inputs.memory.paces.values_mut() {
+            pace.launch = None;
+        }
+        plan_pass(&inputs)
+    }
+}
+
 #[test]
 fn should_replay_every_committed_pace_trace_when_the_pass_conforms() {
     for step in [
@@ -95,6 +108,8 @@ fn should_replay_every_committed_pace_trace_when_the_pass_conforms() {
         "quietOrLongHeld",
         "oneVmAtATime",
         "heldForAnother",
+        "launchesRefused",
+        "launchesUnanswered",
     ] {
         // given: a committed script
 
@@ -104,6 +119,31 @@ fn should_replay_every_committed_pace_trace_when_the_pass_conforms() {
         // then
         assert!(replayed.is_ok(), "{step}: {replayed:?}");
     }
+}
+
+#[test]
+fn should_replay_a_first_try_refused_at_once_when_its_vm_is_preparing_or_prepared() {
+    for step in ["rowStep", "launchStep"] {
+        // given: a seeded run of the relation, whose first step is that one
+
+        // when
+        let replayed = replay::<Real>(step).unwrap_or_else(|e| panic!("{step}: {e}"));
+
+        // then
+        assert_eq!(replayed.actions.get("firstTryRefused"), Some(&1), "{step}");
+    }
+}
+
+#[test]
+fn should_diverge_when_a_prepared_vm_ends_the_pace_of_a_launch_refused_at_once() {
+    // given: a first VM Prepared and refused its launch in one step
+
+    // when
+    let found = divergence(replay::<PreparedEndsAll>("launchStep"));
+
+    // then
+    assert_eq!((found.step, found.action.as_str()), (1, "firstTryRefused"));
+    assert!(found.fields.contains(&"until_a"), "{found}");
 }
 
 #[test]
@@ -139,6 +179,18 @@ fn should_diverge_when_a_second_try_that_works_ends_nothing() {
 
     // then
     assert_eq!((found.step, found.action.as_str()), (18, "works"));
+    assert!(found.fields.contains(&"until_a"), "{found}");
+}
+
+#[test]
+fn should_diverge_when_a_prepared_vm_ends_the_pace_of_a_refused_launch() {
+    // given: a pool whose launch was refused, and its next VM Prepared
+
+    // when
+    let found = divergence(replay::<PreparedEndsAll>("launchesRefused"));
+
+    // then
+    assert_eq!((found.step, found.action.as_str()), (10, "works"));
     assert!(found.fields.contains(&"until_a"), "{found}");
 }
 

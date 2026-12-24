@@ -887,7 +887,7 @@ steers the build (`CLIPPY_CONF_DIR`, `RUSTC_WRAPPER`, `RUSTFLAGS` other than `-D
 | `cargo xtask coverage [--changed-since <rev>]` | llvm-cov over in-process suites vs `coverage-floor.toml`; changed-line gate | FND-05 |
 | `cargo xtask formal-typecheck` / `formal-test` | typecheck every `.qnt`; run Quint scenario tests | FND-06 |
 | `cargo xtask conformance [--model M] [--seed S] [--traces K] [--steps N]` | generate seeded traces with `quint run --mbt` and replay them, with the regression traces, through the drivers; `conformance-replay` is this at the gate's budget | VER-01 |
-| `cargo xtask formal-verify [--model <name>]` | Apalache bounded verification of every model's `allInvariants` (or one model's) plus long multi-seed simulation (FND-06; `--model`, DEC-05); VER-07 adds the negative controls | FND-06, VER-07 |
+| `cargo xtask formal-verify [--model <name> [--step <relation>]]` | Apalache bounded verification of every model's `allInvariants` (or one model's, or one of its relations') plus long multi-seed simulation (FND-06; `--model`, DEC-05); VER-07 adds the negative controls | FND-06, VER-07 |
 | `cargo xtask mutants-curated [--only <n>]` | apply each curated mutant in a scratch tree; require its named killer to fail | VER-05 |
 | `cargo xtask mutation [--in-diff <rev>] [--shard k/n]` | `cargo-mutants` over the configured scope | VER-05 |
 | `cargo xtask fuzz <target> [--time S] [--reproduce F]` | bounded fuzz run on the pinned nightly, or reproduce a crash | VER-06 |
