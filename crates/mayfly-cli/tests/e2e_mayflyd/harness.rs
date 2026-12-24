@@ -291,6 +291,8 @@ pub struct World {
     leash: Option<std::fs::File>,
     dir: tempfile::TempDir,
     registry: FakeRegistry,
+    image: TartImage,
+    moved: std::sync::OnceLock<PathBuf>,
     pub github: Github,
 }
 
@@ -312,6 +314,8 @@ impl World {
             leash: None,
             dir: mayfly_testkit_shared::world::private_tempdir().expect("tempdir"),
             registry,
+            image: image.clone(),
+            moved: std::sync::OnceLock::new(),
             github: Github::start(setup.flow),
         };
         private_dir(&world.state());
@@ -403,7 +407,34 @@ max_running = {max_running}
     }
 
     pub fn tart_home(&self) -> PathBuf {
-        self.state().join("tart")
+        self.moved
+            .get()
+            .cloned()
+            .unwrap_or_else(|| self.state().join("tart"))
+    }
+
+    /// Points the config, and this world's own `tart`, at `to`. Once per world.
+    pub fn move_tart_home(&self, to: &Path) {
+        let text = std::fs::read_to_string(self.config()).expect("the config");
+        let line = |home: &Path| format!("tart_home = \"{}\"", home.display());
+        let old = line(&self.tart_home());
+        assert!(text.contains(&old), "{old}");
+        std::fs::write(self.config(), text.replace(&old, &line(to))).expect("the config");
+        self.moved.set(to.to_path_buf()).expect("one move");
+    }
+
+    /// Makes `home` a `TART_HOME` of its own, empty but for fake-tart's registry and the old
+    /// one's rules, with a leash for its VMs.
+    pub fn new_tart_home(&self, home: &Path) -> std::fs::File {
+        private_dir(home);
+        let repository = format!("{}/{IMAGE_NAME}", self.registry.host());
+        seed_tart_home(home, &repository, &self.image).expect("fake-tart's registry");
+        std::fs::copy(
+            self.tart_home().join("faults.toml"),
+            home.join("faults.toml"),
+        )
+        .expect("fake-tart's rules");
+        mayfly_testkit_shared::world::leash(home).expect("the leash")
     }
 
     pub fn config(&self) -> PathBuf {

@@ -373,6 +373,11 @@ pub enum DaemonError {
         path: PathBuf,
         /// What of mayfly's the host holds.
         evidence: String,
+        /// The service's history has seen a floor in this very folder.
+        held: bool,
+        /// Another `tart_home` the service's daemon used with this state directory, when its
+        /// history names one and has seen no floor in this folder.
+        before: Option<PathBuf>,
     },
     /// The image store refused its configuration or its directories.
     Images(mayfly_adapter_tart::ConfigError),
@@ -390,6 +395,29 @@ pub enum DaemonError {
     SessionLost,
     /// The metrics endpoint `[metrics] listen` names could not be bound (RT-04).
     Metrics(std::io::Error),
+}
+
+/// What to do about a missing floor. A folder that ever held one is never traded for another:
+/// the daemon would start on the old one and take this one's VMs as gone.
+fn floor_advice(held: bool, before: Option<&Path>) -> String {
+    const MOVING: &str = "follow \"Moving the Tart folder\" in \
+        https://github.com/pzmi/mayfly/blob/main/doc/runbook.md";
+    if held {
+        "This folder held a floor: mount its disk, or restore the file from a backup; do not \
+         change `[provider] tart_home`."
+            .to_owned()
+    } else if let Some(before) = before {
+        format!(
+            "`[provider] tart_home` was {} until now: put it back and {MOVING}.",
+            before.display()
+        )
+    } else {
+        format!(
+            "If this folder has been used before, mount its disk or restore the file from a \
+             backup, and do not change `[provider] tart_home`. Only if you have just edited it: \
+             put the old value back and {MOVING}."
+        )
+    }
 }
 
 impl DaemonError {
@@ -486,12 +514,18 @@ impl std::fmt::Display for DaemonError {
             Self::History(e) => e.fmt(f),
             Self::Journal(e) => e.fmt(f),
             Self::Floor(e) => e.fmt(f),
-            Self::FloorMissing { path, evidence } => write!(
+            Self::FloorMissing {
+                path,
+                evidence,
+                held,
+                before,
+            } => write!(
                 f,
-                "the epoch floor {} is missing but this host holds mayfly's {evidence}: a lost \
-                 floor beside a journal restored from a backup could mint an epoch a VM already \
-                 saw (ADR 0026); restore the floor file before starting",
-                path.display()
+                "the epoch floor {} is missing but this host holds mayfly's {evidence}. {} A floor that \
+                 is lost must be restored from a backup: beside a journal restored from one, a \
+                 lower epoch could be minted that a VM already saw (ADR 0026)",
+                path.display(),
+                floor_advice(*held, before.as_deref())
             ),
             Self::Images(mayfly_adapter_tart::images::ConfigError::UnsafeLayout(e)) => write!(
                 f,
@@ -746,6 +780,86 @@ fn vm_shape(config: &Config) -> VmShape {
     }
 }
 
+/// What the base registry holds that a floor must go with, if anything: what `ours_without_floor`
+/// and `service install` both refuse on.
+pub(crate) fn recorded_bases(bases: &BaseRecords) -> Option<String> {
+    match bases.read() {
+        Err(_) => Some("the base registry does not read".to_owned()),
+        Ok(record) if !record.bases.is_empty() => {
+            Some(format!("{} recorded base(s)", record.bases.len()))
+        }
+        Ok(_) => None,
+    }
+}
+
+/// What the service's history says of a missing floor: whether it has seen one in `home`, and
+/// if not, the last other `TART_HOME` it has for `state_dir`. A run from a terminal keeps no
+/// history, and one that does not read says nothing. For a message only. Pinned by
+/// `tests/daemon.rs::should_not_name_an_older_folder_when_this_one_held_a_floor` and
+/// `should_name_the_folder_before_when_no_session_ran_in_this_one`.
+fn floor_history(options: &Options, state_dir: &Path, home: &Path) -> (bool, Option<PathBuf>) {
+    let history = options
+        .installed
+        .as_ref()
+        .and(options.env.home.as_deref())
+        .and_then(|user| {
+            places::read(user, crate::trusted_file::effective_uid())
+                .ok()
+                .flatten()
+        });
+    let Some(history) = history else {
+        return (false, None);
+    };
+    let ours = || {
+        history
+            .places
+            .iter()
+            .rev()
+            .filter(|used| used.state_dir == state_dir)
+    };
+    let held = ours().any(|used| used.tart_home == home && used.floor.is_some());
+    let before = ours()
+        .find(|used| used.tart_home != home)
+        .filter(|_| !held)
+        .map(|used| used.tart_home.clone());
+    (held, before)
+}
+
+/// The service's run notes where it is, and the floor it finds there. Before its data plane
+/// makes anything, and again once a session raised the floor, so that the history of a host that
+/// ran one session knows its folder held one.
+async fn note_places(options: &Options, loaded: &Loaded, host: &HostId) -> Result<(), DaemonError> {
+    let Some(installed) = &options.installed else {
+        return Ok(());
+    };
+    let home = options
+        .env
+        .home
+        .as_deref()
+        .ok_or(DaemonError::Start("HOME, where the service's records are"))?;
+    let current = paths::whereabouts(
+        loaded.config.state_dir.as_deref(),
+        &loaded.places,
+        &options.env,
+    );
+    let writing = places::lock(home).await.map_err(DaemonError::History)?;
+    let recorded = places::record(
+        &writing,
+        home,
+        crate::trusted_file::effective_uid(),
+        installed,
+        &current,
+        host,
+    );
+    match recorded {
+        Err(error) if error.may_go_on() => {
+            tracing::warn!(error = %error, "places_not_recorded");
+            Ok(())
+        }
+        recorded => recorded.map_err(DaemonError::History),
+    }
+}
+
 /// What of mayfly's this host holds while its epoch floor is missing, if anything: a recorded
 /// base, an `mf-*` or `mfb-*` VM, or a registry or listing that cannot be read (which cannot
 /// prove there is none). A missing floor is "no session yet" only on a host with none of it
@@ -754,12 +868,8 @@ fn vm_shape(config: &Config) -> VmShape {
 /// `tests/daemon.rs::should_refuse_to_start_when_the_floor_is_missing_beside_our_vms` and
 /// `tests/daemon.rs::should_start_and_report_nothing_when_a_leftover_vm_vanishes_between_list_and_get`.
 async fn ours_without_floor(bases: &BaseRecords, provider: &TartProvider) -> Option<String> {
-    match bases.read() {
-        Err(_) => return Some("the base registry does not read".to_owned()),
-        Ok(record) if !record.bases.is_empty() => {
-            return Some(format!("{} recorded base(s)", record.bases.len()));
-        }
-        Ok(_) => {}
+    if let Some(evidence) = recorded_bases(bases) {
+        return Some(evidence);
     }
     match mayfly_data::VmProvider::inventory(provider).await {
         Inventory::Incomplete { .. } => Some("the VM listing is incomplete".to_owned()),
@@ -870,9 +980,12 @@ pub(crate) async fn data_plane(
         Some(epoch) => epoch,
         None => {
             if let Some(evidence) = ours_without_floor(&bases, &view.0).await {
+                let (held, before) = floor_history(options, state_dir, &tart.tart_home);
                 return Err(DaemonError::FloorMissing {
                     path: floor.path().to_path_buf(),
                     evidence,
+                    held,
+                    before,
                 });
             }
             Epoch::new(0)
@@ -1342,29 +1455,9 @@ async fn run_control_plane(
     let journal_path = state_dir.join("journal.db");
     let host = host_id(state_dir, &journal_path).map_err(DaemonError::Identity)?;
     // the service's run notes where it is before its data plane makes anything there
-    if let Some(installed) = &options.installed {
-        let home = options
-            .env
-            .home
-            .as_deref()
-            .ok_or(DaemonError::Start("HOME, where the service's records are"))?;
-        let current = paths::whereabouts(config.state_dir.as_deref(), &loaded.places, &options.env);
-        let writing = places::lock(home).await.map_err(DaemonError::History)?;
-        let recorded = places::record(
-            &writing,
-            home,
-            crate::trusted_file::effective_uid(),
-            installed,
-            &current,
-            &host,
-        );
-        match recorded {
-            Err(error) if error.may_go_on() => {
-                tracing::warn!(error = %error, "places_not_recorded");
-            }
-            recorded => recorded.map_err(DaemonError::History)?,
-        }
-    }
+    note_places(&options, &loaded, &host).await?;
+    // held for the run's note after its ready line
+    let noted = host.clone();
     let secrets = UriSecretProvider::from_process(
         std::slice::from_ref(&config.github.private_key),
         mayfly_adapter_secrets::DEFAULT_DEADLINE,
@@ -1483,6 +1576,20 @@ async fn run_control_plane(
             () = done.cancelled() => {}
         }
     };
+    // once the ready line is out the floor is raised: noted again, for a missing one to be told
+    // from a folder never used
+    let renote = async {
+        let (mut readied, mut done) = (daemon.readied.subscribe(), stop_serving.signal());
+        tokio::select! {
+            () = done.cancelled() => return,
+            seen = readied.wait_for(|ready| *ready) => if seen.is_err() {
+                return;
+            },
+        }
+        if let Err(error) = note_places(&options, &loaded, &noted).await {
+            tracing::warn!(error = %error, "places_not_recorded");
+        }
+    };
     let runs = async {
         let ended = daemon
             .runs(&mut data, shutdown, &stops.graceful, ready)
@@ -1490,7 +1597,7 @@ async fn run_control_plane(
         stop_serving.cancel();
         ended
     };
-    let ((), (), (), (), ended) = tokio::join!(serving, metrics, forward, expire, runs);
+    let ((), (), (), (), (), ended) = tokio::join!(serving, metrics, forward, expire, renote, runs);
     ended
 }
 
@@ -3065,6 +3172,8 @@ mod tests {
                 DaemonError::FloorMissing {
                     path: at(),
                     evidence: "VMs".to_owned(),
+                    held: false,
+                    before: None,
                 },
                 true,
             ),

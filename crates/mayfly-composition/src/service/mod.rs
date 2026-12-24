@@ -30,7 +30,9 @@ use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
+use mayfly_adapter_tart::bases::BaseState;
 use mayfly_adapter_tart::verify::{check_path, check_private};
+use mayfly_adapter_tart::{BaseRecords, FloorFile, FloorUnreadable};
 use mayfly_domain::SecretRef;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -307,6 +309,26 @@ pub enum ServiceError {
         /// The daemon's places.
         at: Box<Whereabouts>,
     },
+    /// The configured `tart_home` has no epoch floor beside recorded bases: `mayflyd` would
+    /// refuse to start there.
+    NoFloor {
+        /// The floor file that is missing.
+        floor: PathBuf,
+        /// What of mayfly's the base registry holds.
+        evidence: String,
+        /// The `tart_home` installed now, when it is another.
+        before: Option<PathBuf>,
+    },
+    /// The floor at the configured `tart_home` does not read: `mayflyd` would not start.
+    FloorUnreadable(FloorUnreadable),
+    /// A base was being built in the `tart_home` installed now, which the move would leave
+    /// running.
+    BaseBeingBuilt {
+        /// The base.
+        name: String,
+        /// The `tart_home` installed now.
+        home: PathBuf,
+    },
     /// A daemon could not be asked about its VMs.
     VmsUnknown {
         /// Why.
@@ -476,6 +498,25 @@ impl std::fmt::Display for ServiceError {
                 "{}: another service is installed (another configuration, program, state directory, TART_HOME or socket): to write over it, which restarts mayflyd: {}",
                 plist.display(),
                 replace_command(config)
+            ),
+            Self::NoFloor {
+                floor,
+                evidence,
+                before,
+            } => write!(
+                f,
+                "{} is not there but this host holds mayfly's {evidence}, so mayflyd would refuse to start: did `[provider] tart_home` change{}, or is its disk not mounted? To move the folder, follow \"Moving the Tart folder\" in https://github.com/pzmi/mayfly/blob/main/doc/runbook.md. Nothing was changed",
+                floor.display(),
+                before.as_ref().map_or_else(String::new, |before| format!(
+                    " from {}",
+                    before.display()
+                ))
+            ),
+            Self::FloorUnreadable(e) => write!(f, "{e}. Nothing was changed"),
+            Self::BaseBeingBuilt { name, home } => write!(
+                f,
+                "the base {name} is being built in {}, and its VM may run: wait until `TART_HOME='<that folder>' tart list` shows nothing running and mayfly has finished the base, then install. Nothing was changed",
+                home.display()
             ),
             Self::AlreadyRuns(state) => write!(
                 f,
@@ -936,6 +977,62 @@ fn swap(
         })
 }
 
+/// Refuses to leave a base being built: its VM is in no attempt, so no answer about VMs counts
+/// it, and the daemon installed next would forget its record and leave it running. Only while the
+/// old folder is there; a renamed one takes its build with it. A registry that does not read is
+/// the start's to judge. Pinned by
+/// `tests/service.rs::should_refuse_to_move_the_tart_home_when_a_base_is_being_built`.
+fn none_being_built(new: &Whereabouts, old: Option<&Record>) -> Result<(), ServiceError> {
+    let Some(before) = old.and_then(|record| record.daemons.last()) else {
+        return Ok(());
+    };
+    if before.tart_home == new.tart_home || !before.tart_home.exists() {
+        return Ok(());
+    }
+    let bases = BaseRecords::open(new.state_dir.join("images").join("bases.json"));
+    let building = bases.read().ok().and_then(|record| {
+        record.bases.into_iter().find(|(_, entry)| {
+            matches!(
+                entry.state,
+                BaseState::Cloning | BaseState::Customizing | BaseState::Verifying
+            )
+        })
+    });
+    match building {
+        Some((name, _)) => Err(ServiceError::BaseBeingBuilt {
+            name,
+            home: before.tart_home.clone(),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Refuses, before the running daemon is touched, places where the new one would refuse to start
+/// for want of its epoch floor (ADR 0026), as after an edit of `tart_home`: missing beside
+/// recorded bases, or one that does not read. Pinned by
+/// `tests/service.rs::should_leave_the_daemon_running_when_the_new_tart_home_has_no_floor` and
+/// `should_leave_the_daemon_running_when_the_floor_does_not_read`.
+fn has_floor(new: &Whereabouts, old: Option<&Record>) -> Result<(), ServiceError> {
+    let floor = FloorFile::in_home(&new.tart_home);
+    match floor.stored() {
+        Ok(Some(_)) => return Ok(()),
+        Ok(None) => {}
+        Err(error) => return Err(ServiceError::FloorUnreadable(error)),
+    }
+    let bases = BaseRecords::open(new.state_dir.join("images").join("bases.json"));
+    let Some(evidence) = daemon::recorded_bases(&bases) else {
+        return Ok(());
+    };
+    Err(ServiceError::NoFloor {
+        floor: floor.path().to_path_buf(),
+        evidence,
+        before: old
+            .and_then(|record| record.daemons.last())
+            .map(|daemon| daemon.tart_home.clone())
+            .filter(|before| *before != new.tart_home),
+    })
+}
+
 /// `mayfly service install`. Nothing is written when the configuration, a program, a
 /// directory or the socket path is one `mayflyd` would refuse, or a `mayflyd` that is not this
 /// service holds the state directory; and nothing that is there is written over unless it is
@@ -1032,6 +1129,8 @@ pub fn install(
     {
         none_abandoned(&record.daemons, Some(&new), None, &record.config, vms)?;
     }
+    has_floor(&new, old.as_ref())?;
+    none_being_built(&new, old.as_ref())?;
     if let Some(temp) = clear_staged(&plist, old.as_ref())? {
         return Err(ServiceError::Foreign(temp));
     }

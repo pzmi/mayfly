@@ -6,7 +6,7 @@ use mayfly_fake_github::Flow;
 use mayfly_testkit_shared::poll;
 use serde_json::Value;
 
-use crate::harness::{Reaped, World};
+use crate::harness::{Events, Reaped, World};
 use crate::scale_set::{ALLOWED, Waiting, await_runner, finish, setup};
 
 /// The local image base's name in the world's `TART_HOME`, and every name `tart list` shows that
@@ -183,4 +183,127 @@ fn should_name_the_failing_image_listing_until_it_answers_when_recovery_waits_fo
     let stopped = daemon.terminate();
     drop(reaped);
     assert_eq!(stopped.code, Some(0), "SIGTERM is a clean stop");
+}
+
+/// A daemon that ran one job on `world`'s `TART_HOME`, then was drained and stopped: what every
+/// procedure of the runbook's "Moving the Tart folder" starts from.
+fn ran_drained_and_stopped(world: &World) -> Waiting {
+    let first = world.github.queue(1, "site", "push", "");
+    let daemon = world.start();
+    let ran = run_job(world, first, &[]);
+    assert!(world.mayfly(&["host", "drain"]).status.success());
+    poll::wait_until(
+        world.budget.waits(),
+        "no VM left, in mayfly vm list",
+        || {
+            let listed = world.mayfly(&["vm", "list", "--json"]).stdout;
+            serde_json::from_slice::<Value>(&listed)
+                .is_ok_and(|listed| listed["vms"].as_array().is_some_and(Vec::is_empty))
+        },
+    );
+    assert_eq!(daemon.terminate().code, Some(0));
+    ran
+}
+
+/// Starts again, resumes the host and runs a second job; the journal's events afterwards.
+fn resumed_and_ran(world: &World, earlier: &Waiting) -> Events {
+    let daemon = world.start();
+    assert!(world.mayfly(&["host", "resume"]).status.success());
+    let second = world.github.queue(2, "site", "push", "");
+    let again = run_job(world, second, &[&earlier.vm]);
+    assert!(world.github.finished(second, "succeeded"));
+    assert_ne!(again.vm, earlier.vm);
+    let events = world.events();
+    assert_eq!(daemon.terminate().code, Some(0));
+    events
+}
+
+#[test]
+fn should_run_again_on_a_new_tart_home_when_the_floor_is_copied_into_it() {
+    // given: a drained and stopped host, and its config edited to an empty folder
+    let world = World::new(&setup(Flow::Direct, 1, ALLOWED));
+    let reaped = Reaped(&world);
+    let ran = ran_drained_and_stopped(&world);
+    let old = world.tart_home();
+    let new = world.state().join("tart-new");
+    let _leash = world.new_tart_home(&new);
+    world.move_tart_home(&new);
+
+    // when: it is started as it is, then with the floor copied over
+    let refused = world.start_unready();
+    let refused = refused.exited(world.budget.waits(), "the start refused");
+    let why = world.daemon_output();
+    let floor = "mayfly-epoch-floor.json";
+    std::fs::copy(old.join(floor), new.join(floor)).expect("the floor copied");
+    let events = resumed_and_ran(&world, &ran);
+
+    // then: the first start was refused for the floor; with it, the base was recorded lost,
+    // built again in the new folder, and a job ran; the old folder kept its base
+    assert_eq!(refused.code, Some(1), "{why}");
+    assert!(why.contains("Only if you have just edited it"), "{why}");
+    assert_eq!(events.payloads("base_lost").count(), 1);
+    assert_eq!(events.payloads("image_materialised").count(), 2);
+    let kept = old
+        .join("vms")
+        .read_dir()
+        .expect("the old folder's VMs")
+        .any(|entry| entry.is_ok_and(|e| e.file_name().to_string_lossy().starts_with("mfb-")));
+    assert!(kept, "the old folder keeps its base");
+    drop(reaped);
+}
+
+#[test]
+fn should_run_on_the_same_base_when_the_tart_home_is_renamed() {
+    // given: a drained and stopped host
+    let world = World::new(&setup(Flow::Direct, 1, ALLOWED));
+    let reaped = Reaped(&world);
+    let ran = ran_drained_and_stopped(&world);
+    let (base, _) = base_and_image(&world);
+
+    // when: the folder is renamed on its volume and the config follows
+    let new = world.state().join("tart-renamed");
+    std::fs::rename(world.tart_home(), &new).expect("renamed");
+    world.move_tart_home(&new);
+    let events = resumed_and_ran(&world, &ran);
+
+    // then: nothing was lost or built again
+    assert_eq!(events.payloads("base_lost").count(), 0);
+    assert_eq!(events.payloads("image_materialised").count(), 1);
+    assert_eq!(base_and_image(&world).0, base);
+    drop(reaped);
+}
+
+#[test]
+fn should_build_the_base_again_when_a_quarantined_entry_and_its_vm_are_removed() {
+    // given: a stopped host whose one base is quarantined. No daemon starts between this and
+    // the removal, so this pins the way out, not the refusal of a quarantined base
+    // (`tests/tart/images.rs` of the adapter does)
+    let world = World::new(&setup(Flow::Direct, 1, ALLOWED));
+    let reaped = Reaped(&world);
+    let ran = ran_drained_and_stopped(&world);
+    let (base, _) = base_and_image(&world);
+    let registry = world.state().join("images").join("bases.json");
+    let read = || -> Value {
+        serde_json::from_slice(&std::fs::read(&registry).expect("the registry")).expect("json")
+    };
+    let mut record = read();
+    record["bases"][&base]["state"] = "quarantined".into();
+    record["bases"][&base]["quarantine"] = "integrity_changed".into();
+    std::fs::write(&registry, record.to_string()).expect("quarantined");
+
+    // when: the runbook's way out, the VM and then the entry
+    world.tart(&["delete", &base]);
+    let mut record = read();
+    record["bases"]
+        .as_object_mut()
+        .expect("the bases")
+        .remove(&base);
+    std::fs::write(&registry, record.to_string()).expect("the entry removed");
+    let events = resumed_and_ran(&world, &ran);
+
+    // then: the base was recorded lost, built again, and a job ran on it
+    assert_eq!(events.payloads("base_lost").count(), 1);
+    assert_eq!(events.payloads("image_materialised").count(), 2);
+    assert_eq!(read()["bases"][&base]["state"], "ready");
+    drop(reaped);
 }

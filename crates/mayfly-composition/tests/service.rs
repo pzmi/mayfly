@@ -452,6 +452,164 @@ fn should_replace_its_own_service_only_when_asked() {
     );
 }
 
+/// Writes the state directory's base registry with one base in `state`.
+fn record_a_base(world: &World, state: &str) {
+    let images = world.state().join("images");
+    ok(std::fs::create_dir(&images));
+    set_mode(&images, 0o700);
+    let digest = format!("sha256:{}", "a".repeat(64));
+    write(
+        &images.join("bases.json"),
+        &format!(
+            r#"{{"v":1,"bases":{{"mfb-aaaaaaaaaaaa-r2.330.0":{{"base_id":"{id}","deployment_id":"d","source_ref":"r@{digest}","source_digest":"{digest}","tart_version":"2.28.0","runner_version":"2.330.0","runner_sha256":"{id}","build_recipe_version":1,"state":"{state}","vm_mac":null,"vm_file_identity":null,"final_fingerprint":null,"signature":{{"policy":"digest_only","result":"not_checked"}},"clones":{{}}}}}}}}"#,
+            id = "0".repeat(32),
+        ),
+        0o600,
+    );
+}
+
+/// Installed, then `[provider] tart_home` pointed at a new private folder, a replacement asked.
+fn installed_then_moved(world: &mut World, launchd: &mut Fake) -> PathBuf {
+    ok(world.install(launchd));
+    let new = world.dir.path().join("moved");
+    ok(std::fs::create_dir(&new));
+    set_mode(&new, 0o700);
+    let text = ok(std::fs::read_to_string(&world.request.config));
+    write(
+        &world.request.config,
+        &format!("{text}\n[provider]\ntart_home = \"{}\"\n", new.display()),
+        0o644,
+    );
+    world.request.replace = true;
+    new
+}
+
+#[test]
+fn should_leave_the_daemon_running_when_the_floor_does_not_read() {
+    // given: the new folder holds a floor cut short
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let new = installed_then_moved(&mut world, &mut launchd);
+    write(&new.join("mayfly-epoch-floor.json"), "{\"v\":1,", 0o600);
+
+    // when
+    let refused = world.install(&mut launchd);
+
+    // then
+    assert!(
+        matches!(refused, Err(ServiceError::FloorUnreadable(_))),
+        "{refused:?}"
+    );
+    assert_eq!(launchd.calls, ["bootstrap"]);
+}
+
+#[test]
+fn should_refuse_to_move_the_tart_home_when_a_base_is_being_built() {
+    // given: the old folder there, a base in its first boot, the floor copied
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let new = installed_then_moved(&mut world, &mut launchd);
+    let old = world.state().join("tart");
+    ok(std::fs::create_dir(&old));
+    set_mode(&old, 0o700);
+    record_a_base(&world, "customizing");
+    write(
+        &new.join("mayfly-epoch-floor.json"),
+        r#"{"v":1,"epoch":1}"#,
+        0o600,
+    );
+
+    // when
+    let refused = world.install(&mut launchd);
+
+    // then
+    assert!(
+        matches!(refused, Err(ServiceError::BaseBeingBuilt { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(launchd.calls, ["bootstrap"]);
+}
+
+#[test]
+fn should_install_for_a_renamed_tart_home_when_the_service_was_uninstalled_first() {
+    // given: installed, one base and its floor, then uninstalled while the daemon could say it
+    // has no VM, and the folder renamed
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    ok(world.install(&mut launchd));
+    let old = world.state().join("tart");
+    ok(std::fs::create_dir(&old));
+    set_mode(&old, 0o700);
+    write(
+        &old.join("mayfly-epoch-floor.json"),
+        r#"{"v":1,"epoch":1}"#,
+        0o600,
+    );
+    record_a_base(&world, "ready");
+    ok(world.uninstall(&mut launchd));
+    let new = world.state().join("renamed");
+    ok(std::fs::rename(&old, &new));
+    let text = ok(std::fs::read_to_string(&world.request.config));
+    write(
+        &world.request.config,
+        &format!("{text}\n[provider]\ntart_home = \"{}\"\n", new.display()),
+        0o644,
+    );
+    world.vms = Err("no daemon answers".to_owned());
+
+    // when
+    let installed = world.install(&mut launchd);
+
+    // then: nothing asked of the stopped daemon, and the floor went with the folder
+    assert!(matches!(installed, Ok(Installed::New)), "{installed:?}");
+}
+
+#[test]
+fn should_leave_the_daemon_running_when_the_new_tart_home_has_no_floor() {
+    // given: installed, one base recorded, then `tart_home` edited to a folder with no floor
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    ok(world.install(&mut launchd));
+    let first = ok(std::fs::read(world.plist()));
+    record_a_base(&world, "ready");
+    let new = world.dir.path().join("moved");
+    ok(std::fs::create_dir(&new));
+    set_mode(&new, 0o700);
+    let text = ok(std::fs::read_to_string(&world.request.config));
+    write(
+        &world.request.config,
+        &format!("{text}\n[provider]\ntart_home = \"{}\"\n", new.display()),
+        0o644,
+    );
+    world.request.replace = true;
+
+    // when: replaced without the floor, then with it copied over
+    let refused = world.install(&mut launchd);
+    let kept = ok(std::fs::read(world.plist()));
+    let calls = launchd.calls.clone();
+    write(
+        &new.join("mayfly-epoch-floor.json"),
+        r#"{"v":1,"epoch":1}"#,
+        0o600,
+    );
+    let replaced = ok(world.install(&mut launchd));
+
+    // then: nothing was unloaded or rewritten by the refusal, which names both folders
+    let message = refused.map(|_| ()).map_err(|e| e.to_string());
+    let old = world.state().join("tart");
+    assert!(
+        message
+            .as_ref()
+            .is_err_and(|m| m.contains("1 recorded base(s)")
+                && m.contains(&format!("from {}", old.display()))
+                && m.contains(&new.join("mayfly-epoch-floor.json").display().to_string())),
+        "{message:?}"
+    );
+    assert_eq!(kept, first);
+    assert_eq!(calls, ["bootstrap"]);
+    assert_eq!(replaced, Installed::Replaced);
+}
+
 #[test]
 fn should_leave_a_plist_when_install_did_not_write_it() {
     // given: a file of somebody's at the plist's path, then a link there

@@ -349,6 +349,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | OPS-11 | Escape control characters in paths shown to an operator | OPS-10 | sonnet | |
 | OPS-12 | Refuse a configuration or manifest someone else may have written; warn about the folders | OPS-10 | sonnet | |
 | OPS-13 | A contract suite for `mayfly doctor` | OPS-01 | opus | |
+| OPS-14 | A pulled image no pool needs is deleted; before IMG-05 and a first release | OPS-01C | opus | |
 | TART-01 | Tart 2.28.0 → 2.41.1: re-check the CLI, fake-tart parity | DP-07 | opus | |
 | DEP-01 | Dependency and tool refresh | — | sonnet | |
 | HW-01X | `cargo xtask hw01`: real-Tart checks from a terminal | DP-05, DP-07, SEC-02 | opus | |
@@ -2725,6 +2726,14 @@ Five commits:
 Commits 1 to 3 and 5 block the release. IMG-05 reuses `retry_delay` with a 15-minute floor, since the old
 base keeps serving. ADR 0025 gets a note on the residual risk it describes.
 
+**A way out for a quarantined base** (to build with this card or right after it): nothing in the product
+clears a `quarantined` entry of the base registry. No clone is made from the base, eviction refuses
+it, materialise refuses it (so a failure of this card retries for ever), and neither `status` nor
+`doctor` names it. Missing: the base and its reason in `status` and `doctor`, and an operator command
+that releases it (delete on proof, or forget the entry and leave the VM), a destructive step for
+the owner to ask for. Until then the runbook removes the VM and the entry by hand with `mayflyd`
+stopped.
+
 #### CP-27 Preparing a base takes its room
 Open; from CP-18's review; before HW-03. Cites: I33; ADR 0024; CP-18. The orchestrator's decision with an
 advisor (2026-12-24). Preparing a base boots a VM, but the ledger counts only its disk, a gap against I33:
@@ -4937,7 +4946,8 @@ Eight commits, each safe alone:
 5. Adapter: a composite over one `TartProvider` and guest transport per home (clones to the
    current home; an operation acts only where exactly one home lists the name, every home
    readable), an ordered list of shim directories, a base registry per home (restored on a move
-   back), an epoch floor per home (all raised before an effect). The highest floor in the places
+   back; until then the runbook tells a user who goes back to a folder to delete its `mfb-*`
+   first, as that sentence's reason ends here), an epoch floor per home (all raised before an effect). The highest floor in the places
    history counts beside the homes' floor files: a journal below it is never trusted, so a home
    that is unmounted while an old journal is restored does not lower it, and a home that returns
    with a higher floor ends the session. The history's floor is raised before each effect, not
@@ -4954,11 +4964,18 @@ Eight commits, each safe alone:
    matching) and keeps the rest, so a reinstall still knows about homes that may hold VMs, and
    `doctor` lists them. It never removes an abandoned home's entry or the highest floor.
    Several old homes at once (the model has one) are tested here: each is drained on its own.
+   **From the runbook's move (commit 4's procedures), decide here:** an old home recorded by this
+   build whose folder was deleted on the runbook's advice can never be listed, so it must not keep
+   admission closed (no release has shipped either way); and the refusals a move meets today,
+   `service install`'s `has_floor` and `BaseBeingBuilt`, `FloorMissing`, and the runbook's "Moving
+   the Tart folder", change with this commit. Keep the refusal where the history says the folder
+   once held a floor.
 7. Lift it for a `state_dir` change by adopting the state: both old locks, `VACUUM INTO` a copy of
    the journal, copy `images/`, `host-id` renamed in last, a `moved-to` tombstone in the old
    directory; shims stay where they are and are searched. A target holding another host's journal
    is a proven refusal.
-8. Abandonment: `install --replace --leave-vms` marks the old home; the next recovery records each
+8. Abandonment: `install --replace --leave-vms` marks the old home (and refuses when the old
+   home's id and file identity are those of the new one: a renamed folder is not abandoned); the next recovery records each
    attempt whose VM no remaining home lists with a new `Abandon` command
    (`AttemptLost{HomeAbandoned}`), **before** the inventory is recorded, else it reads as
    `VmVanished`. Until this lands, a home gone for good keeps admission closed, which is safe.
@@ -5427,6 +5444,42 @@ Accept: one suite over the list of checks, so that a new one is in it without be
 check driven through its faults against fakes and temporary folders (never a real `tart`, `launchctl` or
 `sudo`); suggested commands taken from the printed text and run, not rebuilt by the test; for each
 promise, a deliberately broken check that the suite fails.
+
+#### OPS-14 A pulled image no pool needs is deleted
+Open; after OPS-01C (commit 4); before IMG-05 (both edit `formal/image_store.qnt`); before a first
+release, as an entry written without its origin can never be deleted automatically. Cites: ADR 0087
+(amendment proposed with commit 5 below), 0039 (decision 2). Decided by the orchestrator with an
+advisor (2026-12-24); not the owner's decision.
+
+Today eviction deletes only the base: a pulled image and its registry entry stay for good.
+
+- **Control plane:** `RequestEviction` also from an idle `Pulled` or `Failed` placement. Evict when no
+  pool pins it, no lease references it, nothing is pending and it is not a pool's previous pin. A
+  previous pin goes, oldest first, only when a pull or materialise of a current pin on that host was
+  refused for disk.
+- **Protocol (next minor):** optional `EvictImage.release_image`, the digest, scope placement only; an
+  older data plane ignores it. The data plane infers no digest from a base's name.
+- **Registry (additive):** `ImageEntry.origin`, `created` only when a complete OCI listing did not name
+  the reference and its cache folder was absent before `tart pull`, else `found`; `releasing`, written
+  before the delete. `found` or absent is never deleted automatically.
+- **Proof before `tart delete <repository>@<digest>`,** under the digest's and the admission lock: the
+  entry reads and its `source_ref` is the configured repository at that digest; `origin` is `created`;
+  no base entry in any state has this source digest; a real folder whose stamps match the record; no
+  link in the repository's cache folder resolves to it; a complete OCI listing names it. Then
+  `releasing`, delete, absence from a complete listing, drop the entry and its manifest. A failed
+  check keeps the image and says why. `recover` finishes a `releasing` entry only if the proof still
+  holds.
+- **Model first:** image entry absent, created or found; releasing, tagged, pinned, a second base;
+  invariants `imageDeletedOnlyWhenCreatedUnusedUntagged`, `noImageDeleteWhileBaseRecorded`,
+  `noImageDeleteWhilePinnedOrPrevious`, `releaseOnlyOnControlPlaneRequest`; a scenario that an
+  unpinned image is in the end gone; negative controls (by prefix, a quarantined base, a found entry).
+- **User:** no setting. `status` counts images in use, kept for rollback and not removed; `doctor`
+  `image_cache` warns and names the manual command; one WARNING `image_kept_unproven` per entry.
+- Commits: model; registry fields, release, contract cases with a broken store and fake-tart's gc;
+  protocol field; control plane; status, doctor, runbook, the ADR 0087 amendment (proposed) and a note
+  on ADR 0039.
+- Limits: entries already on hosts stay until removed by hand; APFS sharing and the installed Tart's gc
+  are to confirm in HW-01; an unpinned `Failed` placement is evictable, not retried (CP-31).
 
 #### TART-01 Tart 2.28.0 → 2.41.1
 Cites: plan §8.2, ADR 0039, ADR 0087. Tart moved to github.com/openai/tart (licence FSL-1.1,

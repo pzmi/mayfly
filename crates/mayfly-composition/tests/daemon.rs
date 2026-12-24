@@ -1000,7 +1000,9 @@ fn should_refuse_to_start_when_the_floor_is_missing_beside_our_vms() {
     assert_eq!(started.status.code(), Some(1));
     let report = String::from_utf8_lossy(&started.stderr);
     assert!(
-        report.contains("epoch floor") && report.contains("mf-leftover"),
+        report.contains("epoch floor")
+            && report.contains("mf-leftover")
+            && report.contains("If this folder has been used before"),
         "{report}"
     );
     assert_eq!(
@@ -1244,6 +1246,122 @@ fn should_stop_with_exit_one_when_the_link_is_lost_before_recovery_completes() {
     assert_eq!(error.exit_code(), 1);
     let readies: Vec<Ready> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
     assert!(readies.is_empty(), "no run was ready: {readies:?}");
+}
+
+/// The places the service is installed for, over `world`'s state directory and `tart_home`.
+fn installed_at(world: &World, tart_home: PathBuf) -> Whereabouts {
+    Whereabouts {
+        state_dir: world.state(),
+        tart_home,
+        socket: world.state().join("mayfly.sock"),
+    }
+}
+
+/// Runs the service's daemon until its ready line, and until the history has seen a floor in
+/// its `TART_HOME`.
+fn served_until_noted(world: &World, installed: Whereabouts) {
+    let shutdown = Shutdown::new();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let home = installed.tart_home.clone();
+    let script = async {
+        if next_ready(&mut rx).await.is_some() {
+            let (user, home) = (world.path("home"), home.clone());
+            tokio::task::spawn_blocking(move || {
+                mayfly_testkit_shared::poll::wait_until(BOUND, "the floor in the history", || {
+                    places::read(&user, effective_uid())
+                        .ok()
+                        .flatten()
+                        .is_some_and(|history| {
+                            history
+                                .places
+                                .iter()
+                                .any(|used| used.tart_home == home && used.floor.is_some())
+                        })
+                });
+            })
+            .await
+            .expect("the wait");
+            shutdown.cancel();
+        }
+    };
+    let ran = in_process_installed(
+        world,
+        Some(installed),
+        &Seams::default(),
+        &shutdown,
+        script,
+        tx,
+    );
+    assert!(ran.is_ok(), "{ran:?}");
+}
+
+/// Runs the service's daemon beside a base registry that does not read, and says why it
+/// refused to start.
+fn why_refused(world: &World, installed: Whereabouts) -> String {
+    let images = world.state().join("images");
+    std::fs::create_dir_all(&images).expect("the images folder");
+    std::fs::write(images.join("bases.json"), "no registry").expect("the registry");
+    let shutdown = Shutdown::new();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let ran = in_process_installed(
+        world,
+        Some(installed),
+        &Seams::default(),
+        &shutdown,
+        async {},
+        tx,
+    );
+    match ran {
+        Err(error @ DaemonError::FloorMissing { .. }) => error.to_string(),
+        other => format!("not refused for the floor: {other:?}"),
+    }
+}
+
+/// Points the config's `tart_home` at a new folder, which this returns.
+fn edit_tart_home(world: &World) -> PathBuf {
+    let new = world.state().join("tart-new");
+    let line = |home: &Path| format!("tart_home = \"{}\"", home.display());
+    let config = std::fs::read_to_string(world.config()).expect("the config");
+    let old = line(&world.tart_home());
+    assert!(config.contains(&old), "{old}");
+    std::fs::write(world.config(), config.replace(&old, &line(&new))).expect("the config");
+    new
+}
+
+#[test]
+fn should_name_the_folder_before_when_no_session_ran_in_this_one() {
+    // given: the service ran in one folder; then installed for an empty one
+    let world = World::new(true);
+    served_until_noted(&world, installed_at(&world, world.tart_home()));
+    let new = edit_tart_home(&world);
+
+    // when
+    let why = why_refused(&world, installed_at(&world, new));
+
+    // then
+    let old = format!("was {} until now", world.tart_home().display());
+    assert!(why.contains(&old), "{why}");
+}
+
+#[test]
+fn should_not_name_an_older_folder_when_this_one_held_a_floor() {
+    // given: the service ran in one folder, then one session in another, whose floor is lost
+    let world = World::new(true);
+    served_until_noted(&world, installed_at(&world, world.tart_home()));
+    let new = edit_tart_home(&world);
+    std::fs::create_dir(&new).expect("the new folder");
+    set_mode(&new, 0o700);
+    let floor = "mayfly-epoch-floor.json";
+    std::fs::copy(world.tart_home().join(floor), new.join(floor)).expect("the floor copied");
+    served_until_noted(&world, installed_at(&world, new.clone()));
+    std::fs::remove_file(new.join(floor)).expect("the floor lost");
+
+    // when
+    let why = why_refused(&world, installed_at(&world, new));
+
+    // then
+    assert!(why.contains("This folder held a floor"), "{why}");
+    assert!(!why.contains("until now"), "{why}");
 }
 
 #[test]
