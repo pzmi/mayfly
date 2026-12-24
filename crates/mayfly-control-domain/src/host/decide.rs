@@ -58,7 +58,7 @@ pub fn decide(state: &HostState, command: Command<HostCommand>) -> Decision {
     if run_epoch < state.epoch {
         return Err(HostRejection::StaleRun);
     }
-    let events = decide_registered(state, actor, body)?;
+    let events = decide_registered(state, run_epoch, actor, body)?;
     Ok(with_epoch(state.epoch, run_epoch, events))
 }
 
@@ -74,13 +74,18 @@ fn with_epoch(stored: Epoch, run_epoch: Epoch, events: Vec<HostEvent>) -> Vec<Ho
     all
 }
 
-fn decide_registered(state: &HostState, actor: Actor, body: HostCommand) -> Decision {
+fn decide_registered(
+    state: &HostState,
+    run_epoch: Epoch,
+    actor: Actor,
+    body: HostCommand,
+) -> Decision {
     match body {
         HostCommand::RegisterHost { .. } => Err(HostRejection::AlreadyRegistered),
         HostCommand::RecordCapacityReport {
             report_id,
             capacity,
-        } => Ok(decide_report(state, report_id, capacity)),
+        } => Ok(decide_report(state, (run_epoch, report_id), capacity)),
         HostCommand::ApplyPoolTerms(terms) => decide_terms(state, terms),
         HostCommand::ReserveSlot(reserve) => decide_reserve(state, reserve),
         HostCommand::GrantActivation { attempt_id } => decide_grant(state, attempt_id),
@@ -123,22 +128,25 @@ fn decide_registered(state: &HostState, actor: Actor, body: HostCommand) -> Deci
     }
 }
 
-/// ADR 0024: a newer report is applied; an older (or the same) `report_id` is ignored, so a
-/// stale report never widens what the host allocates within. Pinned by
-/// `tests/host/rules.rs::should_never_allocate_beyond_the_newer_report_when_a_stale_one_arrives`.
+/// ADR 0024: a newer report is applied; an older one (or the same) is ignored, so a stale report
+/// never widens what the host allocates within. `order` is the run epoch it came under, then its
+/// id: every data-plane process numbers its reports from 1 again, and the id alone would ignore
+/// all of a restarted one's (CP-19). Pinned by
+/// `tests/host/rules.rs::should_never_allocate_beyond_the_newer_report_when_a_stale_one_arrives`
+/// and `should_apply_the_first_report_of_a_newer_epoch_when_the_last_ones_id_was_higher`.
 fn decide_report(
     state: &HostState,
-    report_id: u64,
+    order: (Epoch, u64),
     capacity: capacity::ReportedCapacity,
 ) -> Vec<HostEvent> {
     if state
         .capacity
-        .is_some_and(|applied| report_id <= applied.report_id)
+        .is_some_and(|applied| order <= applied.order())
     {
         return vec![];
     }
     vec![HostEvent::CapacityReportApplied(CapacityReportApplied {
-        report_id,
+        report_id: order.1,
         capacity,
     })]
 }
@@ -376,6 +384,8 @@ pub fn evolve(mut state: HostState, event: &HostEvent) -> HostState {
         }
         HostEvent::CapacityReportApplied(e) => {
             state.capacity = Some(AppliedReport {
+                // the epoch of the command that recorded it: `HostEpochAdvanced` comes first
+                epoch: state.epoch,
                 report_id: e.report_id,
                 capacity: e.capacity,
             });

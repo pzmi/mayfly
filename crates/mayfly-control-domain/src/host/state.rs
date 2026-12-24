@@ -101,10 +101,21 @@ pub struct HostPoolTerms {
 /// The last capacity report applied (`CapacityReportApplied`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppliedReport {
-    /// The data plane's report id; an older one is ignored.
+    /// The run epoch it was applied under, its data-plane session's. No event names it: `evolve`
+    /// takes it from the stream's epoch, so a journal written before CP-19 has it too.
+    pub epoch: Epoch,
+    /// The data plane's report id, counted from 1 in each of its processes.
     pub report_id: u64,
     /// Its content.
     pub capacity: ReportedCapacity,
+}
+
+impl AppliedReport {
+    /// What orders reports: the epoch, then the id within it.
+    #[must_use]
+    pub const fn order(&self) -> (Epoch, u64) {
+        (self.epoch, self.report_id)
+    }
 }
 
 /// A cause that closes the host's admission, other than a drain and low disk.
@@ -341,9 +352,10 @@ pub enum HostCommand {
         /// Held back from admission.
         reserves: Resources,
     },
-    /// Apply the data plane's capacity report; an older `report_id` is ignored.
+    /// Apply a capacity report of the data-plane session of the command's run epoch; one older
+    /// than the last applied, by that epoch and then `report_id`, is ignored.
     RecordCapacityReport {
-        /// The report's id, increasing per data-plane session.
+        /// The report's id, increasing within a session.
         report_id: u64,
         /// Its content.
         capacity: ReportedCapacity,

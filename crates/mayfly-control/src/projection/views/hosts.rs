@@ -8,7 +8,7 @@ use mayfly_control_domain::demand::Capacity;
 use mayfly_control_domain::host::{Drain, Host, HostEvent, HostState};
 use mayfly_control_domain::scaleset::{Phase, ScaleSet, ScaleSetEvent, ScaleSetState};
 use mayfly_control_domain::{EventKind, EventSet};
-use mayfly_domain::{PoolName, Resources};
+use mayfly_domain::{Epoch, PoolName, Resources};
 use serde::{Deserialize, Serialize};
 
 use crate::projection::spec::{EventMeta, ProjectionSpec, RowChange, Rows, sync_rows};
@@ -31,6 +31,10 @@ pub struct HostTermsRow {
 pub struct HostRow {
     /// The latest applied report's id: the reconciler allocates within this report only.
     pub report_id: Option<u64>,
+    /// The run epoch it was applied under: it orders reports before the id does (CP-19). Absent
+    /// from rows written by version 1.
+    #[serde(default)]
+    pub report_epoch: Option<Epoch>,
     /// Its content.
     pub report: Option<ReportedCapacity>,
     /// The operator's reserves.
@@ -51,7 +55,8 @@ pub struct Hosts;
 
 impl ProjectionSpec for Hosts {
     const NAME: &'static str = "hosts";
-    const VERSION: u32 = 1;
+    /// 2: `report_epoch` (CP-19); a compatible addition.
+    const VERSION: u32 = 2;
     const SUBSCRIBES: &'static [EventKind] = <HostEvent as EventSet>::KINDS;
     type Source = Host;
     type Row = HostRow;
@@ -67,6 +72,7 @@ impl ProjectionSpec for Hosts {
         }
         let row = HostRow {
             report_id: after.capacity.map(|r| r.report_id),
+            report_epoch: after.capacity.map(|r| r.epoch),
             report: after.capacity.map(|r| r.capacity),
             reserves: after.reserves,
             admission_open: after.gate.is_open(),

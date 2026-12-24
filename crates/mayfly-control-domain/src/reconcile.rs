@@ -159,7 +159,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mayfly_domain::{AttemptId, HostId, ImageDigest, Millis, PoolName, Resources};
+use mayfly_domain::{AttemptId, Epoch, HostId, ImageDigest, Millis, PoolName, Resources};
 
 use crate::attempt::{GuestOs, RetireReason};
 use crate::capacity::{
@@ -274,6 +274,8 @@ pub struct HostTerms {
 /// A host's latest applied capacity report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostReport {
+    /// The run epoch it was applied under: it orders reports before the id does.
+    pub epoch: Epoch,
     /// The data plane's report id.
     pub report_id: u64,
     /// Its content.
@@ -354,8 +356,8 @@ pub struct PassMemory {
     pub unstarted_since: BTreeMap<AttemptId, Millis>,
     /// The refusals already read, by attempt: the revision of each.
     pub refusals: BTreeMap<AttemptId, u64>,
-    /// Hosts held after a refusal, with the report id in force when it was read.
-    pub held: BTreeMap<HostId, u64>,
+    /// Hosts held after a refusal, with the epoch and id of the report in force when it was read.
+    pub held: BTreeMap<HostId, (Epoch, u64)>,
 }
 
 /// Everything [`plan_pass`] reads.
@@ -521,8 +523,10 @@ const fn wire_mode(mode: PoolMode, safe_mode: bool) -> WireMode {
     }
 }
 
-fn report_id(host: &HostView) -> u64 {
-    host.report.map_or(0, |r| r.report_id)
+/// Which report of `host` is in force, in the order they are applied (CP-19).
+fn report_order(host: &HostView) -> (Epoch, u64) {
+    host.report
+        .map_or((Epoch::new(0), 0), |r| (r.epoch, r.report_id))
 }
 
 /// Whether `pool`'s pinned image has its base materialised on `host` (P17): only then is the
@@ -775,7 +779,7 @@ fn read_refusals(hosts: &[HostView], before: &PassMemory) -> PassMemory {
                 && memory.refusals.get(&lease.attempt_id) != Some(&revision)
             {
                 memory.refusals.insert(lease.attempt_id, revision);
-                memory.held.insert(host.host_id.clone(), report_id(host));
+                memory.held.insert(host.host_id.clone(), report_order(host));
             }
         }
     }
@@ -784,7 +788,7 @@ fn read_refusals(hosts: &[HostView], before: &PassMemory) -> PassMemory {
         hosts
             .iter()
             .find(|h| &h.host_id == host_id)
-            .is_some_and(|h| report_id(h) <= *at)
+            .is_some_and(|h| report_order(h) <= *at)
     });
     memory
 }
@@ -1139,7 +1143,7 @@ fn starts(
     hosts: &[HostView],
     pool_of: &BTreeMap<&PoolName, &PoolView>,
     releases: &[PassCommand],
-    held: &BTreeMap<HostId, u64>,
+    held: &BTreeMap<HostId, (Epoch, u64)>,
 ) -> Vec<PassCommand> {
     let released: BTreeSet<AttemptId> = releases
         .iter()

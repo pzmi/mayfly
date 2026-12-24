@@ -384,6 +384,7 @@ mod tests {
     fn host_row(open: bool) -> HostRow {
         HostRow {
             report_id: None,
+            report_epoch: None,
             report: None,
             reserves: Resources::new(0, 0),
             admission_open: true,

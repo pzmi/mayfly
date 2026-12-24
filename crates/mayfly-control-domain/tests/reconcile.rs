@@ -13,7 +13,7 @@ use mayfly_control_domain::reconcile::{
     HostReport, HostTerms, HostView, LeaseView, Pass, PassCommand, PassInputs, PassMemory,
     PoolView, RunnerStage, ScaleSetView, Settings, exact, not_asked, plan_pass, stopping_pass,
 };
-use mayfly_domain::{AttemptId, HostId, ImageDigest, Millis, PoolName, Resources, Sample};
+use mayfly_domain::{AttemptId, Epoch, HostId, ImageDigest, Millis, PoolName, Resources, Sample};
 use proptest::prelude::*;
 
 const GIB: u64 = 1 << 30;
@@ -33,6 +33,7 @@ const fn demand(waiting: u32) -> CapacityPolicy {
 
 fn report(id: u64, memory_gib: u64, slots: u32) -> HostReport {
     HostReport {
+        epoch: Epoch::FIRST,
         report_id: id,
         capacity: ReportedCapacity {
             total: Resources::new(memory_gib * GIB, 1000 * GIB),
@@ -300,6 +301,32 @@ fn should_hold_the_host_until_a_newer_report_when_the_data_plane_refuses_insuffi
     assert!(reserves(&still.commands).is_empty());
     assert_eq!(reserves(&reread.commands).len(), 2);
     assert!(reread.memory.held.is_empty());
+}
+
+#[test]
+fn should_end_the_hold_when_a_newer_epochs_report_has_a_lower_id() {
+    // given: a refusal read while report 500 of epoch 1 was in force holds the host
+    let mut h = host("h1", &[("lin", 8)]);
+    let mut refused = lease(1, "lin", RunnerStage::Preparing);
+    refused.refusal = Some(7);
+    h.leases = vec![refused];
+    h.report = Some(report(500, 64, 8));
+    let first = inputs(vec![h], vec![linux("lin", Some(3))]);
+    let held = plan_pass(&first);
+
+    // when: the restarted data plane's first report, id 1, is in force
+    let mut restarted = first.clone();
+    restarted.hosts[0].report = Some(HostReport {
+        epoch: Epoch::new(2),
+        ..report(1, 64, 8)
+    });
+    restarted.memory = held.memory.clone();
+    let reread = plan_pass(&restarted);
+
+    // then
+    assert!(reserves(&held.commands).is_empty());
+    assert!(reread.memory.held.is_empty());
+    assert_eq!(reserves(&reread.commands).len(), 2);
 }
 
 #[test]

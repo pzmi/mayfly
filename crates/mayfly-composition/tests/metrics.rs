@@ -147,6 +147,7 @@ fn attempts() -> Vec<AttemptRow> {
 fn fleet() -> Fleet {
     let host = HostRow {
         report_id: None,
+        report_epoch: None,
         report: None,
         reserves: Resources::new(0, 0),
         admission_open: false,

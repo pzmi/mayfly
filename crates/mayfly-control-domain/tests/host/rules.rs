@@ -6,7 +6,7 @@ use mayfly_control_domain::capacity::ReportedCapacity;
 use mayfly_control_domain::host::{
     Drain, HostCommand, HostEvent, LeasePhase, ReleaseEvidence, ResourceThreshold,
 };
-use mayfly_domain::Resources;
+use mayfly_domain::{Epoch, Resources};
 
 use super::support::{
     CAUSES, GIB, RECONCILER, apply, at, auto, drain, grant, open_host, outcome, quarantine, reach,
@@ -40,6 +40,33 @@ fn should_never_allocate_beyond_the_newer_report_when_a_stale_one_arrives() {
     );
     assert_eq!(
         outcome(&state, auto(reserve(2, GuestOs::Linux, 4))),
+        "accepted"
+    );
+}
+
+#[test]
+fn should_apply_the_first_report_of_a_newer_epoch_when_the_last_ones_id_was_higher() {
+    // given: report 500 of run 1 left no memory, and another command already came under run 2
+    let none = ReportedCapacity {
+        total: Resources::new(0, 200 * GIB),
+        ..report()
+    };
+    let state = reach([register(), record(500, none)]);
+    let (state, _) = apply(&state, at(2, RECONCILER, terms("pool0", 1, true, 5)))
+        .unwrap_or_else(|r| panic!("{r:?}"));
+
+    // when: the restarted data plane sends its first report, then the same one again
+    let (after, events) =
+        apply(&state, at(2, RECONCILER, record(1, report()))).unwrap_or_else(|r| panic!("{r:?}"));
+    let (_, again) =
+        apply(&after, at(2, RECONCILER, record(1, none))).unwrap_or_else(|r| panic!("{r:?}"));
+
+    // then: it is in force, once, and the host admits again
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(after.capacity.map(|c| c.order()), Some((Epoch::new(2), 1)));
+    assert!(again.is_empty());
+    assert_eq!(
+        outcome(&after, at(2, RECONCILER, reserve(1, GuestOs::Linux, 8))),
         "accepted"
     );
 }

@@ -3,6 +3,8 @@
 
 use mayfly_control::inbox::{Inbox, Recorded, fact_of, inbox_source, refusal, reported_capacity};
 use mayfly_control::journal::{InboxKey, Journal, MessageId};
+use mayfly_control::projection::views::Hosts;
+use mayfly_control::queries;
 use mayfly_control_domain::Actor;
 use mayfly_control_domain::attempt::{
     AttemptCommand, AttemptEvent, Fact, GuestOs, Phase, RefusalReason,
@@ -332,6 +334,71 @@ fn should_admit_nothing_in_a_dimension_when_the_report_lists_it_unknown() {
         Err("insufficient_memory"),
         "nothing admitted there"
     );
+}
+
+/// A report of the session of `epoch` with `memory_gib` for VMs.
+fn sized(epoch: Epoch, report_id: u64, memory_gib: u64) -> Observation {
+    let capacity = Capacity {
+        vm_slots: 4,
+        macos_guests: 2,
+        resources: Resources::new(memory_gib * GIB, 1024 * GIB),
+    };
+    Observation {
+        observation_id: ObservationId::from_u128(u128::from(report_id)),
+        epoch,
+        answers: None,
+        observed_at_dp: Millis::new(5),
+        kind: ObservationKind::CapacityReported(CapacityReport {
+            report_id,
+            totals: capacity,
+            used: Capacity::default(),
+            free: capacity,
+            foreign: Capacity::default(),
+            reasons: std::collections::BTreeSet::new(),
+            unknown: Vec::new(),
+        }),
+    }
+}
+
+#[test]
+fn should_follow_the_open_sessions_reports_when_a_restarted_data_plane_counts_from_one_again() {
+    // given: report 500 of one session, and a run whose data plane has just restarted
+    let kit = kit();
+    kit.host_command(HostCommand::RegisterHost {
+        reserves: Resources::new(0, 0),
+    });
+    let run = Epoch::new(BEFORE.get() + 1);
+    let record = |inbox_epoch: Epoch, observation: &Observation| {
+        block_on(Inbox::new(&kit.store, host(), inbox_epoch).record(observation))
+            .unwrap_or_else(|e| panic!("{e}"))
+    };
+    let in_force = || {
+        kit.host_state()
+            .capacity
+            .map(|c| (c.epoch, c.report_id, c.capacity.total.memory_bytes / GIB))
+    };
+    let _ = record(BEFORE, &sized(BEFORE, 500, 0));
+
+    // when: a late report of the ended session comes before the new session's first, and another
+    // after it
+    let early = record(run, &sized(BEFORE, 501, 32));
+    let before_the_first = in_force();
+    let first = record(run, &sized(run, 1, 64));
+    let late = record(run, &sized(BEFORE, 502, 0));
+
+    // then: both late ones are acked and change nothing; the new session's first report is in
+    // force, in the aggregate and in the row the reconciler reads
+    assert_eq!(before_the_first, Some((BEFORE, 500, 0)));
+    assert_eq!((early.accepted, late.accepted), (0, 0));
+    assert_eq!(late.not_routed, Some("capacity_report_of_another_session"));
+    assert_eq!(first.accepted, 1);
+    assert_eq!(in_force(), Some((run, 1, 64)));
+    let row = block_on(queries::all_rows::<Hosts, _>(&kit.memory))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .into_iter()
+        .map(|(_, row)| (row.report_epoch, row.report_id))
+        .collect::<Vec<_>>();
+    assert_eq!(row, [(Some(run), Some(1))]);
 }
 
 fn about(n: u128, kind: ObservationKind) -> Observation {

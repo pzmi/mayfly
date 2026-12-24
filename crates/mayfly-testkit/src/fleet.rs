@@ -1199,13 +1199,13 @@ fn tripped_before_terms(now: &Snapshot) -> bool {
 struct Checker {
     /// The last generation per slot, and its holder (I02).
     generations: BTreeMap<(HostId, Slot), (Generation, AttemptId)>,
-    /// Hosts held by a data-plane refusal: the applied report id when it was refused, and the
+    /// Hosts held by a data-plane refusal: the applied report when it was refused, and the
     /// step from which the reconciler can read it (the refusal's step plus the read lag).
-    held: BTreeMap<HostId, (u64, usize)>,
+    held: BTreeMap<HostId, ((Epoch, u64), usize)>,
 }
 
-fn report_id_of(host: &HostState) -> u64 {
-    host.capacity.map_or(0, |r| r.report_id)
+fn report_of(host: &HostState) -> (Epoch, u64) {
+    host.capacity.map_or((Epoch::new(0), 0), |r| r.order())
 }
 
 /// I03 from the raw report: the total less foreign use, our base use and the operator's
@@ -1272,7 +1272,7 @@ fn check(
 ) {
     for (host_id, host) in &after.hosts {
         if let Some((at, _)) = checker.held.get(host_id)
-            && report_id_of(host) > *at
+            && report_of(host) > *at
         {
             checker.held.remove(host_id);
         }
@@ -1990,7 +1990,7 @@ pub fn simulate_with(seed: u64, steps: usize, options: SimOptions) -> Simulation
         check(step, &before, &after, &mut checker, &mut sim.violations);
         for host in world.take_refusals() {
             // the reconciler reads it once the projections it reads include this step
-            let at = after.hosts.get(&host).map_or(0, report_id_of);
+            let at = after.hosts.get(&host).map_or((Epoch::new(0), 0), report_of);
             checker.held.insert(host, (at, step + options.lag.max(1)));
             sim.refusals += 1;
         }

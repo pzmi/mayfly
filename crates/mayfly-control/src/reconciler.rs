@@ -1128,6 +1128,7 @@ pub fn inputs_of(
                     .report_id
                     .zip(row.report)
                     .map(|(report_id, capacity)| HostReport {
+                        epoch: row.report_epoch.unwrap_or(Epoch::new(0)),
                         report_id,
                         capacity,
                     }),

@@ -10,15 +10,17 @@ use mayfly_control::journal::{
 use mayfly_control::projection::views::Attempts;
 use mayfly_control::queries;
 use mayfly_control::reconciler::{PassReport, Reconciler, ReconcilerConfig, kick_prepared};
-use mayfly_control::store::{Clock, Committed, stream_of};
-use mayfly_control_domain::Actor;
+use mayfly_control::store::{Clock, Committed, SaveRequest, stream_of};
 use mayfly_control_domain::attempt::{Attempt, GuestOs, Phase, RefusalReason, RetireReason};
 use mayfly_control_domain::demand::WireMode;
-use mayfly_control_domain::host::{Host, ReleaseEvidence};
+use mayfly_control_domain::host::{Host, HostCommand, ReleaseEvidence};
 use mayfly_control_domain::pool::{Pool, PoolCommand};
 use mayfly_control_domain::reconcile::{Pass, PassCommand, PassInputs, plan_pass};
 use mayfly_control_domain::registration::RunnerRegistration;
-use mayfly_domain::{AttemptId, CommandId, EventId, HostId, ImageDigest, Millis, PoolName, Sample};
+use mayfly_control_domain::{Actor, Command};
+use mayfly_domain::{
+    AttemptId, CommandId, Epoch, EventId, HostId, ImageDigest, Millis, PoolName, Sample,
+};
 use mayfly_testkit::block_on;
 use mayfly_testkit::clock::FakeClock;
 use mayfly_testkit::fleet::{
@@ -1002,6 +1004,50 @@ fn should_admit_nothing_on_the_host_until_it_reports_again_when_the_data_plane_r
     assert!(reserved(&still.pass.commands).is_empty());
     assert_eq!((told.deliverable, told.reported_max), (1, 1));
     assert_eq!(reserved(&reread.accepted).len(), 2);
+}
+
+#[test]
+fn should_end_the_hold_when_the_next_runs_first_report_has_a_lower_id() {
+    // given: a clone refused while the host's third report was in force, and a new run, whose
+    // first pass reads the refusal before its data plane reported
+    let journal = MemoryJournal::new();
+    let clock = FakeClock::at(T0);
+    let store = store(&journal, &clock);
+    let mut world = fleet(&store, 0);
+    world.report(&h1(), report(32, 0, 8));
+    world.report(&h1(), report(32, 0, 8));
+    world.trusted_jobs(&lin(), 1);
+    pass(&store, &journal);
+    for (host, attempt) in world.unstarted() {
+        world.start(&host, attempt);
+    }
+    let (_, attempt) = world.leased_attempts()[0].clone();
+    world.progress(attempt, None);
+    world.progress(attempt, Some(RefusalReason::InsufficientResources));
+    world.trusted_jobs(&lin(), 2);
+    let next_run = Epoch::new(EPOCH.get() + 1);
+    let config = ReconcilerConfig::new(next_run);
+    let reconciler = Reconciler::new(&store, &journal, config, Kicks::new(8));
+    let held = block_on(reconciler.run_pass()).unwrap_or_else(|e| panic!("{e}"));
+
+    // when: the restarted data plane's first report is applied
+    let first = Command::new(
+        CommandId::from_u128(0x2E57),
+        T0,
+        next_run,
+        Actor::Automation { policy: "inbox" },
+        HostCommand::RecordCapacityReport {
+            report_id: 1,
+            capacity: report(32, 0, 8),
+        },
+    );
+    let _ = block_on(store.execute::<Host>(SaveRequest::new("h1", first)))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let reread = block_on(reconciler.run_pass()).unwrap_or_else(|e| panic!("{e}"));
+
+    // then
+    assert!(reserved(&held.pass.commands).is_empty());
+    assert_eq!(reserved(&reread.accepted).len(), 2, "{reread:?}");
 }
 
 #[test]

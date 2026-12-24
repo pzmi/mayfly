@@ -128,7 +128,11 @@ fn broken(
                 }
             }
             HostEvent::CapacityReportApplied(r) => {
-                if before.capacity.is_some_and(|c| r.report_id <= c.report_id) {
+                // `after` holds the epoch the command came under
+                if before
+                    .capacity
+                    .is_some_and(|c| (after.epoch, r.report_id) <= c.order())
+                {
                     return Some("allocationWithinReport: an older report applied".to_owned());
                 }
             }

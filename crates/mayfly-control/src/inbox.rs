@@ -27,7 +27,10 @@
 //!   not by us; or `VmAbsent`), each its own unit keyed `<observation id>/<attempt>/<n>`; an
 //!   incomplete one records nothing and is never read as an absence (I25). A listed VM whose
 //!   instance id could not be read says nothing about that attempt.
-//! - **A capacity report** becomes the `Host`'s `RecordCapacityReport`, with every dimension the
+//! - **A capacity report** of a session other than this run's is acked and dropped: every session
+//!   opens with its own report, and a data plane numbers them from 1 again (CP-19; pinned by
+//!   `should_follow_the_open_sessions_reports_when_a_restarted_data_plane_counts_from_one_again`).
+//!   One of this run's becomes the `Host`'s `RecordCapacityReport`, with every dimension the
 //!   report lists as unknown delivering nothing (ADR 0052's correction, DEC-04F): the share of
 //!   memory or disk, the VM slots or the macOS-guest slots is zero, because admission reads
 //!   totals, foreign and base use, never `free` (pinned by
@@ -205,6 +208,9 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Inbox<'s, J, C, R, N> {
         let id = observation.observation_id;
         let epoch = observation.epoch;
         match &observation.kind {
+            ObservationKind::CapacityReported(_) if epoch != self.run_epoch => {
+                recorded.not_routed = Some("capacity_report_of_another_session");
+            }
             ObservationKind::CapacityReported(report) => {
                 let body = HostCommand::RecordCapacityReport {
                     report_id: report.report_id,

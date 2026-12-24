@@ -620,13 +620,13 @@ observation; the proposed operator assertion was declined (OD10, ADR 0025).
   bookkeeping, not the source of truth: when they disagree the data plane's refusal wins.
 - **State:** slot table per guest-OS class with `generation` per slot; leases
   `attempt_id → {slot, generation, pool, os, resources, phase ∈ {Reserved, Activated, Quarantined
-  {holds}}}`; `capacity: {report_id, totals, used, free, foreign}` (the last applied
-  `CapacityReported`, including external consumption); operator reserves;
+  {holds}}}`; `capacity: {epoch, report_id, totals, used, free, foreign}` (the last applied
+  `CapacityReported`, including external consumption, and the run epoch it came under); operator reserves;
   `pool_terms: pool → {revision, open, max_running, tier}`;
   `gate: {drain: Option<Drain>, closed_causes: set{disk_low, tart_unsupported, woke, recovering,
   inventory_incomplete}}`; highest `run_epoch`.
-- **Commands:** `RegisterHost{reserves}`, `RecordCapacityReport{report_id, capacity}` (an older
-  `report_id` is ignored), `ApplyPoolTerms{pool, revision, …}` (refused if
+- **Commands:** `RegisterHost{reserves}`, `RecordCapacityReport{report_id, capacity}` (one
+  older by run epoch, then `report_id`, is ignored: CP-19), `ApplyPoolTerms{pool, revision, …}` (refused if
   `revision ≤` stored), `ReserveSlot{attempt_id, pool, os, resources, terms_revision}`,
   `GrantActivation{attempt_id}`, `QuarantineLease{attempt_id, vm_running: bool}`,
   `ReleaseSlot{attempt_id, evidence: VmDeleted|AttemptLost}`, `RecordResourceThreshold{disk_low|

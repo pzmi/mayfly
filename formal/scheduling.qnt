@@ -54,6 +54,8 @@ module scheduling_machine {
   pure val FOREIGN_MAX = 2
   /// Reports the data plane may send (the model is finite).
   pure val MAX_REPORTS = 3
+  /// Data-plane sessions (the model is finite): the first, and one after a restart.
+  pure val MAX_EPOCHS = 2
   pure val NO_SLOT = 99
 
   // Lease phases; FREE is "this attempt id never reserved".
@@ -81,7 +83,7 @@ module scheduling_machine {
   /// `CapacityReported`: what the data plane's ledger says, at the time it was sent. `id` 0 is
   /// "no report applied yet".
   type Report = {
-    id: int, mem: int, disk: int, slots: int, macos: int,
+    epoch: int, id: int, mem: int, disk: int, slots: int, macos: int,
     foreignMem: int, foreignVms: int, foreignMacos: int,
   }
 
@@ -129,7 +131,11 @@ module scheduling_machine {
   /// The data plane's truth outside our VMs. `memUnknown`: a listed VM's memory is not known
   /// (an adopted or malformed VM the provider did not describe, or a foreign VM the probe could
   /// not size), so the free memory is indeterminate (ADR 0052).
-  type Dp = { foreignMem: int, foreignMacos: int, nextId: int, memUnknown: bool }
+  /// `epoch` is its session's, which the control plane mints above every earlier one; `nextId`
+  /// starts again at 1 in each (`dpRestart`, CP-19).
+  type Dp = {
+    foreignMem: int, foreignMacos: int, epoch: int, nextId: int, memUnknown: bool,
+  }
 
   type Ghost = {
     lastKind: str,
@@ -165,6 +171,8 @@ module scheduling_machine {
     createdUnleased: bool,
     // an older report replaced a newer one
     staleApplied: bool,
+    // a report newer than the one applied was ignored (CP-19)
+    newerIgnored: bool,
     // a reservation or a grant for a pool whose breaker was tripped at the commit (CP-06d)
     trippedAdmitted: bool,
     // a grant that left its pool with more idle runners than jobs at the commit (CP-09)
@@ -465,7 +473,7 @@ module scheduling_machine {
   // ---- init ---------------------------------------------------------------------------------
 
   pure val NO_REPORT: Report = {
-    id: 0, mem: 0, disk: 0, slots: 0, macos: 0, foreignMem: 0, foreignVms: 0, foreignMacos: 0,
+    epoch: 0, id: 0, mem: 0, disk: 0, slots: 0, macos: 0, foreignMem: 0, foreignVms: 0, foreignMacos: 0,
   }
 
   /// Every pool `EXACT`, the default (ADR 0069).
@@ -504,7 +512,7 @@ module scheduling_machine {
     slotGen' = SLOTS.mapBy(_ => 0),
     terms' = POOLS.mapBy(_ => { rev: 0, open: false }),
     pools' = POOLS.mapBy(_ => { rev: 1, active: true, failures: 0, tripped: false }),
-    dp' = { foreignMem: foreignMem, foreignMacos: foreignMacos, nextId: 1, memUnknown: false },
+    dp' = { foreignMem: foreignMem, foreignMacos: foreignMacos, epoch: 1, nextId: 1, memUnknown: false },
     vms' = ATTEMPTS.mapBy(_ => ABSENT),
     created' = ATTEMPTS.mapBy(_ => false),
     sent' = Set(),
@@ -514,7 +522,7 @@ module scheduling_machine {
       afterDrain: false, drainedWithLeases: false, dpOvercommit: false, dpStartedUnknown: false,
       doubleCreate: false,
       quarantineReleasedEarly: false, autoDeleteQuarantined: false, createdUnleased: false,
-      staleApplied: false,
+      staleApplied: false, newerIgnored: false,
       trippedAdmitted: false,
       grantedBeyondDemand: false, reservedBeyondDemand: false, retiredNeeded: false,
     },
@@ -545,7 +553,7 @@ module scheduling_machine {
   action dpReport = all {
     dp.nextId <= MAX_REPORTS,
     sent' = sent.union(Set({
-      id: dp.nextId, mem: if (dp.memUnknown) 0 else TOTAL_MEM, disk: TOTAL_DISK,
+      epoch: dp.epoch, id: dp.nextId, mem: if (dp.memUnknown) 0 else TOTAL_MEM, disk: TOTAL_DISK,
       slots: SLOTS.size(), macos: MACOS_GUESTS,
       foreignMem: dp.foreignMem, foreignVms: dp.foreignMacos, foreignMacos: dp.foreignMacos,
     })),
@@ -630,18 +638,41 @@ module scheduling_machine {
     g' = { ...g, lastKind: "world" },
   }
 
+  /// The data plane restarts, or its session ends and the next one opens: a new epoch, reports
+  /// numbered from 1 again (`Ledger::new`), our VMs still there under their shims (ADR 0037).
+  /// Reports of the old session may still arrive (CP-19).
+  action dpRestart = all {
+    dp.epoch < MAX_EPOCHS,
+    dp' = { ...dp, epoch: dp.epoch + 1, nextId: 1 },
+    host' = host, leases' = leases, slotGen' = slotGen, terms' = terms, pools' = pools,
+    vms' = vms, created' = created, sent' = sent,
+    g' = { ...g, lastKind: "world" },
+  }
+
   // ---- Host commands ----------------------------------------------------------------------
 
-  /// `RecordCapacityReport`: a newer report is applied; an older one is ignored.
-  action applyReport(r: Report): bool = {
-    val newer = r.id > host.report.id
+  /// The order of reports: the session's epoch, then the id within it.
+  pure def isNewer(r: Report, applied: Report): bool =
+    r.epoch > applied.epoch or (r.epoch == applied.epoch and r.id > applied.id)
+
+  /// `RecordCapacityReport`: a newer report is applied; an older one is ignored, and so is one of
+  /// a session that ended, whatever was applied (`mayfly_control::inbox`): the open session
+  /// begins with its own.
+  action applyReport(r: Report): bool =
+    recordOrdered(r, r.epoch == dp.epoch and isNewer(r, host.report))
+
+  /// `applyReport` with `newer` decided by the caller; the ghosts judge it by the order above.
+  action recordOrdered(r: Report, newer: bool): bool = {
     all {
       sent.contains(r),
       host' = if (newer) { ...host, report: r } else host,
       sent' = sent.exclude(Set(r)),
       leases' = leases, slotGen' = slotGen, terms' = terms, pools' = pools, dp' = dp, vms' = vms,
       created' = created,
-      g' = { ...g, lastKind: "report", staleApplied: g.staleApplied or (newer and r.id <= host.report.id) },
+      g' = { ...g, lastKind: "report", 
+        staleApplied: g.staleApplied or (newer and not(isNewer(r, host.report))),
+        newerIgnored: g.newerIgnored
+          or (not(newer) and r.epoch == dp.epoch and isNewer(r, host.report)) },
     }
   }
 
@@ -1087,6 +1118,7 @@ module scheduling_machine {
     nondet img = Set(1, 2).oneOf()
     any {
       dpReport,
+      dpRestart,
       dpCreate(a),
       dpDelete(a),
       foreignChanges,
@@ -1132,6 +1164,7 @@ module scheduling_machine {
     nondet pool = POOLS.oneOf()
     any {
       dpReport,
+      dpRestart,
       recordReport,
       applyTerms(pool),
       reserve(a, pool),
@@ -1293,6 +1326,11 @@ module scheduling_machine {
   /// report never replaced a newer one.
   val allocationWithinReport = not(g.overAllocated) and not(g.staleApplied)
 
+  /// newestReportApplied (CP-19): a report of the open session that is newer than the one applied
+  /// is never ignored, a restart's first one included. Without it a host stays at what an earlier
+  /// session last said of it, for good.
+  val newestReportApplied = not(g.newerIgnored)
+
   /// carveOutAdmissible: whatever the policy carves out for a pool, the host admits.
   val carveOutAdmissible = {
     val p = plan
@@ -1328,6 +1366,7 @@ module scheduling_machine {
     externalConsumptionShrinksAdmissible,
     quarantineHoldsCapacity,
     allocationWithinReport,
+    newestReportApplied,
     carveOutAdmissible,
   }
 }
@@ -1772,7 +1811,7 @@ module scheduling {
 
   /// The report the data plane sends as its `id`-th, with this foreign consumption.
   pure def reportOf(id: int, fm: int, fmac: int): Report = {
-    id: id, mem: TOTAL_MEM, disk: TOTAL_DISK, slots: SLOTS.size(), macos: MACOS_GUESTS,
+    epoch: 1, id: id, mem: TOTAL_MEM, disk: TOTAL_DISK, slots: SLOTS.size(), macos: MACOS_GUESTS,
     foreignMem: fm, foreignVms: fmac, foreignMacos: fmac,
   }
 
@@ -1837,6 +1876,38 @@ module scheduling {
       .then(materialise(LINUX)).then(materialise(MACOS))
       .then(reserve(1, LINUX)).then(reserve(2, LINUX))
       .expect(not(canReserve(host, leases, terms, 3, MACOS)) and allocationWithinReport)
+  }
+
+  // CP-19: after a restart the data plane numbers its reports from 1 again. The first one replaces
+  // the last of the session before, and a late one of that session, with a higher id, does not
+  // come back.
+  run restartedReportReplacesTheOldSessionsTest = {
+    initWith(2, 0).then(dpReport).then(dpReport).then(dpReport)
+      .then(applyReport(reportOf(2, 2, 0)))
+      .then(dpRestart).then(worldWith(0, 0)).then(dpReport)
+      .then(applyReport({ ...reportOf(1, 0, 0), epoch: 2 }))
+      .expect(host.report.epoch == 2 and host.report.foreignMem == 0)
+      .then(applyReport(reportOf(3, 2, 0)))
+      .expect(host.report.epoch == 2 and host.report.foreignMem == 0 and allInvariants)
+  }
+
+  // CP-19: a late report of the ended session is not applied either while the open one has sent
+  // none: its id would otherwise be compared under the new epoch.
+  run endedSessionsReportIsIgnoredTest = {
+    initWith(0, 0).then(dpReport).then(dpRestart)
+      .then(applyReport(reportOf(1, 0, 0)))
+      .expect(host.report.epoch == 0 and allInvariants)
+  }
+
+  // The negative control: ordered by the id alone, as before CP-19, the restarted data plane's
+  // report is ignored.
+  run orderReportsByIdAloneViolatesTest = {
+    val restarted = { ...reportOf(1, 0, 0), epoch: 2 }
+    initWith(2, 0).then(dpReport).then(dpReport)
+      .then(applyReport(reportOf(2, 2, 0)))
+      .then(dpRestart).then(worldWith(0, 0)).then(dpReport)
+      .then(recordOrdered(restarted, restarted.id > host.report.id))
+      .expect(host.report.foreignMem == 2 and not(newestReportApplied))
   }
 
   // Drain admits nothing and completes only once the leases are gone.

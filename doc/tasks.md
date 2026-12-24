@@ -249,6 +249,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | CP-16 | No VM is placed on a host whose capacity report shows pressure, model first | CP-06 | opus | |
 | CP-17 | A launch nobody answers does not hold its slot for good, model first | CP-06 | opus | |
 | CP-18 | One table of every refusal reason and what follows from it | CP-16 | opus | |
+| CP-19 | A restarted data plane's capacity reports replace the ones before it, model first | CP-04 | opus | |
 | DP-08 | Image listing on the link: resolve `Unknown` placements after a restart | CP-07, VER-09 | opus | |
 | DP-09 | Observe a runner's exit: `RunnerExited` from the guest's runner status | DP-05, LNK-02, RT-07 | opus | |
 | DP-10 | A VM gone between `tart list` and `tart get` is observed absent; the listing stays complete, model first | DP-04, TART-01, DEC-07 | opus | |
@@ -2390,6 +2391,27 @@ owner's words.
 Accept: model first (`formal/scaleset.qnt`'s `wireMax`), with a negative control; an amendment of ADR
 0029 put to the owner; a component test that a stop and a host drain advertise no more than the
 assigned count; an e2e test that a job queued during a stop is not assigned to it.
+
+#### CP-19 A restarted data plane's capacity reports replace the ones before it
+Built; found in CP-16's review. Cites: ADR 0024; plan §3.2; `mayfly_control_domain::host`. Every
+data-plane process numbers its capacity reports from 1, and the `Host` ordered them by that number
+alone, although the protocol orders them by `(epoch, report_id)`. After a restart of mayfly every
+report was ignored until its number passed the last one applied: a host recorded without room stayed
+unused, and one recorded with room it no longer had was given VMs the data plane refused.
+As built: `HostState` keeps the run epoch the applied report came under, and a report is newer by
+that epoch and then its number. `CapacityReportApplied` is unchanged: `evolve` takes the epoch from
+the stream, where `HostEpochAdvanced` precedes it, so a journal written before has it too. The inbox
+drops a report of a session other than its run's: each session opens with its own report. The
+reconciler's hold after a refusal compares the same pair, which the `hosts` rows now carry (version
+2, rebuilt at the first start). One release: an older build reads every event, and orders by the
+number alone as it did.
+Tests: `mayfly-control-domain`'s
+`tests/host/rules.rs::should_apply_the_first_report_of_a_newer_epoch_when_the_last_ones_id_was_higher`,
+`tests/reconcile.rs::should_end_the_hold_when_a_newer_epochs_report_has_a_lower_id`;
+`mayfly-control`'s
+`tests/store/inbox.rs::should_follow_the_open_sessions_reports_when_a_restarted_data_plane_counts_from_one_again`,
+`tests/store/reconciler.rs::should_end_the_hold_when_the_next_runs_first_report_has_a_lower_id`;
+the model's `newestReportApplied`.
 
 #### CP-16 No VM is placed on a host under pressure
 Open; before HW-03 (the owner agreed to it with CP-06's rule 1, 2026-12-23). Cites: ADR 0024;
