@@ -6,16 +6,16 @@
 use mayfly_control_domain::Aggregate as _;
 use mayfly_control_domain::image::base_name;
 use mayfly_control_domain::placement::{
-    EvictionScope, ImagePlacement, PendingOutcome, PlacementCommand, PlacementDirective,
-    PlacementEvent, PlacementPhase, placement_instance,
+    EvictionScope, ImagePlacement, LossEvidence, PendingOutcome, PlacementCommand,
+    PlacementDirective, PlacementEvent, PlacementPhase, placement_instance,
 };
 use mayfly_domain::HostId;
 use mayfly_domain::Sample;
 
 use super::support::{
-    EARLY, LATE, POLICY, apply, at, auto, digest, evict, evicted, issue, materialised, not_applied,
-    outcome, pulled, reach, refresh, refused, request, runner, sent, to_materialised, to_refreshed,
-    unknown,
+    EARLY, LATE, POLICY, apply, at, auto, digest, evict, evicted, issue, lost, materialised,
+    not_applied, outcome, pulled, reach, refresh, refused, request, runner, sent, to_materialised,
+    to_refreshed, unknown,
 };
 
 fn issued(events: &[PlacementEvent]) -> Vec<PlacementDirective> {
@@ -422,4 +422,61 @@ fn should_refuse_another_digest_when_it_shares_the_twelve_digit_prefix() {
     assert_eq!(refused, "placement_differs");
     assert!(other_runner.1.is_empty());
     assert_eq!(other_runner.0, state);
+}
+
+#[test]
+fn should_pull_again_when_its_base_is_lost() {
+    // given: a refreshed base with the previous one kept
+    let state = reach(to_refreshed());
+
+    // when: a later run's listing lacks the base
+    let (next, _) = apply(&state, at(2, EARLY, lost(LossEvidence::LaterRun)))
+        .unwrap_or_else(|r| panic!("{r:?}"));
+    let issued = apply(&next, at(2, EARLY, issue()));
+
+    // then
+    assert_eq!(next.phase, PlacementPhase::Wanted);
+    assert_eq!((next.base, next.previous, next.pending), (None, None, None));
+    assert_eq!(next.wanted, Some(runner(331)));
+    let pulls = issued.map(|(s, _)| s.pending.map(|p| p.directive));
+    assert_eq!(pulls, Ok(Some(PlacementDirective::PullImage)));
+}
+
+#[test]
+fn should_drop_a_held_directive_when_its_base_is_lost() {
+    // given: a materialisation held unsent, and a refresh held over a base
+    let mut refreshing = to_materialised();
+    refreshing.extend([refresh(331), issue()].map(auto));
+    let pulled_only = reach([request(), issue(), pulled(), issue()].map(auto));
+
+    for state in [pulled_only, reach(refreshing)] {
+        // when
+        let after = apply(&state, at(2, EARLY, lost(LossEvidence::LaterRun)))
+            .map(|(s, _)| (s.phase, s.pending));
+
+        // then
+        assert_eq!(after, Ok((PlacementPhase::Wanted, None)));
+    }
+}
+
+#[test]
+fn should_lose_nothing_when_the_listing_is_not_later_or_a_directive_was_sent() {
+    // given
+    let made = reach(to_materialised());
+    let mut sent_path = to_materialised();
+    sent_path.extend([refresh(331), issue(), sent()].map(auto));
+    let in_flight = reach(sent_path);
+
+    // when
+    let same_run = outcome(&made, auto(lost(LossEvidence::LaterRun)));
+    let confirmed = outcome(&made, auto(lost(LossEvidence::Confirmed)));
+    let pulled_only = reach([request(), issue(), pulled()].map(auto));
+    let image = outcome(&pulled_only, auto(lost(LossEvidence::Confirmed)));
+    let over_sent = outcome(&in_flight, at(2, EARLY, lost(LossEvidence::Confirmed)));
+
+    // then
+    assert_eq!(same_run, "listing_not_later");
+    assert_eq!(confirmed, "accepted");
+    assert_eq!(image, "listing_not_later");
+    assert_eq!(over_sent, "directive_pending");
 }

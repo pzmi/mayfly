@@ -1084,7 +1084,7 @@ Quarantined --case resolved--> Deleting;  Quarantined --observed absence--> Lost
 - **Events:** `PlacementRequested`, `DirectiveIssued{PullImage|MaterialiseImage|EvictImage}`,
   `DirectiveOutcomeUnknown`, `ImagePulled{bytes}`, `ImageMaterialised{base_name}`,
   `ImageDriftDetected{expected, observed}`, `PlacementFailed{reason}`, `EvictionRequested`,
-  `ImageEvicted`.
+  `ImageEvicted`, `BaseLost`.
 - **Protects alone:** single in-flight pull per (host, digest), eviction only from `Materialised`
   with zero referencing leases (the reference count is passed in by policy and re-checked by the DP
   against its base set), I05 at the CP (the base is never the target of a VM directive).
@@ -1112,7 +1112,7 @@ Quarantined --case resolved--> Deleting;  Quarantined --observed absence--> Lost
   DP-08's decision B of 2026-12-21, start-up recovery records one an earlier run sent as unknown
   at the new run), and evicts a
   materialised base no pool pins and no live lease references; a failed placement is not
-  requested again. A pool is admissible on a host only once its pin is materialised there: the
+  requested again (CP-31 changes this). A pool is admissible on a host only once its pin is materialised there: the
   reconciler's check (`reconcile::HostView::placed`), not `Host`'s. P18 trips the pin's breaker
   through `Pool`'s `TripBreaker{digest, reason: runner_version, at}` (`PoolBreakerTripped` v2
   names its reason). Withdrawal is refused while a pool pins the image, saved with a read of
@@ -1126,6 +1126,12 @@ Quarantined --case resolved--> Deleting;  Quarantined --observed absence--> Lost
   `RecordNotApplied` when the listing omits the image, or when neither the listing nor the
   inventory shows the base; a VM under the base's name that is not a listed `Ready` base
   resolves nothing (`formal/image_store.qnt`, `materialisedOnlyFromReady`).
+
+- **As built (OPS-01C):** a complete image listing that lacks a materialised base (and no VM has
+  its name), or a pulled image, records `BaseLost`: the placement is `Wanted` again, with no base,
+  and a directive held unsent is dropped. Observations are unordered, so the listing must be of a
+  later run than the send, or, for a base within its run, answer an ask made after it was first
+  seen missing. Never over a directive recorded as sent, and never in safe mode.
 
 ### 6.8 `HostRun` [Operations]
 
@@ -1250,7 +1256,7 @@ literally (F25).
 | P14 | `RunStarted`, daily timer, `mayfly doctor`, `SessionOpened` after a long outage | list our scale set's runners; journaled + non-live → `RequestDeregistration`; our name shape, unjournaled → report only | REG reaper | `(run_no, day)` | GitHub budget, ≤ 1 listing per hour | — | report, never delete by name pattern |
 | P15 | final `AttemptBackedOff` or stage-failure `AttemptRetired`, unless the host declined the last try (no room, safe mode, a stale epoch); `AttemptRetired{launch_refused}` with the same exception; `AttemptRetired{jit_presumed_leaked}` after a `RunnerLaunchUnknown` when no job is known (owner, 2026-12-23; the launch stays unknown); `GuestRejected`; `VmVanished` (DEC-07) unless the attempt was quarantined (owner, 2026-12-23, but for the stale epoch and the last-try rule: the CP-06 card); a runner that exited unbound, once P12's G is over and its probe did not say busy: `AttemptRetired{vm_stopped}` after a `RunnerExited` (owner, 2026-12-22; how it is told apart: the CP-06 card) | `CountAttemptFailure{digest, stage}` on Pool, for the attempt's first failure only, under the stage of the phase it failed in (a runner's exit: `activate`); trip at N in window W, measured from the newest failure known; a failure already more than W old when it is read counts nothing (owner, 2026-12-23) → P4 closes terms; only an operator closes it | FLT breaker | source `event_id` | backoff | — | runs in safe mode too: it can only close admission |
 | P16 | `AttemptQuarantined` | `QuarantineLease` (Host), `QuarantineCaseOpened` (ERROR event, metric, status), `StopVm` unless a job is live; the lease keeps counting, so a pool whose capacity is consumed admits nothing (I28) | OPS | `attempt_id` | backoff | escalation at T_q1 (ticket) and T_q2 (page) after the opening, once each, while the VM is still quarantined; built-in defaults, not settings: 4 h and 24 h | every reason → escalate only; never delete, never on a timer or a cap (ADR 0025) |
-| P17 | `ImagePinned` | `PlacementRequested` per host; on `ImageMaterialised` the pool becomes admissible there; prepared attempts on the old digest retired; old digest unreferenced → `EvictionRequested`; `WithdrawImage` refused while pinned | IMG placement manager | `(host, digest)` | backoff; single pull per host | pull deadline (large) | `PlacementFailed` → pool not admissible on that host, reason shown; drift → `ImageRejected` |
+| P17 | `ImagePinned` | `PlacementRequested` per host; on `ImageMaterialised` the pool becomes admissible there; prepared attempts on the old digest retired; old digest unreferenced → `EvictionRequested`; `WithdrawImage` refused while pinned. A digest no pool pins is neither pulled nor built: its placement (a lost base's among them) waits until it is pinned again | IMG placement manager | `(host, digest)` | backoff; single pull per host | pull deadline (large) | `PlacementFailed` → pool not admissible on that host, reason shown; drift → `ImageRejected` |
 | P18 | `ImageRunnerVersionExpired` | trip the breaker for that digest with reason `runner_version`; alert the maintainer | IMG→FLT | `digest` | — | — | admission for the pool stops with a named reason, never silent queueing |
 | P19 | `pending.Unknown` older than T_u1 / T_u2, of an attempt (built-in defaults, not settings: 2 min and 15 min) | re-observe (`ReportInventory`, provider queries are idempotent reads); at T_u2 alert; a provider that cannot answer is reported as a provider limitation | ATT | `(attempt_id, directive_id, level)` | re-observation for ever, the gap doubling from T_u1 to a built-in cap of 15 min | — | never resolved except by an observation; no assertion (OD10, ADR 0025); the slot stays held |
 | P20 | `SafeModeEntered` | propose a plan draft automatically (dry run); on approval apply actions as commands, intent then outcome; `RecoveryPlanCompleted` → re-verify → `LeaveSafeMode` | OPS repair | `plan_id`, action index | per action | plan expiry T_plan | stale bindings → `RecoveryPlanRefused`; partial → `Failed{partial}`, resumable; one plan Applying per host |

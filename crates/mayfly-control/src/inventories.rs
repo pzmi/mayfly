@@ -144,6 +144,14 @@ impl Inventories {
         }
     }
 
+    /// When the listing `observation` answers was asked for; `None` for one nobody asked for.
+    /// Read before [`Self::observed`] takes the ask.
+    #[must_use]
+    pub fn asked_at(&self, observation: &Observation) -> Option<Millis> {
+        let answers = observation.answers?;
+        self.held().asks.get(&answers.directive_id).copied()
+    }
+
     /// Takes note of `observation`, once the inbox recorded what each attempt draws from it.
     /// Anything but a listing is ignored. Pinned by
     /// `tests/store/quarantine.rs::should_refuse_the_release_when_the_listing_does_not_prove_the_absence`.

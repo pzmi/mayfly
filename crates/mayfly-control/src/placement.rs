@@ -61,7 +61,7 @@ use mayfly_control_domain::placement::policy::{
 };
 use mayfly_control_domain::placement::{
     EvictionScope, ImagePlacement, Pending, PendingOutcome, PlacementCommand, PlacementDirective,
-    placement_instance,
+    PlacementState, placement_instance,
 };
 use mayfly_control_domain::pool::{Pool, PoolCommand, TripReason};
 use mayfly_control_domain::{Actor, Aggregate, Command, Rejection};
@@ -71,6 +71,7 @@ use mayfly_domain::{
 use sha2::{Digest, Sha256};
 
 use crate::delivery::Kicks;
+use crate::inventories::INVENTORY_DEADLINE;
 use crate::journal::{ExpectedRevision, Journal, StreamId, StreamRevision};
 use crate::projection::ProjectionStore;
 use crate::projection::views::{self, phase_of};
@@ -86,6 +87,7 @@ const ID_DOMAIN: &[u8] = b"mayfly-placement-manager-v1\n";
 
 /// The `placements` phase code of a placement clones may be made from.
 const MATERIALISED: &str = "materialised";
+const PULLED: &str = "pulled";
 
 /// How long each placement directive may take once sent (P17: "pull deadline (large)").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,48 +180,172 @@ pub struct PendingPlacement {
 /// manager fills it again (an answer that finds no entry is not routed, and the directive's
 /// outcome becomes `Unknown`, never a success).
 #[derive(Debug, Clone, Default)]
-pub struct PlacementIndex(Arc<Mutex<BTreeMap<DirectiveId, PendingPlacement>>>);
+pub struct PlacementIndex(Arc<Mutex<Index>>);
+
+#[derive(Debug, Default)]
+struct Index {
+    pending: BTreeMap<DirectiveId, PendingPlacement>,
+    standing: BTreeMap<String, Standing>,
+    /// Placements a listing of this run showed lacking what they stand on, by instance.
+    suspects: BTreeMap<String, Suspect>,
+    /// Whether this run's journal is trusted enough to record a loss: a recovery pass says so.
+    losses: bool,
+    /// A listing is to be asked for.
+    wanted: bool,
+}
+
+/// A placement that stands on a pulled image or a materialised base, as the read side showed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Standing {
+    /// Its stream's instance id.
+    pub instance: String,
+    /// The host.
+    pub host_id: HostId,
+    /// The image.
+    pub digest: ImageDigest,
+    /// Whether it has a base: only pulled otherwise.
+    pub materialised: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Suspect {
+    /// The placement as it stood when first seen missing: any change forgets it.
+    state: PlacementState,
+    /// When that was: only the answer to a later ask confirms it.
+    noted_at: Millis,
+    /// When a listing was last wanted for it.
+    wanted_at: Millis,
+}
 
 impl PlacementIndex {
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<DirectiveId, PendingPlacement>> {
+    fn lock(&self) -> MutexGuard<'_, Index> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Notes that `directive_id` is pending on `pending`'s placement.
     pub fn insert(&self, directive_id: DirectiveId, pending: PendingPlacement) {
-        self.lock().insert(directive_id, pending);
+        self.lock().pending.insert(directive_id, pending);
     }
 
     /// The placement `directive_id` is pending on, if known.
     #[must_use]
     pub fn get(&self, directive_id: DirectiveId) -> Option<PendingPlacement> {
-        self.lock().get(&directive_id).cloned()
+        self.lock().pending.get(&directive_id).cloned()
     }
 
     /// Forgets `directive_id` once it is answered.
     pub fn remove(&self, directive_id: DirectiveId) {
-        self.lock().remove(&directive_id);
+        self.lock().pending.remove(&directive_id);
     }
 
     /// Every directive pending on `host`.
     #[must_use]
     pub fn on_host(&self, host: &HostId) -> Vec<(DirectiveId, PendingPlacement)> {
         self.lock()
+            .pending
             .iter()
             .filter(|(_, p)| p.host_id == *host)
             .map(|(id, p)| (*id, p.clone()))
             .collect()
     }
 
-    /// Replaces the entries with the directives `view` shows pending: what the manager does on
-    /// every pass, and start-up recovery before its first inventory (DP-08's decision B).
-    pub fn refill(&self, view: &FleetView) {
-        self.replace(pending_of(view));
+    /// Every placement of `host` standing on an image or a base.
+    #[must_use]
+    pub fn standing_on(&self, host: &HostId) -> Vec<Standing> {
+        self.lock()
+            .standing
+            .values()
+            .filter(|p| p.host_id == *host)
+            .cloned()
+            .collect()
     }
 
-    fn replace(&self, entries: BTreeMap<DirectiveId, PendingPlacement>) {
-        *self.lock() = entries;
+    /// Lets the inbox record losses: a trusted recovery pass calls it. A run in safe mode never
+    /// does, so it records none.
+    pub(crate) fn trust_listings(&self) {
+        self.lock().losses = true;
     }
+
+    pub(crate) fn may_record_losses(&self) -> bool {
+        self.lock().losses
+    }
+
+    /// Notes that a listing shows `instance`, standing as `state`, lacking what it stands on.
+    /// Returns when that was first seen of this very state. A clock stepped back since then
+    /// notes it anew at `now`, or no ask would ever be later than the note and listings would
+    /// run back to back. Pinned by
+    /// `tests::should_note_a_loss_again_when_the_clock_stepped_back`.
+    pub(crate) fn suspect(&self, instance: &str, state: &PlacementState, now: Millis) -> Millis {
+        let mut index = self.lock();
+        let known = index
+            .suspects
+            .get(instance)
+            .filter(|s| s.state == *state && s.noted_at <= now);
+        let (noted_at, wanted_at) = known.map_or((now, None), |s| (s.noted_at, Some(s.wanted_at)));
+        // an ask that was never answered is made again once its deadline passed
+        let again = wanted_at
+            .is_none_or(|at| now.get() >= at.get().saturating_add(INVENTORY_DEADLINE.get()));
+        index.wanted |= again;
+        index.suspects.insert(
+            instance.to_owned(),
+            Suspect {
+                state: state.clone(),
+                noted_at,
+                wanted_at: wanted_at.filter(|_| !again).unwrap_or(now),
+            },
+        );
+        noted_at
+    }
+
+    /// Wants another listing: the one just answered was asked for too early to confirm.
+    pub(crate) fn want_listing(&self) {
+        self.lock().wanted = true;
+    }
+
+    /// Whether a listing is wanted to confirm a loss; asked once.
+    #[must_use]
+    pub fn take_wanted(&self) -> bool {
+        std::mem::take(&mut self.lock().wanted)
+    }
+
+    /// Forgets the suspicion of `instance`: the listing shows what it stands on.
+    pub(crate) fn clear(&self, instance: &str) {
+        self.lock().suspects.remove(instance);
+    }
+
+    /// Forgets `instance`, whose loss is recorded.
+    pub(crate) fn lost(&self, instance: &str) {
+        let mut index = self.lock();
+        index.suspects.remove(instance);
+        index.standing.remove(instance);
+        index.pending.retain(|_, p| p.instance != instance);
+    }
+
+    /// Replaces the pending directives and standing placements with what `view` shows: what the
+    /// manager does on every pass, and start-up recovery before its first inventory (DP-08's
+    /// decision B).
+    pub fn refill(&self, view: &FleetView) {
+        let mut index = self.lock();
+        index.pending = pending_of(view);
+        index.standing = standing_of(view);
+    }
+}
+
+fn standing_of(view: &FleetView) -> BTreeMap<String, Standing> {
+    view.placements
+        .values()
+        .filter(|row| row.phase == MATERIALISED || row.phase == PULLED)
+        .map(|row| {
+            let instance = placement_instance(&row.host_id, &row.digest);
+            let standing = Standing {
+                instance: instance.clone(),
+                host_id: row.host_id.clone(),
+                digest: row.digest.clone(),
+                materialised: row.phase == MATERIALISED,
+            };
+            (instance, standing)
+        })
+        .collect()
 }
 
 /// Why a pass did not run.
@@ -502,7 +628,7 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier, P: ProjectionStore>
         let view = queries::fleet(self.projections)
             .await
             .map_err(PlacementError::Query)?;
-        self.index.replace(pending_of(&view));
+        self.index.refill(&view);
         let safe_mode = self.timing().safe_mode;
         let actions: Vec<PlacementAction> = plan(&inputs_of(&view, now, self.config.reply_grace))
             .into_iter()
@@ -861,5 +987,28 @@ where
         Ok(Outcome::Refused { rejection, .. }) => Err(WithdrawError::Refused(
             <ImageRejection as Rejection>::code(&rejection),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_note_a_loss_again_when_the_clock_stepped_back() {
+        // given: a loss noted, its ask taken
+        let index = PlacementIndex::default();
+        let state = PlacementState::initial();
+        let first = index.suspect("p", &state, Millis::new(100_000));
+        assert!(index.take_wanted());
+
+        // when: the clock steps back
+        let noted = index.suspect("p", &state, Millis::new(40_000));
+
+        // then: noted at the clock's new time, which a later ask can pass, and asked for once
+        assert_eq!((first, noted), (Millis::new(100_000), Millis::new(40_000)));
+        assert!(index.take_wanted());
+        index.suspect("p", &state, Millis::new(41_000));
+        assert!(!index.take_wanted());
     }
 }

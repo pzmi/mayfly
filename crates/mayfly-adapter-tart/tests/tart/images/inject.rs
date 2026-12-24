@@ -1,6 +1,7 @@
 //! mayfly's launcher put into a base (ADR 0097): the exact commands, who they run as, what refuses
 //! a base, and what an upgrade makes of the bases there are.
 
+use mayfly_adapter_tart::floor::FLOOR_FILE_NAME;
 use mayfly_data::StaleReason;
 
 use super::*;
@@ -190,7 +191,7 @@ fn should_write_through_nothing_the_image_left_when_the_launcher_is_put_in() {
 }
 
 #[test]
-fn should_build_a_base_of_an_old_recipe_anew_only_when_it_was_evicted() {
+fn should_build_a_base_of_an_old_recipe_anew_when_it_is_gone() {
     // given
     let world = world("");
     let (base, made) = materialise(&world);
@@ -205,6 +206,19 @@ fn should_build_a_base_of_an_old_recipe_anew_only_when_it_was_evicted() {
     // then
     assert_eq!(while_there, Err(VmError::Definite));
     assert_eq!((evicted, after), (Ok(()), Ok(())));
+    let entry = world.entry(base.as_str()).expect("an entry");
+    assert_eq!(entry.build_recipe_version, RECIPE_VERSION);
+
+    // given: an old recipe's again, on a host with its epoch floor, and when its VM is deleted by
+    // hand
+    let floor = world.fake.home().join(FLOOR_FILE_NAME);
+    std::fs::write(floor, r#"{"v":1,"epoch":1}"#).expect("the floor");
+    world.crashed_at(base.as_str(), |entry| entry.build_recipe_version -= 1);
+    assert!(world.fake.tart(&["delete", base.as_str()]).status.success());
+    let (_, deleted) = materialise(&world);
+
+    // then: built anew over its entry
+    assert_eq!(deleted, Ok(()));
     let entry = world.entry(base.as_str()).expect("an entry");
     assert_eq!(entry.build_recipe_version, RECIPE_VERSION);
 }

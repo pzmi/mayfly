@@ -48,14 +48,15 @@ mod state;
 
 pub use decide::{Decision, decide, evolve};
 pub use events::{
-    BaseRefreshRequested, BaseRolledBack, EvictionRequested, ImageDriftDetected, ImageEvicted,
-    ImageMaterialised, ImagePulled, PlacementDirectiveIssued, PlacementDirectiveNotApplied,
-    PlacementDirectiveRefused, PlacementDirectiveSent, PlacementEpochAdvanced, PlacementEvent,
-    PlacementFailed, PlacementOutcomeUnknown, PlacementRequested,
+    BaseLost, BaseRefreshRequested, BaseRolledBack, EvictionRequested, ImageDriftDetected,
+    ImageEvicted, ImageMaterialised, ImagePulled, PlacementDirectiveIssued,
+    PlacementDirectiveNotApplied, PlacementDirectiveRefused, PlacementDirectiveSent,
+    PlacementEpochAdvanced, PlacementEvent, PlacementFailed, PlacementOutcomeUnknown,
+    PlacementRequested,
 };
 pub use state::{
-    EvictionScope, Pending, PendingOutcome, PlacementCommand, PlacementDirective, PlacementFailure,
-    PlacementPhase, PlacementRejection, PlacementState, placement_instance,
+    EvictionScope, LossEvidence, Pending, PendingOutcome, PlacementCommand, PlacementDirective,
+    PlacementFailure, PlacementPhase, PlacementRejection, PlacementState, placement_instance,
 };
 
 use crate::aggregate::{Aggregate, DeterminismCase, DeterminismCases};

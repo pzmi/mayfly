@@ -7,7 +7,9 @@
 use mayfly_domain::{CommandId, Deadline, DirectiveId, Epoch, HostId, ImageDigest, Millis, Sample};
 
 use super::events::PlacementEvent;
-use super::state::{EvictionScope, PlacementCommand, PlacementRejection, PlacementState};
+use super::state::{
+    EvictionScope, LossEvidence, PlacementCommand, PlacementRejection, PlacementState,
+};
 use super::{ImagePlacement, decide, evolve};
 use crate::aggregate::{DeterminismCase, Expect};
 use crate::attempt::RefusalReason;
@@ -53,6 +55,10 @@ fn request() -> PlacementCommand {
         digest: ImageDigest::sample(),
         runner_version: runner(330),
     }
+}
+
+const fn lost(evidence: LossEvidence) -> PlacementCommand {
+    PlacementCommand::RecordBaseLost { evidence }
 }
 
 const fn issue(n: u128) -> PlacementCommand {
@@ -444,6 +450,18 @@ fn base_cases() -> Vec<DeterminismCase<ImagePlacement>> {
             },
         ),
         accepted("issue_evict", eviction_requested(), issue(4)),
+        case(
+            "base_lost_at_a_later_run",
+            materialised(),
+            at(2, EARLY, lost(LossEvidence::LaterRun)),
+            Expect::Accepted,
+        ),
+        case(
+            "image_lost_at_a_later_run",
+            pulled(),
+            at(2, EARLY, lost(LossEvidence::LaterRun)),
+            Expect::Accepted,
+        ),
         accepted(
             "record_evicted",
             evicting(),
@@ -466,6 +484,17 @@ fn base_cases() -> Vec<DeterminismCase<ImagePlacement>> {
 fn refused_cases() -> Vec<DeterminismCase<ImagePlacement>> {
     vec![
         refused("not_requested", Vec::new(), issue(1)),
+        refused("nothing_lost", requested(), lost(LossEvidence::LaterRun)),
+        refused(
+            "listing_not_later",
+            materialised(),
+            lost(LossEvidence::LaterRun),
+        ),
+        refused(
+            "image_lost_needs_a_later_run",
+            pulled(),
+            lost(LossEvidence::Confirmed),
+        ),
         refused(
             "stale_run",
             at_epoch_two(),

@@ -229,6 +229,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | ES-11 | Compatibility harness N → N+1 → N and upgrade matrix | OPS-03, ES-09 | sonnet | |
 | ES-12 | Online projection rebuild: shadow generations, dual writes, cutover fence | ES-04, ES-05, ES-07 | opus | |
 | ES-13 | Release a consumer's claims when a run ends in order | LNK-01 | sonnet | |
+| ES-14 | The SQLite journal reaches the disk on macOS (`fullfsync`); before the first tag | ES-02 | sonnet | |
 | ES-15 | The copy before a migration is whole, checked and never trusted blindly | ES-02 | opus | |
 | CP-01 | Commands and queries (CQRS rule live), operator use cases | ES-04, KER-05 | sonnet | |
 | CP-02 | Attempt saga and directive relay as durable consumers | ES-05, KER-04, KER-02 | opus | |
@@ -263,6 +264,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | CP-28 | A table of what the data plane makes of each provider, image, guest and launch error | CP-18 | opus | |
 | CP-29 | An image that was pulled or made ready, its answer lost, is settled by any later listing, model first | CP-20, DP-08 | opus | |
 | CP-30 | A host that keeps refusing a pool is tried ever less often, model first | CP-18, CP-20 | opus | |
+| CP-31 | A failed image placement is requested again, model first; before the first tag | CP-26, OPS-01C (commit 4) | opus | |
 | CP-32 | The reconciler measures time with a clock that is never set back | CP-30 | opus | |
 | DP-08 | Image listing on the link: resolve `Unknown` placements after a restart | CP-07, VER-09 | opus | |
 | DP-09 | Observe a runner's exit: `RunnerExited` from the guest's runner status | DP-05, LNK-02, RT-07 | opus | |
@@ -1078,6 +1080,13 @@ for the registration manager's). Release the claims a consumer holds when its lo
 moving a checkpoint; a killed run's leases still run out by themselves.
 Accept: after an orderly end with a handler in flight, the next run claims that stream at once; the
 event is delivered again, never skipped.
+
+#### ES-14 The SQLite journal reaches the disk on macOS (done)
+Cites: `doc/event-store.md` ES-I19. The orchestrator's card (2026-12-24). The journal set
+`synchronous = FULL` but neither `fullfsync` nor `checkpoint_fullfsync`, so on macOS the last committed
+units could be lost in a power cut or a kernel panic. Built (8479dd0): both are set where a connection
+is opened and read back like the others; ES-I19 and the durability row say so. No Linux test can show
+the effect; HW-01 measures the cost.
 
 #### ES-15 A whole copy before every migration
 Cites: `doc/event-store.md` §6.1a, ADR 0043. Any file under the copy's name used to count as the
@@ -2689,6 +2698,32 @@ Accept: a placement column in `refusals.txt`, walked; P17's failure path rewritt
 stays wanted when the host has no disk; no pull is sent while the report lacks room, and one is when a
 newer report has it; an image refused for itself fails; a pass over its own result still plans nothing
 new.
+
+#### CP-31 A failed image placement is requested again
+Open; after CP-26 and OPS-01C commit 4; before the first tag (release blocker). Cites: P17; ADR 0025
+(the 2026-12-21 amendment), 0087. Decided by the orchestrator with an advisor (2026-12-24). Today any
+definite refusal of a pull or first materialisation fails the placement for good: a registry outage, an
+unreadable Tart folder or a taken name leaves a pool with nothing and no command to recover.
+A failed placement is requested again on evidence that the cause passed (a new session, a newer image
+listing for `store_unavailable`, a changed manifest), otherwise after 1, 2, 5, 15, 30 and then every 60
+minutes. `mayfly image retry <pool> [--host H]` asks at once. Only content that did not verify
+(`content_rejected`) and an unsupported guest (`unsupported`) stop until the manifest changes or the
+operator asks. The cause is an optional field of the refusal observation (next protocol minor), of
+`PlacementDirectiveRefused` and of `PlacementFailed`; it is set where mayfly itself judges, never from
+Tart's stderr, and an absent one is retried. CP-26 is unchanged: a host refusal stays `Wanted`.
+Five commits:
+1. `formal/image_store.qnt`: the cause, a bounded failure count, the retries after a delay, on a new
+   session, on a listing and by the operator; `rejectedContentLeavesFailedOnlyByOperatorOrManifest`,
+   `oneAutomaticRequestPerFailure`, `readyOnlyAfterThisTrysVerification`.
+2. Control domain: the optional cause, `failures`, a pure `retry_delay(failures, floor)` table and the
+   policy's rules; P17's text and CP-07's notes rewritten.
+3. Additive projection columns; `status`, a `doctor` check `image_placements`, one WARNING for each
+   failure with cause and next try, ERROR for a permanent one; a runbook section.
+4. The protocol field and the data plane's classification. Until it lands every cause is unclassified,
+   so a digest mismatch is pulled again hourly: land it before the release.
+5. `mayfly image retry`.
+Commits 1 to 3 and 5 block the release. IMG-05 reuses `retry_delay` with a 15-minute floor, since the old
+base keeps serving. ADR 0025 gets a note on the residual risk it describes.
 
 #### CP-27 Preparing a base takes its room
 Open; from CP-18's review; before HW-03. Cites: I33; ADR 0024; CP-18. The orchestrator's decision with an
@@ -4874,7 +4909,7 @@ Eight commits, each safe alone:
    hand too. Change `formal/image_store.qnt` first:
    - Tart's image cache lives under `TART_HOME`, so a move loses the pull too: a placement back in
      `Pulled` would answer `materialise` with a definite failure, end `Failed` and not be asked
-     for again. Cover a `Pulled` placement whose image the complete listing omits, not only a
+     for again (CP-31 changes that). Cover a `Pulled` placement whose image the complete listing omits, not only a
      materialised one.
    - A materialised placement with a refresh or an eviction pending at the move is handled: the
      loss check runs after the sent directives are resolved; a directive held and unsent keeps the
@@ -4889,6 +4924,13 @@ Eight commits, each safe alone:
    (`Inventories`), so after the base was answered for; if it still shows neither base nor VM and
    the revision is unchanged, record `BaseLost`. A run that ends forgets the ask, and the
    later-epoch rule covers it.
+   **As built.** `ImagePlacement`'s `RecordBaseLost` and `BaseLost` (v1). The inbox records it from
+   a complete inventory with the image store's listing beside it, after a trusted recovery pass and
+   not in safe mode: from a later run than the send at once; within a run for a materialised base
+   only, once the listing answering a later ask still lacks it. An image alone is lost only to a
+   later run, as the model has it. Recovery waits while the inventory has no image listing and the
+   host has a materialised placement. Not built: `status` and `doctor` naming that wait; it is one
+   WARNING (`recovery_waits_for_image_listing`).
 5. Adapter: a composite over one `TartProvider` and guest transport per home (clones to the
    current home; an operation acts only where exactly one home lists the name, every home
    readable), an ordered list of shim directories, a base registry per home (restored on a move
@@ -5515,6 +5557,9 @@ a self-hosted runner later, it runs the same command and uploads the report. Wha
 confirms, by the task that asked for it:
 OPS-01C: the two-home checks its card lists under "(owner, on the Mac)"; `cargo xtask hw01` does
 not run them yet.
+ES-14: the cost of one journal commit with `fullfsync` and `checkpoint_fullfsync` on and off (median,
+99th percentile, internal drive), and that a commit calls `fcntl(F_FULLFSYNC)`; `cargo xtask hw01` does
+not run it yet (`doc/hw01.md`).
 DEC-01: also verifies `tart set --random-mac` and MAC read-back, `tart exec -i`, the run lock and
 its PID, shim survival across a daemon kill and `tart stop` semantics.
 SEC-02: also runs the generic `SecretProvider` contract (SP-01..SP-08) on the real Keychain

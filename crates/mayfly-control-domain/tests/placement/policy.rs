@@ -148,6 +148,44 @@ fn should_make_the_outcome_unknown_when_a_sent_directive_passes_its_deadline() {
 }
 
 #[test]
+fn should_fetch_and_build_nothing_when_no_pool_pins_the_digest() {
+    // given: the pool moved to the other image; the old one's base was lost (`Wanted`) while a
+    // clone on h1 still runs it, and on h2 it is only pulled
+    let other = |on| placement(on, other_digest(), PlacementPhase::Materialised);
+    let mut given = inputs(
+        vec![pin("mac", other_digest())],
+        vec![
+            placement("h1", digest(), PlacementPhase::Wanted),
+            placement("h2", digest(), PlacementPhase::Pulled),
+            other("h1"),
+            other("h2"),
+        ],
+    );
+    given.references.insert((host("h1"), digest()), 1);
+    let mut again = given.clone();
+    again.pins.push(pin("linux", digest()));
+
+    // when
+    let unpinned = plan(&given);
+    let pinned_again = plan(&again);
+
+    // then: nothing until a pool pins it again, then the pull and the build are due
+    assert_eq!(unpinned, vec![]);
+    let issue = |on, kind| PlacementAction::Issue {
+        host_id: host(on),
+        digest: digest(),
+        kind,
+    };
+    assert_eq!(
+        pinned_again,
+        vec![
+            issue("h1", DueDirective::Pull),
+            issue("h2", DueDirective::Materialise),
+        ]
+    );
+}
+
+#[test]
 fn should_evict_an_unpinned_base_only_when_no_clone_references_it() {
     // given: the pool moved to the other image; the old one is materialised on both hosts and a
     // live clone on h1 still runs it

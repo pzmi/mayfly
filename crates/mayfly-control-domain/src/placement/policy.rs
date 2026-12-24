@@ -18,6 +18,7 @@
 //! - **`IssueDirective`** for each placement with a directive due and none pending: a pull, a
 //!   materialisation (the first base, or a refresh's), an eviction. One at a time per placement,
 //!   which the aggregate enforces (one pull per host and digest).
+//!   A pull or a materialisation is issued only for a digest some pool pins; an eviction for any.
 //! - **`RecordOutcomeUnknown`** for a directive sent whose deadline, plus the reply grace, has
 //!   passed with no answer (I10: never a success; it leaves `Unknown` only on an observation).
 //! - **`RequestEviction`** of a materialised placement whose digest no pool pins and no live
@@ -245,7 +246,11 @@ pub fn plan(inputs: &PolicyInputs) -> Vec<PlacementAction> {
             });
             continue;
         }
-        if let Some(kind) = due(placement) {
+        // a digest no pool pins is neither pulled nor built (a lost base of a re-pinned image
+        // among them): its placement stands until a pool pins it again
+        if let Some(kind) =
+            due(placement).filter(|kind| *kind == DueDirective::Evict || pinned.contains(digest))
+        {
             actions.push(PlacementAction::Issue {
                 host_id: (*host).clone(),
                 digest: (*digest).clone(),

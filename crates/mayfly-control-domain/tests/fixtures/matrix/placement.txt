@@ -19,6 +19,9 @@ unrequested x evict_placement_unreferenced -> refused not_requested
 unrequested x evict_placement_referenced -> refused not_requested
 unrequested x evict_previous -> refused not_requested
 unrequested x stale_run -> refused not_requested
+unrequested x base_lost_in_the_same_run -> refused not_requested
+unrequested x base_lost_at_a_later_run -> refused not_requested
+unrequested x base_lost_confirmed -> refused not_requested
 wanted x request_same -> accepted, no event
 wanted x request_other_digest -> refused placement_differs
 wanted x issue -> accepted placement_directive_issued/v1
@@ -39,6 +42,9 @@ wanted x evict_placement_unreferenced -> refused not_materialised
 wanted x evict_placement_referenced -> refused not_materialised
 wanted x evict_previous -> refused not_materialised
 wanted x stale_run -> refused stale_run
+wanted x base_lost_in_the_same_run -> refused nothing_lost
+wanted x base_lost_at_a_later_run -> refused nothing_lost
+wanted x base_lost_confirmed -> refused nothing_lost
 pulling x request_same -> accepted, no event
 pulling x request_other_digest -> refused placement_differs
 pulling x issue -> refused directive_pending
@@ -59,6 +65,9 @@ pulling x evict_placement_unreferenced -> refused not_materialised
 pulling x evict_placement_referenced -> refused not_materialised
 pulling x evict_previous -> refused not_materialised
 pulling x stale_run -> refused stale_run
+pulling x base_lost_in_the_same_run -> refused nothing_lost
+pulling x base_lost_at_a_later_run -> refused nothing_lost
+pulling x base_lost_confirmed -> refused nothing_lost
 pull_sent x request_same -> accepted, no event
 pull_sent x request_other_digest -> refused placement_differs
 pull_sent x issue -> refused directive_pending
@@ -79,6 +88,9 @@ pull_sent x evict_placement_unreferenced -> refused not_materialised
 pull_sent x evict_placement_referenced -> refused not_materialised
 pull_sent x evict_previous -> refused not_materialised
 pull_sent x stale_run -> refused stale_run
+pull_sent x base_lost_in_the_same_run -> refused nothing_lost
+pull_sent x base_lost_at_a_later_run -> refused nothing_lost
+pull_sent x base_lost_confirmed -> refused nothing_lost
 pull_unknown x request_same -> accepted, no event
 pull_unknown x request_other_digest -> refused placement_differs
 pull_unknown x issue -> refused directive_pending
@@ -99,6 +111,9 @@ pull_unknown x evict_placement_unreferenced -> refused not_materialised
 pull_unknown x evict_placement_referenced -> refused not_materialised
 pull_unknown x evict_previous -> refused not_materialised
 pull_unknown x stale_run -> refused stale_run
+pull_unknown x base_lost_in_the_same_run -> refused nothing_lost
+pull_unknown x base_lost_at_a_later_run -> refused nothing_lost
+pull_unknown x base_lost_confirmed -> refused nothing_lost
 pulled x request_same -> accepted, no event
 pulled x request_other_digest -> refused placement_differs
 pulled x issue -> accepted placement_directive_issued/v1
@@ -119,6 +134,9 @@ pulled x evict_placement_unreferenced -> refused not_materialised
 pulled x evict_placement_referenced -> refused not_materialised
 pulled x evict_previous -> refused not_materialised
 pulled x stale_run -> refused stale_run
+pulled x base_lost_in_the_same_run -> refused listing_not_later
+pulled x base_lost_at_a_later_run -> accepted placement_epoch_advanced/v1 base_lost/v1
+pulled x base_lost_confirmed -> refused listing_not_later
 materialising x request_same -> accepted, no event
 materialising x request_other_digest -> refused placement_differs
 materialising x issue -> refused directive_pending
@@ -139,6 +157,9 @@ materialising x evict_placement_unreferenced -> refused not_materialised
 materialising x evict_placement_referenced -> refused not_materialised
 materialising x evict_previous -> refused not_materialised
 materialising x stale_run -> refused stale_run
+materialising x base_lost_in_the_same_run -> refused listing_not_later
+materialising x base_lost_at_a_later_run -> accepted placement_epoch_advanced/v1 base_lost/v1
+materialising x base_lost_confirmed -> refused listing_not_later
 materialised x request_same -> accepted, no event
 materialised x request_other_digest -> refused placement_differs
 materialised x issue -> refused nothing_to_issue
@@ -159,6 +180,9 @@ materialised x evict_placement_unreferenced -> accepted eviction_requested/v1
 materialised x evict_placement_referenced -> refused base_referenced
 materialised x evict_previous -> refused no_previous_base
 materialised x stale_run -> refused stale_run
+materialised x base_lost_in_the_same_run -> refused listing_not_later
+materialised x base_lost_at_a_later_run -> accepted placement_epoch_advanced/v1 base_lost/v1
+materialised x base_lost_confirmed -> accepted base_lost/v1
 refreshing x request_same -> accepted, no event
 refreshing x request_other_digest -> refused placement_differs
 refreshing x issue -> refused directive_pending
@@ -179,6 +203,9 @@ refreshing x evict_placement_unreferenced -> refused directive_pending
 refreshing x evict_placement_referenced -> refused base_referenced
 refreshing x evict_previous -> refused directive_pending
 refreshing x stale_run -> refused stale_run
+refreshing x base_lost_in_the_same_run -> refused listing_not_later
+refreshing x base_lost_at_a_later_run -> accepted placement_epoch_advanced/v1 base_lost/v1
+refreshing x base_lost_confirmed -> accepted base_lost/v1
 refreshed x request_same -> accepted, no event
 refreshed x request_other_digest -> refused placement_differs
 refreshed x issue -> refused nothing_to_issue
@@ -199,6 +226,9 @@ refreshed x evict_placement_unreferenced -> accepted eviction_requested/v1
 refreshed x evict_placement_referenced -> refused base_referenced
 refreshed x evict_previous -> accepted eviction_requested/v1
 refreshed x stale_run -> refused stale_run
+refreshed x base_lost_in_the_same_run -> refused listing_not_later
+refreshed x base_lost_at_a_later_run -> accepted placement_epoch_advanced/v1 base_lost/v1
+refreshed x base_lost_confirmed -> accepted base_lost/v1
 eviction_requested x request_same -> accepted, no event
 eviction_requested x request_other_digest -> refused placement_differs
 eviction_requested x issue -> accepted placement_directive_issued/v1
@@ -219,6 +249,9 @@ eviction_requested x evict_placement_unreferenced -> accepted, no event
 eviction_requested x evict_placement_referenced -> refused base_referenced
 eviction_requested x evict_previous -> refused not_materialised
 eviction_requested x stale_run -> refused stale_run
+eviction_requested x base_lost_in_the_same_run -> refused nothing_lost
+eviction_requested x base_lost_at_a_later_run -> refused nothing_lost
+eviction_requested x base_lost_confirmed -> refused nothing_lost
 evicting x request_same -> accepted, no event
 evicting x request_other_digest -> refused placement_differs
 evicting x issue -> refused directive_pending
@@ -239,6 +272,9 @@ evicting x evict_placement_unreferenced -> accepted, no event
 evicting x evict_placement_referenced -> refused base_referenced
 evicting x evict_previous -> refused not_materialised
 evicting x stale_run -> refused stale_run
+evicting x base_lost_in_the_same_run -> refused nothing_lost
+evicting x base_lost_at_a_later_run -> refused nothing_lost
+evicting x base_lost_confirmed -> refused nothing_lost
 evicted x request_same -> accepted placement_requested/v1
 evicted x request_other_digest -> refused placement_differs
 evicted x issue -> refused nothing_to_issue
@@ -259,6 +295,9 @@ evicted x evict_placement_unreferenced -> refused not_materialised
 evicted x evict_placement_referenced -> refused not_materialised
 evicted x evict_previous -> refused not_materialised
 evicted x stale_run -> refused stale_run
+evicted x base_lost_in_the_same_run -> refused nothing_lost
+evicted x base_lost_at_a_later_run -> refused nothing_lost
+evicted x base_lost_confirmed -> refused nothing_lost
 failed x request_same -> accepted placement_requested/v1
 failed x request_other_digest -> refused placement_differs
 failed x issue -> refused nothing_to_issue
@@ -279,3 +318,6 @@ failed x evict_placement_unreferenced -> refused not_materialised
 failed x evict_placement_referenced -> refused not_materialised
 failed x evict_previous -> refused not_materialised
 failed x stale_run -> refused stale_run
+failed x base_lost_in_the_same_run -> refused nothing_lost
+failed x base_lost_at_a_later_run -> refused nothing_lost
+failed x base_lost_confirmed -> refused nothing_lost

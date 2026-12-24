@@ -2041,7 +2041,10 @@ impl Daemon<'_> {
         // leases only then, so a pass that read the fleet before the stop cannot reserve after
         // the stop found the host empty
         let (planned_tx, planned) = watch::channel(false);
-        let inbox = Inbox::new(&self.store, self.host.clone(), epoch).with_placements(index);
+        let losses = index.clone();
+        let inbox = Inbox::new(&self.store, self.host.clone(), epoch)
+            .with_placements(index)
+            .with_inventories(&self.inventories);
         let empty = BTreeMap::new();
         // RT-07: the listeners, the job facts, the registration manager and the reaper
         let github = GithubRun::new(RunInputs {
@@ -2090,6 +2093,7 @@ impl Daemon<'_> {
                 let mut done = false;
                 let mut held = false;
                 let mut hypervisor_refuses = false;
+                let mut unlisted = false;
                 loop {
                     let observation = tokio::select! {
                         biased;
@@ -2111,7 +2115,12 @@ impl Daemon<'_> {
                     );
                     if is_inventory && !done {
                         match startup.recover(&observation, empty, saga).await {
-                            Ok(Recovery::Waiting { .. }) => {}
+                            Ok(Recovery::Waiting { images, .. }) => {
+                                // said once: every inventory asks again
+                                if images && !std::mem::replace(&mut unlisted, true) {
+                                    tracing::warn!("recovery_waits_for_image_listing");
+                                }
+                            }
                             Ok(Recovery::Completed(recovered)) => {
                                 done = true;
                                 held = !recovered.held.is_empty();
@@ -2153,6 +2162,10 @@ impl Daemon<'_> {
                         Kept::Recorded => self.inventories.observed(&observation),
                         Kept::Dropped => continue,
                         Kept::Ended => return Ok(RunEnd::Shutdown),
+                    }
+                    // a base seen missing mid-run is recorded lost only once a later ask says so
+                    if losses.take_wanted() {
+                        self.listing_wanted.notify_one();
                     }
                     if is_inventory && held {
                         match startup.resume_held(&observation, empty, saga).await {

@@ -4,8 +4,8 @@
 use mayfly_control_domain::attempt::RefusalReason;
 use mayfly_control_domain::image::RunnerVersion;
 use mayfly_control_domain::placement::{
-    EvictionScope, ImagePlacement, PlacementCommand, PlacementEvent, PlacementRejection,
-    PlacementState,
+    EvictionScope, ImagePlacement, LossEvidence, PlacementCommand, PlacementEvent,
+    PlacementRejection, PlacementState,
 };
 use mayfly_control_domain::{Actor, Aggregate, Command};
 use mayfly_domain::{CommandId, Deadline, DirectiveId, Epoch, HostId, ImageDigest, Millis, Sample};
@@ -107,6 +107,10 @@ pub const fn refresh(minor: u32) -> PlacementCommand {
     PlacementCommand::RequestRefresh {
         runner_version: runner(minor),
     }
+}
+
+pub const fn lost(evidence: LossEvidence) -> PlacementCommand {
+    PlacementCommand::RecordBaseLost { evidence }
 }
 
 pub const fn evict(scope: EvictionScope, references: u32) -> PlacementCommand {
@@ -257,5 +261,14 @@ pub fn stimuli() -> Vec<(&'static str, Step)> {
         ),
         ("evict_previous", auto(evict(EvictionScope::Previous, 0))),
         ("stale_run", at(0, EARLY, issue())),
+        (
+            "base_lost_in_the_same_run",
+            auto(lost(LossEvidence::LaterRun)),
+        ),
+        (
+            "base_lost_at_a_later_run",
+            at(2, EARLY, lost(LossEvidence::LaterRun)),
+        ),
+        ("base_lost_confirmed", auto(lost(LossEvidence::Confirmed))),
     ]
 }

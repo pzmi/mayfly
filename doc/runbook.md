@@ -295,20 +295,21 @@ Keychain may ask. It is not checked as root, and nor is `tart_version`. A draine
 warning (`drain`). `clock` sends one request without a credential to
 the configured `api_url` and compares its `Date`. Not checked: Softnet.
 
+A base that is gone, deleted by hand or left in another Tart folder, is pulled and built again
+(`image_base_lost`). `recovery_waits_for_image_listing` means the data plane could not list its
+image store, so admission stays closed: see the `tart_home` row. A refresh's previous base,
+kept beside a lost one, is forgotten with it: if `tart list` still shows it
+(`mfb-<digest>-r<version>`), delete it by hand.
+
 ## The log says `image_bases_stale`
 
 <!-- Pinned by:
   the bases, named, by reason: no test (logs are not tested); what makes one stale and that none is
   removed: crates/mayfly-adapter-tart/tests/tart/images/inject.rs::should_say_why_a_base_is_stale_and_remove_none_when_the_daemon_starts
-  an old recipe's base evicted, then built anew:
-    crates/mayfly-adapter-tart/tests/tart/images/inject.rs::should_build_a_base_of_an_old_recipe_anew_only_when_it_was_evicted
-  what is evicted, and what is asked for again after it:
-    crates/mayfly-control-domain/tests/placement/policy.rs::should_evict_an_unpinned_base_only_when_no_clone_references_it
-    and should_not_request_again_when_a_placement_failed
-  a pool pinned back to the first image:
-    crates/mayfly-control/tests/store/images.rs::should_record_each_move_when_a_pool_is_pinned_back_to_an_earlier_image
-  nothing done for a base deleted by hand, which stays recorded as materialised:
-    crates/mayfly-control-domain/tests/placement/policy.rs::should_plan_nothing_new_when_a_pass_reads_its_own_result
+  an old recipe's base built anew once it is gone:
+    crates/mayfly-adapter-tart/tests/tart/images/inject.rs::should_build_a_base_of_an_old_recipe_anew_when_it_is_gone
+  a base deleted by hand, recorded lost under a running daemon and built again:
+    crates/mayfly-cli/tests/e2e_mayflyd/lost_base.rs::should_pull_and_materialise_again_and_run_a_job_when_the_base_is_deleted_under_a_running_daemon
   the breaker: what counts, that a pin leaves it tripped, and the reset:
     crates/mayfly-control-domain/tests/attempt/failures.rs::should_count_a_stage_failure_only_when_its_budget_is_spent,
     crates/mayfly-control-domain/tests/pool/rules.rs::should_stay_closed_when_a_tripped_image_is_pinned_again
@@ -323,21 +324,14 @@ the configured `api_url` and compares its `Date`. Not checked: Softnet.
 - **`recipe`**: an older mayfly built the base in another way. No VM is made from it, so its pools run
   no job on this host until it is built again. mayfly does not do that by itself yet (IMG-05).
 
-To have a base of an old recipe built again, unpin its image, let mayfly evict the base, and pin the
-image again:
+To have a base of an old recipe built again, delete it, with mayfly's `TART_HOME`:
 
-1. Point **every** pool that uses the image at the manifest of another image (`image_manifest` in the
-   configuration) and restart `mayflyd`. That image is pulled and built too, so it needs the disk.
-   Limitations: this takes a second image; with a single one there is no way through until IMG-05.
-   A pool that is only removed from the configuration keeps its pin.
-2. Wait until the base is gone from `tart list`, run with mayfly's `TART_HOME`. mayfly evicts it once
-   nothing uses it: no VM made from it is left, a quarantined one included.
-3. Point the pools at the first manifest again and restart `mayflyd`. The image's base is built anew.
-4. If `mayfly doctor` says that a pool's breaker is tripped, run `mayfly pool reset-breaker <pool>`:
-   the clones refused before count as the image's failures, and pinning it again does not clear them.
-
-`tart delete mfb-…` alone does not help: mayfly still has the base down as built and asks for no new
-one (until OPS-01C records such a loss).
+1. `TART_HOME='<tart_home>' tart delete <the name from the line, mfb-...>`. `mayflyd` records the
+   base lost (`image_base_lost`) and builds it again, from a pull of the image if that is needed.
+   No restart and no second image are needed.
+2. If `mayfly doctor` says that a pool's breaker is tripped, run `mayfly pool reset-breaker <pool>`:
+   the clones refused before count as the image's failures, and building the base again does not
+   clear them.
 
 ## `mayflyd` refuses its configuration or an image manifest
 

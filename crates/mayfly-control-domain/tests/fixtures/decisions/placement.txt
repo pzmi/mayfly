@@ -2,17 +2,22 @@
 code base_referenced
 code deadline_not_passed
 code directive_pending
+code listing_not_later
 code no_drift
 code no_previous_base
 code not_materialised
 code not_pending
 code not_requested
 code not_sent
+code nothing_lost
 code nothing_to_issue
 code outcome_not_unknown
 code placement_differs
 code previous_base_held
 code stale_run
+case base_lost_at_a_later_run accepted
+  placement_epoch_advanced/v1 {"epoch":2}
+  base_lost/v1 {}
 case base_referenced refused base_referenced
 case deadline_not_passed refused deadline_not_passed
 case directive_pending refused directive_pending
@@ -25,12 +30,17 @@ case first_materialise_refused_fails accepted
   placement_directive_refused/v1 {"directive_id":"0000000000000000000000000000d002","reason":"insufficient_resources"}
   placement_failed/v1 {}
 case held_not_unknown_at_a_later_run refused not_sent
+case image_lost_at_a_later_run accepted
+  placement_epoch_advanced/v1 {"epoch":2}
+  base_lost/v1 {}
+case image_lost_needs_a_later_run refused listing_not_later
 case issue_evict accepted
   placement_directive_issued/v1 {"directive_id":"0000000000000000000000000000d004","directive":{"evict_image":{"runner_version":{"major":2,"minor":330,"patch":0}}},"deadline":60000}
 case issue_materialise accepted
   placement_directive_issued/v1 {"directive_id":"0000000000000000000000000000d002","directive":{"materialise_image":{"runner_version":{"major":2,"minor":330,"patch":0}}},"deadline":60000}
 case issue_pull accepted
   placement_directive_issued/v1 {"directive_id":"0000000000000000000000000000d001","directive":"pull_image","deadline":60000}
+case listing_not_later refused listing_not_later
 case materialise_unknown_at_a_later_run accepted
   placement_epoch_advanced/v1 {"epoch":2}
   placement_outcome_unknown/v1 {"directive_id":"0000000000000000000000000000d002","since":1000}
@@ -43,6 +53,7 @@ case not_materialised refused not_materialised
 case not_pending refused not_pending
 case not_requested refused not_requested
 case not_sent refused not_sent
+case nothing_lost refused nothing_lost
 case nothing_to_issue refused nothing_to_issue
 case outcome_not_unknown refused outcome_not_unknown
 case placement_differs refused placement_differs

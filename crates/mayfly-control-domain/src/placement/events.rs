@@ -193,6 +193,19 @@ impl DomainEvent for PlacementFailed {
     const SCHEMA_VERSION: u32 = 1;
 }
 
+/// The image or the base the placement stood on is gone, as a listing made after it showed: the
+/// home holding them moved, or they were deleted by hand. The image is wanted again, both base
+/// pointers are dropped, and so is a directive held unsent. A previous base still there stays on
+/// disk, on no pointer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct BaseLost {}
+
+impl DomainEvent for BaseLost {
+    const EVENT_TYPE: &'static str = "base_lost";
+    const SCHEMA_VERSION: u32 = 1;
+}
+
 /// A base named by the digest and this runner version exists; the base pointer moves to it and
 /// the base it moved from is kept for rollback. Version 2 records the disk the base
 /// reconstructs to, as the data plane measured it from the image's manifest (CP-07, protocol
@@ -328,6 +341,8 @@ event_set! {
         EvictionRequested(EvictionRequested),
         /// See [`ImageEvicted`].
         ImageEvicted(ImageEvicted),
+        /// See [`BaseLost`].
+        BaseLost(BaseLost),
     }
     legacy {
         ImageMaterialisedV1 => upcast_materialised_v1,

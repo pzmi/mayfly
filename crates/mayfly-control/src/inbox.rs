@@ -46,6 +46,10 @@
 //!   and deleted (pinned by
 //!   `should_admit_nothing_until_a_report_without_pressure_when_the_host_is_under_it`).
 //!
+//! - **What a placement stands on can be gone** (`record_losses`): a complete listing with the
+//!   image store's beside it that lacks a materialised base, or a pulled image, records
+//!   `BaseLost`, from a later run than the one that made it, or once an asked listing confirms
+//!   it, and only after a trusted recovery pass, never in safe mode.
 //! - **Answers to placement directives** (CP-07) go to the placement stream: `ImagePulled` and
 //!   `ImageMaterialised` by their host and digest, `ImageEvicted`, a refusal and an unknown
 //!   outcome by the directive, found in the [`PlacementIndex`] the placement manager keeps; an
@@ -109,8 +113,10 @@ use mayfly_control_domain::attempt::{
 use mayfly_control_domain::capacity::ReportedCapacity;
 use mayfly_control_domain::host::{Host, HostCommand};
 use mayfly_control_domain::image::base_name;
+use mayfly_control_domain::operations::hostrun::HostRun;
 use mayfly_control_domain::placement::{
-    ImagePlacement, PendingOutcome, PlacementCommand, PlacementDirective, placement_instance,
+    ImagePlacement, LossEvidence, PendingOutcome, PlacementCommand, PlacementDirective,
+    PlacementPhase, PlacementState, placement_instance,
 };
 use mayfly_control_domain::{Actor, Aggregate, Command};
 use mayfly_domain::{
@@ -123,6 +129,7 @@ use mayfly_protocol::{
 };
 
 use crate::ids::derive;
+use crate::inventories::Inventories;
 use crate::journal::{InboxKey, InboxSource, Journal, JournalValueError, MessageId, StreamId};
 use crate::placement::PlacementIndex;
 use crate::store::{
@@ -218,6 +225,7 @@ pub struct Inbox<'s, J, C, R, N> {
     run_epoch: Epoch,
     names: Mutex<BTreeMap<OwnedVmName, AttemptId>>,
     placements: PlacementIndex,
+    inventories: Option<&'s Inventories>,
 }
 
 impl<J, C, R, N> std::fmt::Debug for Inbox<'_, J, C, R, N> {
@@ -238,6 +246,7 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Inbox<'s, J, C, R, N> {
             run_epoch,
             names: Mutex::new(BTreeMap::new()),
             placements: PlacementIndex::default(),
+            inventories: None,
         }
     }
 
@@ -246,6 +255,14 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Inbox<'s, J, C, R, N> {
     #[must_use]
     pub fn with_placements(mut self, index: PlacementIndex) -> Self {
         self.placements = index;
+        self
+    }
+
+    /// The asks a listing may answer: without them a loss is recorded only from a listing of a
+    /// later run than the one that made what it lacks.
+    #[must_use]
+    pub const fn with_inventories(mut self, inventories: &'s Inventories) -> Self {
+        self.inventories = Some(inventories);
         self
     }
 
@@ -309,6 +326,10 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Inbox<'s, J, C, R, N> {
                 let resolved =
                     self.resolve_placements(observation, vms, image_store.as_ref(), &mut recorded);
                 spoiled.keep(resolved.await)?;
+                // after what was recorded as sent is resolved: a loss is never recorded over it
+                let lost =
+                    self.record_losses(observation, vms, image_store.as_ref(), &mut recorded);
+                spoiled.keep(lost.await)?;
                 spoiled.answer()?;
             }
             ObservationKind::ImagePulled { digest }
@@ -474,6 +495,86 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Inbox<'s, J, C, R, N> {
                 .await;
             if matches!(saved, Ok(Outcome::Accepted { .. })) {
                 self.placements.remove(directive_id);
+            }
+            spoiled.keep(recorded.add(saved))?;
+        }
+        spoiled.answer()
+    }
+
+    /// Records `BaseLost` for each placement of this host that `image_store`, a complete
+    /// listing, shows standing on nothing (`formal/image_store.qnt`, `recordBaseLost`): from a
+    /// listing of a later run than the one that made it, or, mid-run, from one asked for after
+    /// it was first seen missing. Observations are unordered (plan §3.2), so the first such
+    /// listing only asks. Pinned by
+    /// `tests/store/placement/restart/lost.rs::should_pull_again_when_a_later_runs_listing_lacks_the_base`
+    /// and `should_record_a_base_lost_when_an_asked_listing_confirms_it`.
+    async fn record_losses(
+        &self,
+        observation: &Observation,
+        vms: &[VmObservation],
+        image_store: Option<&ImageStoreListing>,
+        recorded: &mut Recorded,
+    ) -> Result<(), NotRecorded> {
+        let Some(listing) = image_store else {
+            return Ok(());
+        };
+        if !self.placements.may_record_losses() {
+            return Ok(());
+        }
+        let mut spoiled = Spoiled::default();
+        for placement in self.placements.standing_on(&self.host) {
+            let instance = placement.instance.as_str();
+            let state = self.store.load::<ImagePlacement>(instance).await;
+            let state = state.map_err(|e| NotRecorded::on::<ImagePlacement>(instance, e));
+            let Some(state) = spoiled.keep(state)? else {
+                continue;
+            };
+            if !lacks(&state, &placement.digest, vms, listing) {
+                self.placements.clear(instance);
+                continue;
+            }
+            // safe mode entered since the recovery records no loss either
+            let host = self.host.as_str();
+            let run = self.store.load::<HostRun>(host).await;
+            let run = run.map_err(|e| NotRecorded::on::<HostRun>(host, e));
+            let Some(run) = spoiled.keep(run)? else {
+                continue;
+            };
+            if run.safe_mode.is_some() {
+                continue;
+            }
+            let later = state.made_epoch.is_none_or(|made| observation.epoch > made);
+            let evidence = if later {
+                LossEvidence::LaterRun
+            } else if state.phase != PlacementPhase::Materialised {
+                // an image is lost only to a later run's listing
+                continue;
+            } else {
+                let now = self.store.clock().now();
+                let noted = self.placements.suspect(instance, &state, now);
+                match self.inventories.and_then(|i| i.asked_at(observation)) {
+                    Some(asked) if asked > noted => LossEvidence::Confirmed,
+                    Some(_) => {
+                        self.placements.want_listing();
+                        continue;
+                    }
+                    None => continue,
+                }
+            };
+            let message = format!("placement-lost/{instance}");
+            let saved = self
+                .save::<ImagePlacement>(
+                    instance,
+                    instance.as_bytes(),
+                    observation.epoch,
+                    observation.observation_id,
+                    Some(&message),
+                    PlacementCommand::RecordBaseLost { evidence },
+                )
+                .await;
+            if matches!(saved, Ok(Outcome::Accepted { .. })) {
+                tracing::warn!(placement = instance, "image_base_lost");
+                self.placements.lost(instance);
             }
             spoiled.keep(recorded.add(saved))?;
         }
@@ -848,6 +949,37 @@ pub const fn refusal(reason: mayfly_protocol::RefusalReason) -> RefusalReason {
         mayfly_protocol::RefusalReason::SafeMode => RefusalReason::SafeMode,
         mayfly_protocol::RefusalReason::DeadlineExpired
         | mayfly_protocol::RefusalReason::EffectFailed => RefusalReason::EffectFailed,
+    }
+}
+
+/// Whether `listing`, with the VMs beside it, lacks what the placement stands on: its base,
+/// under whose name no VM is listed either, or, only pulled, its image. Never over a directive
+/// recorded as sent.
+fn lacks(
+    state: &PlacementState,
+    digest: &ImageDigest,
+    vms: &[VmObservation],
+    listing: &ImageStoreListing,
+) -> bool {
+    let sent = state
+        .pending
+        .is_some_and(|p| p.sent || p.outcome != PendingOutcome::InFlight);
+    if sent {
+        return false;
+    }
+    match state.phase {
+        PlacementPhase::Pulled => !listing.images.contains(digest),
+        PlacementPhase::Materialised => state.base.is_some_and(|version| {
+            let name = base_name(digest, version);
+            !vms.iter().any(|vm| vm.name == name)
+                && !listing.bases.iter().any(|b| b.base_name.as_str() == name)
+        }),
+        PlacementPhase::Unrequested
+        | PlacementPhase::Wanted
+        | PlacementPhase::Pulling
+        | PlacementPhase::Evicting
+        | PlacementPhase::Evicted
+        | PlacementPhase::Failed => false,
     }
 }
 

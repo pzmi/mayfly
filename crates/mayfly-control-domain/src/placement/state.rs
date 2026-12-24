@@ -153,6 +153,9 @@ pub struct PlacementState {
     /// The disk a base of this image reconstructs to, as the data plane last measured it (every
     /// base of one digest is its image's size); `None` until one is reported.
     pub disk_bytes: Option<u64>,
+    /// The run epoch of the directive that pulled the image or made the latest base: a listing
+    /// of a later epoch was taken after it (`BaseLost`).
+    pub made_epoch: Option<Epoch>,
 }
 
 impl PlacementState {
@@ -171,6 +174,7 @@ impl PlacementState {
             pending: None,
             failure: None,
             disk_bytes: None,
+            made_epoch: None,
         }
     }
 
@@ -267,6 +271,25 @@ pub enum PlacementCommand {
         /// re-checks against its base set).
         references: u32,
     },
+    /// A complete listing shows neither the materialised base, nor a VM under its name; or, of
+    /// a placement only pulled, not the image (`formal/image_store.qnt`, `recordBaseLost`).
+    RecordBaseLost {
+        /// What says the listing was taken after what it lacks was made.
+        evidence: LossEvidence,
+    },
+}
+
+/// Why a listing that lacks an image or a base says it is gone: observations are not ordered,
+/// so one read now may have been taken before the pull or the build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LossEvidence {
+    /// The listing is of a later run epoch than the directive that made it: refused
+    /// (`listing_not_later`) when it is not.
+    LaterRun,
+    /// The listing answers an ask made after the same placement was seen to lack its base. Of
+    /// a base only: an image is lost only to a later run.
+    Confirmed,
 }
 
 impl CommandBody for PlacementCommand {
@@ -284,6 +307,7 @@ impl CommandBody for PlacementCommand {
         "request_refresh",
         "roll_back_base",
         "request_eviction",
+        "record_base_lost",
     ];
 
     fn command_type(&self) -> &'static str {
@@ -301,6 +325,7 @@ impl CommandBody for PlacementCommand {
             Self::RequestRefresh { .. } => "request_refresh",
             Self::RollBackBase => "roll_back_base",
             Self::RequestEviction { .. } => "request_eviction",
+            Self::RecordBaseLost { .. } => "record_base_lost",
         }
     }
 }
@@ -338,6 +363,10 @@ pub enum PlacementRejection {
     NoPreviousBase,
     /// A refresh while the previous base is still kept: evict it first (at most two bases).
     PreviousBaseHeld,
+    /// A loss of a placement that stands on no image and no base.
+    NothingLost,
+    /// The listing is not of a later run than the one that made what it lacks.
+    ListingNotLater,
 }
 
 impl Rejection for PlacementRejection {
@@ -356,6 +385,8 @@ impl Rejection for PlacementRejection {
         "base_referenced",
         "no_previous_base",
         "previous_base_held",
+        "nothing_lost",
+        "listing_not_later",
     ];
 
     fn code(&self) -> &'static str {
@@ -374,6 +405,8 @@ impl Rejection for PlacementRejection {
             Self::BaseReferenced => "base_referenced",
             Self::NoPreviousBase => "no_previous_base",
             Self::PreviousBaseHeld => "previous_base_held",
+            Self::NothingLost => "nothing_lost",
+            Self::ListingNotLater => "listing_not_later",
         }
     }
 }

@@ -5,14 +5,15 @@
 use mayfly_domain::{Deadline, DirectiveId, Epoch, HostId, ImageDigest, Millis};
 
 use super::events::{
-    BaseRefreshRequested, BaseRolledBack, EvictionRequested, ImageDriftDetected, ImageEvicted,
-    ImageMaterialised, ImagePulled, PlacementDirectiveIssued, PlacementDirectiveNotApplied,
-    PlacementDirectiveRefused, PlacementDirectiveSent, PlacementEpochAdvanced, PlacementEvent,
-    PlacementFailed, PlacementOutcomeUnknown, PlacementRequested,
+    BaseLost, BaseRefreshRequested, BaseRolledBack, EvictionRequested, ImageDriftDetected,
+    ImageEvicted, ImageMaterialised, ImagePulled, PlacementDirectiveIssued,
+    PlacementDirectiveNotApplied, PlacementDirectiveRefused, PlacementDirectiveSent,
+    PlacementEpochAdvanced, PlacementEvent, PlacementFailed, PlacementOutcomeUnknown,
+    PlacementRequested,
 };
 use super::state::{
-    EvictionScope, Pending, PendingOutcome, PlacementCommand, PlacementDirective, PlacementFailure,
-    PlacementPhase, PlacementRejection, PlacementState,
+    EvictionScope, LossEvidence, Pending, PendingOutcome, PlacementCommand, PlacementDirective,
+    PlacementFailure, PlacementPhase, PlacementRejection, PlacementState,
 };
 use crate::attempt::RefusalReason;
 use crate::command::Command;
@@ -76,6 +77,9 @@ pub fn decide(state: &PlacementState, command: Command<PlacementCommand>) -> Dec
         PlacementCommand::RollBackBase => decide_rollback(state)?,
         PlacementCommand::RequestEviction { scope, references } => {
             decide_eviction(state, scope, references)?
+        }
+        PlacementCommand::RecordBaseLost { evidence } => {
+            decide_base_lost(state, evidence, run_epoch)?
         }
     };
     Ok(with_epoch(state.epoch, run_epoch, events))
@@ -428,6 +432,38 @@ fn decide_eviction(state: &PlacementState, scope: EvictionScope, references: u32
     }
 }
 
+/// What a placement stands on is gone, and it is to be pulled again: only from `Pulled` or
+/// `Materialised`, and never over a directive recorded as sent, whose outcome is resolved first.
+/// One held unsent did nothing (ADR 0025) and is dropped with what it needed. Pinned by
+/// `tests/placement/rules.rs::should_pull_again_when_its_base_is_lost`,
+/// `should_drop_a_held_directive_when_its_base_is_lost` and
+/// `should_lose_nothing_when_the_listing_is_not_later_or_a_directive_was_sent`.
+fn decide_base_lost(state: &PlacementState, evidence: LossEvidence, run_epoch: Epoch) -> Decision {
+    match state.phase {
+        PlacementPhase::Unrequested => return Err(PlacementRejection::NotRequested),
+        PlacementPhase::Pulled | PlacementPhase::Materialised => {}
+        PlacementPhase::Wanted
+        | PlacementPhase::Pulling
+        | PlacementPhase::Evicting
+        | PlacementPhase::Evicted
+        | PlacementPhase::Failed => return Err(PlacementRejection::NothingLost),
+    }
+    let sent = state
+        .pending
+        .is_some_and(|p| p.sent || p.outcome != PendingOutcome::InFlight);
+    if sent {
+        return Err(PlacementRejection::DirectivePending);
+    }
+    let not_later = state.made_epoch.is_some_and(|made| run_epoch <= made);
+    // only a base can be confirmed within its run: the model has no such rule for an image
+    let confirmed =
+        evidence == LossEvidence::Confirmed && state.phase == PlacementPhase::Materialised;
+    if !confirmed && not_later {
+        return Err(PlacementRejection::ListingNotLater);
+    }
+    Ok(vec![PlacementEvent::BaseLost(BaseLost {})])
+}
+
 /// Applies one recorded event.
 #[must_use]
 pub fn evolve(mut state: PlacementState, event: &PlacementEvent) -> PlacementState {
@@ -472,6 +508,7 @@ pub fn evolve(mut state: PlacementState, event: &PlacementEvent) -> PlacementSta
             state = evolve_refused(state, e.reason);
         }
         PlacementEvent::ImagePulled(_) => {
+            state.made_epoch = Some(made_epoch(&state));
             state.pending = None;
             state.phase = PlacementPhase::Pulled;
         }
@@ -481,6 +518,7 @@ pub fn evolve(mut state: PlacementState, event: &PlacementEvent) -> PlacementSta
         }
         PlacementEvent::PlacementFailed(_) => state.phase = PlacementPhase::Failed,
         PlacementEvent::ImageMaterialised(e) => {
+            state.made_epoch = Some(made_epoch(&state));
             state.pending = None;
             if state.base != Some(e.runner_version) {
                 state.previous = state.base;
@@ -507,8 +545,25 @@ pub fn evolve(mut state: PlacementState, event: &PlacementEvent) -> PlacementSta
             state.pending = None;
             state = evolve_evicted(state, e.runner_version);
         }
+        PlacementEvent::BaseLost(_) => {
+            state.phase = PlacementPhase::Wanted;
+            state.base = None;
+            state.previous = None;
+            state.eviction = None;
+            state.pending = None;
+            state.made_epoch = None;
+        }
     }
     state
+}
+
+/// The epoch the pending directive was sent in; the placement's own when the send recorded
+/// none.
+fn made_epoch(state: &PlacementState) -> Epoch {
+    state
+        .pending
+        .and_then(|p| p.sent_epoch)
+        .unwrap_or(state.epoch)
 }
 
 const fn evolve_issued_phase(

@@ -274,6 +274,10 @@ pub enum Recovery {
     Waiting {
         /// Attempts the inventory says nothing of.
         waiting: Vec<AttemptId>,
+        /// The inventory carries no image listing while the host has a materialised placement:
+        /// whether its base is still there is not known. Pinned by
+        /// `tests/store/placement/restart/lost.rs::should_wait_when_the_recovery_listing_carries_no_image_store`.
+        images: bool,
     },
     /// Safe mode: each name's proposal, for a plan; nothing written.
     SafeMode {
@@ -508,6 +512,7 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Startup<'s, J, C, R, N>
                         .into_iter()
                         .map(|(id, _)| id)
                         .collect(),
+                    images: false,
                 });
             }
             _ => return Err(StartupError::NotAnInventory),
@@ -582,8 +587,21 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Startup<'s, J, C, R, N>
         recovered.counts.reported = count(recovered.reported.len());
         recovered.decisions = decisions.into_iter().map(|(id, _, d)| (id, d)).collect();
         *self.lock() = recovered.clone();
-        if !waiting.is_empty() {
-            return Ok(Recovery::Waiting { waiting });
+        let unlisted = matches!(
+            inventory.kind,
+            ObservationKind::Inventory {
+                image_store: None,
+                ..
+            }
+        );
+        let images = unlisted
+            && self
+                .placements
+                .standing_on(&self.config.host)
+                .iter()
+                .any(|p| p.materialised);
+        if images || !waiting.is_empty() {
+            return Ok(Recovery::Waiting { waiting, images });
         }
         self.host_run(
             epoch,
@@ -710,6 +728,8 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Startup<'s, J, C, R, N>
             }
         }
         self.end_older_sends(epoch).await?;
+        // the journal is trusted here: from now on a listing may record a loss
+        self.placements.trust_listings();
         Inbox::new(self.store, self.config.host.clone(), epoch)
             .with_placements(self.placements.clone())
             .record(inventory)

@@ -282,7 +282,9 @@ quarantined entry refuses the materialisation across the move
 a materialised base (`prepareMaterialised`). Negative controls: `unconfirmedLossIsFlaggedTest`,
 `heldRefreshKeptIsFlaggedTest`, `issueBeforeTheLossIsRecordedIsFlaggedTest`. The data plane's side,
 a base built again over the record of one that is gone, is `ImageStore` contract case IC-16; the
-control plane's side is not in Rust yet. The disks of a gone base's clones are not modelled, and
+control plane's side is `ImagePlacement`'s `BaseLost`, pinned by
+`mayfly-control`'s `tests/store/placement/restart/lost.rs` and `mayfly-control-domain`'s
+`tests/placement/rules.rs`. A refusal that still ends a placement `Failed` is retried under CP-31. The disks of a gone base's clones are not modelled, and
 old clones stay listed here after a move; the adapter's tests alone cover the disks.
 
 ### Simulation budget

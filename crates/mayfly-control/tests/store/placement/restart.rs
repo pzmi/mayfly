@@ -24,6 +24,8 @@ const NEW_RUN: Epoch = Epoch::new(2);
 
 type FleetStartup<'s> = Startup<'s, MemoryJournal, FakeClock, SeededRng, NoNotifier>;
 
+mod lost;
+
 /// The first run (epoch [`EPOCH`]) and what its placement manager, relay and inbox share.
 struct FirstRun<'s> {
     manager: PlacementManager<'s, MemoryJournal, FakeClock, SeededRng, NoNotifier, MemoryJournal>,
@@ -34,7 +36,15 @@ struct FirstRun<'s> {
 }
 
 fn first_run<'s>(store: &'s FleetStore, journal: &'s MemoryJournal) -> FirstRun<'s> {
-    let index = PlacementIndex::default();
+    first_run_with(store, journal, PlacementIndex::default())
+}
+
+/// [`first_run`] sharing `index` with the start-up that recovered.
+fn first_run_with<'s>(
+    store: &'s FleetStore,
+    journal: &'s MemoryJournal,
+    index: PlacementIndex,
+) -> FirstRun<'s> {
     let link = Link::default();
     FirstRun {
         manager: PlacementManager::new(
@@ -70,8 +80,9 @@ impl FirstRun<'_> {
         }
     }
 
-    /// The first run's pull is answered and its materialisation issued and sent.
-    fn materialise(&self) {
+    /// The first run's pull is answered and its materialisation issued and sent; returns the
+    /// materialisation's id.
+    fn materialise(&self) -> DirectiveId {
         self.pull(true);
         let pull = self
             .link
@@ -88,7 +99,10 @@ impl FirstRun<'_> {
         block_on(self.inbox.record(&pulled)).unwrap_or_else(|e| panic!("{e}"));
         let _ = block_on(self.manager.run_pass());
         block_on(self.worker.catch_up(&self.relay)).unwrap_or_else(|e| panic!("{e:?}"));
-        let _ = self.link.take();
+        self.link
+            .take()
+            .first()
+            .map_or(DirectiveId::from_u128(0), |d| d.directive_id)
     }
 }
 

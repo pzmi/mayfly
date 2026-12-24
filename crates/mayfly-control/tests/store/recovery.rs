@@ -285,6 +285,7 @@ fn should_decide_and_release_nothing_when_the_inventory_is_incomplete() {
         recovery,
         Recovery::Waiting {
             waiting: vec![attempt(1)],
+            images: false,
         }
     );
     assert_eq!(kit.events(1).len(), before, "nothing recorded (I25)");
@@ -716,7 +717,8 @@ fn should_count_every_pass_when_recovery_completes_after_waiting() {
     assert_eq!(
         first,
         Recovery::Waiting {
-            waiting: vec![attempt(2)]
+            waiting: vec![attempt(2)],
+            images: false,
         }
     );
 
@@ -759,6 +761,7 @@ fn should_keep_admission_closed_when_a_listed_vm_says_nothing_yet() {
         recovery,
         Recovery::Waiting {
             waiting: vec![attempt(1)],
+            images: false,
         }
     );
     assert_eq!(kit.state(1).epoch, BEFORE, "nothing decided for it (I25)");

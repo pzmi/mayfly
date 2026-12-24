@@ -79,6 +79,10 @@ Tart, and a cross-run single flight per digest and per base in the Tart adapter,
 handed to the Tart child as its stdin (adapter only, no reaping of orphaned processes). Pinned by `mayfly-control`'s `tests/store/placement/restart.rs` and
 `mayfly-control-domain`'s `tests/placement/rules.rs` (`doc/tasks.md`, DP-08).
 
+*Note 2026-12-24 (orchestrator, proposed, not accepted):* CP-31 plans to request a failed placement
+again, so the residual above, a `Failed` placement left until a new pin or an operator's command,
+would end by itself. Until CP-31 lands it stands as written.
+
 ## Alternatives considered
 
 - Auto-delete after a retention period: loses evidence exactly when the doubt was real.

@@ -70,7 +70,8 @@
  * recovery completes (`completeRecovery`) only once that check ran, and nothing is issued, sent
  * or pulled before.
  *
- * Two cases still end such a placement `Failed`, and `noFailureFromALostHome` leaves them out: a
+ * Two cases still end such a placement `Failed` (CP-31 retries it), and `noFailureFromALostHome`
+ * leaves them out: a
  * VM that is not the base under the base's name in the new home hides the loss
  * (`g.nameTaken`), and a quarantined entry, which stays in the registry across the move, refuses
  * the materialisation although the name is free (`answerRefusedQuarantined`).
