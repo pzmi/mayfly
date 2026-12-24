@@ -623,6 +623,61 @@ fn should_pass_at_once_when_an_attempt_becomes_prepared_and_not_on_its_other_eve
 }
 
 #[test]
+fn should_pass_at_once_when_a_directive_is_refused() {
+    // given: a clone issued, and a reconciler that has just passed, fed as the composition root
+    // feeds it
+    let journal = MemoryJournal::new();
+    let clock = FakeClock::at(T0);
+    let store = store(&journal, &clock);
+    let mut world = fleet(&store, 0);
+    world.trusted_jobs(&lin(), 1);
+    let prepared = Kicks::new(8);
+    let reconciler = Reconciler::new(
+        &store,
+        &journal,
+        ReconcilerConfig::new(EPOCH),
+        Kicks::new(8),
+    )
+    .with_prepared(prepared.clone());
+    let tick = || block_on(reconciler.tick()).unwrap_or_else(|e| panic!("{e}"));
+    let _ = tick();
+    for (host, attempt) in world.unstarted() {
+        world.start(&host, attempt);
+    }
+    let (_, attempt) = world.leased_attempts()[0].clone();
+    world.progress(attempt, None);
+    let before = tick();
+
+    // when: the refusal is committed, and its event wakes the reconciler
+    world.progress(attempt, Some(RefusalReason::InsufficientResources));
+    let stream = stream_of::<Attempt>(&attempt.to_string()).unwrap_or_else(|e| panic!("{e}"));
+    let refused = block_on(journal.read_stream(&stream, None, None))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .into_iter()
+        .find(|e| e.kind.event_type == "directive_refused")
+        .unwrap_or_else(|| panic!("no refusal recorded"));
+    let commit = Committed {
+        command_id: CommandId::from_u128(1),
+        appended: Appended {
+            streams: vec![AppendedStream {
+                stream,
+                first: refused.revision,
+                last: refused.revision,
+                event_ids: vec![refused.event_id],
+            }],
+        },
+        kinds: vec![refused.kind],
+    };
+    kick_prepared(&prepared, &commit);
+    let woken = tick();
+
+    // then: the interval has not passed, and the host is held
+    assert!(before.is_none());
+    assert!(woken.is_some());
+    assert!(reconciler.holds(&h1()));
+}
+
+#[test]
 fn should_pass_at_once_when_a_runner_is_given_its_job_or_exits() {
     // given: a reconciler woken by its prepared kicks, fed as the composition root feeds them
     let journal = MemoryJournal::new();
@@ -1123,6 +1178,43 @@ fn should_release_an_unstarted_lease_and_refuse_its_late_start_when_the_release_
     }));
     assert!(!started);
     assert!(world.attempt(attempt).identity.is_none());
+}
+
+#[test]
+fn should_say_a_host_is_held_until_a_newer_report_when_it_refused() {
+    // given: a started attempt whose clone the host refused
+    let journal = MemoryJournal::new();
+    let clock = FakeClock::at(T0);
+    let store = store(&journal, &clock);
+    let mut world = fleet(&store, 0);
+    world.trusted_jobs(&lin(), 1);
+    let reconciler = Reconciler::new(
+        &store,
+        &journal,
+        ReconcilerConfig::new(EPOCH),
+        Kicks::new(8),
+    );
+    let pass = || block_on(reconciler.run_pass()).unwrap_or_else(|e| panic!("{e}"));
+    let _ = pass();
+    for (host, attempt) in world.unstarted() {
+        world.start(&host, attempt);
+    }
+    let (_, attempt) = world.leased_attempts()[0].clone();
+    world.progress(attempt, None);
+    let before = reconciler.holds(&h1());
+    world.progress(attempt, Some(RefusalReason::InsufficientResources));
+
+    // when: a pass reads the refusal, and one a newer report that says the same
+    let _ = pass();
+    let refused = reconciler.holds(&h1());
+    world.report(&h1(), report(32, 0, 8));
+    let _ = pass();
+
+    // then
+    assert_eq!(
+        [before, refused, reconciler.holds(&h1())],
+        [false, true, false]
+    );
 }
 
 #[test]

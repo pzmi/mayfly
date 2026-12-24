@@ -6,6 +6,7 @@
 use mayfly_control::delivery::{
     DeliveryConfig, DeliveryWorker, DirectiveRelay, Kicks, LinkSink, SinkConfig,
 };
+use mayfly_control::holds::{self, HoldWatch};
 use mayfly_control::inbox::Inbox;
 use mayfly_control::journal::{Journal as _, StreamId};
 use mayfly_control::reconciler::{Reconciler, ReconcilerConfig};
@@ -87,6 +88,20 @@ async fn reports_applied(journal: &MemoryJournal) -> usize {
         .count()
 }
 
+/// How often one attempt's clone is tried on a host that refuses it.
+const TRIES: usize = 2;
+
+/// How a session departs from the usual one.
+#[derive(Debug, Clone, Default)]
+struct Script {
+    /// What the host shows once it refused the attempt's last try ([`TRIES`]). The passes then run
+    /// once a round only and leave out the round after that refusal, so one reads it together
+    /// with the report that followed it.
+    after_refusal: Option<HostProbe>,
+    /// Whether a held host is asked for a report ([`HoldWatch`]), a round being 5 s.
+    asks: bool,
+}
+
 /// One session of `epoch` between everything mayfly does for a host and `dp`: a phase of
 /// [`ROUNDS`] rounds for each of `readings`, which the host shows from the phase's start.
 async fn session(
@@ -95,6 +110,18 @@ async fn session(
     epoch: Epoch,
     dp: &mut Dp,
     readings: &[HostProbe],
+) -> Vec<Seen> {
+    session_of(store, journal, epoch, dp, readings, &Script::default()).await
+}
+
+/// [`session`], as `how` says.
+async fn session_of(
+    store: &FleetStore,
+    journal: &MemoryJournal,
+    epoch: Epoch,
+    dp: &mut Dp,
+    readings: &[HostProbe],
+    how: &Script,
 ) -> Vec<Seen> {
     let (provider, host_shows) = (dp.provider.clone(), dp.probe.clone());
     let sessions = HostSessions::new();
@@ -128,6 +155,8 @@ async fn session(
     let script = async {
         let inbox = Inbox::new(store, HostId::sample(), epoch);
         let (mut answered, mut refused, mut round) = (0, 0, 0);
+        let watch = HoldWatch::default();
+        let mut passed_late = false;
         let mut phases = Vec::new();
         for reading in readings {
             host_shows.set(reading.clone());
@@ -137,10 +166,20 @@ async fn session(
                     halfway = reports_applied(journal).await;
                 }
                 round += 1;
-                reconciler
-                    .run_pass()
-                    .await
-                    .unwrap_or_else(|e| panic!("{e}"));
+                let late = how.after_refusal.is_some() && refused == TRIES && !passed_late;
+                passed_late |= late;
+                if !late {
+                    reconciler
+                        .run_pass()
+                        .await
+                        .unwrap_or_else(|e| panic!("{e}"));
+                }
+                let now = Millis::new(T0.get() + u64::try_from(round).unwrap_or(0) * 5_000);
+                if how.asks && watch.turn(reconciler.holds(&HostId::sample()), now).ask {
+                    asks.send(holds::ask(&HostId::sample(), epoch, now))
+                        .await
+                        .unwrap_or_else(|e| panic!("{e}"));
+                }
                 // every directive this round sends is answered, then an inventory: the data plane
                 // reports a change of its ledger before it answers the next directive, so
                 // everything the round changed is recorded
@@ -173,12 +212,20 @@ async fn session(
                             observation.kind,
                             ObservationKind::DirectiveRefused { .. }
                         ));
+                        if refused == TRIES
+                            && let Some(reading) = &how.after_refusal
+                        {
+                            host_shows.set(reading.clone());
+                        }
                         let _ = inbox
                             .record(&observation)
                             .await
                             .unwrap_or_else(|e| panic!("{e}"));
                         // each commit kicks a pass, so one reads a refusal before the report that
                         // ends its hold
+                        if how.after_refusal.is_some() {
+                            continue;
+                        }
                         reconciler
                             .run_pass()
                             .await
@@ -296,6 +343,42 @@ fn should_place_one_vm_after_the_disk_recovers_when_a_clone_was_refused_on_low_d
     assert_eq!(after.refused, under.refused, "{seen:?}");
     assert_eq!((under.late_reports, after.late_reports), (0, 0), "{seen:?}");
     assert_eq!(phases_left(&world), [Phase::Activating]);
+}
+
+#[test]
+fn should_place_a_vm_when_a_held_host_that_reports_nothing_more_is_asked() {
+    // given: a host low on disk only until it refused an attempt, so that a pass reads the refusal
+    // together with the last report the host sends by itself
+    let phase = |asks| {
+        let journal = MemoryJournal::new();
+        let clock = FakeClock::at(T0);
+        let store = fleet::store(&journal, &clock);
+        let world = one_job(&store);
+        let low = HostProbe {
+            disk_low_water: true,
+            ..probe()
+        };
+        let how = Script {
+            after_refusal: Some(probe()),
+            asks,
+        };
+        let seen = run(async {
+            let mut dp = Dp::start_on(low.clone()).await;
+            session_of(&store, &journal, EPOCH, &mut dp, &[low], &how).await
+        });
+        (seen[0], phases_left(&world))
+    };
+
+    // when: nothing asks the host, and a held host is asked
+    let (unasked, asked) = (phase(false), phase(true));
+
+    // then: only the second host is used again
+    assert_eq!((unasked.0.clones, unasked.0.late_reports), (0, 0));
+    assert_eq!(unasked.1, [] as [Phase; 0]);
+    assert_eq!(unasked.0.refused, TRIES, "{unasked:?}");
+    assert_eq!((asked.0.clones, asked.0.vms_left), (1, 1), "{asked:?}");
+    assert_eq!(asked.0.refused, TRIES, "{asked:?}");
+    assert_eq!(asked.1, [Phase::Activating]);
 }
 
 #[test]

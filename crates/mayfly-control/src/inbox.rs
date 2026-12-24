@@ -1,8 +1,10 @@
 //! The observation inbox (policy P8, plan §3.2, `doc/event-store.md` §3.3): every observation
 //! of one data plane becomes the units of work it maps to, each consuming an
-//! [`InboxKey`] `{dp-<host>, <epoch>/<observation id>}`, and the caller acks the frame only once
-//! [`Inbox::record`] returned `Ok`, so an observation is never acked before its record commits
-//! (I12; pinned by `tests/store/inbox.rs::should_ack_only_after_the_record_commits_when_the_store_fails`).
+//! [`InboxKey`] `{dp-<host>, <epoch>/<observation id>}`. An observation counts as handled only once
+//! [`Inbox::record`] returned `Ok`, never before its record commits (I12; pinned by
+//! `tests/store/inbox.rs::should_ack_only_after_the_record_commits_when_the_store_fails`). The link
+//! carries no ack and sends nothing twice, so whoever took the observation off it gives the same one
+//! again until then (CP-20); below, "acked" means let go of, and a "redelivery" is that second try.
 //!
 //! - **Idempotent by inbox key**, `<epoch>/<observation id>`: a data plane restarted under a
 //!   new epoch may reuse an id, which is a new observation (pinned by
@@ -24,7 +26,11 @@
 //!   host's attempts (a name no attempt records is not routed: recovery reports it).
 //! - **A complete inventory** becomes, per attempt the host leases ([`host_attempts`]), the facts
 //!   [`inventory_facts`] reads from it (`VmPresent`, then `VmObservedStopped` for a VM stopped
-//!   not by us; or `VmAbsent`), each its own unit keyed `<observation id>/<attempt>/<n>`; an
+//!   not by us; or `VmAbsent`), each its own unit keyed `<observation id>/<attempt>/<n>`. An
+//!   attempt or a placement this build cannot read or decide costs only itself: the others are
+//!   recorded, and the first such error is returned at the end (pinned by
+//!   `should_record_the_other_attempts_when_one_of_a_listing_cannot_be_read` and, for an exit,
+//!   `should_route_an_exit_when_another_attempt_cannot_be_read`); an
 //!   incomplete one records nothing and is never read as an absence (I25). A listed VM whose
 //!   instance id could not be read says nothing about that attempt.
 //! - **A capacity report** of a session other than this run's is acked and dropped: every session
@@ -117,9 +123,11 @@ use mayfly_protocol::{
 };
 
 use crate::ids::derive;
-use crate::journal::{InboxKey, InboxSource, Journal, JournalValueError, MessageId};
+use crate::journal::{InboxKey, InboxSource, Journal, JournalValueError, MessageId, StreamId};
 use crate::placement::PlacementIndex;
-use crate::store::{AggregateStore, Clock, Outcome, Rng, SaveError, SaveRequest, StoreNotifier};
+use crate::store::{
+    AggregateStore, Clock, Outcome, Rng, SaveError, SaveRequest, StoreNotifier, stream_of,
+};
 
 /// The inbox's name: the actor of its commands.
 pub const INBOX: &str = "observation_inbox";
@@ -153,13 +161,51 @@ pub struct Recorded {
     pub not_routed: Option<&'static str>,
 }
 
+/// An observation, or a part of it, that is not recorded. Pinned by
+/// `tests/store/inbox.rs::should_record_the_other_attempts_when_one_of_a_listing_cannot_be_read`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotRecorded {
+    /// Why; of a listing's parts, the first one's.
+    pub error: SaveError,
+    /// The streams it could not be recorded on, every one of a listing's: what an operator is to
+    /// look at. Empty when the error is no stream's.
+    pub streams: Vec<StreamId>,
+}
+
+impl NotRecorded {
+    /// `error`, met on `instance`'s stream.
+    fn on<A: Aggregate>(instance: &str, error: SaveError) -> Self {
+        Self {
+            error,
+            streams: stream_of::<A>(instance).into_iter().collect(),
+        }
+    }
+}
+
+impl From<SaveError> for NotRecorded {
+    fn from(error: SaveError) -> Self {
+        Self {
+            error,
+            streams: Vec::new(),
+        }
+    }
+}
+
+impl std::fmt::Display for NotRecorded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for NotRecorded {}
+
 impl Recorded {
-    fn add<R>(&mut self, saved: Result<Outcome<R>, SaveError>) -> Result<(), SaveError> {
+    fn add<R>(&mut self, saved: Result<Outcome<R>, NotRecorded>) -> Result<(), NotRecorded> {
         match saved {
             Ok(Outcome::Accepted { .. }) => self.accepted += 1,
             Ok(Outcome::Refused { .. }) => self.refused += 1,
-            Err(SaveError::DuplicateMessage(_)) => self.duplicate += 1,
-            Err(error) => return Err(error),
+            Err(e) if matches!(e.error, SaveError::DuplicateMessage(_)) => self.duplicate += 1,
+            Err(e) => return Err(e),
         }
         Ok(())
     }
@@ -206,8 +252,12 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Inbox<'s, J, C, R, N> {
     /// Records `observation` (see the module docs). `Ok` is the caller's licence to ack it.
     ///
     /// # Errors
-    /// [`SaveError`] other than a duplicate: nothing is acked, and the redelivery records it.
-    pub async fn record(&self, observation: &Observation) -> Result<Recorded, SaveError> {
+    /// [`NotRecorded`], never for a duplicate. An error that may pass ([`SaveError::may_pass`]) ends
+    /// the try at once, and what is not recorded yet is recorded when the same observation is given
+    /// again; any other is returned once all the rest of a listing is recorded. Nothing on the link
+    /// sends it again, so the caller must keep it and try again (`mayfly-composition`'s
+    /// `observe::record`, CP-20).
+    pub async fn record(&self, observation: &Observation) -> Result<Recorded, NotRecorded> {
         let mut recorded = Recorded::default();
         let id = observation.observation_id;
         let epoch = observation.epoch;
@@ -226,7 +276,14 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Inbox<'s, J, C, R, N> {
                 recorded.add(saved)?;
             }
             ObservationKind::Inventory { vms, image_store } => {
-                for (attempt, state) in host_attempts(self.store, &self.host).await? {
+                let mut spoiled = Spoiled::default();
+                let read = read_attempts(self.store, &self.host).await?;
+                for (attempt, state) in read {
+                    let state =
+                        state.map_err(|e| NotRecorded::on::<Attempt>(&attempt.to_string(), e));
+                    let Some(state) = spoiled.keep(state)? else {
+                        continue;
+                    };
                     let Some(generation) = state.identity.as_ref().map(|i| i.generation) else {
                         continue;
                     };
@@ -244,11 +301,15 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Inbox<'s, J, C, R, N> {
                                 body,
                             )
                             .await;
-                        recorded.add(saved)?;
+                        if spoiled.keep(recorded.add(saved))?.is_none() {
+                            break;
+                        }
                     }
                 }
-                self.resolve_placements(observation, vms, image_store.as_ref(), &mut recorded)
-                    .await?;
+                let resolved =
+                    self.resolve_placements(observation, vms, image_store.as_ref(), &mut recorded);
+                spoiled.keep(resolved.await)?;
+                spoiled.answer()?;
             }
             ObservationKind::ImagePulled { digest }
             | ObservationKind::ImageMaterialised { digest, .. } => {
@@ -314,7 +375,7 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Inbox<'s, J, C, R, N> {
         observation: &Observation,
         instance: Option<String>,
         recorded: &mut Recorded,
-    ) -> Result<(), SaveError> {
+    ) -> Result<(), NotRecorded> {
         let Some(directive_id) = observation.answers.map(|a| a.directive_id) else {
             recorded.not_routed = Some(kind_name(&observation.kind));
             return Ok(());
@@ -372,9 +433,14 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Inbox<'s, J, C, R, N> {
         vms: &[VmObservation],
         image_store: Option<&ImageStoreListing>,
         recorded: &mut Recorded,
-    ) -> Result<(), SaveError> {
+    ) -> Result<(), NotRecorded> {
+        let mut spoiled = Spoiled::default();
         for (directive_id, pending) in self.placements.on_host(&self.host) {
-            let state = self.store.load::<ImagePlacement>(&pending.instance).await?;
+            let state = self.store.load::<ImagePlacement>(&pending.instance).await;
+            let state = state.map_err(|e| NotRecorded::on::<ImagePlacement>(&pending.instance, e));
+            let Some(state) = spoiled.keep(state)? else {
+                continue;
+            };
             let Some(open) = state
                 .pending
                 .filter(|p| p.directive_id == directive_id)
@@ -409,9 +475,9 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Inbox<'s, J, C, R, N> {
             if matches!(saved, Ok(Outcome::Accepted { .. })) {
                 self.placements.remove(directive_id);
             }
-            recorded.add(saved)?;
+            spoiled.keep(recorded.add(saved))?;
         }
-        Ok(())
+        spoiled.answer()
     }
 
     fn observed(
@@ -441,7 +507,7 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Inbox<'s, J, C, R, N> {
         observation_id: ObservationId,
         message: Option<&str>,
         body: A::Body,
-    ) -> Result<Outcome<A::Rejection>, SaveError>
+    ) -> Result<Outcome<A::Rejection>, NotRecorded>
     where
         A::Body: Clone,
     {
@@ -471,25 +537,62 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Inbox<'s, J, C, R, N> {
         self.store
             .execute::<A>(SaveRequest::new(instance, command).with_inbox(key))
             .await
+            .map_err(|e| NotRecorded::on::<A>(instance, e))
     }
 
-    /// The attempt of this host whose VM is exactly `name`, refreshing the index on a miss.
-    async fn attempt_named(&self, name: &OwnedVmName) -> Result<Option<AttemptId>, SaveError> {
+    /// The attempt of this host whose VM is exactly `name`, refreshing the index on a miss. An
+    /// attempt that cannot be read is an error only when no other has the name.
+    async fn attempt_named(&self, name: &OwnedVmName) -> Result<Option<AttemptId>, NotRecorded> {
         if let Some(found) = self.lock().get(name) {
             return Ok(Some(*found));
         }
-        let fresh: BTreeMap<OwnedVmName, AttemptId> = host_attempts(self.store, &self.host)
-            .await?
-            .into_iter()
-            .filter_map(|(id, state)| state.identity.map(|i| (i.vm_name, id)))
-            .collect();
+        let mut spoiled = Spoiled::default();
+        let mut fresh = BTreeMap::new();
+        for (id, state) in read_attempts(self.store, &self.host).await? {
+            let state = state.map_err(|e| NotRecorded::on::<Attempt>(&id.to_string(), e));
+            if let Some(identity) = spoiled.keep(state)?.and_then(|state| state.identity) {
+                fresh.insert(identity.vm_name, id);
+            }
+        }
         let found = fresh.get(name).copied();
         *self.lock() = fresh;
+        if found.is_none() {
+            spoiled.answer()?;
+        }
         Ok(found)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<OwnedVmName, AttemptId>> {
         self.names.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The parts of a listing that no later try can record. The others go on without them.
+#[derive(Debug, Default)]
+struct Spoiled(Option<NotRecorded>);
+
+impl Spoiled {
+    /// `part`, or `None` when it is spoiled for good.
+    ///
+    /// # Errors
+    /// An error that may pass: the whole observation is to be tried again.
+    fn keep<T>(&mut self, part: Result<T, NotRecorded>) -> Result<Option<T>, NotRecorded> {
+        match part {
+            Ok(part) => Ok(Some(part)),
+            Err(part) if part.error.may_pass() => Err(part),
+            Err(part) => {
+                match &mut self.0 {
+                    Some(first) => first.streams.extend(part.streams),
+                    none => *none = Some(part),
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// The first error with the streams of them all, if any.
+    fn answer(self) -> Result<(), NotRecorded> {
+        self.0.map_or(Ok(()), Err)
     }
 }
 
@@ -502,20 +605,33 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Inbox<'s, J, C, R, N> {
 /// (I04).
 ///
 /// # Errors
-/// [`SaveError`] when a stream cannot be read or folded.
+/// [`SaveError`] when a stream cannot be read or folded: a start-up must know them all.
 pub async fn host_attempts<J: Journal, C: Clock, R: Rng, N: StoreNotifier>(
     store: &AggregateStore<J, C, R, N>,
     host: &HostId,
 ) -> Result<Vec<(AttemptId, AttemptState)>, SaveError> {
+    let read = read_attempts(store, host).await?;
+    read.into_iter()
+        .map(|(attempt, state)| state.map(|state| (attempt, state)))
+        .collect()
+}
+
+/// [`host_attempts`], each read by itself: one that cannot be read or folded is its own error.
+///
+/// # Errors
+/// [`SaveError`] when the host's stream cannot be read or folded.
+async fn read_attempts<J: Journal, C: Clock, R: Rng, N: StoreNotifier>(
+    store: &AggregateStore<J, C, R, N>,
+    host: &HostId,
+) -> Result<Vec<(AttemptId, Result<AttemptState, SaveError>)>, SaveError> {
     let leased = store.load::<Host>(host.as_str()).await?.leases;
     let mut found = Vec::with_capacity(leased.len());
     for attempt in leased.keys() {
-        let state = store.load::<Attempt>(&attempt.to_string()).await?;
-        if state
-            .identity
+        let state = store.load::<Attempt>(&attempt.to_string()).await;
+        let elsewhere = state
             .as_ref()
-            .is_some_and(|identity| identity.host_id == *host)
-        {
+            .is_ok_and(|s| s.identity.as_ref().is_none_or(|i| i.host_id != *host));
+        if !elsewhere {
             found.push((*attempt, state));
         }
     }

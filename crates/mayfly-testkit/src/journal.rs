@@ -235,6 +235,7 @@ impl State {
 pub(crate) struct Shared {
     pub(crate) state: State,
     fault: Option<InjectedFault>,
+    unreadable: BTreeSet<StreamId>,
 }
 
 /// The in-memory journal. Clones share one store: a clone is a second handle on the same
@@ -259,6 +260,12 @@ impl MemoryJournal {
         }
         self.lock().fault = Some(fault);
         true
+    }
+
+    /// Every later read of `stream` answers `row_unreadable`, as a store with one damaged row
+    /// does; every other stream reads as before.
+    pub fn damage(&self, stream: StreamId) {
+        self.lock().unreadable.insert(stream);
     }
 
     /// The refusal `unit` would get now, or `None` when it would commit; nothing is written
@@ -329,6 +336,9 @@ impl Journal for MemoryJournal {
         after: Option<StreamRevision>,
         through: Option<StreamRevision>,
     ) -> Result<Vec<RecordedEvent>, StorageError> {
+        if self.lock().unreadable.contains(stream) {
+            return Err(StorageError::new("row_unreadable"));
+        }
         Ok(self.read(|s| {
             s.streams
                 .get(stream)

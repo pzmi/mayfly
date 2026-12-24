@@ -391,3 +391,27 @@ fn should_carry_only_the_handle_when_a_launch_is_encoded() {
     assert_eq!(launch.as_object().map(|o| o.len()), Some(1), "{launch}");
     assert!(launch["handle_id"].is_string());
 }
+
+#[test]
+fn should_name_each_observation_as_the_wire_does_when_it_is_logged() {
+    // given: the fixtures show every kind
+    let frames = fixtures()
+        .into_iter()
+        .map(|(_, text)| serde_json::from_str::<Frame>(&text).expect("a fixture decodes"));
+
+    // when
+    let names: BTreeSet<(String, &str)> = frames
+        .filter_map(|frame| match frame.message {
+            Message::Observation(o) => {
+                let wire = serde_json::to_value(&o.kind).expect("a kind encodes");
+                Some((variant(&wire), o.kind.name()))
+            }
+            _ => None,
+        })
+        .collect();
+
+    // then
+    let seen: BTreeSet<&str> = names.iter().map(|(wire, _)| wire.as_str()).collect();
+    assert_eq!(seen, variants_of::<ObservationKind>());
+    assert!(names.iter().all(|(wire, name)| wire == name), "{names:?}");
+}

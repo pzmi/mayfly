@@ -53,7 +53,7 @@ use mayfly_composition::daemon::{
 use mayfly_composition::manifest::{Manifest, resolve};
 use mayfly_composition::paths::{self, Places, PlatformEnv, Whereabouts};
 use mayfly_composition::service::places;
-use mayfly_composition::supervise::{Seams, SessionCut, Shutdown, Stops};
+use mayfly_composition::supervise::{Seams, SessionCut, Shutdown, Stops, UnsavedObservations};
 use mayfly_composition::trusted_file::effective_uid;
 use mayfly_control::journal::Journal as _;
 use mayfly_control::placement::image_instance;
@@ -1189,6 +1189,42 @@ fn should_start_a_new_run_with_a_newer_epoch_when_the_link_is_lost_after_recover
             .any(|e| matches!(e, HostRunEvent::PreviousRunEndedUnclean(p) if p.run_no == 1)),
         "the run whose link was lost is recorded unclean"
     );
+}
+
+#[test]
+fn should_record_the_first_report_when_its_first_two_saves_fail() {
+    // given: a store that takes none of the run's first two saves of an observation; a session's
+    // first observation is its capacity report, and nothing on the host changes after it
+    let world = World::new(true);
+    let seams = Seams {
+        unsaved: UnsavedObservations::first(2),
+        ..Seams::default()
+    };
+    let shutdown = Shutdown::new();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // when: the run recovers, which reads a listing sent after the report
+    let script = async {
+        let _ = next_ready(&mut rx).await;
+        shutdown.cancel();
+    };
+    let ran = in_process_with(&world, &seams, &shutdown, script, tx);
+
+    // then: both failed, and the report is in the journal all the same
+    assert!(ran.is_ok(), "{ran:?}");
+    assert_eq!(seams.unsaved.left(), 0);
+    let host = std::fs::read_to_string(world.state().join("host-id")).expect("the host id");
+    let stream = stream_of::<Host>(host.trim()).expect("the host's stream");
+    let first_report = block_on(open_journal(&world).read_stream(&stream, None, None))
+        .expect("the host's events")
+        .iter()
+        .find_map(
+            |e| match decode_event::<HostEvent>(e).expect("a host event") {
+                HostEvent::CapacityReportApplied(e) => Some(e.report_id),
+                _ => None,
+            },
+        );
+    assert_eq!(first_report, Some(1));
 }
 
 #[test]
@@ -2354,6 +2390,7 @@ mod roles {
 
     use mayfly_adapter_link::DataPlaneLink;
     use mayfly_adapter_link::uds::UdsWire;
+    use mayfly_composition::daemon::COARSE;
     use mayfly_composition::data_role;
     use mayfly_composition::link_socket::{LinkListener, connect};
     use mayfly_composition::operator::server::Operators;
@@ -2361,8 +2398,12 @@ mod roles {
     use mayfly_control::recovery::StartupError;
     use mayfly_control::registration::JitBroker;
     use mayfly_data::FloorStore as _;
-    use mayfly_domain::HostId;
-    use mayfly_protocol::{HandshakeInitiator as _, Hello, SUPPORTED};
+    use mayfly_domain::{HostId, ObservationId};
+    use mayfly_protocol::{
+        Capacity, CapacityReport, DirectiveKind, DirectiveRef, DirectiveSource as _, DirectiveTag,
+        HandshakeInitiator as _, Hello, ImageStoreListing, ListedBase, Observation,
+        ObservationKind, ObservationSink as _, RefusalReason, ResourceDimension, SUPPORTED,
+    };
     use rustix::process::Signal;
     use tokio::io::AsyncReadExt as _;
 
@@ -2594,6 +2635,127 @@ mod roles {
             took >= Duration::from_millis(100 + 200 + 400 + 800),
             "{took:?}"
         );
+    }
+
+    /// A host with room that reports nothing by itself after its first report.
+    fn room(report_id: u64) -> CapacityReport {
+        let totals = Capacity {
+            vm_slots: 2,
+            macos_guests: 0,
+            resources: mayfly_domain::Resources::new(64 << 30, 1_000 << 30),
+        };
+        CapacityReport {
+            report_id,
+            totals,
+            used: Capacity::default(),
+            free: totals,
+            foreign: Capacity::default(),
+            reasons: std::collections::BTreeSet::new(),
+            unknown: Vec::new(),
+        }
+    }
+
+    /// What a data plane with room answers to `asked`, whose host lists `bases` and no VM, and
+    /// which refuses every clone; `None` for what it is never asked here.
+    fn answer(asked: &DirectiveKind, bases: &mut Vec<ListedBase>) -> Option<ObservationKind> {
+        match asked {
+            DirectiveKind::ReportInventory => Some(ObservationKind::Inventory {
+                vms: Vec::new(),
+                image_store: Some(ImageStoreListing {
+                    images: bases.iter().map(|b| b.digest.clone()).collect(),
+                    bases: bases.clone(),
+                }),
+            }),
+            DirectiveKind::PullImage { digest } => Some(ObservationKind::ImagePulled {
+                digest: digest.clone(),
+            }),
+            DirectiveKind::MaterialiseImage {
+                digest, base_name, ..
+            } => {
+                bases.push(ListedBase {
+                    base_name: base_name.clone(),
+                    digest: digest.clone(),
+                    disk_bytes: Some(50 << 30),
+                });
+                Some(ObservationKind::ImageMaterialised {
+                    digest: digest.clone(),
+                    base_name: base_name.clone(),
+                    disk_bytes: Some(50 << 30),
+                })
+            }
+            DirectiveKind::CloneVm { .. } => Some(ObservationKind::DirectiveRefused {
+                reason: RefusalReason::InsufficientResources {
+                    dimension: ResourceDimension::Disk,
+                },
+            }),
+            _ => None,
+        }
+    }
+
+    /// Plays the data plane of `host` until it is asked for its capacity: the kinds it was asked
+    /// by then, that one the last.
+    async fn asked_until_capacity(world: &World, host: &str) -> Vec<DirectiveTag> {
+        let wire = connect(
+            &world.state().join(paths::LINK_SOCKET),
+            Operators::this_user(),
+        )
+        .await
+        .expect("the control plane listens");
+        let mut link = DataPlaneLink::new(wire, SUPPORTED.to_vec());
+        let epoch = link.hello(hello(host)).await.expect("welcomed").epoch;
+        let (mut directives, observations) = link.split().expect("a session");
+        let mut sent = 0_u128;
+        let mut observed = |answers, kind| {
+            sent += 1;
+            Observation {
+                observation_id: ObservationId::from_u128(sent),
+                epoch,
+                answers,
+                observed_at_dp: Millis::new(1),
+                kind,
+            }
+        };
+        let first = observed(None, ObservationKind::CapacityReported(room(1)));
+        observations.send(first).await.expect("sent");
+        let (mut asked, mut bases) = (Vec::new(), Vec::new());
+        loop {
+            let directive = directives.recv().await.expect("the session is open");
+            asked.push(directive.kind.tag());
+            if directive.kind == DirectiveKind::ReportCapacity {
+                return asked;
+            }
+            if let Some(kind) = answer(&directive.kind, &mut bases) {
+                let answers = DirectiveRef {
+                    directive_id: directive.directive_id,
+                    attempt: directive.attempt,
+                };
+                let reply = observed(Some(answers), kind);
+                observations.send(reply).await.expect("sent");
+            }
+        }
+    }
+
+    #[test]
+    fn should_ask_a_held_host_when_its_data_plane_reports_nothing_more() {
+        // given: a control plane whose pool keeps one VM prepared, and a data plane that says it
+        // has room, refuses the clone for want of it, and reports no change
+        let world = World::new(true);
+        let (control, host) = control_of(&world);
+
+        // when: the bound is the loop's own interval, which a hold that wakes it does not wait for
+        let asked = runtime().block_on(mayfly_testkit_shared::poll::within(
+            COARSE,
+            "the ask for the host's capacity",
+            asked_until_capacity(&world, &host),
+        ));
+        let exit = control.terminate();
+
+        // then: one attempt's tries, and then the ask
+        let asked = asked.unwrap_or_else(|e| panic!("{e}"));
+        let clones = asked.iter().filter(|t| **t == DirectiveTag::CloneVm);
+        assert_eq!(clones.count(), 2, "{asked:?}");
+        assert_eq!(asked.last(), Some(&DirectiveTag::ReportCapacity));
+        assert_eq!(exit, Some(0));
     }
 
     #[test]

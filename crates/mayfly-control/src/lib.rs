@@ -56,6 +56,7 @@ pub mod breaker;
 pub mod commands;
 pub mod delivery;
 pub mod github;
+pub mod holds;
 mod ids;
 pub mod images;
 pub mod inbox;

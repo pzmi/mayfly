@@ -1,33 +1,69 @@
 //! The loop that keeps what needs a person in sight (CP-06): the escalation of quarantine cases
 //! (P16) and the watch over effects of unknown outcome (P19), with the listings the watch and
-//! the operator ask for.
+//! the operator ask for; and the capacity report a host held after a refusal is asked for when none
+//! comes by itself (CP-20, `mayfly_control::holds`).
 //!
 //! One loop, from recovery on and in safe mode too, since it acts on no VM: each turn passes
-//! both, asks for at most one listing, and waits for what is due next, at most
+//! them, asks for at most one listing, and waits for what is due next, at most
 //! [`crate::daemon::COARSE`]. It reads projections, so it needs no kick: an escalation is hours
 //! away, and an unknown outcome waits minutes for its first ask. Pinned by
 //! `tests::should_ask_for_one_listing_and_wait_for_what_is_due_when_an_effect_is_unknown` and
 //! `should_ask_when_the_operator_wants_a_listing`. A link that takes no ask holds a turn for the
 //! deadline of any directive's send, and never the stop: pinned by
-//! `tests::should_go_on_or_stop_when_the_link_takes_no_ask`.
+//! `tests::should_go_on_or_stop_when_the_link_takes_no_ask`. A held host is asked by
+//! `tests::should_ask_a_held_host_for_its_capacity_when_no_newer_report_comes` and, since a hold
+//! that begins wakes the loop, soon:
+//! `tests::should_ask_ten_seconds_after_the_hold_began_when_the_loop_was_waiting`. The daemon's own
+//! loops are driven by `tests/daemon.rs::should_ask_a_held_host_when_its_data_plane_reports_nothing_more`.
 
 use std::time::Duration;
 
 use mayfly_control::delivery::SinkConfig;
+use mayfly_control::holds::{self, HoldWatch};
 use mayfly_control::inventories::Inventories;
 use mayfly_control::journal::Journal;
 use mayfly_control::projection::ProjectionStore;
 use mayfly_control::quarantine::Escalation;
+use mayfly_control::reconciler::Reconciler;
 use mayfly_control::store::{AggregateStore, Clock, Rng, StoreNotifier};
 use mayfly_control::unknown::UnknownWatch;
 use mayfly_control_domain::attempt::Reobserve;
 use mayfly_control_domain::operations::quarantine::{EscalateAfter, EscalationLevel};
-use mayfly_domain::Epoch;
-use mayfly_protocol::DirectiveSink;
+use mayfly_domain::{Epoch, HostId, Millis};
+use mayfly_protocol::{Directive, DirectiveSink};
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
 use crate::daemon::COARSE;
 use crate::supervise::ShutdownSignal;
+
+/// Who holds hosts after a refusal: the run's [`Reconciler`], or a test's.
+pub trait Holder {
+    /// Whether it holds `host` now.
+    fn holds(&self, host: &HostId) -> bool;
+}
+
+impl<J, C, R, N, P> Holder for Reconciler<'_, J, C, R, N, P>
+where
+    J: Journal,
+    C: Clock,
+    R: Rng,
+    N: StoreNotifier,
+    P: ProjectionStore,
+{
+    fn holds(&self, host: &HostId) -> bool {
+        Reconciler::holds(self, host)
+    }
+}
+
+/// The hold on the host after a refusal, as the loop reads it.
+#[derive(Clone, Copy)]
+pub struct Hold<'r> {
+    /// Who holds it.
+    pub holder: &'r (dyn Holder + Sync),
+    /// Notified when a hold begins, so that its wait is counted from then.
+    pub began: &'r Notify,
+}
 
 /// The loop's parts, for one run.
 pub struct Attention<'r, J, C, R, N, D> {
@@ -36,6 +72,10 @@ pub struct Attention<'r, J, C, R, N, D> {
     inventories: &'r Inventories,
     directives: D,
     unknown: UnknownWatch,
+    hold: Hold<'r>,
+    holds: HoldWatch,
+    /// What the watch's monotonic time is counted from.
+    began: Instant,
 }
 
 impl<'r, J, C, R, N, D> Attention<'r, J, C, R, N, D>
@@ -46,12 +86,13 @@ where
     N: StoreNotifier,
     D: DirectiveSink,
 {
-    /// The loop of the run of `epoch`, asking over `directives`.
+    /// The loop of the run of `epoch`, asking over `directives`, and watching `hold`.
     pub fn new(
         store: &'r AggregateStore<J, C, R, N>,
         epoch: Epoch,
         inventories: &'r Inventories,
         directives: D,
+        hold: Hold<'r>,
     ) -> Self {
         Self {
             store,
@@ -59,6 +100,9 @@ where
             inventories,
             directives,
             unknown: UnknownWatch::new(Reobserve::default()),
+            hold,
+            holds: HoldWatch::default(),
+            began: Instant::now(),
         }
     }
 
@@ -70,6 +114,7 @@ where
             ask = tokio::select! {
                 () = cancel.cancelled() => return,
                 () = wanted.notified() => true,
+                () = self.hold.began.notified() => false,
                 () = tokio::time::sleep(wait) => false,
             };
         }
@@ -113,40 +158,77 @@ where
         }
         if effects.ask || wanted {
             let ask = self.inventories.ask(now, self.epoch);
-            let deadline = Duration::from_millis(SinkConfig::default().send.get());
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => {}
-                sent = tokio::time::timeout(deadline, self.directives.send(ask)) => {
-                    if !matches!(sent, Ok(Ok(()))) {
-                        tracing::warn!("inventory_request_not_sent");
-                    }
-                }
+            if !self.sent(ask, cancel).await {
+                tracing::warn!("inventory_request_not_sent");
             }
         }
-        let due = [cases.next_due, effects.next_due]
-            .into_iter()
-            .flatten()
-            .min();
-        due.map_or(COARSE, |due| {
-            Duration::from_millis(due.get().saturating_sub(now.get()))
-                .clamp(Duration::from_secs(1), COARSE)
+        let held = self.hold.holder.holds(self.inventories.host());
+        let elapsed = u64::try_from(self.began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let since_began = Millis::new(elapsed);
+        let hold = self.holds.turn(held, since_began);
+        if hold.ask {
+            let ask = holds::ask(self.inventories.host(), self.epoch, now);
+            if !self.sent(ask, cancel).await {
+                tracing::warn!("capacity_request_not_sent");
+            }
+        }
+        let left = |due: Option<Millis>, now: Millis| Some(due?.get().saturating_sub(now.get()));
+        let due = [
+            left(cases.next_due, now),
+            left(effects.next_due, now),
+            left(hold.next_due, since_began),
+        ];
+        due.into_iter().flatten().min().map_or(COARSE, |left| {
+            Duration::from_millis(left).clamp(Duration::from_secs(1), COARSE)
         })
+    }
+
+    /// Sends `ask` within the deadline of any directive's send; `false` when the link took it not.
+    /// `cancel` ends the wait, which is no failure.
+    async fn sent(&self, ask: Directive, cancel: &mut ShutdownSignal) -> bool {
+        let deadline = Duration::from_millis(SinkConfig::default().send.get());
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => true,
+            sent = tokio::time::timeout(deadline, self.directives.send(ask)) => {
+                matches!(sent, Ok(Ok(())))
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Attention, COARSE};
+    use super::{Attention, COARSE, Hold, Holder};
     use crate::supervise::Shutdown;
-    use mayfly_domain::Millis;
+    use mayfly_domain::{DirectiveId, HostId, Millis};
     use mayfly_protocol::{Directive, DirectiveKind, DirectiveSink, LinkError};
     use mayfly_testkit::fleet::EPOCH;
     use mayfly_testkit::held::HeldAttempts;
     use mayfly_testkit_shared::poll::within;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
     use tokio::sync::Notify;
+
+    /// A host the reconciler does not hold.
+    fn free() -> Hold<'static> {
+        static NEVER: Notify = Notify::const_new();
+        static FREE: Held = Held(AtomicBool::new(false));
+        Hold {
+            holder: &FREE,
+            began: &NEVER,
+        }
+    }
+
+    /// A holder that holds every host, or none.
+    struct Held(AtomicBool);
+
+    impl Holder for Held {
+        fn holds(&self, _: &HostId) -> bool {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
 
     /// The directives sent, and a signal at each.
     #[derive(Default)]
@@ -167,6 +249,11 @@ mod tests {
         fn kinds(&self) -> Vec<DirectiveKind> {
             let sent = self.0.lock().unwrap_or_else(|e| panic!("{e}"));
             sent.iter().map(|d| d.kind.clone()).collect()
+        }
+
+        fn ids(&self) -> Vec<DirectiveId> {
+            let sent = self.0.lock().unwrap_or_else(|e| panic!("{e}"));
+            sent.iter().map(|d| d.directive_id).collect()
         }
     }
 
@@ -189,7 +276,7 @@ mod tests {
                 kit.lose_the_answer(n);
             }
             let sent = Sent::default();
-            let attention = Attention::new(kit.store(), EPOCH, &kit.inventories, &sent);
+            let attention = Attention::new(kit.store(), EPOCH, &kit.inventories, &sent, free());
             let stop = Shutdown::new();
             let mut cancel = stop.signal();
 
@@ -213,7 +300,7 @@ mod tests {
             // given: nothing due
             let kit = HeldAttempts::new();
             let (sent, wanted, stop) = (Sent::default(), Notify::new(), Shutdown::new());
-            let attention = Attention::new(kit.store(), EPOCH, &kit.inventories, &sent);
+            let attention = Attention::new(kit.store(), EPOCH, &kit.inventories, &sent, free());
             let mut cancel = stop.signal();
 
             // when
@@ -228,6 +315,78 @@ mod tests {
             // then
             assert_eq!(asked, Ok(()));
             assert_eq!(sent.kinds(), [DirectiveKind::ReportInventory]);
+        });
+    }
+
+    #[test]
+    fn should_ask_a_held_host_for_its_capacity_when_no_newer_report_comes() {
+        block_on(async {
+            // given: the reconciler holds the host, and nothing else is due
+            let kit = HeldAttempts::new();
+            let (sent, held) = (Sent::default(), Held(AtomicBool::new(true)));
+            let began = Notify::new();
+            let hold = Hold {
+                holder: &held,
+                began: &began,
+            };
+            let attention = Attention::new(kit.store(), EPOCH, &kit.inventories, &sent, hold);
+            let stop = Shutdown::new();
+            let mut cancel = stop.signal();
+
+            // when: the wait passes twice, the wall clock hardly moving, then the hold ends
+            let first = attention.turn(false, &mut cancel).await;
+            tokio::time::advance(Duration::from_secs(10)).await;
+            let second = attention.turn(false, &mut cancel).await;
+            kit.pass_time(Millis::new(1));
+            tokio::time::advance(Duration::from_secs(20)).await;
+            let _ = attention.turn(false, &mut cancel).await;
+            held.0.store(false, Ordering::Relaxed);
+            tokio::time::advance(COARSE).await;
+            let free = attention.turn(false, &mut cancel).await;
+
+            // then: two asks, each its own directive
+            assert_eq!(
+                sent.kinds(),
+                [DirectiveKind::ReportCapacity, DirectiveKind::ReportCapacity]
+            );
+            let ids = sent.ids();
+            assert_ne!(ids[0], ids[1]);
+            assert_eq!(
+                [first, second, free],
+                [Duration::from_secs(10), Duration::from_secs(20), COARSE]
+            );
+        });
+    }
+
+    #[test]
+    fn should_ask_ten_seconds_after_the_hold_began_when_the_loop_was_waiting() {
+        block_on(async {
+            // given: the loop waits, nothing due, and the host becomes held
+            let kit = HeldAttempts::new();
+            let (sent, held) = (Sent::default(), Held(AtomicBool::new(false)));
+            let began = Notify::new();
+            let hold = Hold {
+                holder: &held,
+                began: &began,
+            };
+            let attention = Attention::new(kit.store(), EPOCH, &kit.inventories, &sent, hold);
+            let (wanted, stop) = (Notify::new(), Shutdown::new());
+            let mut cancel = stop.signal();
+
+            // when
+            let script = async {
+                tokio::task::yield_now().await;
+                held.0.store(true, Ordering::Relaxed);
+                began.notify_one();
+                let asked = within(COARSE / 2, "the ask", sent.1.notified()).await;
+                stop.cancel();
+                asked
+            };
+            let ((), asked) = tokio::join!(attention.run(&wanted, &mut cancel), script);
+
+            // then: long before the loop's own interval
+            assert_eq!(asked, Ok(()));
+            assert_eq!(sent.kinds(), [DirectiveKind::ReportCapacity]);
         });
     }
 
@@ -248,7 +407,7 @@ mod tests {
             // given
             let kit = HeldAttempts::new();
             let (full, wanted, stop) = (Full::default(), Notify::new(), Shutdown::new());
-            let attention = Attention::new(kit.store(), EPOCH, &kit.inventories, &full);
+            let attention = Attention::new(kit.store(), EPOCH, &kit.inventories, &full, free());
             let mut cancel = stop.signal();
 
             // when: one ask waits out its deadline, and the stop comes while the next one waits

@@ -260,6 +260,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | CP-26 | An image placement the host declines waits for room, model first; before the first tag | CP-18, CP-20, CP-23 | opus | |
 | CP-27 | Preparing a base takes its memory and macOS guest on both planes, model first | CP-18, CP-26 | opus | |
 | CP-28 | A table of what the data plane makes of each provider, image, guest and launch error | CP-18 | opus | |
+| CP-29 | An image that was pulled or made ready, its answer lost, is settled by any later listing, model first | CP-20, DP-08 | opus | |
 | DP-08 | Image listing on the link: resolve `Unknown` placements after a restart | CP-07, VER-09 | opus | |
 | DP-09 | Observe a runner's exit: `RunnerExited` from the guest's runner status | DP-05, LNK-02, RT-07 | opus | |
 | DP-10 | A VM gone between `tart list` and `tart get` is observed absent; the listing stays complete, model first | DP-04, TART-01, DEC-07 | opus | |
@@ -2483,7 +2484,8 @@ pulls and materialisations are not held back: the data plane refuses them on low
 The hold after a refusal (CP-03F) can outlast the pressure: when a pass first reads the refusal
 together with the report that ended the pressure, the hold waits for a newer report than that one,
 and an idle host sends none until something on it changes. A refused start leaves a VM to delete, which
-changes the ledger; a clone refused on low disk leaves nothing. CP-20 closes this too.
+changes the ledger; a clone refused on low disk leaves nothing. CP-20 closed this: a host still held is
+asked for a report.
 Tests: `mayfly-control`'s
 `tests/store/inbox.rs::should_admit_nothing_until_a_report_without_pressure_when_the_host_is_under_it`,
 `should_keep_the_macos_slots_when_the_host_is_merely_full_of_macos_guests`; both planes in one loop,
@@ -2498,17 +2500,81 @@ clone changes no ledger, so the hold alone already ended that loop),
 `should_keep_and_grant_a_prepared_vm_when_its_host_comes_under_pressure`.
 
 #### CP-20 A capacity report that could not be recorded is asked for again
-Open; from CP-19's review; before HW-03. Cites: ADR 0024; plan §3.2; CP-16, CP-19. The data plane
+Built; from CP-19's review; before HW-03. Cites: ADR 0024; plan §3.2; CP-16, CP-19. The data plane
 sends a report only when it differs from the last one sent, and counts it as sent once it is on the
-link. When the inbox cannot save one, the daemon logs `observation_not_recorded` and drops it:
-nothing sends it again, although `Inbox::record`'s documentation says a redelivery records it. If it
-was the report that ended a pressure, an idle host stays unused; if it was the one that showed it, the
-host is given VMs it refuses. Nothing in production sends `ReportCapacity`.
+link. When the inbox could not save one, the daemon logged `observation_not_recorded` and dropped it:
+nothing sent it again, although `Inbox::record`'s documentation said a redelivery records it. If it
+was the report that ended a pressure, an idle host stayed unused; if it was the one that showed it, the
+host was given VMs it refused. Nothing in production sent `ReportCapacity`.
 Accept: first, a list of the other observations lost the same way and what heals each; a report that
 could not be saved is recorded in the end without anything changing on the host, after one failed save
 and after repeated ones, with a pause between tries; a host held after a refusal (CP-03F) is not left
 held when no newer report is coming; the comment corrected; model first if the link's behaviour
 changes.
+Every observation was dropped the same way. What made up for each, read in the code on 2026-12-24:
+- a capacity report: nothing, until something on the host changed or mayfly restarted;
+- an answer about a VM (cloned, booted, verified, launched, stopped, deleted, refused): the
+  directive's deadline makes the outcome unknown. A later listing settles a clone, a start, a stop and a
+  delete, slowly; it never settles a verification, a launch or an export of diagnostics (CP-17). What only
+  the answer said (a refusal's reason, the guest's facts) is gone;
+- an answer about an image: the placement's deadline, then unknown. A listing settles it as not applied
+  when the image or base is not there. One that did succeed is settled only by a listing of a later
+  session, so the image stayed unusable on the host until mayfly or its data plane restarted (CP-29);
+- a runner's exit: the data plane sends it again only in its next session, else GitHub's own word that
+  the job completed; an exit without a job had neither;
+- a VM seen stopped, and the listing itself: the next listing, about 30 s later;
+- `HostFacts`: it is not journaled at all, so nothing was lost.
+As built, two parts, since one report can be lost and another can simply never come:
+- **Nothing is dropped while the store may recover.** The daemon keeps the observation and records it
+  again until it is saved, after 250 ms, doubling to 5 s (`mayfly_composition::observe`). The ones
+  behind it wait on the link, which is bounded and drops nothing, so their order stays. Only a store
+  that is unavailable as a whole is waited for (a lock, the disk, the file, a connection:
+  `StorageError::is_unavailable`). A fault no later try can change (an unreadable row, an event this
+  build cannot read, a reused id) is an ERROR `observation_dropped` naming the streams it was for, and
+  that one is dropped, or it would hold every other for good, and hide a lost session. The logs name the error and the kind:
+  one WARNING `observation_not_recorded` per observation, not per try, and an ERROR
+  `observations_held_back` once the wait is at its longest (after about 8 s) and every 5 min after;
+- **One attempt costs only itself.** An attempt or placement this build cannot read or decide no longer
+  ends a listing for the others: they are recorded, and the error is told at the end;
+- **A held host is asked.** A host the reconciler still holds after 10 s is sent `ReportCapacity`; the
+  answer has a new number whatever it says, and ends the hold (`mayfly_control::holds`). A refusal
+  makes a pass due at once (`reconciler::kick_prepared`; before, the hold began only with the next pass,
+  up to a minute later, which the test of the daemon's own loops found), and the pass that begins the
+  hold wakes the attention loop, so the ask comes about 10 s after the refusal. The wait doubles to
+  5 min while the host keeps being held again, so a clone that is refused every time costs one try in
+  5 min, not a loop. **Only a refused clone is paced so**: a refused start leaves a VM to delete, the
+  ledger changes, and the report of that ends the hold before anyone asks (CP-30).
+No model changed: the link carries what it carried, and `formal/scheduling.qnt` already lets a report
+come at any time or not at all; the hold is a rule of the pass that the model does not have.
+Limits: an observation held back this way is lost if mayfly stops first; the next session opens with a
+new report and a new listing. While the store fails, no observation is recorded, listings included, and
+a lost session is noticed only once it recovers; a new one could not be recorded before that either.
+The first listings of a run go through the recovery instead (`Startup::recover`), where one failed save
+ends the daemon with a start-up error, as every other fault of the start-up does. While an attempt
+cannot be read, a listing with it is not whole: it proves no other VM absent for an operator's release
+and releases no held cleanup, and it is an ERROR each time (about every 30 s).
+Tests: `mayfly-composition`'s
+`src/observe.rs::should_record_the_report_when_the_first_save_fails`,
+`should_record_the_report_when_the_store_fails_for_long`, `should_stop_trying_when_the_run_ends`,
+`should_drop_it_when_no_try_can_record_it`,
+`should_record_the_next_one_when_the_first_meets_an_unreadable_row`,
+`should_say_it_at_the_longest_wait_and_every_five_minutes_when_it_lasts`,
+`src/attention.rs::should_ask_a_held_host_for_its_capacity_when_no_newer_report_comes` and, over both
+planes,
+`tests/directive_loop/pressure.rs::should_place_a_vm_when_a_held_host_that_reports_nothing_more_is_asked`
+(without the ask the job waited to the end of the test on a host with room); `mayfly-control`'s
+`src/holds.rs::should_ask_ever_less_often_when_every_answer_is_followed_by_a_refusal`,
+`tests/store/reconciler.rs::should_say_a_host_is_held_until_a_newer_report_when_it_refused` and
+`should_pass_at_once_when_a_directive_is_refused`,
+`tests/store/inbox.rs::should_record_the_other_attempts_when_one_of_a_listing_cannot_be_read` and
+`should_route_an_exit_when_another_attempt_cannot_be_read`; `mayfly-adapter-sqlite`'s
+`tests/codes.rs::should_say_which_codes_may_pass_when_every_code_is_listed`, which reads the codes from
+the sources, so a new one fails it until it is decided. The
+daemon's own loops: `mayfly-composition`'s
+`tests/daemon.rs::should_record_the_first_report_when_its_first_two_saves_fail` (through a test seam,
+`UnsavedObservations`, since the real store is not made to fail from outside) and
+`should_ask_a_held_host_when_its_data_plane_reports_nothing_more` (a scripted data plane on the link
+socket).
 
 #### CP-21 `mayfly status` and `doctor` say why a job waits
 Open; from CP-16's review; before HW-03. Cites: plan §11; CP-16. A job can wait because its host is
@@ -2526,7 +2592,8 @@ Accept: `status` says, per host and pool, why jobs wait and how many, in words a
 `--json` carries the same as a stable code; tests for memory, disk, macOS guests, an unknown
 dimension, the hypervisor's own refusal of a macOS guest (CP-18: a limit that never lifts shows only as
 a WARNING each time a start meets it, about every 5 min), a host on which directives keep expiring
-(CP-23), a placement that waits for the host (CP-26), a quarantined VM and no reason at all.
+(CP-23), a placement that waits for the host (CP-26), a quarantined VM and no reason at all; and that
+observations are held back because the store takes none, since when and with which error (CP-20).
 
 #### CP-22 A reservation that cannot start is released at once when another host has room
 Open; from CP-16's review. Cites: CP-10, CP-16; `reconcile::has_room_at_all`. A reservation whose
@@ -2630,6 +2697,23 @@ meant.
 Accept: one table in `mayfly-data`, from every error of the provider, the image store, the guest
 transport and the launch to its answer (a refusal and its reason, or unknown), walked through the real
 functions; a new error fails it until it has a row, and a wrong row fails it.
+
+#### CP-29 A later listing settles an image that succeeded unheard
+Open; from CP-20's review. Cites: ADR 0025, ADR 0087; DP-08; P7, P17; `mayfly_control::inbox`'s module docs.
+A pull or a materialisation that succeeded, but whose answer was lost, stays of unknown outcome until a
+listing of a **later session** shows it, so the image stays unusable on that host until mayfly or its data
+plane restarts. The rule is there because a listing carries no order: one of the send's own session may
+have been taken before the effect. A listing the control plane asked for is dated, though: the data plane
+starts it after it receives the ask (`mayfly_control::inventories`, CP-06).
+To check at intake: that a complete listing asked for after the outcome became unknown is proof enough
+that what it shows is there, an eviction and a later pull's failed check included. Nothing asks for a
+listing on a placement's account today: P19 watches attempts only.
+Model: `formal/image_store.qnt`.
+Accept: an unknown pull and an unknown materialisation are settled as succeeded, in the session that sent
+them, by a complete listing asked for after they became unknown; such a listing is asked for without an
+operator, paced as P19's; one taken before the effect settles nothing; one that does **not** show the
+image never settles it as failed while the effect may still be running (a pull can outlast its deadline),
+and what tells that it no longer runs is decided at intake; a restart is no longer needed.
 
 #### CP-17 A launch nobody answers does not hold its slot for good
 Open; found in CP-06's review. Cites: ADR 0025; plan §6, §10; `attempt/decide.rs`, `evolve.rs`;

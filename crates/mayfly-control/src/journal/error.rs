@@ -30,6 +30,31 @@ impl StorageError {
     pub const fn code(&self) -> &'static str {
         self.code
     }
+
+    /// Whether the store as a whole cannot be used now, whatever is asked of it, so the same
+    /// request may be answered later: a lock, the disk, the file, its rights, a connection. Any
+    /// other code, one this list does not know included, is a fault of the rows or the statement
+    /// asked for, which the next try meets again. `engine_error` is one of these: it is every
+    /// result the engine gives that has no code of its own, a statement it refuses among them.
+    /// `store_corrupt` and `not_a_database` do not pass without an operator. Pinned over every
+    /// code by `mayfly-adapter-sqlite`'s
+    /// `tests/codes.rs::should_say_which_codes_may_pass_when_every_code_is_listed`.
+    #[must_use]
+    pub fn is_unavailable(&self) -> bool {
+        matches!(
+            self.code,
+            "busy"
+                | "disk_full"
+                | "io_error"
+                | "cannot_open"
+                | "read_only"
+                | "out_of_memory"
+                | "permission_denied"
+                | "connection_lost"
+                | "writer_gone"
+                | "reader_gone"
+        )
+    }
 }
 
 impl fmt::Display for StorageError {

@@ -40,6 +40,7 @@ pub mod link_socket;
 pub mod logging;
 pub mod manifest;
 pub mod metrics;
+mod observe;
 pub mod operator;
 pub mod paths;
 pub mod service;

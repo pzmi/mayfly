@@ -173,7 +173,8 @@ pub struct Notifier {
     /// The reconciler.
     pub reconciler: Kicks,
     /// The reconciler's wake for an attempt that became Prepared (CP-10), was given its job or
-    /// whose runner exited (CP-11), or whose registration consumed its job (CP-12): only the
+    /// whose runner exited (CP-11), had a directive refused (CP-20), or whose registration consumed
+    /// its job (CP-12): only the
     /// streams a commit appended such an event to ([`kick_prepared`]).
     pub prepared: Kicks,
     /// The image placement manager (CP-07).
@@ -353,6 +354,35 @@ pub struct Seams {
     pub cut: SessionCut,
     /// The pace of P12's grace, instead of the configured one and the minute's pass.
     pub job_end: Option<crate::github::JobEndPace>,
+    /// Fails saves of observations, as a store in trouble does.
+    pub unsaved: UnsavedObservations,
+}
+
+/// Fails the next saves of observations, each as a busy store would: nothing is committed.
+/// Production never fails one; the seam lets a test see that the daemon tries again
+/// (`tests/daemon.rs`), since the real store is not made to fail from outside.
+#[derive(Debug, Clone, Default)]
+pub struct UnsavedObservations(Arc<AtomicU64>);
+
+impl UnsavedObservations {
+    /// The next `n` saves fail.
+    #[must_use]
+    pub fn first(n: u64) -> Self {
+        Self(Arc::new(AtomicU64::new(n)))
+    }
+
+    /// How many are still to fail.
+    #[must_use]
+    pub fn left(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// Whether this save fails.
+    pub(crate) fn fails(&self) -> bool {
+        self.0
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+    }
 }
 
 /// A session's directive source that a [`SessionCut`] can end.

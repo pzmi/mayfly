@@ -2,11 +2,13 @@
 //! observation, acked only after they commit, idempotent, a refusal consuming no key.
 
 use mayfly_control::inbox::{
-    Inbox, Recorded, fact_of, hypervisor_refuses, inbox_source, refusal, reported_capacity,
+    Inbox, NotRecorded, Recorded, fact_of, hypervisor_refuses, inbox_source, refusal,
+    reported_capacity,
 };
-use mayfly_control::journal::{InboxKey, Journal, MessageId};
+use mayfly_control::journal::{InboxKey, Journal, MessageId, StorageError};
 use mayfly_control::projection::views::Hosts;
 use mayfly_control::queries;
+use mayfly_control::store::SaveError;
 use mayfly_control_domain::Actor;
 use mayfly_control_domain::attempt::{
     AttemptCommand, AttemptEvent, Fact, GuestOs, Phase, RefusalReason,
@@ -25,7 +27,7 @@ use mayfly_testkit::contracts::journal::InjectedFault;
 use mayfly_testkit::fleet::{self, GIB, PoolSpec, World, report};
 
 use crate::recovery_kit::{
-    BEFORE, NOW, attempt, host, instance, inventory, kit, listed, path, vm_name,
+    BEFORE, NOW, attempt, host, instance, inventory, kit, listed, path, stream, vm_name,
 };
 
 fn answer(id: u128, n: u128, k: u128, epoch: Epoch, kind: ObservationKind) -> Observation {
@@ -237,6 +239,62 @@ fn should_record_each_attempt_once_when_an_inventory_is_delivered_twice() {
         Phase::Lost,
         "its recorded VM vanished (DEC-07)"
     );
+}
+
+#[test]
+fn should_record_the_other_attempts_when_one_of_a_listing_cannot_be_read() {
+    // given: the first and the last of four attempts have a damaged row, and a listing without the
+    // VMs of the two others
+    let kit = kit();
+    for n in [1, 2, 3, 4] {
+        kit.drive(n, path::prepared(n));
+    }
+    let damaged = [1, 4].map(|n| stream(&format!("attempt-{}", attempt(n))));
+    for stream in &damaged {
+        kit.memory.damage(stream.clone());
+    }
+    let inbox = Inbox::new(&kit.store, host(), BEFORE);
+
+    // when
+    let recorded = block_on(inbox.record(&inventory(0x18, BEFORE, Vec::new())));
+
+    // then: the error is told with both streams, and costs only their attempts
+    let unreadable = NotRecorded {
+        error: SaveError::Storage(StorageError::new("row_unreadable")),
+        streams: damaged.to_vec(),
+    };
+    assert_eq!(recorded, Err(unreadable));
+    assert_eq!([2, 3].map(|n| kit.state(n).phase), [Phase::Lost; 2]);
+}
+
+#[test]
+fn should_route_an_exit_when_another_attempt_cannot_be_read() {
+    // given
+    let kit = kit();
+    kit.drive(1, path::busy(1));
+    kit.drive(2, path::busy(2));
+    kit.memory
+        .damage(stream(&format!("attempt-{}", attempt(1))));
+    let exited = |id, n| Observation {
+        observation_id: ObservationId::from_u128(id),
+        epoch: BEFORE,
+        answers: None,
+        observed_at_dp: Millis::new(5),
+        kind: ObservationKind::RunnerExited {
+            vm_name: vm_name(n),
+            code: 0,
+        },
+    };
+    let inbox = Inbox::new(&kit.store, host(), BEFORE);
+
+    // when
+    let of_another = block_on(inbox.record(&exited(0x19, 2)));
+    let its_own = block_on(inbox.record(&exited(0x1a, 1)));
+
+    // then
+    assert_eq!(of_another.map(|r| r.accepted), Ok(1));
+    let unreadable = SaveError::Storage(StorageError::new("row_unreadable"));
+    assert_eq!(its_own.map_err(|e| e.error), Err(unreadable));
 }
 
 #[test]

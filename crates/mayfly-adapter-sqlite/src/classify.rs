@@ -45,7 +45,8 @@ impl Constraint {
 /// What an engine error means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Failure {
-    /// A bounded lock wait ran out, or the file is locked: definite, nothing written.
+    /// A bounded lock wait ran out, the file is locked, or the race for the WAL's locks was lost:
+    /// definite, nothing written.
     Busy,
     /// The statement's unique constraint was violated.
     Unique,
@@ -75,7 +76,8 @@ fn by_code(extended: i32) -> Failure {
         | ffi::SQLITE_CONSTRAINT_NOTNULL
         | ffi::SQLITE_CONSTRAINT_DATATYPE => storage("row_rejected"),
         _ => match extended & 0xff {
-            ffi::SQLITE_BUSY | ffi::SQLITE_LOCKED => Failure::Busy,
+            // SQLITE_PROTOCOL: a race for the WAL's locks that SQLite gave up on, over with the others
+            ffi::SQLITE_BUSY | ffi::SQLITE_LOCKED | ffi::SQLITE_PROTOCOL => Failure::Busy,
             ffi::SQLITE_CONSTRAINT => storage("constraint_failed"),
             ffi::SQLITE_FULL => storage("disk_full"),
             ffi::SQLITE_IOERR => storage("io_error"),
@@ -131,6 +133,7 @@ mod tests {
             (ffi::SQLITE_BUSY, Failure::Busy),
             (ffi::SQLITE_BUSY_SNAPSHOT, Failure::Busy),
             (ffi::SQLITE_LOCKED, Failure::Busy),
+            (ffi::SQLITE_PROTOCOL, Failure::Busy),
             (
                 ffi::SQLITE_CONSTRAINT_TRIGGER,
                 storage("history_rewrite_refused"),

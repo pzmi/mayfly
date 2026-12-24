@@ -713,7 +713,8 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Startup<'s, J, C, R, N>
         Inbox::new(self.store, self.config.host.clone(), epoch)
             .with_placements(self.placements.clone())
             .record(inventory)
-            .await?;
+            .await
+            .map_err(|e| e.error)?;
         for (id, state, decision) in decisions {
             self.act(*id, state, decision, epoch, recovered).await?;
         }

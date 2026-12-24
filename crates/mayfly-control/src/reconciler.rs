@@ -8,10 +8,10 @@
 //! clock, and at once when a host, pool, scale-set or placement stream moved ([`Reconciler::tick`]
 //! reads the [`Kicks`] the store fills after each commit), or when an attempt became Prepared
 //! ([`kick_prepared`], [`Reconciler::with_prepared`]: it may be granted now, CP-10) or was given
-//! its job, or its runner exited (either way it serves no waiting job any more, CP-11), or when a
-//! registration consumed its job (CP-12). Any other
-//! commit of an attempt or a registration stream starts no pass. A lost kick costs at most the interval: the pass
-//! is level-triggered.
+//! its job, or its runner exited (either way it serves no waiting job any more, CP-11), or had a
+//! directive refused (its host may have to be held, CP-20), or when a registration consumed its
+//! job (CP-12). Any other commit of an attempt or a registration stream starts no pass. A lost kick
+//! costs at most the interval: the pass is level-triggered.
 //!
 //! **P2's driver (CP-10).** `PassCommand::Start` is decided by
 //! [`start_attempt`](crate::start::start_attempt) itself, with its own reads of the host and
@@ -174,21 +174,37 @@ pub const RUNNER_EXITED: &str = "runner_exited";
 /// (CP-12).
 pub const REGISTRATION_CONSUMED: &str = "registration_consumed";
 
+/// And an attempt whose directive the data plane refused: a refusal for want of room holds the host
+/// until a newer capacity report, and is read at once, not at the next interval (CP-20). Only a
+/// refused clone is paced by that hold: it leaves the host as it was, so no report comes until one
+/// is asked for (`crate::holds`). A refused start leaves a VM to delete, the ledger changes, and the
+/// report that says so ends the hold: nothing but the speed of a VM paces the next one (CP-30).
+pub const DIRECTIVE_REFUSED: &str = "directive_refused";
+
 /// The default stage retry budget of the attempts the reconciler starts: `formal/lifecycle.qnt`'s
 /// `BUDGET`, the depth its invariants are checked at.
 pub const RETRY_BUDGET: u32 = 2;
 
 /// Kicks `prepared` with every attempt stream `commit` appended an `attempt_prepared`, a
-/// `job_bound` or a `runner_exited` to, and every registration stream it appended a
-/// `registration_consumed` to, and nothing for any other commit: the reconciler's own
-/// wake for a VM that became Prepared or a runner that was given its job or exited
+/// `job_bound`, a `runner_exited` or a `directive_refused` to, and every registration stream it
+/// appended a `registration_consumed` to, and nothing for any other commit: the reconciler's own
+/// wake for a VM that became Prepared, a runner that was given its job or exited, or a refusal
 /// ([`Reconciler::with_prepared`]), which the stream kicks do not give, since a pass on every
 /// attempt event would pass on every directive's reply. Pinned by
-/// `tests/store/reconciler.rs::should_pass_at_once_when_an_attempt_becomes_prepared_and_not_on_its_other_events`
-/// and `should_pass_at_once_when_a_runner_is_given_its_job_or_exits`.
+/// `tests/store/reconciler.rs::should_pass_at_once_when_an_attempt_becomes_prepared_and_not_on_its_other_events`,
+/// `should_pass_at_once_when_a_runner_is_given_its_job_or_exits` and
+/// `should_pass_at_once_when_a_directive_is_refused`.
 pub fn kick_prepared(prepared: &Kicks, commit: &Committed) {
-    let wakes =
-        |kind: &str| [PREPARED, JOB_BOUND, RUNNER_EXITED, REGISTRATION_CONSUMED].contains(&kind);
+    let wakes = |kind: &str| {
+        [
+            PREPARED,
+            JOB_BOUND,
+            RUNNER_EXITED,
+            DIRECTIVE_REFUSED,
+            REGISTRATION_CONSUMED,
+        ]
+        .contains(&kind)
+    };
     if !commit.kinds.iter().any(|k| wakes(&k.event_type)) {
         return;
     }
@@ -324,8 +340,8 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier, P: ProjectionStore>
 
     /// Also passes at once when `prepared` was kicked: the composition root feeds it with
     /// [`kick_prepared`] from the store's notifier, so a VM that became Prepared is granted, and a
-    /// runner given its job or gone stops counting as idle, without waiting for the interval (CP-10,
-    /// CP-11).
+    /// runner given its job or gone stops counting as idle, and a host that refused is held,
+    /// without waiting for the interval (CP-10, CP-11, CP-20).
     #[must_use]
     pub fn with_prepared(mut self, prepared: Kicks) -> Self {
         self.prepared = Some(prepared);
@@ -339,6 +355,14 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier, P: ProjectionStore>
     /// Enters or leaves safe mode: a pass then plans `ApplyCapacity{SafeMode}` only (I29).
     pub fn set_safe_mode(&self, safe_mode: bool) {
         self.lock().safe_mode = safe_mode;
+    }
+
+    /// Whether the last pass held `host` after a refusal, until a newer capacity report (CP-03F).
+    /// Pinned by
+    /// `tests/store/reconciler.rs::should_say_a_host_is_held_until_a_newer_report_when_it_refused`.
+    #[must_use]
+    pub fn holds(&self, host: &HostId) -> bool {
+        self.lock().memory.held.contains_key(host)
     }
 
     /// Plans `host` as draining from the next pass on, without a drain on its stream: terminal

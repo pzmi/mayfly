@@ -63,8 +63,8 @@
 //! `formal/recovery.qnt`'s restart already model exactly this, so no model changes. A run that
 //! ends before its recovery completed stops the daemon (exit 1) rather than loop.
 //! [`SessionCut`] ends a session on request: the seam a test loses the link through (production
-//! never cuts). It is one of the run's test [`Seams`]; the other gives P12's grace a pace a test
-//! can wait for.
+//! never cuts). It is one of the run's test [`Seams`]; the others give P12's grace a pace a test
+//! can wait for, and fail the first saves of observations.
 //!
 //! # Shutdown (P24)
 //!
@@ -202,7 +202,7 @@ use mayfly_protocol::{
 use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 
-use crate::attention::Attention;
+use crate::attention::{Attention, Hold};
 use crate::clocks::{AnchoredStoreClock, DataClock, OsRng, RandomObservationIds, SystemClock};
 use crate::config::{Config, ConfigError, ConfigErrorKind, ConfigErrors, GuestOs, LoadError, Tier};
 use crate::consume::Consuming;
@@ -213,13 +213,16 @@ use crate::github::{GithubRun, GithubSide, JobEndPace, RunInputs};
 use crate::identity::{IdentityError, host_id, random_bytes};
 use crate::link_socket::{Greeted, LinkListener};
 use crate::manifest::{self, Manifest};
+use crate::observe::Kept;
 use crate::operator;
 use crate::operator::server::{BindError, Listener, Operators, Service};
 use crate::paths::{self, Places, PlatformEnv, Whereabouts};
 use crate::service::places::{self, HistoryError};
 use crate::service::plist::LABEL;
 use crate::state_dir::{StateDirError, StateDirLock};
-use crate::supervise::{Cuttable, Notifier, Seams, SessionCut, Shutdown, ShutdownSignal, Stops};
+use crate::supervise::{
+    Cuttable, Notifier, Seams, SessionCut, Shutdown, ShutdownSignal, Stops, UnsavedObservations,
+};
 use crate::trusted_file;
 
 /// How often every consumer catches up and the reconciler passes without a kick: the
@@ -1020,15 +1023,30 @@ trait Passes {
 struct RunPasses<'r, 's, C> {
     reconciler: &'r Reconciler<'s, Journal, SystemClock, OsRng, Notifier, Journal>,
     clock: &'r C,
+    host: &'r HostId,
+    /// Notified when a pass begins to hold `host` (CP-20).
+    hold_began: &'r tokio::sync::Notify,
+}
+
+impl<C> RunPasses<'_, '_, C> {
+    /// `pass`, and the word that it began to hold the host.
+    async fn watched<T, E>(&self, pass: impl Future<Output = Result<T, E>>) -> bool {
+        let before = self.reconciler.holds(self.host);
+        let ran = pass.await.is_ok();
+        if !before && self.reconciler.holds(self.host) {
+            self.hold_began.notify_one();
+        }
+        ran
+    }
 }
 
 impl<C: mayfly_control::store::Clock> Passes for RunPasses<'_, '_, C> {
     async fn tick(&self) -> bool {
-        self.reconciler.tick().await.is_ok()
+        self.watched(self.reconciler.tick()).await
     }
 
     async fn pass(&self) -> bool {
-        self.reconciler.run_pass().await.is_ok()
+        self.watched(self.reconciler.run_pass()).await
     }
 
     fn stop_on(&self, host: &HostId) {
@@ -1137,6 +1155,8 @@ struct Daemon<'a> {
     github: GithubSide,
     /// A test's pace of P12's grace; `None` runs the configured one.
     job_end: Option<JobEndPace>,
+    /// A test's failed saves of observations; none otherwise.
+    unsaved: UnsavedObservations,
     /// The minted JIT configs held for their launch, which each run's control-plane link end
     /// takes from (LNK-02) and the registration manager mints into (RT-07).
     broker: Arc<JitBroker>,
@@ -1202,8 +1222,8 @@ pub async fn run(
     run_with(options, stops, ready, &Seams::default()).await
 }
 
-/// [`run`] with a test's [`Seams`]: each data-plane session ended early when its `cut` asks, and
-/// P12's grace at its pace (production changes neither).
+/// [`run`] with a test's [`Seams`]: each data-plane session ended early when its `cut` asks,
+/// P12's grace at its pace, and its `unsaved` observations (production changes none).
 ///
 /// # Errors
 /// As [`run`].
@@ -1393,6 +1413,7 @@ async fn run_control_plane(
         readied: watch::channel(false).0,
         github: GithubSide::new(github),
         job_end: seams.job_end,
+        unsaved: seams.unsaved.clone(),
         broker: Arc::new(JitBroker::new()),
         inventories,
         listing_wanted: tokio::sync::Notify::new(),
@@ -1949,7 +1970,6 @@ impl Daemon<'_> {
         let (breaker_worker, quarantine_worker) = (workers()?, workers()?);
         let breaker = BreakerPolicy::new(&self.store, epoch);
         let quarantine = QuarantinePolicy::new(&self.store, epoch);
-        let attention = Attention::new(&self.store, epoch, &self.inventories, directives.clone());
         let saga = AttemptSaga::new(&self.store, sessions.clone(), SagaConfig::default());
         let placement_relay = PlacementRelay::new(
             &self.store,
@@ -1967,6 +1987,7 @@ impl Daemon<'_> {
             self.notifier.placement.clone(),
             index.clone(),
         );
+        let asks = directives.clone();
         let relay = DirectiveRelay::new(LinkSink::new(
             &self.store,
             directives,
@@ -1992,6 +2013,12 @@ impl Daemon<'_> {
             TermsConfig::new(epoch),
             self.notifier.terms.clone(),
         );
+        let hold_began = tokio::sync::Notify::new();
+        let hold = Hold {
+            holder: &reconciler,
+            began: &hold_began,
+        };
+        let attention = Attention::new(&self.store, epoch, &self.inventories, asks, hold);
         reconciler.set_safe_mode(mode == Mode::Safe);
         manager.set_safe_mode(mode == Mode::Safe);
         terms.set_safe_mode(mode == Mode::Safe);
@@ -2108,11 +2135,14 @@ impl Daemon<'_> {
                         }
                         hypervisor_refuses = refuses;
                     }
-                    // only what the inbox recorded may prove a VM absent (CP-06)
-                    if inbox.record(&observation).await.is_ok() {
-                        self.inventories.observed(&observation);
-                    } else {
-                        tracing::warn!("observation_not_recorded");
+                    // only what the inbox recorded may prove a VM absent (CP-06) or release a
+                    // cleanup held for it
+                    match crate::observe::record(inbox, &observation, &self.unsaved, &mut cancel)
+                        .await
+                    {
+                        Kept::Recorded => self.inventories.observed(&observation),
+                        Kept::Dropped => continue,
+                        Kept::Ended => return Ok(RunEnd::Shutdown),
                     }
                     if is_inventory && held {
                         match startup.resume_held(&observation, empty, saga).await {
@@ -2262,6 +2292,7 @@ impl Daemon<'_> {
             let mut recovered = recovered.clone();
             let reconciler = &reconciler;
             let planned_tx = &planned_tx;
+            let hold_began = &hold_began;
             let stop = graceful.signal();
             async move {
                 tokio::select! {
@@ -2273,6 +2304,8 @@ impl Daemon<'_> {
                     &RunPasses {
                         reconciler,
                         clock: self.store.clock(),
+                        host: &self.host,
+                        hold_began,
                     },
                     ReconcileWakes {
                         kicked: &self.notifier.reconciler,

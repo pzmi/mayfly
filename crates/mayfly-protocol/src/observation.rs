@@ -164,6 +164,36 @@ pub enum DirectiveOutcome {
 }
 
 impl ObservationKind {
+    /// The kind's name on the wire, for a log. Pinned by
+    /// `tests/golden.rs::should_name_each_observation_as_the_wire_does_when_it_is_logged`.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::VmCloned { .. } => "vm_cloned",
+            Self::VmBooted => "vm_booted",
+            Self::GuestVerified { .. } => "guest_verified",
+            Self::GuestRejected { .. } => "guest_rejected",
+            Self::RunnerLaunched => "runner_launched",
+            Self::RunnerLaunchUnknown => "runner_launch_unknown",
+            Self::RunnerExited { .. } => "runner_exited",
+            Self::DiagnosticsExported { .. } => "diagnostics_exported",
+            Self::DiagnosticsLost { .. } => "diagnostics_lost",
+            Self::VmStopped => "vm_stopped",
+            Self::VmDeleted => "vm_deleted",
+            Self::VmObservedStopped { .. } => "vm_observed_stopped",
+            Self::Inventory { .. } => "inventory",
+            Self::InventoryIncomplete { .. } => "inventory_incomplete",
+            Self::CapacityReported(..) => "capacity_reported",
+            Self::HostFacts(..) => "host_facts",
+            Self::HypervisorLimitHit => "hypervisor_limit_hit",
+            Self::ImagePulled { .. } => "image_pulled",
+            Self::ImageMaterialised { .. } => "image_materialised",
+            Self::ImageEvicted { .. } => "image_evicted",
+            Self::DirectiveRefused { .. } => "directive_refused",
+            Self::OutcomeUnknown { .. } => "outcome_unknown",
+        }
+    }
+
     /// What the observation says about the directive it answers, or `None` for a fact that is
     /// never an answer. Pinned by `should_classify_every_answer_when_its_outcome_is_asked`.
     #[must_use]

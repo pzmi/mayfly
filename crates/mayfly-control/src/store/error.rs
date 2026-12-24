@@ -132,6 +132,29 @@ impl SaveError {
     pub const fn is_retryable(&self) -> bool {
         matches!(self, Self::Conflict { .. })
     }
+
+    /// Whether the same request may be decided when it is tried again later: the store was busy or
+    /// unavailable as a whole ([`StorageError::is_unavailable`]), a stream moved, or a commit's
+    /// reply was lost, which the next try finds out whatever the code. Every other error is a
+    /// fault of this build or of what the journal holds, the same on each try.
+    #[must_use]
+    pub fn may_pass(&self) -> bool {
+        match self {
+            Self::Busy | Self::OutcomeUnknown(_) | Self::Conflict { .. } => true,
+            Self::Storage(e) => e.is_unavailable(),
+            Self::InvalidName(_)
+            | Self::StreamEpochUnsupported { .. }
+            | Self::AggregateMismatch { .. }
+            | Self::CommandIdReused { .. }
+            | Self::UnknownKind { .. }
+            | Self::Codec { .. }
+            | Self::DuplicateMessage(_)
+            | Self::EventIdCollision { .. }
+            | Self::Malformed(_)
+            | Self::ReadsOutsideRetry
+            | Self::EpochAboveBuild { .. } => false,
+        }
+    }
 }
 
 impl fmt::Display for SaveError {
