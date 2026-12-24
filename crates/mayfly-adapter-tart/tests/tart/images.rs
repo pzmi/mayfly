@@ -289,6 +289,18 @@ impl ImageTartWorld {
             .expect("an entry");
     }
 
+    /// The disk the registry holds for the clone `vm`, for whichever incarnation it was read.
+    fn disk_recorded(&self, vm: &OwnedVmName) -> Option<u64> {
+        let record = self.fake.records().read().expect("a readable registry");
+        let name = vm.to_string();
+        record
+            .bases
+            .values()
+            .find_map(|entry| entry.clone_disks.get(&name))
+            .or_else(|| record.former_clone_disks.get(&name))
+            .map(|disk| disk.disk_bytes)
+    }
+
     fn pulls(&self) -> usize {
         self.fetched().len()
     }
@@ -1535,6 +1547,158 @@ fn should_not_retire_a_base_when_a_recorded_clone_of_it_is_still_listed() {
         Some(false),
         "its clone stays"
     );
+}
+
+#[test]
+fn should_build_the_base_again_when_its_vm_is_gone() {
+    // given
+    let world = ImageTartWorld::new;
+
+    // when
+    let outcome = check_case(&world, ImageCase::RebuildsGoneBase);
+
+    // then
+    assert_eq!(outcome, Ok(()));
+}
+
+/// A base with one running clone, its VM then removed: the world, the runtime, the digest, the
+/// base and the clone's recorded disk.
+fn base_gone_under_a_clone() -> (
+    ImageTartWorld,
+    tokio::runtime::Runtime,
+    ImageDigest,
+    BaseName,
+) {
+    let world = ImageTartWorld::new();
+    let runtime = ImageTartWorld::runtime();
+    let digest = world.publish(b"{\"image\":1}", GuestOs::Macos);
+    let base = base_name(&digest, RUNNER).expect("a base name");
+    runtime.block_on(async {
+        world.store.pull(&digest).await.expect("pull");
+        world
+            .store
+            .materialise(&digest, &base, RUNNER)
+            .await
+            .expect("materialise");
+        world.clone_from(&base, &vm(1)).await.expect("clone");
+    });
+    assert!(world.disk_recorded(&vm(1)).is_some());
+    world.remove(base.as_str());
+    (world, runtime, digest, base)
+}
+
+#[test]
+fn should_keep_a_clones_disk_when_its_base_is_built_again_and_evicted() {
+    // given
+    let (world, runtime, digest, base) = base_gone_under_a_clone();
+    let disk = world.disk_recorded(&vm(1));
+
+    // when: built again, an eviction refused for a new clone, then one that succeeds
+    let rebuilt = runtime.block_on(world.store.materialise(&digest, &base, RUNNER));
+    let after_rebuild = world.disk_recorded(&vm(1));
+    let refused = runtime.block_on(async {
+        world.clone_from(&base, &vm(2)).await.expect("clone");
+        world.store.evict(&base).await
+    });
+    let after_refusal = world.disk_recorded(&vm(1));
+    world.remove(&vm(2).to_string());
+    let evicted = runtime.block_on(world.store.evict(&base));
+
+    // then: kept while Tart lists the clone, dropped for the one that is gone
+    assert_eq!(rebuilt, Ok(()));
+    assert_eq!(refused, Err(VmError::Definite));
+    assert_eq!(evicted, Ok(()));
+    assert_eq!((after_rebuild, after_refusal), (disk, disk));
+    assert_eq!(world.disk_recorded(&vm(1)), disk);
+    assert_eq!(world.disk_recorded(&vm(2)), None);
+    // and once the old clone is gone too, the next eviction drops its disk
+    world.remove(&vm(1).to_string());
+    let again = runtime.block_on(async {
+        world.store.materialise(&digest, &base, RUNNER).await?;
+        world.store.evict(&base).await
+    });
+    assert_eq!(again, Ok(()));
+    assert_eq!(world.disk_recorded(&vm(1)), None);
+}
+
+#[test]
+fn should_keep_a_clones_disk_when_building_its_base_again_fails() {
+    // given
+    let (world, runtime, digest, base) = base_gone_under_a_clone();
+    let disk = world.disk_recorded(&vm(1));
+    world.fake.faults(
+        "[[rule]]\nid = \"no-clone\"\ncommand = \"clone\"\naction = \"fail_before_effect\"\n",
+    );
+
+    // when
+    let rebuilt = runtime.block_on(world.store.materialise(&digest, &base, RUNNER));
+
+    // then
+    assert!(rebuilt.is_err(), "{rebuilt:?}");
+    assert_eq!(world.disk_recorded(&vm(1)), disk);
+}
+
+#[test]
+fn should_keep_the_record_of_a_gone_base_when_the_vms_folder_is_a_link() {
+    // given: what a link to a disk that is not mounted looks like to a listing
+    let (world, runtime, digest, base) = base_gone_under_a_clone();
+    let vms = world.fake.home().join("vms");
+    let moved = world.fake.home().join("vms-elsewhere");
+    std::fs::rename(&vms, &moved).expect("move");
+    std::os::unix::fs::symlink(&moved, &vms).expect("link");
+    let entry = world.entry(base.as_str());
+
+    // when
+    let rebuilt = runtime.block_on(world.store.materialise(&digest, &base, RUNNER));
+
+    // then
+    assert_eq!(rebuilt, Err(VmError::Definite));
+    assert_eq!(world.entry(base.as_str()), entry);
+}
+
+#[test]
+fn should_keep_the_record_of_a_gone_base_when_it_is_evicted_or_recovered_behind_a_link() {
+    // given: a base that is gone as far as a listing tells, `vms` being a link
+    let (world, runtime, digest, base) = base_gone_under_a_clone();
+    let vms = world.fake.home().join("vms");
+    let moved = world.fake.home().join("vms-elsewhere");
+    std::fs::rename(&vms, &moved).expect("move");
+    std::os::unix::fs::symlink(&moved, &vms).expect("link");
+
+    // when
+    let evicted = runtime.block_on(world.store.evict(&base));
+    let kept = world.entry(base.as_str());
+    world.crashed_at(base.as_str(), |entry| entry.state = BaseState::Verifying);
+    let recovered = runtime.block_on(world.store.materialise(&digest, &base, RUNNER));
+
+    // then
+    assert_eq!(evicted, Err(VmError::Definite));
+    assert!(kept.is_some());
+    assert_eq!(recovered, Err(VmError::Definite));
+    let state = world.entry(base.as_str()).map(|e| e.state);
+    assert_eq!(state, Some(BaseState::Verifying));
+}
+
+#[test]
+fn should_drop_the_disks_of_gone_clones_when_a_gone_base_is_evicted_or_built_again() {
+    for rebuild in [false, true] {
+        // given: the base and its clone both gone
+        let (world, runtime, digest, base) = base_gone_under_a_clone();
+        world.remove(&vm(1).to_string());
+
+        // when
+        let done = runtime.block_on(async {
+            if rebuild {
+                world.store.materialise(&digest, &base, RUNNER).await
+            } else {
+                world.store.evict(&base).await
+            }
+        });
+
+        // then
+        assert_eq!(done, Ok(()), "rebuild {rebuild}");
+        assert_eq!(world.disk_recorded(&vm(1)), None, "rebuild {rebuild}");
+    }
 }
 
 #[test]

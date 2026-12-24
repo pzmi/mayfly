@@ -26,7 +26,11 @@
 //!   installed and checked through `tart exec <base> <launcher> install-runner <version>
 //!   <sha256>`, ADR 0038, ADR 0082; `tart stop`), `Verifying` (stopped), `Ready` (with its final
 //!   fingerprint). A failure with the identity proven retires and deletes the base and answers
-//!   `Definite`; a clone that cannot be proven is quarantined, never deleted.
+//!   `Definite`; a clone that cannot be proven is quarantined, never deleted. The one VM name a
+//!   `Ready` record may be built over is one a complete listing no longer shows, with
+//!   `TART_HOME/vms` a directory of its own that reads: the VM was deleted, or left in another
+//!   home. The new entry replaces the old base's proof, so the old base, were it found again, is
+//!   quarantined rather than used. The disks of its clones stay on record (ADR 0087's amendment).
 //! - **evict**: a `Ready` base whose recorded identity (file identity and MAC) holds, that is
 //!   stopped and that no recorded clone or unresolved clone intent Tart still lists depends on,
 //!   under the admission lock: `Retiring`, then `tart delete <base>`. A quarantined base is never
@@ -405,6 +409,19 @@ impl<M: ManifestSource> TartImageStore<M> {
             .map_err(|_| VmError::Definite)
     }
 
+    /// Whether `TART_HOME/vms` is a directory of its own that reads. A link to a disk that is
+    /// not mounted makes Tart list nothing, which says nothing of a base behind it.
+    async fn holds_vms(&self) -> bool {
+        let vms = self.home().join("vms");
+        blocking(move || {
+            let own = std::fs::symlink_metadata(&vms).map_err(drop)?.is_dir();
+            std::fs::read_dir(&vms).map_err(drop)?;
+            own.then_some(()).ok_or(())
+        })
+        .await
+        .is_ok()
+    }
+
     /// Checks a freshly pulled cache entry against `layout`; its file stamps when it holds.
     async fn verify_cache(&self, digest: &ImageDigest, layout: &Layout) -> Option<[FileStamp; 3]> {
         let reference = self.reference(digest);
@@ -568,9 +585,7 @@ impl<M: ManifestSource> TartImageStore<M> {
             }
         }
         self.booter.forget_shim(name);
-        self.bases
-            .update(|record| record.bases.remove(name))
-            .is_ok()
+        self.bases.update(|record| record.forget_base(name)).is_ok()
     }
 
     /// Recovery by observation of the base `name` from whatever state a crash left it in (ADR
@@ -598,7 +613,10 @@ impl<M: ManifestSource> TartImageStore<M> {
             }
             BaseState::Customizing | BaseState::Verifying | BaseState::Retiring => {
                 if !self.local_names().await?.contains(name) {
-                    let _forgotten = self.bases.update(|record| record.bases.remove(name));
+                    if !self.holds_vms().await {
+                        return Err(VmError::Definite);
+                    }
+                    let _forgotten = self.bases.update(|record| record.forget_base(name));
                     return Ok(());
                 }
                 let info = match self.tart.get(name).await {
@@ -795,19 +813,28 @@ impl<M: ManifestSource> ImageStore for TartImageStore<M> {
             }
             match entry.state {
                 BaseState::Ready if entry.runner_version == runner_version => {
-                    let info = match self.tart.get(name).await {
-                        Ok(Some(info)) => info,
+                    match self.tart.get(name).await {
+                        Ok(Some(info)) => {
+                            return match ready_for_clone(entry, &info, self.home(), name) {
+                                Ok(()) => Ok(()),
+                                Err(NotCloneable::NotReady) => Err(VmError::Definite),
+                                Err(NotCloneable::Changed(reason)) => {
+                                    proof::quarantine(&self.bases, name, reason);
+                                    Err(VmError::Definite)
+                                }
+                            };
+                        }
+                        // Gone, as a complete listing says: deleted by hand, or left in another
+                        // `TART_HOME`. Built anew below, over this entry (IC-16).
+                        Ok(None)
+                            if !self.local_names().await?.contains(name)
+                                && self.holds_vms().await =>
+                        {
+                            self.booter.forget_shim(name);
+                        }
                         Ok(None) => return Err(VmError::Definite),
                         Err(err) => return Err(before_effect(&err)),
-                    };
-                    return match ready_for_clone(entry, &info, self.home(), name) {
-                        Ok(()) => Ok(()),
-                        Err(NotCloneable::NotReady) => Err(VmError::Definite),
-                        Err(NotCloneable::Changed(reason)) => {
-                            proof::quarantine(&self.bases, name, reason);
-                            Err(VmError::Definite)
-                        }
-                    };
+                    }
                 }
                 BaseState::Reserved => {}
                 _ => return Err(VmError::Definite),
@@ -820,9 +847,12 @@ impl<M: ManifestSource> ImageStore for TartImageStore<M> {
         if !self.image_current(&record, digest) {
             return Err(VmError::Definite);
         }
-        if self.local_names().await?.contains(name) {
+        let names = self.local_names().await?;
+        if names.contains(name) {
             return Err(VmError::Definite);
         }
+        // only a `vms` folder that reads says which old clones are gone
+        let listed = self.holds_vms().await.then_some(names);
         // The image's guest selects the runner package: nothing is created without its pin.
         let config = self.cache_dir(digest).join(verify::CONFIG_FILE);
         let guest = blocking(move || std::fs::read(config).map_err(drop))
@@ -860,7 +890,12 @@ impl<M: ManifestSource> ImageStore for TartImageStore<M> {
             clone_disks: BTreeMap::new(),
         };
         self.bases
-            .update(|record| record.bases.insert(name.to_owned(), entry))
+            .update(|record| {
+                record.put_base(name, entry);
+                if let Some(listed) = &listed {
+                    record.prune_clone_disks(listed);
+                }
+            })
             .map_err(|_| VmError::Definite)?;
         self.set_state(name, |entry| entry.state = BaseState::Cloning)
             .map_err(|_| VmError::Definite)?;
@@ -868,7 +903,7 @@ impl<M: ManifestSource> ImageStore for TartImageStore<M> {
             let failed = effect_failed(&err);
             let absent = matches!(self.local_names().await, Ok(names) if !names.contains(name));
             if failed == VmError::Definite && absent {
-                let _forgotten = self.bases.update(|record| record.bases.remove(name));
+                let _forgotten = self.bases.update(|record| record.forget_base(name));
             }
             return Err(failed);
         }
@@ -917,10 +952,16 @@ impl<M: ManifestSource> ImageStore for TartImageStore<M> {
             return Err(VmError::Definite);
         }
         if !names.contains(name) {
+            if !self.holds_vms().await {
+                return Err(VmError::Definite);
+            }
             self.booter.forget_shim(name);
             return self
                 .bases
-                .update(|record| record.bases.remove(name))
+                .update(|record| {
+                    record.forget_base(name);
+                    record.prune_clone_disks(&names);
+                })
                 .map(drop)
                 .map_err(|_| VmError::Definite);
         }
@@ -943,9 +984,10 @@ impl<M: ManifestSource> ImageStore for TartImageStore<M> {
             .cloned()
             .collect();
         let pruned = self.bases.update(|record| {
+            record.prune_clone_disks(&names);
             if let Some(entry) = record.bases.get_mut(name) {
                 entry.clones.retain(|clone, _| live.contains(clone));
-                entry.clone_disks.retain(|clone, _| live.contains(clone));
+                entry.clone_disks.retain(|clone, _| names.contains(clone));
                 if live.is_empty() {
                     entry.state = BaseState::Retiring;
                 }
@@ -964,7 +1006,7 @@ impl<M: ManifestSource> ImageStore for TartImageStore<M> {
         }
         self.booter.forget_shim(name);
         // The base is gone; an entry left behind is settled by the next observation.
-        let _forgotten = self.bases.update(|record| record.bases.remove(name));
+        let _forgotten = self.bases.update(|record| record.forget_base(name));
         Ok(())
     }
 }

@@ -7,7 +7,8 @@ Date: 2026-11-11
 Accepted (owner, 2026-11-11), after the owner's review of the first draft and two
 independent reviews of its implementation. Amended 2026-11-12 (owner, DP-07F): a symlink on
 the way to `TART_HOME` is followed when trusted; see the amendment below. Amendment proposed
-2026-12-24 (planner, IMG-01): the launcher is installed into the base.
+2026-12-24 (planner, IMG-01): the launcher is installed into the base. Amendment proposed
+2026-12-24 (planner, OPS-01C): a Ready base whose VM is gone is built again.
 
 ## Context
 
@@ -99,7 +100,7 @@ from a terminal as their own user and stops it with Ctrl-C; nothing is auto-star
    | After the clone, before its MAC (Cloning, present) | unproven: preserved and quarantined, never deleted |
    | Cloning, absent | back to Reserved, retried |
    | Customizing or Verifying (before or during the install, after it, before Ready) | never cloned from; proven: stopped with `tart stop` if a crash left it booted, then retired, deleted and rebuilt; identity changed: quarantined |
-   | Ready | revalidated before every use |
+   | Ready | revalidated before every use; its VM gone: built again (*amendment proposed 2026-12-24*) |
    | After a job clone's intent, before its instance id | the intent stays and blocks eviction while a VM of that name is listed |
    | Retiring, or after the delete before its record | an observed complete absence settles it; proven and present: deleted again |
 
@@ -241,6 +242,20 @@ image brought. The step is inside `Customizing`, so the crash table is unchanged
 in it is never cloned from. A base records its launcher's SHA-256, and a Ready base that holds
 another than mayfly ships is retired and rebuilt under decision 6's rules. The reason is ADR 0097:
 an operator needs no image, registry or credentials of their own. Planned under IMG-01, not built.
+
+## Amended 2026-12-24 (planner, OPS-01C): a Ready base whose VM is gone is built again (proposed)
+
+The registry lives in the data plane's state directory, so a base's record outlives its VM when
+the VM is deleted by hand or left in another `TART_HOME`; such a base could never be materialised
+again. In the crash table, **Ready** is revalidated before every use, and `materialise` of a Ready
+base builds it again over its record when `tart get` answers that the VM does not exist, a
+complete listing does not name it and `TART_HOME/vms` is a directory of its own that reads; an
+eviction and recovery drop no record of a VM that is gone without the same. A
+quarantined record is not replaced. The disks recorded for the clones of a removed or replaced
+base are kept while Tart lists their names (`former_clone_disks`, which an older build drops).
+Limit: the replaced record was the only proof of the old base, so a base left in another home is
+quarantined if that home is used again. And the check of `vms` cannot tell an unmounted mount
+point at `vms` itself, which is an empty directory, from an emptied one.
 
 ## Upstream Tart proposals (listed, not filed)
 

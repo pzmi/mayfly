@@ -16,7 +16,7 @@
 //! report of failed cases: the suite's own tests show the broken stores of ver §5 failing exactly
 //! the cases that exist to catch them (`TagPullStore`: IC-01, IC-02; `BaseEvictingStore`: IC-10;
 //! `NameEvictingStore`: IC-11, IC-12; `GuessingSizeStore` and
-//! `TrustingMeasureStore`: IC-15; `tests/image_contract.rs`). A world that cannot build what
+//! `TrustingMeasureStore`: IC-15; `StickyBaseStore`: IC-16; `tests/image_contract.rs`). A world that cannot build what
 //! a case needs fails it.
 
 use std::collections::BTreeSet;
@@ -143,11 +143,14 @@ pub enum ImageCase {
     /// does not hold, is refused `Definite`; once pulled and materialised, the listing names the
     /// same disk for the image and its base (ADR 0052's amendment of 2026-11-12).
     MeasureFromManifest,
+    /// IC-16: a base whose VM is gone (deleted by hand, or left in another home) is no longer
+    /// listed, and materialising it again builds it again.
+    RebuildsGoneBase,
 }
 
 impl ImageCase {
     /// Every case, in id order.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::PullByDigest,
         Self::PullRefusesDrift,
         Self::PullUnknownRefused,
@@ -163,6 +166,7 @@ impl ImageCase {
         Self::RestartKeepsOwnership,
         Self::LinuxBaseListedAsLinux,
         Self::MeasureFromManifest,
+        Self::RebuildsGoneBase,
     ];
 
     /// The case's id, `IC-01` …
@@ -184,6 +188,7 @@ impl ImageCase {
             Self::RestartKeepsOwnership => "IC-13",
             Self::LinuxBaseListedAsLinux => "IC-14",
             Self::MeasureFromManifest => "IC-15",
+            Self::RebuildsGoneBase => "IC-16",
         }
     }
 }
@@ -299,6 +304,7 @@ async fn run_case<W: ImageWorld>(w: &mut W, case: ImageCase) -> Check {
         ImageCase::RestartKeepsOwnership => restart_keeps_ownership(w).await,
         ImageCase::LinuxBaseListedAsLinux => linux_base_listed_as_linux(w).await,
         ImageCase::MeasureFromManifest => measure_from_manifest(w).await,
+        ImageCase::RebuildsGoneBase => rebuilds_gone_base(w).await,
     }
 }
 
@@ -499,6 +505,32 @@ async fn materialise_refuses_foreign_name<W: ImageWorld>(w: &mut W) -> Check {
     ensure(
         "the foreign VM is listed as a base",
         !listed_bases(w).await?.contains(&base),
+    )
+}
+
+async fn rebuilds_gone_base<W: ImageWorld>(w: &mut W) -> Check {
+    let digest = pulled(w).await?;
+    let base = base_of(w, &digest)?;
+    let runner = w.runner();
+    step(
+        "materialise",
+        w.store().materialise(&digest, &base, &runner),
+    )
+    .await?;
+    w.remove(base.as_str());
+    ensure(
+        "the gone base is listed",
+        !listed_bases(w).await?.contains(&base),
+    )?;
+    step(
+        "materialise again",
+        w.store().materialise(&digest, &base, &runner),
+    )
+    .await?;
+    eq("the rebuilt base", &w.exists(base.as_str()), &Some(false))?;
+    ensure(
+        "the rebuilt base is not listed",
+        listed_bases(w).await?.contains(&base),
     )
 }
 

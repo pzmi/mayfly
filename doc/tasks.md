@@ -4757,7 +4757,11 @@ Eight commits, each safe alone:
      folder; another host's entries do not bind it. A new host's id may sit in an empty mount
      point whose disk is mounted later: a folder whose id any entry records is that folder. A
      disk mounted later that carries no id is never used: `doctor` says so, and the explicit
-     command (8) releases it.
+     command (8) releases it. A registry per home, so that a quarantined entry does not follow
+     a move and refuse the rebuilt placement, and so that the record of a base is kept, not
+     replaced, before the first rebuild in a new home: until then, after A, B and A again, the
+     healthy base in A no longer matches its record and is quarantined, never deleted, and its
+     image stays blocked for an operator.
    - 6: an entry's "drained" mark names the run epoch it was made in, and counts only if that
      home's own `mayfly-epoch-floor.json` is readable and not above that epoch; otherwise the home
      is listed again. The history alone cannot tell: an entry never shows its own run's epoch, so

@@ -55,13 +55,30 @@
  * `MaterialiseImage`, which the store makes a no-op on a Ready base: a residual, not a
  * violation, since no invariant claims a not-applied outcome exact.
  *
- * A materialised base can be gone afterwards (OPS-01C): a restart after `tart_home` moved finds
- * the new home without it, with that home's own registry (`homeMoved`), or an operator deletes
- * its VM by hand (`handDelete`, then `recoverAbsent`). The control plane records it lost
- * (`recordBaseLost`, `ImagePlacement`'s `BaseLost`) from a listing of a later session than the
- * materialising send that shows neither the base nor a VM under its name, and may then issue
- * the materialisation again. A listing of the send's own session may predate the build and
- * proves no loss.
+ * An image or a base can be gone afterwards (OPS-01C): a restart after `tart_home` moved finds
+ * the new home without the pulled image and without the base's VM (`homeMoved`), while the
+ * registry, which lives in the data plane's state directory, still names the base; or an
+ * operator deletes the VM by hand (`handDelete`). The data plane drops the record of a base that
+ * a complete listing no longer shows (`recoverAbsent`); for a Ready one `materialise` does so by
+ * building over it, and this action stands for that. The control plane records the loss
+ * (`recordBaseLost`, `ImagePlacement`'s `BaseLost`), which returns the placement to `Wanted`, so
+ * the image is pulled again, and drops a directive held unsent with it (it did nothing, ADR
+ * 0025; sent later it would be refused and end the placement `Failed`). It does so from a
+ * listing that comes after what it lost: one of a later session than the send, or, mid-run, one
+ * the control plane asked for after it saw the base missing (`askListing`), since observations
+ * are unordered and a listing read now may have been taken before the build. After a move,
+ * recovery completes (`completeRecovery`) only once that check ran, and nothing is issued, sent
+ * or pulled before.
+ *
+ * Two cases still end such a placement `Failed`, and `noFailureFromALostHome` leaves them out: a
+ * VM that is not the base under the base's name in the new home hides the loss
+ * (`g.nameTaken`), and a quarantined entry, which stays in the registry across the move, refuses
+ * the materialisation although the name is free (`answerRefusedQuarantined`).
+ *
+ * Not modelled: the disks recorded for a gone base's clones (the adapter's tests alone cover
+ * them). Old clones stay listed here after a move, where the data plane of one home would not
+ * see them, so the model's eviction is stricter than the code. A move back to a home that has
+ * its base is not covered either: the record there was replaced, so the code quarantines it.
  */
 module image_store {
   // ---- constants ----------------------------------------------------------------------------
@@ -84,6 +101,11 @@ module image_store {
   pure val CP_UNKNOWN = "Unknown"
   pure val CP_MATERIALISED = "Materialised"
   pure val CP_NOT_APPLIED = "NotApplied"
+  /// The placement's image is to be pulled again: after a loss. `Idle` above is `Pulled`, where
+  /// a materialisation may be issued; the model starts with the image pulled.
+  pure val CP_WANTED = "Wanted"
+  /// The materialisation was refused and the placement gave up (`Failed`).
+  pure val CP_FAILED = "Failed"
 
   // ---- state --------------------------------------------------------------------------------
 
@@ -95,22 +117,31 @@ module image_store {
   type Ghost = {
     clonedWith: Set[Facts], deletedWith: Set[Facts],
     materialisedWith: Set[Materialisation], issuedWhileUnknown: bool, lostWith: Set[Loss],
+    nameTaken: bool, quarantineRefused: bool,
   }
-  /// A base the control plane recorded lost: whether the listing it rests on is of a later
-  /// session than the materialising send, and what that listing showed.
-  type Loss = { later: bool, listed: bool, vmListed: bool }
+  /// A loss the control plane recorded: whether the listing it rests on comes after what was
+  /// lost (a later session, or the answer to its own ask), and whether that listing showed it.
+  type Loss = { fresh: bool, shown: bool }
   /// A materialisation the control plane recorded: the facts of the observation it rests on,
   /// and whether that observation was made after the directive it resolves was issued.
   type Materialisation = { at: Facts, fresh: bool }
   /// The data plane's session (its run epoch), whether its run's recovery trusted the journal
   /// (a run in safe mode records nothing at start-up), whether the pending directive was sent,
   /// the session it was sent in, and how many directives were issued (ghost: it feeds no guard,
-  /// only `fresh`).
-  type Link = { session: int, trusted: bool, sent: bool, sentIn: int, issues: int }
+  /// only `fresh`). `cached`: the current home holds the pulled image; `pulledIn`: the session
+  /// that pulled it. `recovering`: a run after a move has not completed its recovery.
+  /// `asking`, `asks`: the control plane asked for a listing to confirm a base missing, and how
+  /// often it asked. `overHeld`: a refresh is issued over the materialised base and held unsent.
+  type Link = {
+    session: int, trusted: bool, sent: bool, sentIn: int, issues: int, cached: bool,
+    pulledIn: int, recovering: bool, asking: bool, asks: int, overHeld: bool,
+  }
   /// One image listing as the data plane sent it: whether it lists the base (Ready and proven),
-  /// whether the inventory beside it lists a VM under the name, and the facts when it was taken.
+  /// whether the inventory beside it lists a VM under the name, whether it lists the image, the
+  /// facts when it was taken, and the asks made before it was taken.
   type Listing = {
-    taken: bool, listed: bool, vmListed: bool, at: Facts, session: int, issue: int,
+    taken: bool, listed: bool, vmListed: bool, image: bool, at: Facts, session: int, issue: int,
+    asks: int,
   }
 
   var rec: Entry
@@ -151,13 +182,17 @@ module image_store {
     intents' = Set(),
     g' = {
       clonedWith: Set(), deletedWith: Set(), materialisedWith: Set(), issuedWhileUnknown: false,
-      lostWith: Set(),
+      lostWith: Set(), nameTaken: false, quarantineRefused: false,
     },
     cp' = CP_IDLE,
     seen' = {
-      taken: false, listed: false, vmListed: false, at: NO_FACTS, session: 0, issue: 0,
+      taken: false, listed: false, vmListed: false, image: false, at: NO_FACTS, session: 0,
+      issue: 0, asks: 0,
     },
-    link' = { session: 0, trusted: true, sent: false, sentIn: 0, issues: 0 },
+    link' = {
+      session: 0, trusted: true, sent: false, sentIn: 0, issues: 0, cached: true, pulledIn: 0,
+      recovering: false, asking: false, asks: 0, overHeld: false,
+    },
   }
 
   action unchangedClones = all { clones' = clones, intents' = intents }
@@ -196,7 +231,7 @@ module image_store {
   /// `tart clone <reference> <base>`: the VM exists, ours, unproven until its MAC is recorded.
   action cloneEffect = all {
     cp' = cp, seen' = seen, link' = link,
-    rec.state == CLONING, not(vm.exists),
+    rec.state == CLONING, not(vm.exists), link.cached,
     vm' = { exists: true, ours: true, running: false, intact: true },
     rec' = rec, unchangedClones, g' = g,
   }
@@ -348,15 +383,17 @@ module image_store {
 
   // ---- a base gone after it was materialised (OPS-01C) ------------------------------------
 
-  /// A new run after `tart_home` moved: its home holds neither the base nor its registry entry
-  /// (each home has its own). A directive the old run sent is `Unknown`, as at any new run.
+  /// `tart_home` moved and the daemon was restarted: the new home holds neither the pulled
+  /// image nor the base's VM, the registry (in the state directory) is as it was, the run is a
+  /// new one, and its recovery has not completed.
   action homeMoved = all {
-    rec' = { state: ABSENT, identity: false },
     vm' = NO_VM,
-    clones' = Set(), intents' = Set(),
-    link' = { ...link, session: link.session + 1, trusted: true },
+    link' = {
+      ...link, session: link.session + 1, trusted: true, cached: false, recovering: true,
+      asking: false,
+    },
     cp' = if (cp == CP_IN_FLIGHT and link.sent) CP_UNKNOWN else cp,
-    g' = g, seen' = seen,
+    rec' = rec, unchangedClones, g' = g, seen' = seen,
   }
 
   /// The operator deletes the base's VM by hand.
@@ -367,18 +404,98 @@ module image_store {
     rec' = rec, unchangedClones, g' = g,
   }
 
-  /// The inbox records a materialised base lost: nothing pending, and a listing of a later
-  /// session than the materialising send shows neither the base nor a VM under its name. The
-  /// placement is free to be materialised again.
+  /// The listing answers the control plane's own ask, made while the placement stood as it does
+  /// (`askListing`; an answered or issued directive ends the ask).
+  val confirmed = link.asking and seen.asks == link.asks
+
+  /// The materialised base is shown missing.
+  val missingBase = seen.taken and cp == CP_MATERIALISED
+    and not(seen.listed) and not(seen.vmListed)
+
+  /// The placement stands on a pulled image with no directive on the way, one held unsent
+  /// included, and a later session's listing omits the image.
+  val missingImage = seen.taken and seen.session > link.pulledIn and not(seen.image)
+    and (cp.in(Set(CP_IDLE, CP_NOT_APPLIED)) or (cp == CP_IN_FLIGHT and not(link.sent)))
+
+  /// The control plane records what is lost.
+  val lossDue = link.trusted
+    and ((missingBase and (seen.session > link.sentIn or confirmed)) or missingImage)
+
+  /// `BaseLost`: the placement is `Wanted` again.
+  action lose(fresh: bool, shown: bool): bool = all {
+    cp' = CP_WANTED,
+    g' = { ...g, lostWith: g.lostWith.union(Set({ fresh: fresh, shown: shown })) },
+    seen' = seen, unchangedStore,
+  }
+
+  /// A directive held unsent is dropped with what it needed.
   action recordBaseLost = all {
-    cp == CP_MATERIALISED, seen.taken,
-    seen.session > link.sentIn,
-    not(seen.listed), not(seen.vmListed),
+    lossDue,
+    link' = { ...link, asking: false, overHeld: false },
+    lose(if (cp == CP_MATERIALISED) seen.session > link.sentIn or confirmed
+         else seen.session > link.pulledIn,
+      if (cp == CP_MATERIALISED) seen.listed or seen.vmListed else seen.image),
+  }
+
+  /// Mid-run, a listing that lacks the materialised base only makes the control plane ask for
+  /// another (`ReportInventory`): the data plane starts that listing after it got the ask.
+  action askListing = all {
+    missingBase, link.trusted, not(link.recovering),
+    link' = { ...link, asking: true, asks: link.asks + 1 },
+    cp' = cp, g' = g, seen' = seen, unchangedStore,
+  }
+
+  /// The loss returned the placement to `Wanted`: the image is pulled into the current home
+  /// (the directive and its answer at once).
+  action pull = all {
+    cp == CP_WANTED, not(link.recovering),
     cp' = CP_IDLE,
-    g' = { ...g, lostWith: g.lostWith.union(Set({
-      later: seen.session > link.sentIn, listed: seen.listed, vmListed: seen.vmListed,
-    })) },
-    seen' = seen, link' = link, unchangedStore,
+    link' = { ...link, cached: true, pulledIn: link.session },
+    g' = g, seen' = seen, unchangedStore,
+  }
+
+  /// Recovery after a move completes, and admission opens: from a listing of this session,
+  /// with every unknown outcome it can resolve resolved and no loss left to record.
+  action completeRecovery = all {
+    link.recovering, link.trusted,
+    seen.taken, seen.session == link.session,
+    cp != CP_UNKNOWN or seen.listed or seen.vmListed,
+    not(lossDue),
+    link' = { ...link, recovering: false },
+    cp' = cp, g' = g, seen' = seen, unchangedStore,
+  }
+
+  /// A refresh is issued over the materialised base and the relay holds it.
+  action issueRefreshHeld = all {
+    cp == CP_MATERIALISED, not(link.overHeld), not(link.recovering),
+    link' = { ...link, overHeld: true, asking: false },
+    cp' = cp, g' = g, seen' = seen, unchangedStore,
+  }
+
+  /// The relay sends the held refresh.
+  action sendRefresh = all {
+    link.overHeld, cp.in(Set(CP_MATERIALISED, CP_WANTED)), not(link.recovering),
+    link' = {
+      ...link, overHeld: false, sent: true, sentIn: link.session, issues: link.issues + 1,
+    },
+    cp' = CP_IN_FLIGHT, g' = g, seen' = seen, unchangedStore,
+  }
+
+  /// The data plane refuses a materialisation of an image its home does not hold, and the
+  /// placement, with no base, ends `Failed`. A refusal for a taken name is not this one.
+  action answerRefused = all {
+    cp == CP_IN_FLIGHT, link.sent, not(link.cached), not(vm.exists), rec.state != QUARANTINED,
+    cp' = CP_FAILED,
+    link' = link, g' = g, seen' = seen, unchangedStore,
+  }
+
+  /// A quarantined entry refuses its materialisation, with the name free (a VM under it is the
+  /// other exception, `g.nameTaken`).
+  action answerRefusedQuarantined = all {
+    cp == CP_IN_FLIGHT, link.sent, rec.state == QUARANTINED, not(vm.exists),
+    cp' = CP_FAILED,
+    g' = { ...g, quarantineRefused: true },
+    link' = link, seen' = seen, unchangedStore,
   }
 
   // ---- writers mayfly does not control ------------------------------------------------------
@@ -388,7 +505,7 @@ module image_store {
     cp' = cp, seen' = seen, link' = link,
     not(vm.exists),
     vm' = { exists: true, ours: false, running: false, intact: false },
-    rec' = rec, unchangedClones, g' = g,
+    rec' = rec, unchangedClones, g' = { ...g, nameTaken: true },
   }
 
   /// The base's VM is deleted and a look-alike made in its place (another file identity).
@@ -396,7 +513,7 @@ module image_store {
     cp' = cp, seen' = seen, link' = link,
     vm.exists, vm.ours, not(vm.running),
     vm' = { exists: true, ours: false, running: false, intact: false },
-    rec' = rec, unchangedClones, g' = g,
+    rec' = rec, unchangedClones, g' = { ...g, nameTaken: true },
   }
 
   /// The base's disk is modified after it was fingerprinted.
@@ -432,9 +549,11 @@ module image_store {
     taken: true,
     listed: rec.state == READY and identityHolds and integrityHolds,
     vmListed: vm.exists,
+    image: link.cached,
     at: facts,
     session: link.session,
     issue: link.issues,
+    asks: link.asks,
   }
 
   action unchangedStore = all {
@@ -444,26 +563,28 @@ module image_store {
   /// The placement manager issues `MaterialiseImage` and the relay sends it at once: never
   /// while an outcome is unknown (P7).
   action issue = all {
-    cp.in(Set(CP_IDLE, CP_NOT_APPLIED)),
+    cp.in(Set(CP_IDLE, CP_NOT_APPLIED)), not(link.recovering),
     cp' = CP_IN_FLIGHT,
     g' = { ...g, issuedWhileUnknown: g.issuedWhileUnknown or cp == CP_UNKNOWN },
-    link' = { ...link, sent: true, sentIn: link.session, issues: link.issues + 1 },
+    link' = {
+      ...link, sent: true, sentIn: link.session, issues: link.issues + 1, asking: false,
+    },
     seen' = seen, unchangedStore,
   }
 
   /// The placement manager issues `MaterialiseImage` and the relay holds it unsent (safe mode,
   /// or no session yet): it did nothing, and it cannot time out (ADR 0025).
   action issueHeld = all {
-    cp.in(Set(CP_IDLE, CP_NOT_APPLIED)),
+    cp.in(Set(CP_IDLE, CP_NOT_APPLIED)), not(link.recovering),
     cp' = CP_IN_FLIGHT,
     g' = { ...g, issuedWhileUnknown: g.issuedWhileUnknown or cp == CP_UNKNOWN },
-    link' = { ...link, sent: false, issues: link.issues + 1 },
+    link' = { ...link, sent: false, issues: link.issues + 1, asking: false },
     seen' = seen, unchangedStore,
   }
 
   /// The relay sends a held directive, in the current session (`RecordSent` records its epoch).
   action send = all {
-    cp == CP_IN_FLIGHT, not(link.sent),
+    cp == CP_IN_FLIGHT, not(link.sent), not(link.recovering),
     link' = { ...link, sent: true, sentIn: link.session },
     cp' = cp, g' = g, seen' = seen, unchangedStore,
   }
@@ -482,7 +603,7 @@ module image_store {
   /// left in flight is `Unknown` at once (DP-08's decision B, as CP-04D's adoption does for an
   /// attempt's directive): its answer cannot come. One held unsent stays in flight for `send`.
   action newRun = all {
-    link' = { ...link, session: link.session + 1, trusted: true },
+    link' = { ...link, session: link.session + 1, trusted: true, asking: false },
     cp' = if (cp == CP_IN_FLIGHT and link.sent) CP_UNKNOWN else cp,
     g' = g, seen' = seen, unchangedStore,
   }
@@ -492,16 +613,16 @@ module image_store {
   /// deadline (`answerLost`) or a later trusted run (`newRun`). The Rust does the same
   /// (`Startup::recover` returns `SafeMode` before `pass`).
   action newSafeRun = all {
-    link' = { ...link, session: link.session + 1, trusted: false },
+    link' = { ...link, session: link.session + 1, trusted: false, asking: false },
     cp' = cp, g' = g, seen' = seen, unchangedStore,
   }
 
   /// The control plane evicts the materialised base and, the pin wanting it again, will issue
   /// a new materialisation of the same name: the cycle a stale listing could be read across.
   action cpEvicted = all {
-    cp == CP_MATERIALISED,
+    cp == CP_MATERIALISED, not(link.overHeld),
     cp' = CP_IDLE,
-    g' = g, seen' = seen, link' = link, unchangedStore,
+    g' = g, seen' = seen, link' = { ...link, asking: false }, unchangedStore,
   }
 
   /// The data plane's own answer to a directive it was sent, once its build is Ready (or a late
@@ -510,7 +631,7 @@ module image_store {
     cp.in(Set(CP_IN_FLIGHT, CP_UNKNOWN)), link.sent, listingNow.listed,
     cp' = CP_MATERIALISED,
     g' = { ...g, materialisedWith: g.materialisedWith.union(Set({ at: facts, fresh: true })) },
-    seen' = seen, link' = link, unchangedStore,
+    seen' = seen, link' = { ...link, asking: false }, unchangedStore,
   }
 
   /// The data plane lists its image store beside a complete inventory (a clean observer pass).
@@ -537,7 +658,7 @@ module image_store {
       cp' = CP_NOT_APPLIED,
       g' = g,
     },
-    seen' = seen, link' = link, unchangedStore,
+    seen' = seen, link' = { ...link, asking: false }, unchangedStore,
   }
 
   action step = {
@@ -550,19 +671,21 @@ module image_store {
       quarantineTampered,
       foreignCreate, replace, tamper, foreignRemove, operatorResolves,
       issue, issueHeld, send, answerLost, answer, observe, resolve, newRun, newSafeRun,
-      cpEvicted, homeMoved, handDelete, recordBaseLost,
+      cpEvicted, homeMoved, handDelete, recordBaseLost, askListing, pull, completeRecovery,
+      issueRefreshHeld, sendRefresh, answerRefused, answerRefusedQuarantined,
     }
   }
 
   /// The preparation of `lossStep`: a base built, Ready and answered for, at once, as
   /// `toReady` between `issue` and `answer` leaves it. Only from the initial state.
   action prepareMaterialised = all {
+    link.cached, not(link.recovering),
     link.issues == 0, rec.state == ABSENT, not(vm.exists),
     rec' = { state: READY, identity: true },
     vm' = { exists: true, ours: true, running: false, intact: true },
     unchangedClones,
     cp' = CP_MATERIALISED,
-    link' = { ...link, sent: true, sentIn: link.session, issues: 1 },
+    link' = { ...link, sent: true, sentIn: link.session, pulledIn: link.session, issues: 1 },
     g' = { ...g, materialisedWith: g.materialisedWith.union(Set({
       at: { owned: true, ready: true, integrity: true, stopped: true, noDeps: true,
             quarantined: false },
@@ -579,8 +702,12 @@ module image_store {
     handDelete, homeMoved, recoverAbsent, recoverChanged, quarantineTampered, tamper,
     foreignCreate, foreignRemove, reserve, beginClone,
     issue, issueHeld, send, answerLost, answer, observe, resolve, newRun, newSafeRun,
-    cpEvicted, recordBaseLost,
+    cpEvicted, recordBaseLost, askListing, pull, completeRecovery, issueRefreshHeld, sendRefresh,
+    answerRefused, answerRefusedQuarantined,
   }
+
+  /// Whether the manager may issue the materialisation now.
+  val canIssue = cp.in(Set(CP_IDLE, CP_NOT_APPLIED)) and not(link.recovering)
 
   // ---- invariants ---------------------------------------------------------------------------
 
@@ -613,10 +740,14 @@ module image_store {
   val noSentDirectiveOutlivesItsRun =
     not(link.trusted and cp == CP_IN_FLIGHT and link.sent and link.sentIn != link.session)
 
-  /// A base is recorded lost only from a listing that comes after its materialisation and shows
-  /// nothing of it: neither the base nor a VM under its name.
-  val baseLostOnlyWhenGone =
-    g.lostWith.forall(l => l.later and not(l.listed) and not(l.vmListed))
+  /// A loss is recorded only from a listing that comes after what was lost and does not show
+  /// it.
+  val baseLostOnlyWhenGone = g.lostWith.forall(l => l.fresh and not(l.shown))
+
+  /// A home that moved never ends a placement `Failed`: what it lost is recorded before
+  /// anything is issued or sent. Said only while nobody else wrote a VM under the base's name,
+  /// which hides the loss, and no quarantined entry refused it (see the module's doc).
+  val noFailureFromALostHome = cp != CP_FAILED or g.nameTaken or g.quarantineRefused
 
   // Every invariant of the model, so a new one cannot be left out of a stage.
   val allInvariants = and {
@@ -627,6 +758,7 @@ module image_store {
     noDirectiveWhileUnknown,
     noSentDirectiveOutlivesItsRun,
     baseLostOnlyWhenGone,
+    noFailureFromALostHome,
   }
 
   // ---- scenarios ----------------------------------------------------------------------------
@@ -817,28 +949,115 @@ module image_store {
   }
 
   // A restart after `tart_home` moved: the new home's listing shows nothing of the materialised
-  // base, it is recorded lost and materialised again in the new home.
-  run baseLostWithItsHomeIsMaterialisedAgainTest = {
+  // base, nothing is issued and recovery waits until the loss is recorded.
+  run recoveryWaitsForTheLossToBeRecordedTest = {
     init.then(issue).then(toReady).then(answer).expect(cp == CP_MATERIALISED)
-      .then(homeMoved).then(observe).then(recordBaseLost).expect(cp == CP_IDLE)
-      .then(issue).then(toReady).then(answer)
+      .then(homeMoved).then(recoverAbsent).then(observe)
+      .expect(not(canIssue)).then(completeRecovery.fail())
+  }
+
+  run baseLostWithItsHomeIsMaterialisedAgainTest = {
+    init.then(issue).then(toReady).then(answer).then(homeMoved).then(recoverAbsent)
+      .then(observe).then(recordBaseLost).expect(cp == CP_WANTED)
+      .then(completeRecovery).then(pull).then(issue).then(toReady).then(answer)
       .expect(cp == CP_MATERIALISED and link.issues == 2 and allInvariants)
   }
 
-  // A base deleted by hand is recorded lost at the next run, and not from a listing of the
-  // session that sent its materialisation.
-  run handDeletedBaseIsLostAtTheNextRunTest = {
-    init.then(issue).then(toReady).then(answer).then(handDelete).then(recoverAbsent)
-      .then(observe).expect(not(seen.listed) and seen.session == link.sentIn)
-      .then(newRun).then(observe).then(recordBaseLost)
-      .expect(cp == CP_IDLE and allInvariants)
+  // The new home lacks the pulled image too: a placement not yet materialised waits for it.
+  run pulledImageLostWithItsHomeHoldsRecoveryTest = {
+    init.then(homeMoved).then(observe).expect(not(seen.image))
+      .then(completeRecovery.fail())
   }
 
-  // A listing of the send's own session proves no loss.
-  run sameSessionListingLosesNothingTest = {
+  // A materialisation held unsent is dropped with the image it needs.
+  run heldMaterialisationIsDroppedWithItsImageTest = {
+    init.then(issueHeld).then(homeMoved).then(observe).then(recordBaseLost)
+      .expect(cp == CP_WANTED).then(completeRecovery)
+      .expect(allInvariants)
+      .then(send.fail())
+  }
+
+  // So is a refresh held over a materialised base that is lost.
+  run heldRefreshIsDroppedWithItsBaseTest = {
+    init.then(prepareMaterialised).then(issueRefreshHeld).then(homeMoved).then(observe)
+      .then(recordBaseLost).expect(cp == CP_WANTED and not(link.overHeld))
+      .then(completeRecovery).then(sendRefresh.fail())
+  }
+
+  // A materialisation sent when the home moved is resolved first, then what it stood on is
+  // recorded lost.
+  run sentAtTheMoveHoldsRecoveryTest = {
+    init.then(issue).then(homeMoved).then(observe).expect(cp == CP_UNKNOWN)
+      .then(completeRecovery.fail())
+  }
+
+  run sentAtTheMoveIsResolvedThenLostTest = {
+    init.then(issue).then(homeMoved).then(observe).then(resolve).expect(cp == CP_NOT_APPLIED)
+      .then(recordBaseLost).expect(cp == CP_WANTED).then(completeRecovery)
+      .expect(allInvariants)
+  }
+
+  // A base deleted by hand is recorded lost at the next run.
+  run handDeletedBaseIsLostAtTheNextRunTest = {
     init.then(issue).then(toReady).then(answer).then(handDelete).then(recoverAbsent)
-      .then(observe)
+      .then(newRun).then(observe).then(recordBaseLost)
+      .expect(cp == CP_WANTED and allInvariants)
+  }
+
+  // Mid-run, a listing of the send's own session records nothing by itself.
+  run sameSessionListingLosesNothingTest = {
+    init.then(prepareMaterialised).then(handDelete).then(observe)
       .then(recordBaseLost.fail())
+  }
+
+  // The control plane asks again, and the answer to that ask records the loss.
+  run handDeletedBaseIsLostMidRunOnceAskedAgainTest = {
+    init.then(prepareMaterialised).then(handDelete).then(observe).then(askListing)
+      .expect(not(confirmed))
+      .then(observe).then(recordBaseLost)
+      .expect(cp == CP_WANTED and allInvariants)
+  }
+
+  // A listing taken before the base was built, read after its answer, costs one more ask and
+  // loses nothing.
+  run listingFromBeforeTheAnswerLosesNothingTest = {
+    init.then(issue).then(observe).then(toReady).then(answer).then(askListing)
+      .then(observe).expect(seen.listed)
+      .then(recordBaseLost.fail())
+  }
+
+  // A quarantined entry stays across a move and refuses the rebuilt placement, name free or not.
+  run quarantinedBaseIsRefusedAfterAMoveTest = {
+    init.then(prepareMaterialised).then(tamper).then(quarantineTampered).then(homeMoved)
+      .then(observe).then(recordBaseLost).then(completeRecovery).then(pull).then(issue)
+      .then(answerRefusedQuarantined)
+      .expect(cp == CP_FAILED and not(vm.exists) and not(g.nameTaken))
+  }
+
+  // A run in safe mode records no loss.
+  run safeRunRecordsNoLossTest = {
+    init.then(prepareMaterialised).then(handDelete).then(newSafeRun).then(observe)
+      .then(recordBaseLost.fail())
+  }
+
+  // A listing from before the image was pulled again says nothing of it.
+  run listingFromBeforeThePullLosesNoImageTest = {
+    init.then(homeMoved).then(observe).then(recordBaseLost).then(completeRecovery).then(pull)
+      .then(recordBaseLost.fail())
+  }
+
+  // Recovery after a move needs a listing of its own session.
+  run recoveryNeedsAListingOfItsSessionTest = {
+    init.then(observe).then(homeMoved).then(completeRecovery.fail())
+  }
+
+  // Nothing is issued, and nothing held is sent, before recovery completes.
+  run nothingIsIssuedBeforeRecoveryCompletesTest = {
+    init.then(homeMoved).then(issue.fail())
+  }
+
+  run nothingHeldIsSentBeforeRecoveryCompletesTest = {
+    init.then(issueHeld).then(homeMoved).then(send.fail())
   }
 
   // A base still there is not lost.
@@ -858,7 +1077,8 @@ module image_store {
   // The preparation of `lossStep` is a materialised base: it is lost and issued again.
   run preparedBaseIsLostAndIssuedAgainTest = {
     init.then(prepareMaterialised).expect(allInvariants and canJobClone(1))
-      .then(homeMoved).then(observe).then(recordBaseLost).then(issue)
+      .then(homeMoved).then(observe).then(recordBaseLost).then(completeRecovery).then(pull)
+      .then(issue)
       .expect(cp == CP_IN_FLIGHT and link.issues == 2 and allInvariants)
   }
 
@@ -937,6 +1157,45 @@ module image_store {
 
   // A listing read as completion before Ready: a base still being built is recorded as
   // materialised.
+  /// A loss recorded from a listing that may predate the base.
+  action recordBaseLostUnconfirmed = all {
+    missingBase,
+    link' = link,
+    lose(seen.session > link.sentIn or confirmed, seen.listed or seen.vmListed),
+  }
+
+  /// A loss that leaves the held refresh pending.
+  action recordBaseLostKeepingHeld = all {
+    lossDue,
+    link' = link,
+    lose(true, false),
+  }
+
+  /// A recovery that opens admission before the loss is recorded.
+  action completeRecoveryIgnoringLoss = all {
+    link.recovering,
+    link' = { ...link, recovering: false },
+    cp' = cp, g' = g, seen' = seen, unchangedStore,
+  }
+
+  run unconfirmedLossIsFlaggedTest = {
+    init.then(issue).then(observe).then(toReady).then(answer).then(recordBaseLostUnconfirmed)
+      .expect(not(baseLostOnlyWhenGone))
+  }
+
+  run heldRefreshKeptIsFlaggedTest = {
+    init.then(prepareMaterialised).then(issueRefreshHeld).then(homeMoved).then(observe)
+      .then(recordBaseLostKeepingHeld).then(completeRecovery).then(sendRefresh)
+      .then(answerRefused)
+      .expect(not(noFailureFromALostHome))
+  }
+
+  run issueBeforeTheLossIsRecordedIsFlaggedTest = {
+    init.then(homeMoved).then(observe).then(completeRecoveryIgnoringLoss).then(issue)
+      .then(answerRefused)
+      .expect(not(noFailureFromALostHome))
+  }
+
   run listingBeforeReadyIsFlaggedTest = {
     init.then(issue).then(reserve).then(beginClone).then(cloneEffect).then(answerLost)
       .then(newRun).then(observeAnyBase).then(resolve)

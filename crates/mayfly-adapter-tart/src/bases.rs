@@ -24,7 +24,7 @@
 //! `tests::should_refuse_a_record_when_it_does_not_parse_or_has_another_version` and the fault
 //! cases of `tests/tart/images.rs`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -161,6 +161,26 @@ pub struct CloneDisk {
 }
 
 impl Record {
+    /// Removes the entry of the base `name`. The disks recorded for its clones stay on record,
+    /// whatever becomes of the base: a running clone's disk may not be readable (TART-01).
+    pub fn forget_base(&mut self, name: &str) {
+        if let Some(entry) = self.bases.remove(name) {
+            self.former_clone_disks.extend(entry.clone_disks);
+        }
+    }
+
+    /// Records `entry` as the base `name`, over the one there, whose clones' disks stay.
+    pub fn put_base(&mut self, name: &str, entry: BaseEntry) {
+        self.forget_base(name);
+        self.bases.insert(name.to_owned(), entry);
+    }
+
+    /// Drops the disks of the clones `listed`, a complete listing, no longer names.
+    pub fn prune_clone_disks(&mut self, listed: &BTreeSet<String>) {
+        self.former_clone_disks
+            .retain(|clone, _| listed.contains(clone));
+    }
+
     /// The disk ceiling recorded for the clone `name` when it was made, if `instance_id` is
     /// still the incarnation it was read for. Pinned by
     /// `tests/tart/calls.rs::should_count_the_disk_recorded_at_clone_time_when_tart_prints_none`.
@@ -169,6 +189,7 @@ impl Record {
         self.bases
             .values()
             .filter_map(|entry| entry.clone_disks.get(name))
+            .chain(self.former_clone_disks.get(name))
             .find(|disk| disk.instance_id == instance_id)
             .map(|disk| disk.disk_bytes)
     }
@@ -195,6 +216,10 @@ pub struct Record {
     /// The verified images, by digest.
     #[serde(default)]
     pub images: BTreeMap<ImageDigest, ImageEntry>,
+    /// The disks of clones whose base's entry was removed or built again, kept while Tart may
+    /// list them. An older build drops them, and counts such a clone's disk as unknown.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub former_clone_disks: BTreeMap<String, CloneDisk>,
 }
 
 impl Default for Record {
@@ -203,6 +228,7 @@ impl Default for Record {
             v: VERSION,
             bases: BTreeMap::new(),
             images: BTreeMap::new(),
+            former_clone_disks: BTreeMap::new(),
         }
     }
 }
@@ -411,6 +437,7 @@ mod tests {
             v: VERSION,
             bases: BTreeMap::from([("mfb-a".to_owned(), entry())]),
             images: BTreeMap::new(),
+            former_clone_disks: BTreeMap::new(),
         };
         assert_eq!(reopened, Ok(expected));
     }

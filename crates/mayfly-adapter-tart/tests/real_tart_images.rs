@@ -1,4 +1,4 @@
-//! The `ImageStore` contract (IC-01..IC-15) against real Tart (DP-07, HW-01): macOS only, with
+//! The `ImageStore` contract (IC-01..IC-16) against real Tart (DP-07, HW-01): macOS only, with
 //! the `real-tart` feature, run by `cargo xtask hw01` after it has built the contract image (the
 //! pinned Linux image with the test launcher, `tools/hw01/launcher`) and pushed it to the
 //! loopback registry it serves for the run. It names, through the environment:

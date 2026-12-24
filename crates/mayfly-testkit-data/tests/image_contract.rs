@@ -5,7 +5,8 @@ use std::collections::BTreeSet;
 
 use mayfly_testkit_data::image_contract::{ImageCase, MemoryWorld, check_image_store_contract};
 use mayfly_testkit_data::{
-    BaseEvictingStore, GuessingSizeStore, NameEvictingStore, TagPullStore, TrustingMeasureStore,
+    BaseEvictingStore, GuessingSizeStore, NameEvictingStore, StickyBaseStore, TagPullStore,
+    TrustingMeasureStore,
 };
 
 #[test]
@@ -99,6 +100,22 @@ fn should_fail_the_measure_case_when_a_store_measures_without_checking_the_diges
     assert_eq!(
         report.failed_cases(),
         BTreeSet::from([ImageCase::MeasureFromManifest]),
+        "{report}"
+    );
+}
+
+#[test]
+fn should_fail_the_rebuild_case_when_a_store_keeps_a_gone_base_on_record() {
+    // given
+    let make = || MemoryWorld::wrapped(StickyBaseStore);
+
+    // when
+    let report = check_image_store_contract(&make);
+
+    // then
+    assert_eq!(
+        report.failed_cases(),
+        BTreeSet::from([ImageCase::RebuildsGoneBase]),
         "{report}"
     );
 }

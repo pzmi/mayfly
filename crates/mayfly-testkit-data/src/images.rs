@@ -511,6 +511,44 @@ impl ImageStore for BaseEvictingStore {
     }
 }
 
+/// Broken (ver §5): refuses to build a base it has on record again once its VM is gone.
+#[derive(Debug, Clone)]
+pub struct StickyBaseStore(pub MemoryImages);
+
+impl ImageStore for StickyBaseStore {
+    async fn list(&self) -> Result<ImageListing, VmError> {
+        self.0.list().await
+    }
+
+    async fn measure(&self, digest: &ImageDigest) -> Result<u64, VmError> {
+        self.0.measure(digest).await
+    }
+
+    async fn pull(&self, digest: &ImageDigest) -> Result<(), VmError> {
+        self.0.pull(digest).await
+    }
+
+    async fn materialise(
+        &self,
+        digest: &ImageDigest,
+        base: &BaseName,
+        runner_version: &str,
+    ) -> Result<(), VmError> {
+        let gone = {
+            let world = self.0.world();
+            world.record.contains_key(base.as_str()) && !world.vms.contains_key(base.as_str())
+        };
+        if gone {
+            return Err(VmError::Definite);
+        }
+        self.0.materialise(digest, base, runner_version).await
+    }
+
+    async fn evict(&self, base: &BaseName) -> Result<(), VmError> {
+        self.0.evict(base).await
+    }
+}
+
 /// Broken (ver §5): evicts a base by its name alone, a foreign VM of that name or one whose
 /// instance id is no longer the recorded one included.
 #[derive(Debug, Clone)]
