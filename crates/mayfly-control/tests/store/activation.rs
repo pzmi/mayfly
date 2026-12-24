@@ -396,6 +396,31 @@ fn should_grant_nothing_when_a_job_leaves_the_scale_set_before_the_pass_applies_
 }
 
 #[test]
+fn should_grant_nothing_when_the_breaker_trips_between_the_read_and_the_grant() {
+    // given: one prepared VM and one trusted job; a pass reads the fleet (the capture
+    // `LaggedReads::new` takes), then the breaker trips. The host is not told: it holds the open
+    // terms, so only the grant's read of the pool stands in its way
+    let journal = MemoryJournal::new();
+    let clock = FakeClock::at(T0);
+    let store = store(&journal, &clock);
+    let (mut world, prepared) = prepared_fleet(&store, &journal, &clock, 1);
+    world.statistics(&lin(), 1, 1, false);
+    let behind = LaggedReads::new(&journal, 1);
+    let stale = Reconciler::new(&store, &behind, ReconcilerConfig::new(EPOCH), Kicks::new(8));
+    world.trip_breaker(&lin());
+    assert!(world.host(&h1()).pool_terms[&lin()].open);
+
+    // when
+    let report = block_on(stale.run_pass()).unwrap_or_else(|e| panic!("{e}"));
+
+    // then: planned from the stale read, refused at the save
+    assert_eq!(activated(&report.pass.commands), vec![prepared[0]]);
+    assert_eq!(failed(&report), vec![(prepared[0], "conflict")]);
+    assert_eq!(world.attempt(prepared[0]).phase, Phase::Prepared);
+    assert_eq!(lease_phase(&world, prepared[0]), Some(LeasePhase::Reserved));
+}
+
+#[test]
 fn should_grant_nothing_when_a_retiring_runner_binds_a_job_after_the_read() {
     // given: three prepared VMs; the oldest granted for a job, listening, its retirement
     // requested (not counted as a runner); a second job acquired; a pass reads the fleet (the

@@ -25,7 +25,9 @@
 //! that does not fit that capacity, `target_absent` answers that record a vanished VM (ADR
 //! 0066's replacement path), pool drains and resumes, image pin changes, host drains, the gate,
 //! the breaker (whose trip the hosts learn only some steps later, [`World::tell_hosts`]) and
-//! quarantines. It also plays P17's placement of each pin on every host
+//! quarantines. Every run begins with the same scripted steps, whatever its seed: a breaker trips
+//! while a trusted job waits, and a pass runs before the hosts are told ([`scripted_step`]).
+//! It also plays P17's placement of each pin on every host
 //! ([`World::place`]: the placement stream driven to `Materialised` as the placement manager and
 //! the data plane's answers would), so the reconciler's placement check admits the pool (CP-07);
 //! a pin change is placed at once. [`SimOptions::lag`] makes the reconciler read the projections
@@ -409,6 +411,50 @@ impl<'s> World<'s> {
         for pool in std::mem::take(&mut self.untold) {
             self.apply_terms(&pool);
         }
+    }
+
+    /// Trips the breaker of the pool's pin by counted failures, and tells no host
+    /// ([`World::tell_hosts`]).
+    ///
+    /// # Panics
+    /// When the pool has no pin, or the failures do not trip its breaker.
+    pub fn trip_breaker(&mut self, pool: &PoolName) {
+        let digest = self
+            .pool(pool)
+            .image_pin
+            .unwrap_or_else(|| panic!("{pool} has no pinned image"));
+        let mut n: u128 = 0;
+        while !tripped(&self.pool(pool)) {
+            n += 1;
+            assert!(n <= 10, "the breaker of {pool} never tripped");
+            let failure = PoolCommand::CountAttemptFailure {
+                attempt_id: AttemptId::from_u128(0xF000 + n),
+                digest: digest.clone(),
+                stage: Stage::Clone,
+                at: self.store.clock().now(),
+            };
+            self.command::<Pool>(
+                pool.as_str(),
+                Actor::Automation { policy: "breaker" },
+                failure,
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+        }
+        self.untold.insert(pool.clone());
+    }
+
+    /// An operator's reset of the breaker of the pool's pin, and P4's pass after it.
+    pub fn reset_breaker(&mut self, pool: &PoolName) {
+        let digest = self
+            .pool(pool)
+            .image_pin
+            .unwrap_or_else(ImageDigest::sample);
+        let _ = self.command::<Pool>(
+            pool.as_str(),
+            Actor::Operator { uid: 501 },
+            PoolCommand::ResetBreaker { digest },
+        );
+        self.apply_terms(pool);
     }
 
     /// P4: the pool's current terms on every host.
@@ -1074,6 +1120,12 @@ pub struct Simulation {
     pub activated: u32,
     /// Reservations the passes started (P2, CP-10).
     pub started: u32,
+    /// Passes whose read showed a tripped breaker, a trusted job of its pool waiting and a host
+    /// with its gate and that pool's terms still open: where only the pass's own read of the
+    /// breaker keeps I27. In the seeded steps another reason may forbid a reservation too (no
+    /// room, a VM that serves the job); in the scripted ones nothing else does
+    /// (`tests/store/reconciler.rs::should_find_a_reservation_for_a_tripped_breaker_when_a_plan_reads_the_hosts_terms_alone`).
+    pub passes_before_terms: u32,
 }
 
 /// What the checker keeps between steps.
@@ -1126,6 +1178,19 @@ fn tripped(pool: &PoolState) -> bool {
         pool.breakers
             .get(pin)
             .is_some_and(|b| b.tripped_at.is_some())
+    })
+}
+
+/// Whether a pool's breaker has tripped with a trusted job waiting while a host still admits it:
+/// its gate open and the terms it holds from before the trip.
+fn tripped_before_terms(now: &Snapshot) -> bool {
+    now.pools.iter().any(|(name, pool)| {
+        tripped(pool)
+            && now.scale_sets.get(name).is_some_and(|s| s.waiting() > 0)
+            && now
+                .hosts
+                .values()
+                .any(|h| h.gate.is_open() && h.pool_terms.get(name).is_some_and(|t| t.open))
     })
 }
 
@@ -1667,8 +1732,39 @@ impl Default for SimOptions {
     }
 }
 
-/// Runs `steps` seeded world steps and reconciler passes over two hosts and three pools (one
-/// macOS, two Linux; `exact` and `demand` mixed) and checks the invariants after every step.
+/// The roll of a scripted step ([`scripted_step`]): past every seeded one.
+const SCRIPTED: usize = 100;
+
+/// How many scripted steps a simulation begins with when its reads are `lag` steps behind: the
+/// job, the trip, the steps until a read shows it (the last one the pass), and the reset.
+const fn scripted_steps(lag: usize) -> usize {
+    3 + if lag == 0 { 1 } else { lag }
+}
+
+/// Step `step` of the script every simulation begins with, on the fleet still idle: a trusted
+/// job of `blin` waits, the breaker of its image trips, one pass runs while both hosts hold the
+/// open terms and have room, then the job is cancelled and an operator resets the breaker. The
+/// pass waits until its read shows the trip, and nothing is written in between, so no conflict
+/// hides what it plans. Returns whether the step is the pass.
+fn scripted_step(world: &mut World<'_>, step: usize, lag: usize) -> bool {
+    let pool = pool_name("blin");
+    if step == 0 {
+        let _ = world.trusted_jobs(&pool, 1);
+    } else if step == 1 {
+        world.trip_breaker(&pool);
+    } else if step + 1 < scripted_steps(lag) {
+        return step + 2 == scripted_steps(lag);
+    } else {
+        let waiting: Vec<JobKey> = world.scale_set(&pool).trusted.keys().cloned().collect();
+        world.cancel_jobs(&pool, &waiting);
+        world.reset_breaker(&pool);
+    }
+    false
+}
+
+/// Runs the scripted steps ([`scripted_step`]), then `steps` seeded world steps and reconciler
+/// passes over two hosts and three pools (one macOS, two Linux; `exact` and `demand` mixed), and
+/// checks the invariants after every step.
 ///
 /// # Panics
 /// When the store fails: the kit is wrong.
@@ -1703,13 +1799,27 @@ pub fn simulate_with(seed: u64, steps: usize, options: SimOptions) -> Simulation
     let mut before = snapshot(&world);
     reads.capture();
     let pick = |n: usize| -> usize { usize::try_from(rng.below(n as u64)).unwrap_or(0) };
-    for step in 0..steps {
-        let roll = pick(100);
-        if step % TERMS_EVERY == 0 {
+    let scripted = scripted_steps(options.lag);
+    // how many steps in a row, up to now, a trip waited for its terms: a pass reads the fleet as
+    // it was before the last `lag` of them
+    let mut before_terms = 0;
+    for step in 0..scripted + steps {
+        let roll = if step < scripted { SCRIPTED } else { pick(100) };
+        if step >= scripted && (step - scripted).is_multiple_of(TERMS_EVERY) {
             world.tell_hosts();
         }
+        before_terms = if tripped_before_terms(&before) {
+            before_terms + 1
+        } else {
+            0
+        };
         let mut pass = None;
         match roll {
+            SCRIPTED => {
+                if scripted_step(&mut world, step, options.lag) {
+                    pass = Some(block_on(reconciler.run_pass()).unwrap_or_else(|e| panic!("{e}")));
+                }
+            }
             0..=19 => {
                 let report = block_on(reconciler.run_pass()).unwrap_or_else(|e| panic!("{e}"));
                 pass = Some(report);
@@ -1836,17 +1946,7 @@ pub fn simulate_with(seed: u64, steps: usize, options: SimOptions) -> Simulation
             96 => {
                 let pool = world.pools[pick(world.pools.len())].name.clone();
                 if tripped(&world.pool(&pool)) {
-                    let _ = world.command::<Pool>(
-                        pool.as_str(),
-                        Actor::Operator { uid: 501 },
-                        PoolCommand::ResetBreaker {
-                            digest: world
-                                .pool(&pool)
-                                .image_pin
-                                .unwrap_or_else(ImageDigest::sample),
-                        },
-                    );
-                    world.apply_terms(&pool);
+                    world.reset_breaker(&pool);
                 }
             }
             97 => {
@@ -1900,6 +2000,9 @@ pub fn simulate_with(seed: u64, steps: usize, options: SimOptions) -> Simulation
         }
         if let Some(report) = pass {
             sim.passes += 1;
+            if before_terms >= options.lag.max(1) {
+                sim.passes_before_terms += 1;
+            }
             check_pass(
                 step,
                 &world,

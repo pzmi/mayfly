@@ -4562,6 +4562,9 @@ mod placement {
     /// the trip (I27, CP-06d), so none may join the ones returned, however fast attempts fail;
     /// what forces the moment between the trip and the terms is `mayfly-control`'s
     /// `tests/store/reconciler.rs::should_reserve_nothing_when_the_breaker_tripped_before_the_terms_pass`.
+    /// The trip and the reservations are on two streams, which the journal gives no common order
+    /// (ADR 0021), so their `recorded_at` is not compared: a reservation stamped after the trip may
+    /// have committed before it, rightly.
     fn reserved_once_tripped(
         world: &World,
         host: &HostId,

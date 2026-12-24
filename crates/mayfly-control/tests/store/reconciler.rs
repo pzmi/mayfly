@@ -12,7 +12,7 @@ use mayfly_control::queries;
 use mayfly_control::reconciler::{PassReport, Reconciler, ReconcilerConfig, kick_prepared};
 use mayfly_control::store::{Clock, Committed, stream_of};
 use mayfly_control_domain::Actor;
-use mayfly_control_domain::attempt::{Attempt, GuestOs, Phase, RefusalReason, RetireReason, Stage};
+use mayfly_control_domain::attempt::{Attempt, GuestOs, Phase, RefusalReason, RetireReason};
 use mayfly_control_domain::demand::WireMode;
 use mayfly_control_domain::host::{Host, ReleaseEvidence};
 use mayfly_control_domain::pool::{Pool, PoolCommand};
@@ -427,30 +427,6 @@ fn should_reserve_nothing_when_the_pool_changed_after_the_read() {
     assert!(world.host(&h1()).leases.is_empty());
 }
 
-/// Trips the breaker of the pool's pin, without the terms policy's pass that tells the hosts.
-fn trip_unapplied(world: &mut World<'_>, pool: &PoolName) {
-    let digest = world.pool(pool).image_pin.clone().expect("a pinned image");
-    let mut n: u128 = 0;
-    while !world
-        .pool(pool)
-        .breakers
-        .get(&digest)
-        .is_some_and(|b| b.tripped_at.is_some())
-    {
-        n += 1;
-        assert!(n <= 10, "the breaker never tripped");
-        let failure = PoolCommand::CountAttemptFailure {
-            attempt_id: AttemptId::from_u128(0xF000 + n),
-            digest: digest.clone(),
-            stage: Stage::Clone,
-            at: T0,
-        };
-        world
-            .command::<Pool>(pool.as_str(), Actor::Automation { policy: "test" }, failure)
-            .unwrap_or_else(|e| panic!("{e}"));
-    }
-}
-
 #[test]
 fn should_reserve_nothing_when_the_breaker_tripped_before_the_terms_pass() {
     // given: one trusted job no VM serves, and a trip the host has not been told of: its terms
@@ -459,7 +435,7 @@ fn should_reserve_nothing_when_the_breaker_tripped_before_the_terms_pass() {
     let clock = FakeClock::at(T0);
     let store = store(&journal, &clock);
     let mut world = one_job(&store, &journal, &["h1"]);
-    trip_unapplied(&mut world, &lin());
+    world.trip_breaker(&lin());
     assert!(world.host(&h1()).pool_terms[&lin()].open);
 
     // when
@@ -477,7 +453,7 @@ fn should_reserve_when_the_breaker_that_tripped_is_of_another_image_than_the_pin
     let clock = FakeClock::at(T0);
     let store = store(&journal, &clock);
     let mut world = one_job(&store, &journal, &["h1"]);
-    trip_unapplied(&mut world, &lin());
+    world.trip_breaker(&lin());
     repin_unplaced(&mut world);
     world.place(&other_image());
 
@@ -498,7 +474,7 @@ fn should_reserve_nothing_when_the_breaker_trips_between_the_read_and_the_reserv
     let mut world = one_job(&store, &journal, &["h1"]);
     let behind = LaggedReads::new(&journal, 1);
     let stale = Reconciler::new(&store, &behind, ReconcilerConfig::new(EPOCH), Kicks::new(8));
-    trip_unapplied(&mut world, &lin());
+    world.trip_breaker(&lin());
 
     // when
     let report = block_on(stale.run_pass()).unwrap_or_else(|e| panic!("{e}"));
@@ -1187,20 +1163,26 @@ fn ignoring_the_breaker(inputs: &PassInputs) -> Pass {
 
 #[test]
 fn should_find_a_reservation_for_a_tripped_breaker_when_a_plan_reads_the_hosts_terms_alone() {
-    // given: the negative control of the simulation's I27 check
-    let options = SimOptions {
+    // given: the negative control of the simulation's I27 check, reading the journal's own rows
+    // and rows behind it
+    let options = |lag| SimOptions {
+        lag,
         plan: ignoring_the_breaker,
-        ..SimOptions::default()
     };
 
-    // when: a seed whose pool trips with a job waiting, before its hosts are told
-    let sim = simulate_with(8, 1000, options);
+    // when: the scripted trip alone, then with a few of the seeded steps after it
+    let runs: Vec<_> = [(1, 0, 0), (1, 0, 3), (2, 20, 0), (3, 20, 3)]
+        .into_iter()
+        .map(|(seed, steps, lag)| (seed, lag, simulate_with(seed, steps, options(lag))))
+        .collect();
 
-    // then
-    assert!(
-        sim.violations.iter().any(|v| v.contains(": I27 ")),
-        "{sim:?}"
-    );
+    // then: found by every seed
+    for (seed, lag, sim) in runs {
+        assert!(
+            sim.violations.iter().any(|v| v.contains(": I27 ")),
+            "seed {seed}, lag {lag}: {sim:?}"
+        );
+    }
 }
 
 /// A pass that takes every job GitHub assigned for a trusted one that waits: `totalAssignedJobs`
@@ -1253,6 +1235,7 @@ fn should_never_violate_the_invariants_when_the_reconciler_reads_projections_beh
             sim.violations.iter().take(5).collect::<Vec<_>>()
         );
         assert!(sim.reserved > 0 && sim.released > 0, "seed {seed}: {sim:?}");
+        assert!(sim.passes_before_terms > 0, "seed {seed}: {sim:?}");
     }
 }
 
@@ -1282,5 +1265,6 @@ fn should_never_violate_the_invariants_when_a_seeded_simulation_runs_1000_steps(
         assert!(sim.capacities > 0, "seed {seed}: {sim:?}");
         assert!(sim.acquired > 0, "seed {seed}: {sim:?}");
         assert!(sim.refusals > 0, "seed {seed}: {sim:?}");
+        assert!(sim.passes_before_terms > 0, "seed {seed}: {sim:?}");
     }
 }

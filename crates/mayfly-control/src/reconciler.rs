@@ -111,6 +111,9 @@
 //! `tests/store/activation.rs::should_grant_no_second_attempt_when_a_racing_pass_read_before_the_first_grant`,
 //! `should_grant_no_second_attempt_when_a_racing_pass_on_another_host_read_before_the_first_grant`
 //! and `should_grant_nothing_when_a_job_leaves_the_scale_set_before_the_pass_applies_its_capacity`).
+//! The read of the pool's stream is what refuses a grant planned before the breaker tripped (I27;
+//! pinned by
+//! `tests/store/activation.rs::should_grant_nothing_when_the_breaker_trips_between_the_read_and_the_grant`).
 //! The pool's granted runners the read showed retiring (not counted) are read too, so a job
 //! bound to one since, withdrawing its retirement, refuses the grant (pinned by
 //! `tests/store/activation.rs::should_grant_nothing_when_a_retiring_runner_binds_a_job_after_the_read`); any other change

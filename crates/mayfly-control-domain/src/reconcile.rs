@@ -16,10 +16,13 @@
 //!   [`capacity::plan`]: never more than reported (I03), carve-outs that fit the host together
 //!   (I24), nothing while the gate or the pool's terms are closed (I08, I26, I27). The host learns
 //!   of a tripped breaker only with the next terms pass, up to its floor later, so the breaker is
-//!   read from the pool itself ([`PoolView::tripped`]): from the trip on, nothing is reserved,
-//!   started or granted for the pool, as for a paused one (CP-06d; `formal/scheduling.qnt`'s
-//!   `tripStopsAdmissionBeforeTheTermsTest`; pinned by
+//!   read from the pool itself ([`PoolView::tripped`]): a pass that reads the trip plans no
+//!   reservation, start or grant for the pool, as for a paused one (CP-06d;
+//!   `formal/scheduling.qnt`'s `tripStopsAdmissionBeforeTheTermsTest`; pinned by
 //!   `tests/reconcile.rs::should_admit_nothing_when_the_breaker_tripped_and_the_hosts_terms_are_still_open`).
+//!   A pass that read the pool just before it may still plan them. Its reservations and grants
+//!   are refused at the save, which reads the pool's stream; its starts are not, since a start is
+//!   not conditioned on that stream: an attempt reserved before the trip may start just after it.
 //! - **Demand** from the pool's scale set: the jobs it classified trusted that wait for a runner
 //!   ([`demand::jobs_waiting`], CP-11), the shortfall over its activating and listening runners
 //!   ([`demand::shortfall`]), served first by prepared and preparing VMs, plus the `min_prepared`

@@ -497,7 +497,7 @@ observation; the proposed operator assertion was declined (OD10, ADR 0025).
 | I24 | Σ `reported_max` over the scale sets a host serves ≤ that host's deliverable (refines I07). | capacity policy + `ScaleSet` |
 | I25 | An incomplete inventory is never read as the absence of any VM. A VM the provider listed and then answered, in its exact documented shape, that it does not exist (Tart: `tart get` exit 2 "does not exist", DP-10) is observed absent and left out of a listing that stays complete; any other failure to describe a listed VM makes the inventory incomplete (ADR 0053's note of 2026-12-21). | DP observer + Tart adapter + inbox policy |
 | I26 | No activation grant while host or pool terms are closed (drain, pause, trip, admission closed) (refines I08). | `Host` |
-| I27 | Stage failures per (pool, digest) are bounded per window; at N the breaker trips and nothing is admitted for that digest until an operator resets it. | `Pool` + the reconciler's reads of it (from the trip on, CP-06d) + `Host` terms |
+| I27 | Stage failures per (pool, digest) are bounded per window; at N the breaker trips and nothing is admitted for that digest until an operator resets it. | `Pool` + the reconciler's reads of it (no reservation or grant from the trip on, CP-06d) + `Host` terms |
 | I28 | A quarantined VM is never deleted automatically (no timer, no cap); its lease keeps counting against capacity until an operator resolves the case, and a pool whose capacity is consumed admits nothing (OD9, ADR 0025). | `Host` + `QuarantineCase` + DP refusal of unproven deletes |
 | I29 | In safe mode no clone, start, stop, delete, pull or evict executes, and no secret is minted or taken. | relay, DP executor, broker (effect boundary) |
 | I30 | Guest-originated data never decides ownership or a job's result and never reaches a VM name, path, argv or shell. | `Attempt` + guest ACL |
@@ -600,7 +600,9 @@ observation; the proposed operator assertion was declined (OD10, ADR 0025).
   reaches admission through `PoolTermsApplied` on Host (P4). A pool that closes stops the
   reconciler sooner: the pass reads its mode and its pin's breaker itself, and its reservations
   and grants are saved with a read of the pool's stream, so none commits after a pause or a trip,
-  whatever terms the host still holds (CP-06d). An opening waits for P4.
+  whatever terms the host still holds (CP-06d). A start is not conditioned on that stream: an
+  attempt reserved before may still start just after, when its pass read the pool before the
+  change. An opening waits for P4.
 - **As built (KER-05):** `ConfigurePool` also carries the pool's guest OS and per-VM resources
   (the capacity policy's shape of a pool's VM); `min_prepared` absent means 0 (ADR 0028);
   `PinImage` carries the image's `ImageVerified` event as `verified_ref` and is refused without
