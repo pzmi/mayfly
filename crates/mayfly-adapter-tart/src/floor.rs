@@ -110,14 +110,18 @@ fn parse(file: File) -> io::Result<Epoch> {
     }
 }
 
+/// The floor in the file at `path`, following no link: what a raise would refuse to read is
+/// not a floor to start from either. Pinned by
+/// `tests::should_refuse_the_floor_when_its_file_is_a_link`.
 fn stored_at(path: &Path) -> Result<Option<Epoch>, FloorUnreadable> {
     let refused = |unread| FloorUnreadable {
         path: path.to_path_buf(),
         unread,
     };
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let file = match rustix::fs::open(path, flags, Mode::empty()) {
+        Ok(file) => File::from(file),
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
         Err(_) => return Err(refused(true)),
     };
     parse(file)
@@ -215,10 +219,15 @@ impl FloorFile {
     ///
     /// # Errors
     /// [`FloorFailed`] when the file does not read, or is missing after this process saw it.
-    pub fn check(&self) -> Result<Option<Epoch>, FloorFailed> {
-        let stored = match self.stored() {
+    pub async fn check(&self) -> Result<Option<Epoch>, FloorFailed> {
+        let path = self.path.clone();
+        let stored = match blocking(move || stored_at(&path)).await {
+            Ok(Some(epoch)) => {
+                self.saw(epoch);
+                Ok(Some(epoch))
+            }
             Ok(None) if self.seen().is_some() => Err("missing"),
-            Ok(stored) => Ok(stored),
+            Ok(None) => Ok(None),
             Err(_) => Err("unreadable"),
         };
         match stored {
@@ -369,19 +378,38 @@ mod tests {
         // given: a floor raised, then the file gone
         let dir = mayfly_testkit_shared::world::private_tempdir().unwrap_or_else(|e| panic!("{e}"));
         let floor = FloorFile::in_home(dir.path());
-        let first = floor.check();
-        assert_eq!(runtime().block_on(floor.raise(Epoch::new(7))), Ok(()));
+        let rt = runtime();
+        let first = rt.block_on(floor.check());
+        assert_eq!(rt.block_on(floor.raise(Epoch::new(7))), Ok(()));
         std::fs::remove_file(floor.path()).unwrap_or_else(|e| panic!("{e}"));
 
         // when: checked while it is away, then once a file with a higher floor is there
-        let gone = floor.check();
+        let gone = rt.block_on(floor.check());
         std::fs::write(floor.path(), r#"{"v":1,"epoch":9}"#).unwrap_or_else(|e| panic!("{e}"));
-        let back = floor.check();
+        let back = rt.block_on(floor.check());
 
         // then: a host that never had one may ask; this one waits
         assert_eq!(first, Ok(None));
         assert_eq!(gone, Err(FloorFailed));
         assert_eq!(back, Ok(Some(Epoch::new(9))));
+    }
+
+    #[test]
+    fn should_refuse_the_floor_when_its_file_is_a_link() {
+        // given: a floor file that is a link to a good one
+        let dir = mayfly_testkit_shared::world::private_tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let floor = FloorFile::in_home(dir.path());
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::write(&elsewhere, r#"{"v":1,"epoch":3}"#).unwrap_or_else(|e| panic!("{e}"));
+        std::os::unix::fs::symlink(&elsewhere, floor.path()).unwrap_or_else(|e| panic!("{e}"));
+
+        // when
+        let stored = floor.stored();
+        let raised = runtime().block_on(floor.raise(Epoch::new(4)));
+
+        // then: neither follows it
+        assert_eq!(stored.map_err(|e| e.unread), Err(true));
+        assert_eq!(raised, Err(FloorFailed));
     }
 
     #[test]

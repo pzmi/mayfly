@@ -192,7 +192,7 @@ async fn sessions(
         loop {
             // asked before the control plane is: a run is recorded and an epoch minted for every
             // hello, and a disk that is away would have both at every retry
-            match floor.check() {
+            match floor.check().await {
                 // a file that returns with a higher floor is reported as it reads, or every
                 // welcome below it would be refused until a restart
                 Ok(stored) => stored.into_iter().for_each(|floor| exec.raise_floor(floor)),

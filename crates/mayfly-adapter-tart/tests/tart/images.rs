@@ -1815,6 +1815,64 @@ fn should_keep_the_record_when_there_is_no_readable_floor_file() {
     }
 }
 
+#[test]
+fn should_keep_a_half_built_bases_record_when_it_vanishes_without_a_floor_file() {
+    for marked in [false, true] {
+        // given: the base's VM goes while it is built, as with a disk lost mid-build
+        let world = ImageTartWorld::new();
+        let runtime = ImageTartWorld::runtime();
+        if marked {
+            enter_a_session(&world.fake.home());
+        }
+        let digest = world.publish(b"{\"image\":1}", GuestOs::Macos);
+        let base = base_name(&digest, RUNNER).expect("a base name");
+        runtime.block_on(world.store.pull(&digest)).expect("pull");
+        world.fake.faults(&format!(
+            "[[rule]]\nid = \"lost\"\ncommand = \"exec\"\nvm = \"{base}\"\n\
+             action = \"vanish_before_effect\"\ntimes = 1\n",
+            base = base.as_str()
+        ));
+
+        // when
+        let built = runtime.block_on(world.store.materialise(&digest, &base, RUNNER));
+
+        // then
+        assert!(built.is_err(), "{built:?}");
+        assert_eq!(world.entry(base.as_str()).is_none(), marked, "{marked}");
+    }
+}
+
+#[test]
+fn should_forget_a_gone_clones_disk_only_when_the_floor_file_reads() {
+    for marked in [false, true] {
+        // given: a base whose clone is no longer listed
+        let world = ImageTartWorld::new();
+        let runtime = ImageTartWorld::runtime();
+        if marked {
+            enter_a_session(&world.fake.home());
+        }
+        let digest = world.publish(b"{\"image\":1}", GuestOs::Macos);
+        let base = base_name(&digest, RUNNER).expect("a base name");
+        runtime.block_on(async {
+            world.store.pull(&digest).await.expect("pull");
+            world
+                .store
+                .materialise(&digest, &base, RUNNER)
+                .await
+                .expect("materialise");
+            world.clone_from(&base, &vm(1)).await.expect("clone");
+        });
+        world.remove(&vm(1).to_string());
+
+        // when
+        let evicted = runtime.block_on(world.store.evict(&base));
+
+        // then
+        assert_eq!(evicted, Ok(()), "{marked}");
+        assert_eq!(world.disk_recorded(&vm(1)).is_none(), marked, "{marked}");
+    }
+}
+
 fn copy_tree(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).expect("dir");
     for entry in std::fs::read_dir(from).expect("a folder") {

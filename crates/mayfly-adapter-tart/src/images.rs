@@ -421,22 +421,36 @@ impl<M: ManifestSource> TartImageStore<M> {
     /// `should_keep_the_record_when_there_is_no_readable_floor_file`.
     async fn may_forget(&self) -> bool {
         let reads = self.holds_vms().await;
-        let home = self.home().to_path_buf();
-        let vms = home.join("vms");
+        let marked = self.marked().await;
+        let vms = self.home().join("vms");
         let looked = vms.clone();
-        let (marked, missing) = blocking(move || {
-            let marked = matches!(FloorFile::in_home(&home).stored(), Ok(Some(_)));
-            let missing = std::fs::symlink_metadata(looked)
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-            Ok::<_, ()>((marked, missing))
-        })
-        .await
-        .unwrap_or((false, false));
+        let missing = blocking(move || std::fs::symlink_metadata(looked).map(drop))
+            .await
+            .is_err_and(|e| e.is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound));
         let may = marked && (reads || missing);
         if !may {
             tracing::warn!(path = %vms.display(), floor_file = marked, "vms_folder_unusable");
         }
         may
+    }
+
+    /// Whether the home's epoch floor file reads.
+    async fn marked(&self) -> bool {
+        let home = self.home().to_path_buf();
+        blocking(move || match FloorFile::in_home(&home).stored() {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) | Err(_) => Err(()),
+        })
+        .await
+        .is_ok()
+    }
+
+    /// Whether the clones a listing does not name are known to be gone, so their disks may be
+    /// forgotten: `vms` reads and so does the floor file, the same proof a base's record needs.
+    /// Pinned by
+    /// `tests/tart/images.rs::should_forget_a_gone_clones_disk_only_when_the_floor_file_reads`.
+    async fn may_prune(&self) -> bool {
+        self.holds_vms().await && self.marked().await
     }
 
     /// Whether `TART_HOME/vms` is a directory of its own that reads. A link to a disk that is
@@ -613,6 +627,11 @@ impl<M: ManifestSource> TartImageStore<M> {
             if !gone {
                 return false;
             }
+        } else if !self.may_forget().await {
+            // nothing was deleted here: a disk lost mid-build lists nothing either, and the
+            // half-built VM it holds must keep its record. Pinned by
+            // `tests/tart/images.rs::should_keep_a_half_built_bases_record_when_it_vanishes_without_a_floor_file`.
+            return false;
         }
         self.booter.forget_shim(name);
         self.bases.update(|record| record.forget_base(name)).is_ok()
@@ -881,8 +900,7 @@ impl<M: ManifestSource> ImageStore for TartImageStore<M> {
         if names.contains(name) {
             return Err(VmError::Definite);
         }
-        // only a `vms` folder that reads says which old clones are gone
-        let listed = self.holds_vms().await.then_some(names);
+        let listed = self.may_prune().await.then_some(names);
         // The image's guest selects the runner package: nothing is created without its pin.
         let config = self.cache_dir(digest).join(verify::CONFIG_FILE);
         let guest = blocking(move || std::fs::read(config).map_err(drop))
@@ -986,13 +1004,12 @@ impl<M: ManifestSource> ImageStore for TartImageStore<M> {
                 return Err(VmError::Definite);
             }
             self.booter.forget_shim(name);
-            // only a `vms` folder that reads says which old clones are gone
-            let reads = self.holds_vms().await;
+            let prune = self.may_prune().await;
             return self
                 .bases
                 .update(|record| {
                     record.forget_base(name);
-                    if reads {
+                    if prune {
                         record.prune_clone_disks(&names);
                     }
                 })
@@ -1017,11 +1034,16 @@ impl<M: ManifestSource> ImageStore for TartImageStore<M> {
             .filter(|clone| names.contains(*clone))
             .cloned()
             .collect();
+        let prune = self.may_prune().await;
         let pruned = self.bases.update(|record| {
-            record.prune_clone_disks(&names);
+            if prune {
+                record.prune_clone_disks(&names);
+            }
             if let Some(entry) = record.bases.get_mut(name) {
                 entry.clones.retain(|clone, _| live.contains(clone));
-                entry.clone_disks.retain(|clone, _| names.contains(clone));
+                if prune {
+                    entry.clone_disks.retain(|clone, _| names.contains(clone));
+                }
                 if live.is_empty() {
                     entry.state = BaseState::Retiring;
                 }
