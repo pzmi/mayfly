@@ -239,8 +239,8 @@ A dry run attests nothing and creates no release.
 - **`release-blockers.toml` is empty.** `release-verify` refuses a tag while it lists anything, or
   cannot be read; a dry run prints each entry as a warning, and `cargo xtask release-blockers`
   shows them. The card that closes a blocker removes its entry. Listed now:
-  - IMG-01: the in-guest launcher ships, but no test runs it behind the adapters yet, and it has
-    run no job in a real guest.
+  - IMG-01: the in-guest launcher ships and is tested behind the adapters over a fake Tart, but it
+    has run no job in a real guest.
   - IMG-05: until it lands, a base keeps the launcher it was built with, so an upgrade would leave
     old launchers on every host.
   - IMG-02: until it lands, a runner started for a trusted job can be handed a fork's job

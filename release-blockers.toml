@@ -5,7 +5,7 @@
 # so. With no blocker left, keep the file, with `blocker = []`.
 
 blocker = [
-  { card = "IMG-01", reason = "the in-guest launcher has run no job in a real guest, and no test runs it behind the adapters" },
+  { card = "IMG-01", reason = "the in-guest launcher has run no job in a real guest: its tests are over a fake Tart" },
   { card = "IMG-05", reason = "a base keeps the launcher it was built with, so an upgrade would leave old launchers on every host" },
   { card = "IMG-02", reason = "no job-started hook in the guest: a runner started for a trusted job can be handed a fork's job" },
 ]

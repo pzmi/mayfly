@@ -88,7 +88,9 @@ launchers' linked crates join the SBOM and the notices, and so does the licence 
 Linux one is linked with and the toolchain's own notices leave out; the build fails when the
 toolchain's musl is not the version of that notice. The formula puts the folder into the keg's
 `libexec`. Built under IMG-01, pinned by the tests of `tools/xtask/src/guest_launcher.rs` and
-`tools/xtask/src/release/`; the macOS archive has not been built yet, which needs a Mac.
+`tools/xtask/src/release/`. Before an archive counts, its extracted `mayflyd` is started through a
+link: it has to find the launchers, and to refuse to start once their folder is moved away. The
+macOS archive has not been built yet, which needs a Mac.
 
 ## Alternatives considered
 

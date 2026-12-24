@@ -27,7 +27,7 @@ pub const PACKAGE: &str = "mayfly-launcher";
 pub const FOLDER: &str = "libexec/mayfly/guest";
 
 /// The list's name in it.
-const LIST: &str = "launchers.toml";
+pub const LIST: &str = "launchers.toml";
 
 /// A guest a launcher is built for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -75,6 +75,11 @@ use crate::vm::kill_hard;
 /// files. mayfly's launcher hands it on to the runner, as it does a login's.
 const MARK: &str = "TMPDIR";
 
+/// Where a launcher of a coverage build writes its profile: nowhere. A `stop` can kill it while it
+/// writes one, and without a path it would leave the file where it works. Its own crate's tests
+/// measure it. Pinned by `tests/cli/inside.rs::should_run_the_guest_s_own_launcher_when_it_is_real`.
+const PROFILE: &str = "LLVM_PROFILE_FILE";
+
 /// Whether this system has the `/proc` that [`end`] finds a guest's processes in.
 #[cfg(target_os = "linux")]
 const FINDS_PROCESSES: bool = true;
@@ -312,6 +317,7 @@ impl Call<'_> {
                 .args(args)
                 .env_clear()
                 .env(MARK, tree.join(GUEST_TMP))
+                .env(PROFILE, "/dev/null")
                 .current_dir(&self.tree)
                 .process_group(0)
                 .stdin(if self.interactive {

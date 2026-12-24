@@ -5119,7 +5119,7 @@ with every verb of the contract, `setup` and `version`, and the `guest-launcher`
 it for Linux guests. The recipe is no image of mayfly's: mayfly will install the launcher into each
 base while it is materialised. `mayfly-fake-tart` can hold guests that have no launcher until one is
 written into them, answer the commands that do it, copy a guest's files with a clone and run the
-launcher it finds there (`crates/mayfly-fake-tart/src/inside.rs`); no other test asks for that yet.
+launcher it finds there (`crates/mayfly-fake-tart/src/inside.rs`).
 The launch's first line names the config's length, in the launcher, the transport and the fake. The
 image store puts the launcher it is given into each base before the runner
 (`crates/mayfly-adapter-tart/src/inject.rs`), refuses a base whose guest does not answer with that
@@ -5130,17 +5130,20 @@ holds the launchers and their list under `libexec/mayfly/guest` (`tools/xtask/sr
 and `mayflyd` checks and uses them (`crates/mayfly-composition/src/guest_launchers.rs`); it refuses to
 start when it has none for a platform the configuration pins a runner for, or one that others may
 write, naming the platform and the file; `service install` and `doctor` ask the same. The store's
-mode without a launcher, where a base keeps its image's own, stays for tests alone. Not built: `GuestTransport` and `ImageStore` over the real launcher, the hardware checks; the
-`IMG-01` entry of `release-blockers.toml` stays until then. The macOS archive, with both launchers,
-has not been built.
-No committed test runs the real launcher inside the fake yet: neither crate may depend on the other,
-and until the sixth part the fake has only run scripts for it. That part's tests use
-`launcher = "real"` and hold at least:
-- the injection, `setup`, `install-runner` and a launch, through the adapter's own transport;
-- a job's exit code, read through `status`;
-- a second launch, answered `launched`;
-- a clone of a used guest, refused as a base and for a launch;
-- `stop`, which leaves no supervisor and no runner.
+mode without a launcher, where a base keeps its image's own, stays for tests alone.
+
+On Linux the real launcher passes the `GuestTransport` and `ImageStore` contracts inside the fake
+(`launcher = "real"`), with a script as the runner. Neither crate depends on the other: the tests read
+the launcher's file where the build puts it. They hold the injection, `setup`, `install-runner` and a
+launch through the adapter's own transport; how a job ended, read through `status`; a second launch,
+answered `launched`; a clone of a used guest, refused as a base and for a launch; and `stop`, which
+leaves no supervisor and no runner (`crates/mayfly-adapter-tart/tests/tart/guest/real.rs` and
+`images/real.rs`). `release-check` starts the `mayflyd` of the archive it packed, which has to find its
+launchers there (`tools/xtask/src/release/package.rs`).
+
+Open: the hardware checks, a real guest and a real runner first, and the macOS archive with both
+launchers, which has not been built. The `IMG-01` entry of `release-blockers.toml` stays until the
+launcher has run a job in a real guest.
 
 #### IMG-02 In-guest job-started hook: the hard trust boundary
 Cites: ADR 0090 (amended 2026-11-12, owner: accepted and required), ADRs 0030, 0082,

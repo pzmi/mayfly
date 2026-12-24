@@ -35,6 +35,8 @@ use serde_json::{Value, json};
 use crate::support::{Fake, LinkedDir};
 
 mod inject;
+#[cfg(target_os = "linux")]
+pub mod real;
 
 /// The pinned checksum of [`RUNNER`]'s linux-arm64 package (synthetic); [`RUNNER_SHA256`] is
 /// its osx-arm64 one.
@@ -175,6 +177,12 @@ impl ImageTartWorld {
             .expect("a valid image configuration");
         let provider = TartProvider::new(fake.config(), records);
         (store, provider)
+    }
+
+    /// The fake, whose bases stay.
+    #[cfg(target_os = "linux")]
+    pub fn into_fake(self) -> Fake {
+        self.fake
     }
 
     fn registry(&self) -> PathBuf {

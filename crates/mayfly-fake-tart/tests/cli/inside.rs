@@ -465,6 +465,7 @@ hold)
   read -r line
   echo \"line $line\"
   cat
+  echo \"profile $LLVM_PROFILE_FILE\"
   echo \"mac $(cat \"$root/sys/class/net/eth0/address\") up $(cut -d. -f1 \"$root/proc/uptime\")\"
   exit 9 ;;
 esac
@@ -486,7 +487,7 @@ fn should_run_the_guest_s_own_launcher_when_it_is_real() {
     assert_eq!(ran.code(), Some(9), "{}", ran.stderr());
     let stdout = ran.stdout();
     let want = format!(
-        "line hello\nthe restmac {} up ",
+        "line hello\nthe restprofile /dev/null\nmac {} up ",
         mac.as_str().expect("a MAC")
     );
     assert!(stdout.starts_with(&want), "{stdout}");

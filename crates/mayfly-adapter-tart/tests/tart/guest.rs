@@ -24,11 +24,20 @@ use serde_json::Value;
 
 use crate::support::Fake;
 
+#[cfg(target_os = "linux")]
+mod real;
+
 /// The longest runner log the world exports.
 const DIAGNOSTICS_LIMIT: usize = 4096;
 
+/// How long the emulated launcher may take for a call.
+const CALL: Duration = Duration::from_secs(5);
+
 fn guest_config(fake: &Fake) -> GuestConfig {
-    let call = Duration::from_secs(5);
+    guest_config_within(fake, CALL)
+}
+
+fn guest_config_within(fake: &Fake, call: Duration) -> GuestConfig {
     GuestConfig {
         deadlines: GuestDeadlines {
             verify: call,
@@ -45,6 +54,10 @@ fn guest_config(fake: &Fake) -> GuestConfig {
 /// The contract's world over the fake binary.
 pub struct FakeTartGuests {
     fake: Fake,
+    /// The base of every VM; made at the first boot when it is not there.
+    base: BaseName,
+    /// How long a guest call may take.
+    call: Duration,
     provider: TartProvider,
     secrets: MemorySecrets,
     transport: TartGuestTransport<MemorySecrets>,
@@ -54,13 +67,20 @@ pub struct FakeTartGuests {
 
 impl FakeTartGuests {
     pub fn new() -> Self {
-        let fake = Fake::new();
+        let base = BaseName::new("mfb-guests").expect("a valid base name");
+        Self::over(Fake::new(), base, CALL)
+    }
+
+    /// The world over the VMs of `fake`, cloned from `base`.
+    fn over(fake: Fake, base: BaseName, call: Duration) -> Self {
         let provider = fake.provider();
         let secrets = MemorySecrets::default();
-        let transport =
-            TartGuestTransport::new(fake.config(), guest_config(&fake), secrets.clone());
+        let config = guest_config_within(&fake, call);
+        let transport = TartGuestTransport::new(fake.config(), config, secrets.clone());
         Self {
             fake,
+            base,
+            call,
             provider,
             secrets,
             transport,
@@ -73,10 +93,6 @@ impl FakeTartGuests {
         let mut rules = self.rules.borrow_mut();
         rules.push_str(&format!("[[rule]]\ncommand = \"exec\"\n{body}\n"));
         self.fake.faults(&rules);
-    }
-
-    fn base() -> BaseName {
-        BaseName::new("mfb-guests").expect("a valid base name")
     }
 
     /// The fake's record of VM `n`.
@@ -97,18 +113,18 @@ impl GuestWorld for FakeTartGuests {
         self.secrets = MemorySecrets::default();
         self.transport = TartGuestTransport::new(
             self.fake.config(),
-            guest_config(&self.fake),
+            guest_config_within(&self.fake, self.call),
             self.secrets.clone(),
         );
     }
 
     async fn boot(&self, n: u32) -> Result<ProviderInstanceId, String> {
-        if self.fake.exists(Self::base().as_str()).is_none() {
-            self.fake.seed_base(Self::base().as_str());
+        if self.fake.exists(self.base.as_str()).is_none() {
+            self.fake.seed_base(self.base.as_str());
         }
         let id = self
             .provider
-            .clone_vm(&Self::base(), &vm(n))
+            .clone_vm(&self.base, &vm(n))
             .await
             .map_err(|e| format!("clone of VM {n}: {e:?}"))?;
         let options = RunOptions {

@@ -13,11 +13,14 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
 use super::{LINUX, MACOS, TARGETS, archive_name, brew, inventory, version};
 use crate::guest_launcher::{self, FOLDER};
+use crate::hw01::proc::{self, Call};
 use crate::launcher_revision;
 use crate::repo;
 
@@ -36,6 +39,53 @@ const NOTICES: &str = "THIRD-PARTY-NOTICES.txt";
 /// The standard library's own notices, as the toolchain ships them: it bundles licensed code.
 const STD_NOTICES: &str = "THIRD-PARTY-NOTICES-std.html";
 const SUMS: &str = "SHA256SUMS";
+
+/// How long the extracted `mayflyd` may take to end; it needs a second or two.
+const START: Duration = Duration::from_secs(120);
+
+/// What [`finds_its_launchers`] starts `mayflyd` with; `@PINS@` a runner's checksum for each guest.
+const CONFIG: &str = r#"schema_version = 1
+state_dir = "@DIR@/state"
+
+[github]
+organisation = "example-org"
+app_client_id = "Iv1.0123456789abcdef"
+installation_id = 1
+private_key = "file:@DIR@/no-key.pem"
+
+[images]
+repository = "127.0.0.1/mayfly/runner"
+
+[images.runners."2.330.0"]
+@PINS@
+[[pools]]
+allowed_repositories = ["example-org/app"]
+name = "linux"
+tier = "trusted"
+image_manifest = "@DIR@/linux.toml"
+guest_os = "linux"
+cpu = 1
+memory_mib = 1024
+max_running = 1
+"#;
+/// The manifest of its one pool.
+const MANIFEST: &str = r#"schema = 1
+provider = "tart"
+os = "linux"
+arch = "arm64"
+source = "127.0.0.1/mayfly/runner@sha256:@SHA256@"
+revision = 1
+
+[runner]
+version = "2.330.0"
+sha256 = "@SHA256@"
+
+[launcher]
+sha256 = "@SHA256@"
+
+[capabilities]
+guest_agent = true
+"#;
 const FORMULA: &str = "mayfly.rb";
 
 /// One file of the archive, below its top directory.
@@ -173,8 +223,13 @@ fn pack(out: &Path, name: &str, entries: &[Entry], mtime: u64) -> Result<PathBuf
 }
 
 /// Extracts `archive` with the system's `tar` and runs what came out: the files and their modes
-/// are those packed, and each binary says it is `version`.
-fn smoke(archive: &Path, name: &str, entries: &[Entry], version: &str) -> Result<(), String> {
+/// are those packed, each binary says it is `version`, and `mayflyd` finds its launchers.
+fn smoke(
+    archive: &Path,
+    name: &str,
+    entries: &[Entry],
+    (version, target): (&str, &str),
+) -> Result<(), String> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     output(
         Command::new("tar")
@@ -204,6 +259,91 @@ fn smoke(archive: &Path, name: &str, entries: &[Entry], version: &str) -> Result
                 "{binary} --version says {said:?}, not version {version}"
             ));
         }
+    }
+    finds_its_launchers(&top, target, START)
+}
+
+/// Starts the extracted `mayflyd` of `top` through a link, as Homebrew has it, with a runner pinned
+/// for each guest the archive has a launcher for, and no word of where the launchers are. It has to
+/// get past them; and once their folder is moved away, it has to refuse and name the list.
+///
+/// It ends by itself soon after: its `tart` is a script that fails, so it can list no VMs, and beside
+/// a missing epoch floor that is a reason not to start (ADR 0026). One that has not ended `within`
+/// is killed, and the archive refused. That it got past the launchers shows in the journal it made,
+/// which it opens only later. Pinned by
+/// `tests::should_refuse_the_archive_when_mayflyd_does_not_look_for_its_launchers` and
+/// `tests::should_kill_mayflyd_and_refuse_when_it_does_not_end`.
+fn finds_its_launchers(top: &Path, target: &str, within: Duration) -> Result<(), String> {
+    let private = fs::Permissions::from_mode(0o700);
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    // macOS's temporary folder is behind a link, which mayflyd refuses above its own folders
+    let dir = dir.path().canonicalize().map(|real| (dir, real));
+    let (_kept, dir) = dir.map_err(|e| e.to_string())?;
+    let (state, path) = (dir.join("state"), dir.join("path"));
+    for folder in [&dir, &state, &path] {
+        fs::create_dir_all(folder)
+            .and_then(|()| fs::set_permissions(folder, private.clone()))
+            .map_err(|e| format!("{}: {e}", folder.display()))?;
+    }
+    let put = |name: &str, text: &str, mode| {
+        let file = dir.join(name);
+        write(&file, text.as_bytes())?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(mode)).map_err(|e| e.to_string())
+    };
+    put("path/tart", "#!/bin/sh\nexit 1\n", 0o755)?;
+    let sha256 = "a".repeat(64);
+    let pins: String = guest_launcher::guests(target)
+        .iter()
+        .map(|guest| format!("{} = \"{sha256}\"\n", guest.platform))
+        .collect();
+    put("linux.toml", &MANIFEST.replace("@SHA256@", &sha256), 0o644)?;
+    let config = CONFIG
+        .replace("@PINS@", &pins)
+        .replace("@DIR@", &dir.to_string_lossy());
+    put("config.toml", &config, 0o644)?;
+    let linked = dir.join("mayflyd");
+    std::os::unix::fs::symlink(top.join("bin/mayflyd"), &linked).map_err(|e| e.to_string())?;
+    let start = || {
+        let env = [("PATH", &path), ("HOME", &dir)].map(|(name, at)| (name.into(), at.into()));
+        let config = dir.join("config.toml");
+        let call = Call::new(
+            &linked,
+            &["--config", &config.to_string_lossy()],
+            &env,
+            within,
+        );
+        let ended =
+            proc::run(&call, &AtomicBool::new(false)).map_err(|e| format!("mayflyd: {e}"))?;
+        if ended.timed_out {
+            return Err(format!(
+                "the extracted mayflyd was killed: it had not ended after {} s: {}",
+                within.as_secs(),
+                ended.err()
+            ));
+        }
+        Ok((state.join("journal.db").exists(), ended.err()))
+    };
+
+    let (started, said) = start()?;
+    if !started {
+        return Err(format!(
+            "the extracted mayflyd does not get past its launchers: {said}"
+        ));
+    }
+    let put_away = |e: std::io::Error| format!("{}: {e}", top.display());
+    fs::remove_dir_all(&state).map_err(put_away)?;
+    fs::create_dir(&state).map_err(put_away)?;
+    fs::set_permissions(&state, private).map_err(put_away)?;
+    fs::rename(top.join("libexec"), top.join("moved")).map_err(put_away)?;
+    let top = top.canonicalize().map_err(put_away)?;
+    let list = top.join(FOLDER).join(guest_launcher::LIST);
+    let (started, said) = start()?;
+    if started || !said.contains(&*list.to_string_lossy()) {
+        return Err(format!(
+            "the extracted mayflyd does not refuse to start without {}: {}",
+            list.display(),
+            said
+        ));
     }
     Ok(())
 }
@@ -380,7 +520,7 @@ fn package(
         }
     }
     let archive = pack(out, &name, &entries, mtime)?;
-    smoke(&archive, &name, &entries, version)?;
+    smoke(&archive, &name, &entries, (version, target))?;
     write(&out.join(format!("{name}.cdx.json")), sbom.as_bytes())?;
     Ok(archive)
 }
@@ -517,8 +657,29 @@ mod tests {
     use super::*;
     use crate::repo::host_of;
 
-    /// A repository root with the files an archive takes, and two fake binaries that answer
-    /// `--version` as shell scripts.
+    /// What a fake `mayflyd` does when it is started: refuses without the list beside its real
+    /// place, else makes a journal and ends.
+    const STARTS: &str = r#"
+program=$(/usr/bin/readlink -f "$0")
+list=${program%/bin/mayflyd}/libexec/mayfly/guest/launchers.toml
+if [ ! -f "$list" ]; then echo "no $list" >&2; exit 1; fi
+"#;
+    const JOURNALS: &str = r#"
+state=$(/usr/bin/sed -n 's/^state_dir = "\(.*\)"$/\1/p' "$2")
+: > "$state/journal.db"
+exit 1
+"#;
+
+    /// A shell script as a binary that answers `--version`, and is `started` otherwise.
+    fn fake(path: &Path, name: &str, version: &str, started: &str) {
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo {name} {version}; exit; fi\n{started}"
+        );
+        fs::write(path, script).expect("binary");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("mode");
+    }
+
+    /// A repository root with the files an archive takes, and two fake binaries.
     fn tree(version: &str) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().expect("tempdir");
         fs::create_dir_all(dir.path().join("doc")).expect("doc");
@@ -528,9 +689,8 @@ mod tests {
         let binaries = dir.path().join("bin");
         fs::create_dir(&binaries).expect("bin");
         for name in BINARIES {
-            let path = binaries.join(name);
-            fs::write(&path, format!("#!/bin/sh\necho {name} {version}\n")).expect("binary");
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("mode");
+            let started = [STARTS, JOURNALS].concat();
+            fake(&binaries.join(name), name, version, &started);
         }
         (dir, binaries)
     }
@@ -629,6 +789,50 @@ mod tests {
     }
 
     #[test]
+    fn should_refuse_the_archive_when_mayflyd_does_not_look_for_its_launchers() {
+        // given: one that never gets as far as a journal, and one that does without the launchers
+        let cases = [
+            (STARTS, "does not get past its launchers"),
+            (JOURNALS, "does not refuse to start without"),
+        ];
+        for (started, said) in cases {
+            let (root, binaries) = tree("1.0.0");
+            fake(&binaries.join("mayflyd"), "mayflyd", "1.0.0", started);
+
+            // when
+            let verdict = package(
+                root.path(),
+                (&binaries, &guests(), &[]),
+                &root.path().join("dist"),
+                ("1.0.0", LINUX),
+                ("n", b"s", "{}"),
+                0,
+            );
+
+            // then
+            assert!(
+                verdict.as_ref().is_err_and(|e| e.contains(said)),
+                "{verdict:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_kill_mayflyd_and_refuse_when_it_does_not_end() {
+        // given: one that says something and stays
+        let (root, binaries) = tree("1.0.0");
+        let stays = "echo waiting >&2\nexec /usr/bin/tail -f /dev/null\n";
+        fake(&binaries.join("mayflyd"), "mayflyd", "1.0.0", stays);
+
+        // when
+        let verdict = finds_its_launchers(root.path(), LINUX, Duration::from_secs(5));
+
+        // then
+        let said = verdict.expect_err("refused");
+        assert!(said.ends_with("after 5 s: waiting"), "{said}");
+    }
+
+    #[test]
     fn should_refuse_the_archive_when_a_packed_file_is_not_what_was_given() {
         // given
         let (root, binaries) = tree("1.0.0");
@@ -637,7 +841,7 @@ mod tests {
         entries[0].bytes.push(b'!');
 
         // when
-        let verdict = smoke(&archive, "x", &entries, "1.0.0");
+        let verdict = smoke(&archive, "x", &entries, ("1.0.0", LINUX));
 
         // then
         assert!(verdict.is_err_and(|e| e.contains("not the bytes packed")));

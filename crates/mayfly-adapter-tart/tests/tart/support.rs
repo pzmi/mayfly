@@ -38,7 +38,7 @@ const RELEASE: Duration = Duration::from_secs(20);
 ///
 /// # Panics
 /// When it is not there: build the workspace (`cargo xtask check` does), or at least
-/// `cargo build -p mayfly-cli -p mayfly-fake-tart`.
+/// `cargo build -p mayfly-cli -p mayfly-fake-tart -p mayfly-launcher`.
 pub fn sibling(name: &str) -> PathBuf {
     let exe = std::env::current_exe().expect("the test executable");
     let dir = exe
@@ -48,7 +48,8 @@ pub fn sibling(name: &str) -> PathBuf {
     let path = dir.join(name);
     assert!(
         path.is_file(),
-        "{} is not built: build the workspace, or `cargo build -p mayfly-cli -p mayfly-fake-tart`",
+        "{} is not built: build the workspace, or `cargo build -p mayfly-cli -p mayfly-fake-tart \
+         -p mayfly-launcher`",
         path.display()
     );
     path
@@ -239,14 +240,19 @@ impl Fake {
     /// Runs the fake `tart` with only `TART_HOME` (and a coverage run's `LLVM_PROFILE_FILE`, so
     /// an instrumented fake writes its profile where the run collects it).
     pub fn tart(&self, args: &[&str]) -> Output {
-        Command::new(sibling("tart"))
+        self.tart_command(args).output().expect("run the fake tart")
+    }
+
+    /// [`Fake::tart`] not yet run, nothing on its stdin.
+    pub fn tart_command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(sibling("tart"));
+        command
             .env_clear()
             .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
             .env("TART_HOME", self.home())
             .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .expect("run the fake tart")
+            .stdin(Stdio::null());
+        command
     }
 
     /// Whether `name` exists and runs, as the fake says.

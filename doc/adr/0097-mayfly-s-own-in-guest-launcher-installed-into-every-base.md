@@ -97,15 +97,17 @@ decision 5; each carries its own proposed amendment.
   guests can lack a launcher and run the real one, the injection
   (`crates/mayfly-adapter-tart/src/inject.rs`), the shipped files, checked at start
   and by `service install` and `doctor` (`crates/mayfly-composition/src/guest_launchers.rs`), and the
-  report of stale bases (`ImageListing::stale`
-  and one warning at start-up). Pinned by the tests in
+  report of stale bases (`ImageListing::stale` and one warning at start-up), and the
+  `GuestTransport` and `ImageStore` contracts over the real launcher on Linux. Pinned by the tests in
   `crates/mayfly-launcher/tests/contract/`, the fixture `guest-depends-on-domain` and
   `tools/xtask/src/guest_launcher.rs`, `tools/xtask/src/launcher_revision.rs`,
   `crates/mayfly-adapter-tart/tests/tart/images/inject.rs`, the `ImageStore` contract's IC-17 and
   IC-18 and `crates/mayfly-composition/tests/daemon.rs::should_refuse_to_start_when_a_pinned_guest_has_no_launcher`.
-  The adapters' contracts over the real launcher follow under the same card, which
-  `release-blockers.toml` keeps until then. The refresh and what `doctor` says are IMG-05, a blocker
-  too.
+  The real launcher behind the adapters is pinned by `crates/mayfly-adapter-tart/tests/tart/guest/real.rs`
+  and `crates/mayfly-adapter-tart/tests/tart/images/real.rs`; the runner there is a script, the VM
+  the fake's, and the launcher the workspace's own build for the host, not the static file that ships.
+  It has run in no real guest, so `release-blockers.toml` keeps the card. The
+  refresh and what `doctor` says are IMG-05, a blocker too.
 - Nothing here holds against a hostile image. The launcher's answer detects a broken copy; the image's
   own programs give it, and they could do anything else to a job's VM as well. An image is trusted by
   the operator's digest pin.
