@@ -15,7 +15,7 @@ use mayfly_composition::operator::host_checks::{
     Host, LOG_WARNING_BYTES, Subject, SystemHost, checks,
 };
 use mayfly_composition::paths::PlatformEnv;
-use mayfly_composition::service::State;
+use mayfly_composition::service::{NextStart, State, Whereabouts};
 use mayfly_domain::SecretRef;
 
 fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
@@ -58,7 +58,10 @@ struct Fake {
 impl Fake {
     fn healthy() -> Self {
         Self {
-            service: Some(Ok(State::Installed { loaded: true })),
+            service: Some(Ok(State::Installed {
+                loaded: true,
+                next: NextStart::AsInstalled,
+            })),
             tart: Ok("2.41.1".to_owned()),
             free: Ok(200 * GIB),
             memory: Ok((32 * GIB, 20 * GIB)),
@@ -280,7 +283,10 @@ fn should_fail_or_warn_when_the_host_answers_badly() {
     let cases: [(Fake, &str, Verdict, &str); 16] = [
         (
             Fake {
-                service: Some(Ok(State::Installed { loaded: false })),
+                service: Some(Ok(State::Installed {
+                    loaded: false,
+                    next: NextStart::AsInstalled,
+                })),
                 ..healthy()
             },
             "service",
@@ -533,6 +539,7 @@ fn system(dir: &Path, prints: &str, code: u8) -> SystemHost {
         0o755,
     );
     SystemHost {
+        env: PlatformEnv::default(),
         tart: Some(tart),
         environment: Vec::new(),
         home: None,
@@ -554,6 +561,7 @@ fn should_ask_tart_its_version_when_the_system_is_asked() {
     let failed = system(dir.path(), "2.41.1", 3).tart_version(Some(&dir.path().join("absent")));
     let without_home = seen();
     let mut none = SystemHost {
+        env: PlatformEnv::default(),
         tart: None,
         ..system(dir.path(), "", 0)
     };
@@ -762,7 +770,10 @@ fn should_name_the_log_and_the_restart_when_an_installed_service_does_not_answer
     // when
     let loaded = run(&mut Fake::healthy());
     let unloaded = run(&mut Fake {
-        service: Some(Ok(State::Installed { loaded: false })),
+        service: Some(Ok(State::Installed {
+            loaded: false,
+            next: NextStart::AsInstalled,
+        })),
         ..Fake::healthy()
     });
     let unknown = run(&mut Fake {
@@ -882,4 +893,53 @@ fn should_give_up_when_a_program_or_a_server_does_not_answer() {
     assert!(clock.is_err_and(|why| why.contains("did not answer in time")));
     // the command's own bound, which is the host's deadline, ends it before the outer one
     assert!(secret.is_err_and(|why| !why.contains("did not resolve in time")));
+}
+
+#[test]
+fn should_fail_the_service_check_when_the_next_restart_would_start_nothing() {
+    // given: a configuration that has left the installed places, one that left an install
+    // cut short, and one that is refused
+    let at = |name: &str| Whereabouts {
+        state_dir: format!("/{name}").into(),
+        tart_home: format!("/{name}/tart").into(),
+        socket: format!("/{name}/mayfly.sock").into(),
+    };
+    let world = World::new(FILE_KEY);
+    let judge = |next| {
+        let mut host = Fake {
+            service: Some(Ok(State::Installed { loaded: true, next })),
+            ..Fake::healthy()
+        };
+        world.check(&mut host, "service")
+    };
+    let moved = |recorded| NextStart::Moved {
+        config: "/c.toml".into(),
+        recorded,
+        configured: Box::new(at("new")),
+    };
+
+    // when
+    let one = judge(moved(vec![at("old")]));
+    let two = judge(moved(vec![at("old"), at("new")]));
+    let untold = judge(NextStart::Untold {
+        config: "/c.toml".into(),
+        why: "broken".to_owned(),
+    });
+
+    // then
+    assert_eq!(one.0, Verdict::Fail);
+    for said in [
+        "installed for state_dir /old, tart_home /old/tart, socket /old/mayfly.sock",
+        "/c.toml now gives state_dir /new, tart_home /new/tart, socket /new/mayfly.sock",
+        "the next restart of the service (a login, a crash, a `kickstart`) starts nothing",
+        "Put the old values back in /c.toml",
+        "`mayfly --socket '/old/mayfly.sock' host drain`",
+        "`mayfly --config '/c.toml' service install --replace`",
+    ] {
+        assert!(one.1.contains(said), "{}", one.1);
+    }
+    assert_eq!(two.0, Verdict::Fail);
+    assert!(two.1.contains("an install was cut short"), "{}", two.1);
+    assert_eq!(untold.0, Verdict::Warn);
+    assert!(untold.1.contains("/c.toml does not load"), "{}", untold.1);
 }

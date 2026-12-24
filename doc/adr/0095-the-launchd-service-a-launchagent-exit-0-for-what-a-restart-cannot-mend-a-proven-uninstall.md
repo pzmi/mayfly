@@ -106,6 +106,12 @@ process group. A VM's `tart run` runs under its shim in the shim's own session (
 
 ## Consequences
 
+- **A moved place can be seen before the restart that stops the service.** `doctor`'s service
+  check fails when the installed configuration no longer gives the places on record, and a
+  `mayfly` command that gets no answer at the socket it worked out names the one on record.
+  Nothing else warns: whoever runs neither learns of it from the stopped service. A link pointed
+  elsewhere is not seen here either.
+
 - **After an edit of a place and a restart, the service stays down and its VMs are unmanaged**
   until someone puts the old values back and starts it, or runs install. `install --replace`
   then cannot ask the old daemon, so it needs the old values back first, or `--leave-vms`.

@@ -65,7 +65,8 @@ cut short, two places are on record and, with no daemon answering in either, eac
 the other: `--leave-vms` ends that, and leaves whatever VMs run there unmanaged.
 
 **After editing `state_dir` or `tart_home`** run that command before anything restarts
-`mayflyd`. The plist names the places it was installed for, and a `mayflyd` started by the
+`mayflyd`; `mayfly doctor` fails its service check while the two differ, and names the old and
+new values. The plist names the places it was installed for, and a `mayflyd` started by the
 service with others starts nothing and stays stopped (the log says
 `the service was installed for state_dir ...`). Its VMs are then unmanaged until you put the old
 values back and `launchctl kickstart gui/$(id -u)/io.github.pzmi.mayfly`, or run install. To

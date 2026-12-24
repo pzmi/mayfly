@@ -27,9 +27,10 @@ use mayfly_domain::SecretRef;
 use super::doctor::{Check, Verdict, check};
 use crate::config::Config;
 use crate::daemon::child_environment;
-use crate::paths::{self, PlatformEnv};
+use crate::paths::{self, PlatformEnv, Whereabouts};
 use crate::service::launchctl::{LAUNCHCTL, Launchctl};
-use crate::service::{self, State, replace_command};
+use crate::service::{self, NextStart, State, replace_command};
+use crate::trusted_file;
 
 /// How long each program `doctor` runs, the secret and the request may take.
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -181,14 +182,34 @@ fn service_check(state: Option<Result<State, String>>, log: Option<(PathBuf, u64
                 replace_command(&config)
             ),
         ),
-        State::Installed { loaded: true } => (
-            Verdict::Ok,
-            "installed and loaded (whether mayflyd runs is the daemon check)".to_owned(),
-        ),
-        State::Installed { loaded: false } => (
-            Verdict::Warn,
-            "installed, not loaded: launchd will not start it before the next login".to_owned(),
-        ),
+        State::Installed { loaded, next } => {
+            let (verdict, detail) = if loaded {
+                (
+                    Verdict::Ok,
+                    "installed and loaded (whether mayflyd runs is the daemon check)",
+                )
+            } else {
+                (
+                    Verdict::Warn,
+                    "installed, not loaded: launchd will not start it before the next login",
+                )
+            };
+            match next {
+                NextStart::AsInstalled => (verdict, detail.to_owned()),
+                NextStart::Untold { config, why } => (
+                    Verdict::Warn,
+                    format!(
+                        "{detail}; {} does not load, so where a restart would run it cannot be told, and it may not start: {why}",
+                        config.display()
+                    ),
+                ),
+                NextStart::Moved {
+                    config,
+                    recorded,
+                    configured,
+                } => (Verdict::Fail, moved(&config, &recorded, &configured)),
+            }
+        }
     };
     if let Some((path, bytes)) = log
         && bytes > LOG_WARNING_BYTES
@@ -203,6 +224,35 @@ fn service_check(state: Option<Result<State, String>>, log: Option<(PathBuf, u64
         );
     }
     check(name, verdict, detail)
+}
+
+/// What the next restart does when the configuration has left the installed places, and the
+/// ways out.
+fn moved(config: &Path, recorded: &[Whereabouts], configured: &Whereabouts) -> String {
+    let places = |at: &Whereabouts| {
+        format!(
+            "state_dir {}, tart_home {}, socket {}",
+            at.state_dir.display(),
+            at.tart_home.display(),
+            at.socket.display()
+        )
+    };
+    let (now, file, replace) = (
+        places(configured),
+        config.display(),
+        replace_command(config),
+    );
+    match recorded {
+        [old] => format!(
+            "installed for {}, but {file} now gives {now}: the next restart of the service (a login, a crash, a `kickstart`) starts nothing and it stays stopped. Put the old values back in {file}, or, while the old mayflyd still answers, run `mayfly --socket {} host drain`, wait for `vm list` there to be empty, then `{replace}`",
+            places(old),
+            trusted_file::shell_quoted(&old.socket),
+        ),
+        _ => format!(
+            "an install was cut short, so more than one place is on record ({}), and {file} gives {now}: a restart may start nothing. Run `{replace}`",
+            recorded.iter().map(places).collect::<Vec<_>>().join("; ")
+        ),
+    }
 }
 
 fn version_check(version: Result<String, String>) -> Check {
@@ -527,6 +577,8 @@ pub struct SystemHost {
     pub environment: Vec<(OsString, OsString)>,
     /// The user's home.
     pub home: Option<PathBuf>,
+    /// What the default places are read from.
+    pub env: PlatformEnv,
     /// The user `doctor` runs as.
     pub euid: u32,
     /// How long each program, the secret and the request may take.
@@ -543,6 +595,7 @@ impl SystemHost {
             tart,
             environment: child_environment(std::env::vars_os()),
             home: env.home.clone().filter(|h| h.is_absolute()),
+            env: env.clone(),
             euid,
             deadline: DEADLINE,
             mac_tools: true,
@@ -618,6 +671,7 @@ impl Host for SystemHost {
             Some(home) => service::inspect(
                 home,
                 self.euid,
+                &self.env,
                 &mut Launchctl::new(LAUNCHCTL.into(), self.euid),
             )
             .map_err(|e| e.to_string()),
@@ -765,13 +819,18 @@ mod tests {
     #[test]
     fn should_wait_ten_seconds_when_the_process_names_no_other_deadline() {
         // given
-        let env = PlatformEnv::default();
+        let env = PlatformEnv {
+            home: Some("/h".into()),
+            tmpdir: Some("/t".into()),
+            ..PlatformEnv::default()
+        };
 
         // when
         let host = SystemHost::from_process(None, &env, 501);
 
-        // then
+        // then: the service's places are read from the environment the process was given
         assert_eq!(host.deadline, Duration::from_secs(10));
+        assert_eq!(host.env, env);
     }
 
     #[test]

@@ -8,8 +8,8 @@ use mayfly_composition::paths::PlatformEnv;
 use mayfly_composition::service::launchctl::{Launchctl, LaunchctlError, Launchd};
 use mayfly_composition::service::plist::{EXIT_TIMEOUT, LABEL, Plist};
 use mayfly_composition::service::{
-    self, Done, Installed, Request, ServiceError, State, Uninstalled, log_path, plist_path,
-    record_path,
+    self, Done, Installed, NextStart, Request, ServiceError, State, Uninstalled, log_path,
+    plist_path, record_path,
 };
 use mayfly_composition::state_dir::StateDirLock;
 
@@ -206,6 +206,13 @@ max_running = 2
         }
     }
 
+    fn env(&self) -> PlatformEnv {
+        PlatformEnv {
+            home: Some(self.request.home.clone()),
+            ..PlatformEnv::default()
+        }
+    }
+
     fn vms(&self, socket: &Path) -> Result<usize, String> {
         assert!(socket.ends_with("mayfly.sock"), "{}", socket.display());
         self.vms.clone()
@@ -222,10 +229,7 @@ max_running = 2
     }
 
     fn done(&self, launchd: &mut Fake) -> Result<Done, ServiceError> {
-        let env = PlatformEnv {
-            home: Some(self.request.home.clone()),
-            ..PlatformEnv::default()
-        };
+        let env = self.env();
         service::install(&self.request, &env, launchd, &|socket| self.vms(socket))
     }
 
@@ -243,6 +247,7 @@ max_running = 2
         ok(service::inspect(
             &self.request.home,
             self.request.uid,
+            &self.env(),
             launchd,
         ))
     }
@@ -370,7 +375,10 @@ fn should_write_and_load_the_service_when_nothing_is_installed() {
     assert!(!plist.contains("app.pem"), "{plist}");
     assert_eq!(
         world.inspect(&mut launchd),
-        State::Installed { loaded: true }
+        State::Installed {
+            loaded: true,
+            next: NextStart::AsInstalled,
+        }
     );
 }
 
@@ -722,7 +730,10 @@ fn should_keep_the_proof_when_launchd_does_not_load_the_service() {
     );
     assert_eq!(
         world.inspect(&mut launchd),
-        State::Installed { loaded: false }
+        State::Installed {
+            loaded: false,
+            next: NextStart::AsInstalled,
+        }
     );
     assert_eq!(
         ok(world.uninstall(&mut launchd)),
@@ -1221,7 +1232,12 @@ fn should_change_nothing_when_the_record_names_another_label_or_plist() {
         // when
         let removed = world.uninstall(&mut launchd);
         let installed = world.install(&mut launchd);
-        let seen = service::inspect(&world.request.home, world.request.uid, &mut launchd);
+        let seen = service::inspect(
+            &world.request.home,
+            world.request.uid,
+            &world.env(),
+            &mut launchd,
+        );
 
         // then
         assert!(
@@ -1254,7 +1270,12 @@ fn should_name_the_owner_when_another_user_owns_the_record() {
     }
 
     // when
-    let asked = service::inspect(&world.request.home, owner + 1, &mut Fake::default());
+    let asked = service::inspect(
+        &world.request.home,
+        owner + 1,
+        &world.env(),
+        &mut Fake::default(),
+    );
 
     // then
     assert!(
@@ -2117,4 +2138,72 @@ fn should_refuse_both_commands_when_another_is_at_work() {
     );
     assert!(matches!(removed, Err(ServiceError::Busy)), "{removed:?}");
     assert!(world.files().is_empty());
+}
+
+#[test]
+fn should_see_a_moved_place_when_the_configuration_changes_under_the_installed_service() {
+    // given
+    let world = World::new();
+    let mut launchd = Fake::default();
+    ok(world.install(&mut launchd));
+    let other = world.dir.path().join("state2");
+    let config = ok(std::fs::read_to_string(&world.request.config));
+    let next = |launchd: &mut Fake| match world.inspect(launchd) {
+        State::Installed { next, .. } => next,
+        state => panic!("{state:?}"),
+    };
+
+    // when: the state directory edited, then `tart_home` alone, then the file refused, then
+    // put back; and an install cut short, which leaves two places on record
+    world.edit_config(
+        &format!("state_dir = \"{}\"", world.state().display()),
+        &format!("state_dir = \"{}\"", other.display()),
+    );
+    let moved = next(&mut launchd);
+    let elsewhere = world.dir.path().join("tart2");
+    write(
+        &world.request.config,
+        &format!(
+            "{config}\n[provider]\ntart_home = \"{}\"\n",
+            elsewhere.display()
+        ),
+        0o644,
+    );
+    let tart_moved = next(&mut launchd);
+    write(&world.request.config, "schema_version = 9\n", 0o644);
+    let refused = next(&mut launchd);
+    write(&world.request.config, &config, 0o644);
+    let back = next(&mut launchd);
+    let mut case = Move::new();
+    let staged = case.staged_record();
+    case.launchd.on_bootout = Some(Box::new(move || {
+        ok(std::fs::create_dir_all(&staged));
+    }));
+    assert!(case.world.install(&mut case.launchd).is_err());
+    let two = case.world.inspect(&mut case.launchd);
+
+    // then
+    let NextStart::Moved {
+        recorded,
+        configured,
+        ..
+    } = moved
+    else {
+        panic!("{moved:?}");
+    };
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].state_dir, world.state());
+    assert_eq!(configured.state_dir, other);
+    assert!(matches!(refused, NextStart::Untold { .. }), "{refused:?}");
+    assert_eq!(back, NextStart::AsInstalled);
+    assert!(
+        matches!(&tart_moved, NextStart::Moved { configured, .. }
+            if configured.tart_home == elsewhere && configured.state_dir == world.state()),
+        "{tart_moved:?}"
+    );
+    assert!(
+        matches!(&two, State::Installed { next: NextStart::Moved { recorded, .. }, .. }
+            if recorded.len() == 2),
+        "{two:?}"
+    );
 }

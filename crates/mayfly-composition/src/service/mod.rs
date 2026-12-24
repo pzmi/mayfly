@@ -1139,14 +1139,81 @@ pub enum State {
     Installed {
         /// Whether launchd holds the job.
         loaded: bool,
+        /// Where a restart of the job would run its daemon.
+        next: NextStart,
     },
 }
 
-/// The installed service under `home`, read only.
+/// The places on record against the ones the installed configuration gives now, which is what
+/// `mayflyd` compares when the job starts again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NextStart {
+    /// The configuration gives the places on record.
+    AsInstalled,
+    /// It gives others.
+    Moved {
+        /// The configuration the job is given.
+        config: PathBuf,
+        /// The places on record: more than one after an install cut short.
+        recorded: Vec<Whereabouts>,
+        /// What the configuration gives.
+        configured: Box<Whereabouts>,
+    },
+    /// The configuration does not load (refused, missing or unreadable), so the places cannot
+    /// be told.
+    Untold {
+        /// The configuration.
+        config: PathBuf,
+        /// Why.
+        why: String,
+    },
+}
+
+fn next_start(record: &Record, uid: u32, env: &PlatformEnv) -> NextStart {
+    let config = record.config.clone();
+    match daemon::load_as(&config, env, uid) {
+        Err(e) => NextStart::Untold {
+            config,
+            why: e.to_string(),
+        },
+        Ok(loaded) => {
+            let configured =
+                paths::whereabouts(loaded.config.state_dir.as_deref(), &loaded.places, env);
+            if record.daemons.iter().all(|daemon| *daemon == configured) {
+                NextStart::AsInstalled
+            } else {
+                NextStart::Moved {
+                    config,
+                    recorded: record.daemons.clone(),
+                    configured: Box::new(configured),
+                }
+            }
+        }
+    }
+}
+
+/// The operator sockets the installed service under `home` is on record for; none when there
+/// is no record that can be trusted.
+#[must_use]
+pub fn installed_sockets(home: &Path, uid: u32) -> Vec<PathBuf> {
+    read_record(home, uid)
+        .ok()
+        .flatten()
+        .map_or_else(Vec::new, |record| {
+            record.daemons.into_iter().map(|d| d.socket).collect()
+        })
+}
+
+/// The installed service under `home`, read only; it asks no daemon.
 ///
 /// # Errors
 /// [`ServiceError`] when it cannot be told.
-pub fn inspect(home: &Path, uid: u32, launchd: &mut dyn Launchd) -> Result<State, ServiceError> {
+pub fn inspect(
+    home: &Path,
+    uid: u32,
+    env: &PlatformEnv,
+    launchd: &mut dyn Launchd,
+) -> Result<State, ServiceError> {
     let Some(record) = read_record(home, uid)? else {
         let plist = plist_path(home);
         return Ok(match found(&plist)? {
@@ -1167,6 +1234,7 @@ pub fn inspect(home: &Path, uid: u32, launchd: &mut dyn Launchd) -> Result<State
                 },
                 None => State::Installed {
                     loaded: launchd.loaded(LABEL).map_err(ServiceError::Launchctl)?,
+                    next: next_start(&record, uid, env),
                 },
             }
         }

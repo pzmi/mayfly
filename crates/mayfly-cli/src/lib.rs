@@ -14,6 +14,7 @@ use mayfly_composition::operator::host_checks::{Host, SystemHost};
 use mayfly_composition::operator::wire::{Failure, QuarantineResolution, Request};
 use mayfly_composition::operator::{self, client, client::ClientError};
 use mayfly_composition::paths::PlatformEnv;
+use mayfly_composition::service::installed_sockets;
 use mayfly_composition::trusted_file;
 
 pub mod render;
@@ -520,7 +521,7 @@ pub fn operate(
         });
         return match streamed {
             Ok(()) => code,
-            Err(e) => unreachable_code(&e, err),
+            Err(e) => unreachable_code(&e, target, env, err),
         };
     }
     match client::request(&socket, request) {
@@ -529,7 +530,7 @@ pub fn operate(
             0
         }
         Ok(answer) => refused(answer.error.as_ref(), json, out, err),
-        Err(e) => unreachable_code(&e, err),
+        Err(e) => unreachable_code(&e, target, env, err),
     }
 }
 
@@ -549,8 +550,30 @@ fn refused(failure: Option<&Failure>, json: bool, out: &mut dyn Write, err: &mut
     }
 }
 
-fn unreachable_code(error: &ClientError, err: &mut dyn Write) -> u8 {
+/// Prints why the daemon was not reached. When nothing answers at a socket the command
+/// worked out itself, and the installed service is on record for another, that one is named
+/// too: the configuration may have moved since. Pinned by
+/// `tests/service.rs::should_name_the_installed_socket_when_the_configurations_does_not_answer`.
+fn unreachable_code(
+    error: &ClientError,
+    target: &Target,
+    env: &PlatformEnv,
+    err: &mut dyn Write,
+) -> u8 {
     let _ = writeln!(err, "mayfly: {error}");
+    if let ClientError::Unreachable { path, .. } = error
+        && target.socket.is_none()
+        && let Some(home) = &env.home
+    {
+        let installed = installed_sockets(home, trusted_file::effective_uid());
+        for socket in installed.iter().filter(|socket| *socket != path) {
+            let _ = writeln!(
+                err,
+                "mayfly: if you meant the installed service, it is on record for another socket: --socket {}",
+                trusted_file::shell_quoted(socket)
+            );
+        }
+    }
     match error {
         ClientError::Unreachable { .. } => UNAVAILABLE,
         ClientError::Io(_) | ClientError::Protocol(_) | ClientError::NotDaemon { .. } => REFUSED,

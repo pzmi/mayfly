@@ -430,3 +430,50 @@ fn should_start_nothing_when_the_configuration_has_left_the_installed_places() {
     );
     assert!(service.plist().exists());
 }
+
+#[test]
+fn should_name_the_installed_socket_when_the_configurations_does_not_answer() {
+    // given: installed, then `state_dir` edited, and no daemon anywhere
+    let service = Service::new();
+    service.install(false);
+    let config = service.dir.path().join("config.toml");
+    let text = std::fs::read_to_string(&config).expect("the config");
+    let old = service.dir.path().join("state");
+    let ask = |named: &[&str]| {
+        command("mayfly")
+            .env("HOME", service.dir.path().join("home"))
+            .arg("--config")
+            .arg(&config)
+            .args(named)
+            .arg("status")
+            .output()
+            .expect("run mayfly")
+    };
+
+    // when
+    let same = ask(&[]);
+    write(
+        &config,
+        &text.replace(
+            &format!("state_dir = \"{}\"", old.display()),
+            &format!("state_dir = \"{}2\"", old.display()),
+        ),
+        0o644,
+    );
+    let moved = ask(&[]);
+    // a socket the operator named is theirs to answer for
+    let elsewhere = service.dir.path().join("none.sock");
+    let named = ask(&["--socket", &elsewhere.display().to_string()]);
+
+    // then
+    let said = format!(
+        "if you meant the installed service, it is on record for another socket: --socket '{}'",
+        old.join("mayfly.sock").display()
+    );
+    assert_eq!(same.status.code(), Some(69), "{}", stderr(&same));
+    assert!(!stderr(&same).contains("on record"), "{}", stderr(&same));
+    assert_eq!(moved.status.code(), Some(69), "{}", stderr(&moved));
+    assert!(stderr(&moved).contains(&said), "{}", stderr(&moved));
+    assert_eq!(named.status.code(), Some(69), "{}", stderr(&named));
+    assert!(!stderr(&named).contains("on record"), "{}", stderr(&named));
+}

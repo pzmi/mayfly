@@ -34,8 +34,8 @@ use super::wire::{HostStatus, Reaper, Request, Status, Trust};
 use crate::config::{Config, LoadError};
 use crate::manifest::{self, ManifestLoadError};
 use crate::paths::PlatformEnv;
-use crate::service::State;
 use crate::service::plist::LABEL;
+use crate::service::{NextStart, State};
 use crate::trusted_file::{self, Fault};
 
 /// One check's verdict.
@@ -296,7 +296,12 @@ fn service_hint(
     euid: u32,
 ) -> String {
     let loaded = match service {
-        Some(Ok(State::Installed { loaded })) => Some(loaded),
+        // a restart would start nothing, which the service check says: name no command
+        Some(Ok(State::Installed {
+            next: NextStart::Moved { .. },
+            ..
+        })) => return why,
+        Some(Ok(State::Installed { loaded, .. })) => Some(loaded),
         // whether there is a service is not known, so none is claimed
         Some(Err(_)) => None,
         _ => return why,
@@ -990,7 +995,12 @@ mod tests {
     #[test]
     fn should_print_no_command_when_it_would_be_a_guess_or_roots() {
         // given
-        let installed = |loaded| Ok(State::Installed { loaded });
+        let installed = |loaded| {
+            Ok(State::Installed {
+                loaded,
+                next: NextStart::AsInstalled,
+            })
+        };
 
         // when
         let loaded = hint(installed(true), 501);
@@ -998,6 +1008,18 @@ mod tests {
         let root = hint(installed(true), 0);
         let unknown = hint(Err("print failed".to_owned()), 501);
         let absent = hint(Ok(State::NotInstalled), 501);
+        // a restart would start nothing, so none is advised
+        let moved = hint(
+            Ok(State::Installed {
+                loaded: true,
+                next: NextStart::Moved {
+                    config: "/c".into(),
+                    recorded: Vec::new(),
+                    configured: Box::default(),
+                },
+            }),
+            501,
+        );
 
         // then
         assert!(
@@ -1013,6 +1035,6 @@ mod tests {
             assert!(!line.contains("is installed:"), "{line}");
             assert!(line.contains("run doctor as mayflyd's user"), "{line}");
         }
-        assert_eq!(absent, "down");
+        assert_eq!((absent.as_str(), moved.as_str()), ("down", "down"));
     }
 }
