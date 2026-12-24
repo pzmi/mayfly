@@ -104,6 +104,16 @@ pub enum OpenError {
         /// Why.
         error: StorageError,
     },
+    /// There is no room for the copy taken before a migration; the migration did not run, and
+    /// the journal is as it was.
+    BackupNoSpace {
+        /// The migration it was for.
+        version: u32,
+        /// Where the copy goes: the journal's folder.
+        folder: PathBuf,
+        /// The journal's size, about what the copy takes; 0 when it did not read.
+        bytes: u64,
+    },
     /// A connection thread could not be started.
     Thread,
 }
@@ -131,6 +141,18 @@ impl fmt::Display for OpenError {
             Self::Backup { version, error } => write!(
                 f,
                 "the copy before migration {version} failed, so it did not run: {error}"
+            ),
+            Self::BackupNoSpace {
+                version,
+                folder,
+                bytes,
+            } => write!(
+                f,
+                "not enough disk space in {} for the copy of the journal taken before migration \
+                 {version}, so it did not run and the journal is as it was: make about {} MiB \
+                 free there and start again",
+                folder.display(),
+                bytes.div_ceil(1024 * 1024).max(1)
             ),
             Self::Thread => f.write_str("cannot start a journal connection thread"),
         }
@@ -275,7 +297,8 @@ impl SqliteJournal<NoHooks> {
     ///
     /// # Errors
     /// [`OpenError`] when the file cannot be opened, its durability settings do not read back
-    /// as `options` require, its schema is above this build, or a migration fails.
+    /// as `options` require, its schema is above this build, or a migration or the copy taken
+    /// before one fails.
     pub fn open(path: &Path, options: SqliteOptions) -> Result<Self, OpenError> {
         Self::open_with_hooks(path, options, NoHooks)
     }
@@ -615,6 +638,11 @@ mod tests {
                 version: 2,
                 error: StorageError::new("io_error"),
             },
+            OpenError::BackupNoSpace {
+                version: 2,
+                folder: PathBuf::from("/state"),
+                bytes: 3 * 1024 * 1024 + 1,
+            },
             OpenError::Thread,
         ];
 
@@ -630,6 +658,7 @@ mod tests {
                 "the journal's schema is version 3 and needs a build that knows version 2; this build knows up to 1",
                 "migration 1 failed and was rolled back: journal storage failed: disk_full",
                 "the copy before migration 2 failed, so it did not run: journal storage failed: io_error",
+                "not enough disk space in /state for the copy of the journal taken before migration 2, so it did not run and the journal is as it was: make about 4 MiB free there and start again",
                 "cannot start a journal connection thread",
             ]
         );

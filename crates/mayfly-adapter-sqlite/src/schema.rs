@@ -3,19 +3,20 @@
 //! Each migration is one `.sql` file under `src/migrations/`, applied in one transaction with
 //! its row in `schema_meta` (`version`, `applied_at`, `compat_floor`). There is no downgrade.
 //! Before a migration is applied to a store that held a schema when it was opened, the file is copied
-//! beside itself (`<file>.pre-<version>`, by `VACUUM INTO`), so an operator can go back to the
-//! store as it was. A store whose `compat_floor` is above the newest migration this build knows
+//! beside itself (`<file>.pre-<version>`, whole and checked: `backup`), so an operator can go
+//! back to the store as it was. A store whose `compat_floor` is above the newest migration this build knows
 //! was written by a build this one cannot run against: it refuses to open, naming both
 //! versions. A store at a newer version whose floor this build meets opens and ignores the
 //! additions (they are expand-only).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use mayfly_control::journal::StorageError;
 use mayfly_domain::Millis;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::OpenError;
+use crate::backup;
 use crate::classify::read_error;
 
 /// One migration.
@@ -78,7 +79,7 @@ fn engine(stage: impl Fn(StorageError) -> OpenError) -> impl Fn(rusqlite::Error)
 }
 
 /// The store's schema version and compatibility floor; `(0, 0)` for an empty store.
-fn stored_version(conn: &Connection) -> Result<(u32, u32), OpenError> {
+pub(crate) fn stored_version(conn: &Connection) -> Result<(u32, u32), OpenError> {
     let open = engine(OpenError::Engine);
     let has_meta = conn
         .query_row(
@@ -110,13 +111,6 @@ fn stored_version(conn: &Connection) -> Result<(u32, u32), OpenError> {
     }
 }
 
-/// Where the copy taken before `version` is applied goes.
-pub(crate) fn backup_path(store: &Path, version: u32) -> PathBuf {
-    let mut name = store.as_os_str().to_owned();
-    name.push(format!(".pre-{version:04}"));
-    PathBuf::from(name)
-}
-
 /// Brings the store on `conn` up to the last of `migrations`, backing it up to `backup` (the
 /// store's file; `None` for a store with no file) before each migration applied over a schema.
 pub(crate) fn migrate(
@@ -140,19 +134,10 @@ pub(crate) fn migrate(
     // Only a store that held a schema when it was opened is copied: a store created now has
     // nothing to go back to between its own first migrations.
     let held_schema = version > 0;
+    let mut held = version;
     for migration in pending {
         if let Some(store) = backup.filter(|_| held_schema) {
-            let copy = backup_path(store, migration.version);
-            if !copy.exists() {
-                conn.execute(
-                    "VACUUM INTO ?1",
-                    params![copy.to_string_lossy().into_owned()],
-                )
-                .map_err(engine(|error| OpenError::Backup {
-                    version: migration.version,
-                    error,
-                }))?;
-            }
+            backup::before(conn, store, held, migration.version)?;
         }
         let failed = |error| OpenError::Migration {
             version: migration.version,
@@ -176,13 +161,17 @@ pub(crate) fn migrate(
             }
             return Err(engine(failed)(e));
         }
+        held = migration.version;
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
+    use crate::backup::backup_path;
 
     const EXTRA: Migration = Migration {
         version: 6,
@@ -277,6 +266,70 @@ mod tests {
             migrate(&conn, &with_extra, Some(&path), Millis::new(9)),
             Ok(())
         );
+    }
+
+    #[test]
+    fn should_replace_a_broken_copy_before_a_migration_when_a_start_was_cut_short() {
+        // given: half a copy under the name of the one to come, as a crash used to leave it
+        let (_dir, path, conn) = store();
+        migrate(&conn, MIGRATIONS, Some(&path), Millis::new(7)).unwrap_or_else(|e| panic!("{e}"));
+        let whole = std::fs::read(&path).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(backup_path(&path, 6), &whole[..whole.len() / 2])
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut two_more = MIGRATIONS.to_vec();
+        two_more.push(EXTRA);
+        two_more.push(Migration {
+            version: 7,
+            compat_floor: 2,
+            sql: "CREATE TABLE later_fact (id TEXT NOT NULL) STRICT;",
+        });
+
+        // when
+        let migrated = migrate(&conn, &two_more, Some(&path), Millis::new(8));
+
+        // then: each copy is whole and at the version before its migration
+        assert_eq!(migrated, Ok(()));
+        assert_eq!(stored_version(&conn), Ok((7, 2)));
+        for (version, held) in [(6, 5), (7, 6)] {
+            let copy =
+                Connection::open(backup_path(&path, version)).unwrap_or_else(|e| panic!("{e}"));
+            let found: Result<String, _> = copy.query_row("PRAGMA quick_check", [], |r| r.get(0));
+            assert_eq!(found, Ok("ok".to_owned()));
+            assert_eq!(stored_version(&copy), Ok((held, 2)));
+        }
+    }
+
+    #[test]
+    fn should_open_the_copy_as_the_journal_when_an_operator_puts_it_in_its_place() {
+        // given: an upgrade from the schema before the newest, the journal then moved away with
+        // what SQLite keeps beside it
+        let (_dir, path, conn) = store();
+        let older = &MIGRATIONS[..MIGRATIONS.len() - 1];
+        migrate(&conn, older, Some(&path), Millis::new(7)).unwrap_or_else(|e| panic!("{e}"));
+        drop(conn);
+        let options = crate::SqliteOptions::new(Millis::new(8));
+        drop(crate::SqliteJournal::open(&path, options).unwrap_or_else(|e| panic!("{e}")));
+        let copy = backup_path(&path, 5);
+        for suffix in ["", "-wal", "-shm"] {
+            let mut from = path.clone().into_os_string();
+            from.push(suffix);
+            let mut to = path.clone().into_os_string();
+            to.push(format!(".newer{suffix}"));
+            // the two beside it are there only after a crash
+            let moved = std::fs::rename(from, to);
+            assert!(moved.is_ok() || !suffix.is_empty(), "{moved:?}");
+        }
+
+        // when
+        std::fs::copy(&copy, &path).unwrap_or_else(|e| panic!("{e}"));
+        let conn = Connection::open(&path).unwrap_or_else(|e| panic!("{e}"));
+        let back = stored_version(&conn);
+        drop(conn);
+        let upgraded_again = crate::SqliteJournal::open(&path, options).map(|_| ());
+
+        // then
+        assert_eq!(back, Ok((4, 2)));
+        assert_eq!(upgraded_again, Ok(()));
     }
 
     #[test]

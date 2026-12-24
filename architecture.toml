@@ -168,7 +168,8 @@ mayfly-domain = { serde = ["default", "derive"] }
 # Protocol messages are serde data (ADR 0010, ADR 0017); the encoding stays in the transports.
 mayfly-protocol = { serde = ["default", "derive"] }
 mayfly-control-domain = { serde = ["default", "derive"] }
-mayfly-adapter-sqlite = { rusqlite = ["default", "bundled"], serde_json = ["default"] }
+# tracing for the WARN on a pre-migration copy that was set aside (ES-15).
+mayfly-adapter-sqlite = { rusqlite = ["default", "bundled"], serde_json = ["default"], tracing = ["std"] }
 # AggregateStore encodes events and refusals and hashes intent digests (ADR 0041); tracing for the
 # delivery worker's ERROR on a stream whose journal read falls short of its mark (ES-05F); serde
 # derives the projection rows, encoded as JSON documents like every payload (ES-04).

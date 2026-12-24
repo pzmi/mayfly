@@ -229,6 +229,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | ES-11 | Compatibility harness N → N+1 → N and upgrade matrix | OPS-03, ES-09 | sonnet | |
 | ES-12 | Online projection rebuild: shadow generations, dual writes, cutover fence | ES-04, ES-05, ES-07 | opus | |
 | ES-13 | Release a consumer's claims when a run ends in order | LNK-01 | sonnet | |
+| ES-15 | The copy before a migration is whole, checked and never trusted blindly | ES-02 | opus | |
 | CP-01 | Commands and queries (CQRS rule live), operator use cases | ES-04, KER-05 | sonnet | |
 | CP-02 | Attempt saga and directive relay as durable consumers | ES-05, KER-04, KER-02 | opus | |
 | CP-03 | Reconciler: desired vs reported capacity, admission, retirement | CP-02, KER-07 | opus | |
@@ -1073,6 +1074,17 @@ for the registration manager's). Release the claims a consumer holds when its lo
 moving a checkpoint; a killed run's leases still run out by themselves.
 Accept: after an orderly end with a handler in flight, the next run claims that stream at once; the
 event is delivered again, never skipped.
+
+#### ES-15 A whole copy before every migration
+Cites: `doc/event-store.md` §6.1a, ADR 0043. Any file under the copy's name used to count as the
+copy, so a crash midway left a broken one for good, and after a full disk the second start migrated
+with an empty file for a copy. Now: written under a temporary name, synced, checked, renamed; one
+already there is checked again and set aside, never deleted, when it is damaged or older than the
+journal; no room refuses the migration and says how much is needed.
+Accept: a partial copy present at start is replaced and kept; a full disk refuses at every start and
+leaves nothing behind; the runbook says where the copy is, when it can go and how to go back.
+Left open: after going back, `epoch_below_floor` holds the host in safe mode, and no command ends
+that yet (`recover --apply` of plan §11 is not built); OPS-08 needs it.
 
 ### Phase 3 — the two planes and the walking skeleton
 

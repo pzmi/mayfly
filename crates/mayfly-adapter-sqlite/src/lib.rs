@@ -31,6 +31,7 @@
 //! - **Barriers** ([`StoreHooks`], [`NoHooks`]): where tests and the store lab strike.
 
 mod append;
+mod backup;
 mod classify;
 mod hooks;
 mod journal;

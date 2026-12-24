@@ -349,7 +349,8 @@ never replayed. An architecture rule pins this (foundation §3).
 SQLite: WAL, `foreign_keys=ON`, `synchronous=FULL`, `fullfsync=ON` and `checkpoint_fullfsync=ON`
 (for macOS, where a plain `fsync` does not empty the drive's cache), `busy_timeout`; a single writer
 thread is an implementation detail, never a premise. Migrations are forward-only, raw SQL, never edited once
-released; a backup is taken automatically before every migration. Secrets never enter the journal.
+released; a backup is taken, and checked, automatically before every migration (event-store
+§6.1a). Secrets never enter the journal.
 
 ### 5.3 Events
 

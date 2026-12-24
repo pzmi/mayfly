@@ -3007,6 +3007,14 @@ mod tests {
                 }),
                 true,
             ),
+            (
+                DaemonError::Journal(OpenError::BackupNoSpace {
+                    version: 6,
+                    folder: at(),
+                    bytes: 1,
+                }),
+                true,
+            ),
             (floor(true), true),
             (floor(false), false),
             (

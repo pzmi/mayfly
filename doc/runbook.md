@@ -192,6 +192,54 @@ the `release` environment, `codesign --options runtime --timestamp` on both bina
 job before packaging, and `xcrun notarytool submit --wait` of a zip of them. A bare binary cannot
 be stapled, so Gatekeeper fetches the ticket online.
 
+## The journal's copy before an upgrade
+
+<!-- Pinned by:
+  the copy, its mode, what is set aside and the full disk: the tests of
+    crates/mayfly-adapter-sqlite/src/backup.rs, among them
+    tests::should_make_a_new_copy_when_the_one_there_is_cut_short,
+    tests::should_set_a_whole_copy_aside_when_the_store_has_moved_on,
+    tests::should_leave_nothing_behind_when_the_disk_is_full and
+    tests::should_give_the_copy_to_its_owner_alone_when_the_store_is_wider
+  the full disk's line:
+    crates/mayfly-adapter-sqlite/src/journal.rs tests::should_say_what_failed_when_an_open_error_is_displayed
+  a copy put in the journal's place opens:
+    crates/mayfly-adapter-sqlite/src/schema.rs tests::should_open_the_copy_as_the_journal_when_an_operator_puts_it_in_its_place
+  safe mode after going back:
+    crates/mayfly-control/tests/store/recovery.rs::should_admit_and_delete_nothing_when_the_journal_was_restored_from_an_older_backup
+  The steps as a whole have no test. -->
+
+**Where it is.** When a new version changes the journal's schema, `mayflyd` first copies
+`journal.db`, in the state directory, to `journal.db.pre-NNNN` beside it (`NNNN` is the number of
+the change; an upgrade over several makes one copy for each). It checks the copy before it changes
+anything. A `.partial` file is a copy that was cut short; the next start that makes that copy
+removes it.
+
+**`not enough disk space in <folder> for the copy of the journal`**: nothing was changed. Free the
+space the line names and start again.
+
+**A WARN `journal_copy_set_aside`**: a copy from an earlier start was damaged, or older than the
+journal, and was moved to `journal.db.pre-NNNN.aside-1` (`-2`, ...). A new copy was made; `reason`
+says what was wrong (`copy_out_of_date`: it was whole, but the journal had moved on).
+
+**When it can be deleted.** mayfly never deletes a copy. Delete `.pre-NNNN` and `.aside-N` files
+once the new version has run your jobs and you will not go back. mayfly needs neither to run.
+
+**Going back to it.** Going back one release needs no copy: install the older version and start it.
+Use the copy only when the older version refuses the journal (`the journal's schema is version ...`).
+What was journalled since the copy is lost, and **mayfly then stays in safe mode**
+(`epoch_below_floor`): it starts no job and deletes no VM, because it cannot prove what happened
+since. Limitation: no command ends that safe mode yet, so prefer going forward to a fixed version.
+
+1. Drain the host and wait until `mayfly vm list` is empty, if the new version still runs: VMs
+   left behind are managed by nothing.
+2. Stop `mayflyd` (above).
+3. In the state directory, move `journal.db`, and `journal.db-wal` and `journal.db-shm` if they are
+   there, to another folder. Keep them: they are the newer history. A `-wal` left behind would
+   be read into the older journal.
+4. `cp -p journal.db.pre-NNNN journal.db`, with the lowest `NNNN` that upgrade made.
+5. Install the older version and start it.
+
 ## `mayfly doctor`'s checks of the host
 
 <!-- Pinned by crates/mayfly-composition/tests/host_checks.rs (each verdict) and
