@@ -14,8 +14,8 @@ use mayfly_domain::{
     Epoch, EventId, Generation, Millis, ObservationId, PoolName, Resources, Sample,
 };
 use mayfly_protocol::{
-    AttemptRef, Capacity, CapacityReport, DirectiveRef, Observation, ObservationKind,
-    ResourceDimension, UnknownCapacity, UnknownCause,
+    AttemptRef, Capacity, CapacityConstraint, CapacityReport, DirectiveRef, Observation,
+    ObservationKind, ResourceDimension, UnknownCapacity, UnknownCause,
 };
 use mayfly_testkit::block_on;
 use mayfly_testkit::clock::FakeClock;
@@ -336,6 +336,98 @@ fn should_admit_nothing_in_a_dimension_when_the_report_lists_it_unknown() {
     );
 }
 
+/// A report of a 64 GiB, 4-slot, 2-macOS-guest host with `macos_used` macOS guests in use and
+/// `reasons`, everything free: only the reasons can say why nothing fits.
+fn with_reasons(report_id: u64, macos_used: u32, reasons: &[CapacityConstraint]) -> CapacityReport {
+    let capacity = |macos_guests| Capacity {
+        vm_slots: 4,
+        macos_guests,
+        resources: Resources::new(64 * GIB, 1024 * GIB),
+    };
+    CapacityReport {
+        report_id,
+        totals: capacity(2),
+        used: Capacity {
+            macos_guests: macos_used,
+            ..Capacity::default()
+        },
+        free: capacity(2 - macos_used),
+        foreign: Capacity::default(),
+        reasons: reasons.iter().copied().collect(),
+        unknown: Vec::new(),
+    }
+}
+
+#[test]
+fn should_admit_nothing_until_a_report_without_pressure_when_the_host_is_under_it() {
+    // given: a host that reports memory pressure, low disk or the hypervisor's limit with all of
+    // its room free, then none of them
+    let cases = [
+        (
+            CapacityConstraint::MemoryPressure,
+            GuestOs::Linux,
+            "insufficient_memory",
+        ),
+        (
+            CapacityConstraint::DiskLowWater,
+            GuestOs::Linux,
+            "insufficient_disk",
+        ),
+        (
+            CapacityConstraint::HypervisorLimit,
+            GuestOs::Macos,
+            "macos_guests",
+        ),
+    ];
+    for (reason, os, code) in cases {
+        let kit = kit();
+        let store = fleet::store(&kit.memory, &FakeClock::at(NOW));
+        let mut world = World::new(&store);
+        world.configure_pool(PoolSpec {
+            name: PoolName::sample(),
+            os,
+            memory_gib: 8,
+            max_running: 4,
+            min_prepared: 0,
+            breaker: 3,
+        });
+        world.register_host(host().as_str(), report(64, 0, 4));
+        let mut told = |id: u128, report: CapacityReport| {
+            let observation = Observation {
+                observation_id: ObservationId::from_u128(id),
+                epoch: BEFORE,
+                answers: None,
+                observed_at_dp: Millis::new(5),
+                kind: ObservationKind::CapacityReported(report),
+            };
+            let recorded = block_on(Inbox::new(&kit.store, host(), BEFORE).record(&observation))
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(recorded.accepted, 1, "{reason:?}");
+            world.command::<Host>(
+                host().as_str(),
+                Actor::Automation {
+                    policy: "reconciler",
+                },
+                HostCommand::ReserveSlot(ReserveSlot {
+                    attempt_id: attempt(1),
+                    pool: PoolName::sample(),
+                    os,
+                    resources: Resources::new(8 * GIB, 50 * GIB),
+                    terms_revision: kit.terms_revision(),
+                }),
+            )
+        };
+
+        // when
+        let under_pressure = told(0x60, with_reasons(50, 0, &[reason]));
+        let relieved = told(0x61, with_reasons(51, 0, &[]));
+
+        // then
+        assert_eq!(under_pressure, Err(code), "{reason:?}");
+        assert_eq!(relieved, Ok(()), "{reason:?}");
+    }
+}
+
 /// A report of the session of `epoch` with `memory_gib` for VMs.
 fn sized(epoch: Epoch, report_id: u64, memory_gib: u64) -> Observation {
     let capacity = Capacity {
@@ -644,6 +736,57 @@ fn should_deliver_nothing_in_each_dimension_when_the_report_lists_it_unknown() {
     // then
     assert_eq!(reported.total, Resources::new(0, 0));
     assert_eq!((reported.vm_slots, reported.macos_guests), (0, 0));
+}
+
+#[test]
+fn should_deliver_nothing_in_a_dimension_when_the_reasons_show_pressure_there() {
+    // given: each reason alone, no macOS guest in use
+    let delivered = |reason| {
+        let c = reported_capacity(&with_reasons(1, 0, &[reason]));
+        (
+            c.total.memory_bytes / GIB,
+            c.total.disk_bytes / GIB,
+            c.vm_slots,
+            c.macos_guests,
+        )
+    };
+
+    // when
+    let read = [
+        CapacityConstraint::MemoryPressure,
+        CapacityConstraint::DiskLowWater,
+        CapacityConstraint::HypervisorLimit,
+        CapacityConstraint::ForeignGuests,
+        CapacityConstraint::OperatorReserve,
+    ]
+    .map(delivered);
+
+    // then: pressure empties its own dimension only; the last two are counted already
+    assert_eq!(
+        read,
+        [
+            (0, 1024, 4, 2),
+            (64, 0, 4, 2),
+            (64, 1024, 4, 0),
+            (64, 1024, 4, 2),
+            (64, 1024, 4, 2),
+        ]
+    );
+}
+
+#[test]
+fn should_keep_the_macos_slots_when_the_host_is_merely_full_of_macos_guests() {
+    // given: both macOS guests in use, which the data plane reports as the hypervisor's limit too
+    let full = with_reasons(1, 2, &[CapacityConstraint::HypervisorLimit]);
+
+    // when
+    let read = reported_capacity(&full);
+
+    // then: the slots stay as reported (the leases count against them), and so does the rest a
+    // Linux VM needs
+    assert_eq!(read.macos_guests, 2);
+    assert_eq!(read.total, full.totals.resources);
+    assert_eq!(read.vm_slots, 4);
 }
 
 #[test]

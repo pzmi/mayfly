@@ -1019,6 +1019,76 @@ fn should_start_no_reservation_on_a_host_when_a_refusal_holds_it_until_a_newer_r
 }
 
 #[test]
+fn should_start_no_reservation_when_the_hosts_report_admits_no_vm_of_its_size() {
+    // given: a reservation not started, and reports that deliver nothing in a dimension it needs
+    // (as the inbox records pressure there), or only in one it does not need
+    let on = |change: fn(&mut ReportedCapacity)| {
+        let mut h = host("h1", &[("lin", 4)]);
+        h.leases = vec![lease(1, "lin", RunnerStage::NotStarted)];
+        if let Some(r) = h.report.as_mut() {
+            change(&mut r.capacity);
+        }
+        inputs(vec![h], vec![linux("lin", Some(1))])
+    };
+    let no_memory = on(|c| c.total.memory_bytes = 0);
+    let no_disk = on(|c| c.total.disk_bytes = 0);
+    let no_macos = on(|c| c.macos_guests = 0);
+    let mut late = no_memory.clone();
+    late.memory.unstarted_since.insert(
+        AttemptId::from_u128(1),
+        Millis::new(late.now.get() - 2 * MINUTE),
+    );
+
+    // when
+    let waiting = [plan_pass(&no_memory), plan_pass(&no_disk)];
+    let linux_only = plan_pass(&no_macos);
+    let released = plan_pass(&late);
+
+    // then: it waits without a start until the start grace releases it; a Linux VM needs no
+    // macOS slot, so there it starts
+    for pass in &waiting {
+        assert!(started(&pass.commands).is_empty(), "{:?}", pass.commands);
+    }
+    assert_eq!(started(&linux_only.commands), vec![1]);
+    assert!(released.commands.contains(&PassCommand::ReleaseSlot {
+        host_id: host_id("h1"),
+        attempt_id: AttemptId::from_u128(1),
+        evidence: ReleaseEvidence::AttemptNeverStarted,
+    }));
+}
+
+#[test]
+fn should_keep_and_grant_a_prepared_vm_when_its_host_comes_under_pressure() {
+    // given: a prepared VM and one trusted job, on a host whose memory delivers nothing any more
+    let mut h = host("h1", &[("lin", 4)]);
+    h.leases = vec![prepared(1, "lin", 1)];
+    if let Some(r) = h.report.as_mut() {
+        r.capacity.total.memory_bytes = 0;
+    }
+
+    // when
+    let pass = plan_pass(&inputs(vec![h], vec![trusted(1, 1)]));
+
+    // then: it is granted the job, and neither retired nor joined by another VM
+    assert!(
+        pass.commands.iter().any(|c| matches!(
+            c,
+            PassCommand::Activate { attempt_id, .. } if *attempt_id == AttemptId::from_u128(1)
+        )),
+        "{:?}",
+        pass.commands
+    );
+    assert!(
+        !pass.commands.iter().any(|c| matches!(
+            c,
+            PassCommand::Retire { .. } | PassCommand::ReserveSlot { .. }
+        )),
+        "{:?}",
+        pass.commands
+    );
+}
+
+#[test]
 fn should_retire_no_prepared_vm_as_surplus_when_a_job_waits_and_others_are_preparing() {
     // given: one trusted job no runner may start for yet (the session is not active), its
     // prepared VM and two more preparing, the surplus by the old count seen long ago

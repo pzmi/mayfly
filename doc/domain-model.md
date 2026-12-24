@@ -664,6 +664,13 @@ observation; the proposed operator assertion was declined (OD10, ADR 0025).
   terms closed (scope pool). `HostEpochAdvanced` records the run-epoch fence as for `Pool`.
   `ForeignVmReported` is left to the data-plane observer (KER-08, CP-03): the report already
   carries foreign consumption, which is all admission reads.
+- **As built (CP-16):** a dimension the report shows under pressure (memory pressure, low disk,
+  the hypervisor's limit with fewer macOS guests in use than the total) is recorded with nothing
+  to deliver, like an unknown one (ADR 0052): the data plane refuses every VM that needs it,
+  whatever is free. A VM that does not need the dimension is still admitted. The next report
+  without the pressure restores it. The hypervisor's limit is part of the rule, but nothing sets it
+  below the total yet: the probe cannot see it, and a start the hypervisor refuses is answered
+  `effect_failed` (CP-18).
 
 ### 6.3.1 The capacity carve: properties and policy (KER-05D, ADR 0069)
 

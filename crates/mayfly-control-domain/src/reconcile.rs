@@ -93,8 +93,9 @@
 //!   retired again nor counted as a runner or a prepared VM.
 //! - `Start` (P2's driver, CP-10): every reservation with no `AttemptStarted` yet, on a host
 //!   that would admit for its pool now (the gate open, no drain, the pool's terms open there, the
-//!   pool active), not held by a data-plane refusal (below), and whose pin's base is materialised
-//!   there ([`HostView::placed`]).
+//!   pool active), not held by a data-plane refusal (below), whose report still admits a VM of
+//!   that size ([`has_room_at_all`], CP-16), and whose pin's base is materialised there
+//!   ([`HostView::placed`]).
 //!   The driver calls `mayfly_control::start::start_attempt`, which decides again under its
 //!   own reads of the host and placement streams. A lease whose pin is not placed is not
 //!   started: the next pass after its placement moves (a placement kick) starts it, and the
@@ -138,6 +139,14 @@
 //! one), not from a flag the next directive clears, so a retry before the next pass does not
 //! hide it (CP-03F). A lost [`PassMemory`] reads every kept refusal of a live lease as new and
 //! holds its host until its next report: a delayed reservation, the safe direction.
+//!
+//! **Pressure on a host** (CP-16): a dimension its report shows under pressure delivers nothing
+//! (`mayfly_control::inbox::reported_capacity`), so the pass reserves nothing there that needs it.
+//! A reservation from before the pressure is not started ([`has_room_at_all`]); the start grace
+//! releases it and its job may go to another host. An attempt already cloning runs on: its start
+//! is refused, and it is retired and deleted once. A prepared VM still serves (a launch needs no
+//! more resources), and nothing prepared or running is retired to relieve the host
+//! (`tests/reconcile.rs::should_keep_and_grant_a_prepared_vm_when_its_host_comes_under_pressure`).
 //!
 //! **Drain scope.** A host's draining leases are retired or finish there; the pool's need does
 //! not count them, so they are replaced elsewhere and never also retired as another host's
@@ -1132,10 +1141,24 @@ fn grantable(host: &HostView, pool: &PoolView) -> bool {
     !host.draining && host.admission_open && terms_open(host, pool) && admits(pool.mode)
 }
 
+/// Whether `host`'s report would admit a VM holding `holds` if no other lease were there
+/// (CP-16). `false` when a dimension the VM needs delivers nothing (pressure, or an unknown one)
+/// or less than the VM: a clone needs no memory, so the data plane would make it and then refuse
+/// its start. The other leases are not counted: this one's room was given at its reservation.
+/// Pinned by
+/// `tests/reconcile.rs::should_start_no_reservation_when_the_hosts_report_admits_no_vm_of_its_size`.
+fn has_room_at_all(host: &HostView, holds: Footprint) -> bool {
+    host.report.is_some_and(|r| {
+        let limit = capacity::admissible(&r.capacity, host.reserves);
+        capacity::fit(limit, Footprint::ZERO, holds).is_ok()
+    })
+}
+
 /// P2's driver (CP-10): every lease with no `AttemptStarted` yet whose host would admit for its
 /// pool now ([`grantable`]), that no data-plane refusal holds (`held`: each start there would
-/// spend its attempt's tries on the same refusal in milliseconds), and whose pin's base is
-/// materialised there ([`placed_on`]), unless this pass releases it. Anything else waits: a
+/// spend its attempt's tries on the same refusal in milliseconds), whose report still admits a VM
+/// of its size ([`has_room_at_all`]), and whose pin's base is materialised there
+/// ([`placed_on`]), unless this pass releases it. Anything else waits: a
 /// newer report or a placement that moves kicks the next pass, and the start grace releases a
 /// lease that never starts. Pinned by
 /// `tests/reconcile.rs::should_start_no_reservation_on_a_host_when_a_refusal_holds_it_until_a_newer_report`.
@@ -1168,6 +1191,7 @@ fn starts(
                 && !lease.quarantined
                 && !released.contains(&lease.attempt_id)
                 && grantable(host, pool)
+                && has_room_at_all(host, lease.holds)
                 && placed_on(pool, host)
             {
                 out.push(PassCommand::Start {

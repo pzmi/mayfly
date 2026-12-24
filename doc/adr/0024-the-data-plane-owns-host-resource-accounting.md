@@ -4,7 +4,7 @@ Date: 2026-11-09
 
 ## Status
 
-Accepted (owner, 2026-11-09); amended by 0052
+Accepted (owner, 2026-11-09); amended by 0052; amendment proposed 2026-12-24
 
 ## Context
 
@@ -29,7 +29,8 @@ resources: "we must manage capacity; the data plane should manage resources".
 2. **The data plane reports capacity**: `CapacityReported{report_id, totals, used, free,
    foreign, reasons}` at the handshake, on every change and on `ReportCapacity`.
 3. **The control plane allocates only within reported capacity.** `Host` applies each report
-   (`CapacityReportApplied`, a newer `report_id` wins) and keeps leases as *allocation*
+   (`CapacityReportApplied`, a newer `report_id` wins: *see the amendment proposed 2026-12-24*) and
+   keeps leases as *allocation*
    bookkeeping: `ReserveSlot` is refused when the lease does not fit the last report's free
    capacity minus leases the report does not yet show. Pools, admission order, per-scale-set
    carve-outs and the `maxCapacity` sent to GitHub stay control-plane decisions over reported
@@ -50,6 +51,16 @@ resources: "we must manage capacity; the data plane should manage resources".
 Amended by ADR 0052 (2026-11-10): the ledger assumes nothing it does not know; a dimension it
 cannot determine refuses what needs it (`capacity_unknown`) and is reported with its causes and
 nothing free.
+
+## Amended 2026-12-24 (planner, proposed): reports are ordered by `(epoch, report_id)`
+
+Replaces "a newer `report_id` wins" in decision 3. A data plane numbers its reports from 1 in each
+process, so the id alone ignored every report of a restarted one until it passed the last id applied:
+a host recorded without room stayed unused. The order is the run epoch, then the id, as the protocol
+always said (plan §3.2); a report of a session other than the run's is dropped, since each session
+opens with its own (CP-19). The decision itself is unchanged: the control plane allocates only within
+the newest report. Pinned by
+`crates/mayfly-control/tests/store/inbox.rs::should_follow_the_open_sessions_reports_when_a_restarted_data_plane_counts_from_one_again`.
 
 ## Alternatives considered
 

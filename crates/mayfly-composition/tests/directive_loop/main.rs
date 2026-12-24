@@ -4,8 +4,10 @@
 //! CP-02: a lost reply is `Unknown`, never a retry under a new name; a resend carries the same
 //! directive id; a relay killed between its send and its advance resends that id; a late
 //! directive 5 after 6 neither undoes 6 nor runs twice; safe mode holds create and destroy
-//! kinds. Composition tests, because only the `both` crates may see both planes (D1).
+//! kinds. [`pressure`] adds the reconciler and the ledger's reports (CP-16). Composition tests,
+//! because only the `both` crates may see both planes (D1).
 
+mod pressure;
 mod support;
 
 use mayfly_control::delivery::DrainReport;

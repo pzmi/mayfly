@@ -26,6 +26,12 @@
  * holds, the backstop (`dpCreate`). A base is evicted only when no started lease runs it and no
  * lease is unstarted (`evict`), so every started lease keeps its base (`leasesKeepTheirBase`).
  *
+ * Pressure (CP-16): the data plane refuses a VM that needs a dimension its probe flags (memory
+ * pressure, low disk, the hypervisor's limit), whatever is free there, and its report says so
+ * (`reasons`). The host admits nothing that needs a pressed dimension: the limits below are zero
+ * there (`mayfly_control::inbox::reported_capacity`). The hypervisor's limit is also reported
+ * when the macOS guests in use merely reach the total, which is no pressure (`macosPressed`).
+ *
  * Ghost state (`g`) records history for the invariants and never feeds a guard.
  */
 module scheduling_machine {
@@ -81,10 +87,13 @@ module scheduling_machine {
   // ---- state --------------------------------------------------------------------------------
 
   /// `CapacityReported`: what the data plane's ledger says, at the time it was sent. `id` 0 is
-  /// "no report applied yet".
+  /// "no report applied yet". `lowMem`, `lowDisk` and `macosLimit` are its `reasons`
+  /// `memory_pressure`, `disk_low_water` and `hypervisor_limit`; `usedMacos` the macOS guests in
+  /// use, ours and foreign.
   type Report = {
     epoch: int, id: int, mem: int, disk: int, slots: int, macos: int,
     foreignMem: int, foreignVms: int, foreignMacos: int,
+    lowMem: bool, lowDisk: bool, macosLimit: bool, usedMacos: int,
   }
 
   /// `started`: the lease's attempt stream has its `AttemptStarted` (P2's `StartAttempt`, saved
@@ -118,8 +127,10 @@ module scheduling_machine {
   /// requested and neither confirmed nor withdrawn, which serve no waiting job. Kept here, not in
   /// the leases: the host's stream does not know them, and the capacity plan, which folds the
   /// leases, does not depend on them (Apalache checks the plan at every step).
+  /// `previous` is the report applied before `report`: what a pass that read the host just before
+  /// `report` was applied still plans on (CP-16).
   type Host = {
-    report: Report, gateClosed: bool, drain: str, policy: str -> str, waiting: str -> int,
+    report: Report, previous: Report, gateClosed: bool, drain: str, policy: str -> str, waiting: str -> int,
     pins: str -> int, bases: str -> Set[int], jobs: str -> int, pending: str -> int,
     busy: Set[int], retiring: Set[int],
   }
@@ -130,11 +141,13 @@ module scheduling_machine {
 
   /// The data plane's truth outside our VMs. `memUnknown`: a listed VM's memory is not known
   /// (an adopted or malformed VM the provider did not describe, or a foreign VM the probe could
-  /// not size), so the free memory is indeterminate (ADR 0052).
+  /// not size), so the free memory is indeterminate (ADR 0052). `lowMem`, `lowDisk` and
+  /// `macosLimit` are the pressure flags of its probe (CP-16).
   /// `epoch` is its session's, which the control plane mints above every earlier one; `nextId`
   /// starts again at 1 in each (`dpRestart`, CP-19).
   type Dp = {
     foreignMem: int, foreignMacos: int, epoch: int, nextId: int, memUnknown: bool,
+    lowMem: bool, lowDisk: bool, macosLimit: bool,
   }
 
   type Ghost = {
@@ -181,6 +194,10 @@ module scheduling_machine {
     reservedBeyondDemand: bool,
     // an idle runner retired as surplus while a job waited for it (CP-11)
     retiredNeeded: bool,
+    // a reservation whose VM needs a dimension the last applied report shows pressed (CP-16)
+    reservedUnderPressure: bool,
+    // a start planned on a report that admits no VM of its size (CP-16)
+    startedWithoutRoom: bool,
   }
 
   var host: Host
@@ -219,11 +236,22 @@ module scheduling_machine {
   pure def countOf(ls: int -> Lease, pool: str, pred: Lease => bool): int =
     ATTEMPTS.fold(0, (s, a) => if (pred(ls.get(a)) and ls.get(a).pool == pool) s + 1 else s)
 
+  /// The hypervisor's limit is pressure only while fewer macOS guests run than the total: at the
+  /// total the same reason says the host is full, which admission counts already (CP-16).
+  pure def macosPressed(r: Report): bool = r.macosLimit and r.usedMacos < r.macos
+
   // What a report admits before our leases: totals minus foreign consumption and the reserve.
-  pure def limMem(r: Report): int = max0(r.mem - r.foreignMem - RESERVE_MEM)
-  pure def limDisk(r: Report): int = r.disk
+  /// A pressed dimension admits nothing (CP-16).
+  pure def limMem(r: Report): int = if (r.lowMem) 0 else max0(r.mem - r.foreignMem - RESERVE_MEM)
+  pure def limDisk(r: Report): int = if (r.lowDisk) 0 else r.disk
   pure def limVms(r: Report): int = max0(r.slots - r.foreignVms)
-  pure def limMacos(r: Report): int = max0(min2(r.macos, MACOS_GUESTS) - r.foreignMacos)
+  pure def limMacos(r: Report): int =
+    if (macosPressed(r)) 0 else max0(min2(r.macos, MACOS_GUESTS) - r.foreignMacos)
+
+  /// Whether `r` shows pressure in a dimension a VM of `pool` needs: every VM needs memory and
+  /// disk, a macOS one a guest slot.
+  pure def pressedFor(r: Report, pool: str): bool =
+    r.lowMem or r.lowDisk or (pool == MACOS and macosPressed(r))
 
   /// Whether one more VM of `pool` fits a report on top of the leases `ls`, on every dimension
   /// it uses: memory, disk and a VM slot always, a macOS-guest slot for a macOS pool only (a
@@ -233,6 +261,12 @@ module scheduling_machine {
     (allocVmsOf(ls) + 1) * VM_DISK <= limDisk(r),
     allocVmsOf(ls) + 1 <= limVms(r),
     pool != MACOS or allocMacosOf(ls) + 1 <= limMacos(r),
+  }
+
+  /// Whether `r` admits a VM of `pool` if no other lease were there (`has_room_at_all`, CP-16).
+  pure def roomAtAll(r: Report, pool: str): bool = and {
+    vmMem(pool) <= limMem(r), VM_DISK <= limDisk(r), 1 <= limVms(r),
+    pool != MACOS or 1 <= limMacos(r),
   }
 
   pure def freeSlotsOf(r: Report, ls: int -> Lease): Set[int] =
@@ -450,6 +484,9 @@ module scheduling_machine {
     and {
       // every VM needs memory: none starts while the free memory is not known (ADR 0052)
       not(dp.memUnknown),
+      // nor one that needs a dimension the probe flags, whatever is free there (CP-16)
+      not(dp.lowMem) and not(dp.lowDisk),
+      pool != MACOS or not(dp.macosLimit),
       oursRunningMem + dp.foreignMem + vmMem(pool) <= TOTAL_MEM - RESERVE_MEM,
       (oursExisting + 1) * VM_DISK <= TOTAL_DISK,
       oursExisting + dp.foreignMacos + 1 <= SLOTS.size(),
@@ -474,6 +511,7 @@ module scheduling_machine {
 
   pure val NO_REPORT: Report = {
     epoch: 0, id: 0, mem: 0, disk: 0, slots: 0, macos: 0, foreignMem: 0, foreignVms: 0, foreignMacos: 0,
+    lowMem: false, lowDisk: false, macosLimit: false, usedMacos: 0,
   }
 
   /// Every pool `EXACT`, the default (ADR 0069).
@@ -503,7 +541,8 @@ module scheduling_machine {
     jobs: str -> int, pending: str -> int,
   ): bool = all {
     host' = {
-      report: NO_REPORT, gateClosed: false, drain: NO_DRAIN, policy: policy, waiting: waiting,
+      report: NO_REPORT, previous: NO_REPORT, gateClosed: false, drain: NO_DRAIN,
+      policy: policy, waiting: waiting,
       pins: POOLS.mapBy(_ => 1), bases: POOLS.mapBy(_ => Set()), jobs: jobs,
       pending: pending, busy: Set(), retiring: Set(),
     },
@@ -512,7 +551,10 @@ module scheduling_machine {
     slotGen' = SLOTS.mapBy(_ => 0),
     terms' = POOLS.mapBy(_ => { rev: 0, open: false }),
     pools' = POOLS.mapBy(_ => { rev: 1, active: true, failures: 0, tripped: false }),
-    dp' = { foreignMem: foreignMem, foreignMacos: foreignMacos, epoch: 1, nextId: 1, memUnknown: false },
+    dp' = {
+      foreignMem: foreignMem, foreignMacos: foreignMacos, epoch: 1, nextId: 1, memUnknown: false,
+      lowMem: false, lowDisk: false, macosLimit: false,
+    },
     vms' = ATTEMPTS.mapBy(_ => ABSENT),
     created' = ATTEMPTS.mapBy(_ => false),
     sent' = Set(),
@@ -525,6 +567,7 @@ module scheduling_machine {
       staleApplied: false, newerIgnored: false,
       trippedAdmitted: false,
       grantedBeyondDemand: false, reservedBeyondDemand: false, retiredNeeded: false,
+      reservedUnderPressure: false, startedWithoutRoom: false,
     },
   }
 
@@ -549,13 +592,17 @@ module scheduling_machine {
   // ---- the data plane ----------------------------------------------------------------------
 
   /// `CapacityReported`: the ledger's truth now, sent to the control plane. Memory that is not
-  /// known is reported with nothing deliverable (ADR 0052: free zero in that dimension).
+  /// known is reported with nothing deliverable (ADR 0052: free zero in that dimension); pressure
+  /// changes no total, only the report's reasons (`Ledger::report`).
   action dpReport = all {
     dp.nextId <= MAX_REPORTS,
     sent' = sent.union(Set({
       epoch: dp.epoch, id: dp.nextId, mem: if (dp.memUnknown) 0 else TOTAL_MEM, disk: TOTAL_DISK,
       slots: SLOTS.size(), macos: MACOS_GUESTS,
       foreignMem: dp.foreignMem, foreignVms: dp.foreignMacos, foreignMacos: dp.foreignMacos,
+      lowMem: dp.lowMem, lowDisk: dp.lowDisk,
+      macosLimit: dp.macosLimit or oursRunningMacos + dp.foreignMacos >= MACOS_GUESTS,
+      usedMacos: oursRunningMacos + dp.foreignMacos,
     })),
     dp' = { ...dp, nextId: dp.nextId + 1 },
     host' = host, leases' = leases, slotGen' = slotGen, terms' = terms, pools' = pools,
@@ -629,6 +676,23 @@ module scheduling_machine {
     vmFactsChangeWith(unknown)
   }
 
+  /// The probe's pressure flags change (CP-16): the host runs short of memory or disk, or the
+  /// hypervisor refuses another macOS guest, for a reason that may be none of our VMs; or not any
+  /// more.
+  action pressureChangesWith(lowMem: bool, lowDisk: bool, macosLimit: bool): bool = all {
+    dp' = { ...dp, lowMem: lowMem, lowDisk: lowDisk, macosLimit: macosLimit },
+    host' = host, leases' = leases, slotGen' = slotGen, terms' = terms, pools' = pools,
+    vms' = vms, created' = created, sent' = sent,
+    g' = { ...g, lastKind: "world" },
+  }
+
+  action pressureChanges = {
+    nondet lowMem = Set(true, false).oneOf()
+    nondet lowDisk = Set(true, false).oneOf()
+    nondet macosLimit = Set(true, false).oneOf()
+    pressureChangesWith(lowMem, lowDisk, macosLimit)
+  }
+
   /// Our VM disappears without our delete (a complete inventory will observe it absent).
   action vmVanishes(a: int): bool = all {
     vms.get(a) != ABSENT,
@@ -665,7 +729,7 @@ module scheduling_machine {
   action recordOrdered(r: Report, newer: bool): bool = {
     all {
       sent.contains(r),
-      host' = if (newer) { ...host, report: r } else host,
+      host' = if (newer) { ...host, report: r, previous: host.report } else host,
       sent' = sent.exclude(Set(r)),
       leases' = leases, slotGen' = slotGen, terms' = terms, pools' = pools, dp' = dp, vms' = vms,
       created' = created,
@@ -723,7 +787,11 @@ module scheduling_machine {
   }
 
   /// `ReserveSlot` as the `Host` aggregate decides it: capacity, gate and terms, no demand.
-  action reserveSlot(a: int, pool: str): bool = {
+  action reserveSlot(a: int, pool: str): bool = reserveReading(host, a, pool)
+
+  /// `reserveSlot` decided on `read`, the host as the pass and the aggregate see it; the ghosts
+  /// judge the reservation by the host as it is.
+  action reserveReading(read: Host, a: int, pool: str): bool = {
     val s = lowest(freeSlotsOf(host.report, leases))
     val gen = slotGen.get(s) + 1
     val after = leases.set(a,
@@ -731,7 +799,7 @@ module scheduling_machine {
         img: 0 })
     val r = host.report
     all {
-      canReserve(host, leases, terms, a, pool),
+      canReserve(read, leases, terms, a, pool),
       leases' = after,
       slotGen' = slotGen.set(s, gen),
       host' = host, terms' = terms, pools' = pools, dp' = dp, vms' = vms, created' = created,
@@ -756,6 +824,7 @@ module scheduling_machine {
         // counted on the leases the step leaves, not by its guard
         reservedBeyondDemand: g.reservedBeyondDemand
           or servingOf(after, pool) > host.jobs.get(pool),
+        reservedUnderPressure: g.reservedUnderPressure or pressedFor(r, pool),
       },
     }
   }
@@ -946,13 +1015,30 @@ module scheduling_machine {
   /// cannot. A lease whose pin is not placed waits (no start, no release, no retry until the
   /// placement moves: `unplacedStartWaitsForItsBaseTest`), and one that never starts is
   /// released after the start grace (`unplacedLeaseReleasedAfterTheGraceTest`).
-  action startAttempt(a: int): bool = {
+  ///
+  /// CP-16: nor does it plan one where the host's report admits no VM of that size at all
+  /// (`roomAtAll`), a pressed dimension included: the lease waits or is released the same way. The
+  /// start is not conditioned on the report, so one planned just before the pressure was reported
+  /// still commits (`startOnEarlierRead`), and the data plane refuses its VM (`dpFits`).
+  action startAttempt(a: int): bool = startPlannedOn(host.report, a)
+
+  /// `startAttempt` planned by a pass that read the host before its last report was applied.
+  action startOnEarlierRead(a: int): bool = startPlannedOn(host.previous, a)
+
+  action startPlannedOn(read: Report, a: int): bool = all {
+    roomAtAll(read, leases.get(a).pool),
+    startWith(read, a),
+  }
+
+  /// The start as it commits, whatever the pass made of the report it `read`.
+  action startWith(read: Report, a: int): bool = {
     val l = leases.get(a)
     all {
       canStart(leases, a),
       placedOn(host, l.pool),
       commit("command", host,
-        leases.set(a, { ...l, started: true, img: host.pins.get(l.pool) }), g),
+        leases.set(a, { ...l, started: true, img: host.pins.get(l.pool) }),
+        { ...g, startedWithoutRoom: g.startedWithoutRoom or not(roomAtAll(read, l.pool)) }),
     }
   }
 
@@ -1123,8 +1209,10 @@ module scheduling_machine {
       dpDelete(a),
       foreignChanges,
       startAttempt(a),
+      startOnEarlierRead(a),
       releaseUnstarted(a),
       vmFactsChange,
+      pressureChanges,
       vmVanishes(a),
       recordReport,
       reserve(a, pool),
@@ -1169,6 +1257,7 @@ module scheduling_machine {
       applyTerms(pool),
       reserve(a, pool),
       startAttempt(a),
+      startOnEarlierRead(a),
       grant(a),
       jobLeaves(pool),
       jobClassified(pool),
@@ -1184,6 +1273,7 @@ module scheduling_machine {
       dpDelete(a),
       release(a),
       vmFactsChange,
+      pressureChanges,
       materialise(pool),
     }
   }
@@ -1284,6 +1374,15 @@ module scheduling_machine {
   /// is not known; nothing unknown is assumed (ADR 0052).
   val noStartWhileCapacityUnknown = not(g.dpStartedUnknown)
 
+  /// noReservationUnderPressure (CP-16): no VM is given a place on a host whose last applied report
+  /// shows pressure in a dimension the VM needs. A clone needs no memory, so without this a host
+  /// short of memory clones a VM, refuses its start, deletes it and is given the next one.
+  val noReservationUnderPressure = not(g.reservedUnderPressure)
+
+  /// noStartWithoutRoom (CP-16): no pass starts a reserved lease on a host whose report, as it read
+  /// it, admits no VM of that size: its clone would be made, refused its start and deleted.
+  val noStartWithoutRoom = not(g.startedWithoutRoom)
+
   /// leasesKeepTheirBase (CP-07, P17): every started live lease's base stays materialised on
   /// the host: an attempt starts only on a placed pin, and a base is evicted only once no
   /// started lease runs it and no lease is unstarted, so a clone is never asked of a base that
@@ -1360,6 +1459,8 @@ module scheduling_machine {
     i33DataPlaneNeverOvercommits,
     noVmWithoutLease,
     noStartWhileCapacityUnknown,
+    noReservationUnderPressure,
+    noStartWithoutRoom,
     leasesKeepTheirBase,
     generationsMonotonic,
     macosGuestsAtMostTwo,
@@ -1548,7 +1649,7 @@ module scheduling {
     .forall(ls => tuples(POOLS, Set(EXACT, DEMAND), 0.to(MAX_RUNNING + 1), Set(true, false),
       Set(true, false), Set(true, false)).forall(t => {
         val h = {
-          report: { ...NO_REPORT, id: 1 }, gateClosed: not(t._4), drain: NO_DRAIN,
+          report: { ...NO_REPORT, id: 1 }, previous: NO_REPORT, gateClosed: not(t._4), drain: NO_DRAIN,
           policy: POOLS.mapBy(_ => t._2), waiting: POOLS.mapBy(_ => t._3),
           pins: POOLS.mapBy(_ => 1), bases: POOLS.mapBy(_ => if (t._6) Set(1) else Set()),
           jobs: ALL_JOBS, pending: NO_WAITING, busy: Set(), retiring: Set(),
@@ -1813,6 +1914,7 @@ module scheduling {
   pure def reportOf(id: int, fm: int, fmac: int): Report = {
     epoch: 1, id: id, mem: TOTAL_MEM, disk: TOTAL_DISK, slots: SLOTS.size(), macos: MACOS_GUESTS,
     foreignMem: fm, foreignVms: fmac, foreignMacos: fmac,
+    lowMem: false, lowDisk: false, macosLimit: fmac >= MACOS_GUESTS, usedMacos: fmac,
   }
 
   /// The first report applied and both pools' terms open: the host admits. Deterministic, so
@@ -2030,8 +2132,94 @@ module scheduling {
       .expect(not(canReserve(host, leases, terms, 2, LINUX)) and plan.carveLinux == 0)
       .then(vmFactsChangeWith(false))
       .expect(dpFits(1))
+      // the reserved lease starts once the host is told
+      .then(dpReport).then(applyReport(reportOf(3, 0, 0)))
       .then(startAttempt(1)).then(dpCreate(1))
       .expect(vms.get(1) == RUNNING and allInvariants)
+  }
+
+  // CP-16: under memory pressure the data plane refuses the start of a VM reserved before it, and
+  // the host, told of the pressure, is given no other VM of either pool; runners it has are still
+  // advertised. A report without the pressure admits again.
+  run memoryPressureAdmitsNothingTest = {
+    initWith(0, 0).then(ready)
+      .then(reserve(1, LINUX)).then(startAttempt(1))
+      .then(pressureChangesWith(true, false, false))
+      .expect(not(dpFits(1)))
+      .then(dpReport).then(applyReport({ ...reportOf(2, 0, 0), lowMem: true }))
+      .expect(POOLS.forall(pool => not(canReserve(host, leases, terms, 2, pool))))
+      .expect(plan.carveLinux == 0 and plan.carveMacos == 0)
+      .expect(reportedMaxOf(host, plan, leases, terms, LINUX) == 1 and allInvariants)
+      .then(pressureChangesWith(false, false, false))
+      .then(dpReport).then(applyReport(reportOf(3, 0, 0)))
+      .expect(canReserve(host, leases, terms, 2, MACOS))
+      .then(reserve(2, LINUX)).then(dpCreate(1))
+      .expect(vms.get(1) == RUNNING and allInvariants)
+  }
+
+  // CP-16: low disk stops both pools too, since every VM needs disk.
+  run lowDiskAdmitsNothingTest = {
+    initWith(0, 0).then(ready)
+      .then(pressureChangesWith(false, true, false))
+      .then(dpReport).then(applyReport({ ...reportOf(2, 0, 0), lowDisk: true }))
+      .expect(POOLS.forall(pool => not(canReserve(host, leases, terms, 1, pool))))
+      .expect(plan.carveLinux == 0 and plan.carveMacos == 0 and allInvariants)
+  }
+
+  // CP-16: the hypervisor's limit with fewer macOS guests than the total stops the macOS pool,
+  // and only that one.
+  run hypervisorLimitStopsMacosOnlyTest = {
+    initWith(0, 0).then(ready)
+      .then(pressureChangesWith(false, false, true))
+      .then(dpReport).then(applyReport({ ...reportOf(2, 0, 0), macosLimit: true }))
+      .expect(not(canReserve(host, leases, terms, 1, MACOS)) and plan.carveMacos == 0)
+      .then(reserve(1, LINUX)).then(startAttempt(1)).then(dpCreate(1))
+      .expect(vms.get(1) == RUNNING and allInvariants)
+  }
+
+  // CP-16: a host merely full of macOS guests reports the same limit, and still takes a Linux VM;
+  // the limit is no pressure there (`macosPressed`), so the macOS slots stay as counted.
+  run fullOfMacosGuestsTakesALinuxVmTest = {
+    initWith(0, 2).then(readyWith(0, 2))
+      .expect(host.report.macosLimit and not(macosPressed(host.report)))
+      .expect(not(canReserve(host, leases, terms, 1, MACOS)))
+      .then(reserve(1, LINUX)).then(startAttempt(1)).then(dpCreate(1))
+      .expect(vms.get(1) == RUNNING and allInvariants)
+  }
+
+  // The negative control of `noReservationUnderPressure`: a host that reads the totals and not
+  // the reasons, as before CP-16, is given a VM the data plane refuses.
+  run reserveIgnoringPressureViolatesTest = {
+    initWith(0, 0).then(ready)
+      .then(pressureChangesWith(true, false, false))
+      .then(dpReport).then(applyReport({ ...reportOf(2, 0, 0), lowMem: true }))
+      .then(all {
+        needsVm(leases, LINUX),
+        reserveReading({ ...host, report: { ...host.report, lowMem: false } }, 1, LINUX),
+      })
+      .then(startOnEarlierRead(1))
+      .expect(not(noReservationUnderPressure) and not(dpFits(1)))
+  }
+
+  // CP-16: a lease reserved before the pressure has no room to start in once it is reported. A
+  // pass that read the host just before the report still starts it: the start is not conditioned
+  // on the report, and the data plane refuses the VM.
+  run pressureHoldsAReservedLeaseTest = {
+    initWith(0, 0).then(ready).then(reserve(1, LINUX))
+      .then(pressureChangesWith(true, false, false))
+      .then(dpReport).then(applyReport({ ...reportOf(2, 0, 0), lowMem: true }))
+      .expect(canStart(leases, 1) and not(roomAtAll(host.report, LINUX)))
+      .then(startOnEarlierRead(1))
+      .expect(leases.get(1).started and not(dpFits(1)) and allInvariants)
+  }
+
+  // The negative control of `noStartWithoutRoom`: a pass that starts whatever is reserved.
+  run startIgnoringTheReportViolatesTest = {
+    initWith(0, 0).then(ready).then(reserve(1, LINUX))
+      .then(pressureChangesWith(true, false, false))
+      .then(dpReport).then(applyReport({ ...reportOf(2, 0, 0), lowMem: true }))
+      .then(startWith(host.report, 1))
+      .expect(not(noStartWithoutRoom))
   }
 
   // The data plane refuses a start that does not fit its ledger, whatever the host allocated:

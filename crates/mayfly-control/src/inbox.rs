@@ -34,7 +34,11 @@
 //!   report lists as unknown delivering nothing (ADR 0052's correction, DEC-04F): the share of
 //!   memory or disk, the VM slots or the macOS-guest slots is zero, because admission reads
 //!   totals, foreign and base use, never `free` (pinned by
-//!   `should_admit_nothing_in_a_dimension_when_the_report_lists_it_unknown`).
+//!   `should_admit_nothing_in_a_dimension_when_the_report_lists_it_unknown`). A dimension whose
+//!   reasons show pressure delivers nothing either (CP-16, [`pressed`]): the data plane refuses
+//!   every VM that needs it, whatever is free, so a VM placed there would only be cloned, refused
+//!   and deleted (pinned by
+//!   `should_admit_nothing_until_a_report_without_pressure_when_the_host_is_under_it`).
 //!
 //! - **Answers to placement directives** (CP-07) go to the placement stream: `ImagePulled` and
 //!   `ImageMaterialised` by their host and digest, `ImageEvicted`, a refusal and an unknown
@@ -108,8 +112,8 @@ use mayfly_domain::{
     OwnedVmName,
 };
 use mayfly_protocol::{
-    CapacityReport, ImageStoreListing, Observation, ObservationKind, ResourceDimension,
-    VmObservation,
+    CapacityConstraint, CapacityReport, ImageStoreListing, Observation, ObservationKind,
+    ResourceDimension, VmObservation,
 };
 
 use crate::ids::derive;
@@ -555,8 +559,29 @@ pub fn inventory_facts(state: &AttemptState, vms: &[VmObservation]) -> Vec<Fact>
     }
 }
 
+/// The dimension in which `reason` is pressure in `report` (CP-16): one the data plane refuses
+/// whatever its totals leave free. `None` for what admission counts already: foreign guests, the
+/// operator's reserve, and the hypervisor's limit when the macOS guests in use reach the total,
+/// which is the host being full (`Ledger::report` gives the same reason for both). Pinned by
+/// `tests/store/inbox.rs::should_deliver_nothing_in_a_dimension_when_the_reasons_show_pressure_there`
+/// and `should_keep_the_macos_slots_when_the_host_is_merely_full_of_macos_guests`.
+const fn pressed(report: &CapacityReport, reason: CapacityConstraint) -> Option<ResourceDimension> {
+    match reason {
+        CapacityConstraint::MemoryPressure => Some(ResourceDimension::Memory),
+        CapacityConstraint::DiskLowWater => Some(ResourceDimension::Disk),
+        CapacityConstraint::HypervisorLimit
+            if report.used.macos_guests < report.totals.macos_guests =>
+        {
+            Some(ResourceDimension::MacosGuests)
+        }
+        CapacityConstraint::HypervisorLimit
+        | CapacityConstraint::ForeignGuests
+        | CapacityConstraint::OperatorReserve => None,
+    }
+}
+
 /// `report` as the `Host` records it: totals, foreign use, slots and macOS guests, with every
-/// unknown dimension delivering nothing (see the module docs).
+/// unknown dimension and every one under pressure delivering nothing (see the module docs).
 #[must_use]
 pub fn reported_capacity(report: &CapacityReport) -> ReportedCapacity {
     let mut capacity = ReportedCapacity {
@@ -568,8 +593,10 @@ pub fn reported_capacity(report: &CapacityReport) -> ReportedCapacity {
         macos_guests: report.totals.macos_guests,
         foreign_macos_guests: report.foreign.macos_guests,
     };
-    for unknown in &report.unknown {
-        match unknown.dimension {
+    let unknown = report.unknown.iter().map(|u| u.dimension);
+    let under_pressure = report.reasons.iter().filter_map(|r| pressed(report, *r));
+    for dimension in unknown.chain(under_pressure) {
+        match dimension {
             ResourceDimension::Memory => capacity.total.memory_bytes = 0,
             ResourceDimension::Disk => capacity.total.disk_bytes = 0,
             ResourceDimension::VmSlots => capacity.vm_slots = 0,

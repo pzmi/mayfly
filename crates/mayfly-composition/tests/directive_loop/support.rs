@@ -257,6 +257,8 @@ pub type Exec =
 /// The data plane of the sample host, over the data-plane kit's fakes.
 pub struct Dp {
     pub provider: FakeVmProvider,
+    /// What its host shows: a test changes the reading with it.
+    pub probe: FakeHostProbe,
     pub floor: MemoryFloor,
     pub exec: Exec,
 }
@@ -270,7 +272,7 @@ fn sizing() -> Sizing {
     }
 }
 
-fn probe() -> HostProbe {
+pub fn probe() -> HostProbe {
     let capacity = |vm_slots, memory_gib: u64, disk_gib: u64| Capacity {
         vm_slots,
         macos_guests: 2,
@@ -289,6 +291,11 @@ fn probe() -> HostProbe {
 
 impl Dp {
     pub async fn start() -> Self {
+        Self::start_on(probe()).await
+    }
+
+    /// The data plane of a host whose probe reads `reading`.
+    pub async fn start_on(reading: HostProbe) -> Self {
         let provider = FakeVmProvider::new(Some(GuestOs::Linux), Some(80 * GIB));
         let images = FakeImageStore::new(ImageListing {
             images: BTreeSet::from([ImageDigest::sample()]),
@@ -311,7 +318,7 @@ impl Dp {
             }),
         });
         let host = FakeHostProbe::new(
-            probe(),
+            reading,
             HostFacts {
                 disk_free_bytes: 500 * GIB,
                 disk_low_water: false,
@@ -335,7 +342,7 @@ impl Dp {
             provider: provider.clone(),
             images,
             guest,
-            host,
+            host: host.clone(),
             clock: DpClock::new(Millis::new(1_000)),
             ids: SequentialIds::default(),
         };
@@ -344,6 +351,7 @@ impl Dp {
             .unwrap_or_else(|e| panic!("{e:?}"));
         Self {
             provider,
+            probe: host,
             floor,
             exec,
         }
@@ -366,6 +374,18 @@ pub struct DpLink {
 /// control plane welcomes it with its clock, and both record the session (the control plane's
 /// in its host sessions, in `mode`).
 pub async fn connect<B: Backend>(cp: &Cp<B>, dp: &mut Dp, mode: Mode) -> (CpLink, DpLink) {
+    connect_at(EPOCH, &cp.sessions, cp.clock.now(), dp, mode).await
+}
+
+/// [`connect`] at `epoch` for a control plane that is not a [`Cp`]: its host sessions, and its
+/// clock's `now`.
+pub async fn connect_at(
+    epoch: Epoch,
+    sessions: &HostSessions,
+    now: Millis,
+    dp: &mut Dp,
+    mode: Mode,
+) -> (CpLink, DpLink) {
     let (mut dp_link, mut cp_link) = inproc::link(
         inproc::DEFAULT_CAPACITY,
         SUPPORTED.to_vec(),
@@ -377,19 +397,18 @@ pub async fn connect<B: Backend>(cp: &Cp<B>, dp: &mut Dp, mode: Mode) -> (CpLink
             negotiate(&hello.supported, SUPPORTED).unwrap_or_else(|e| panic!("{e:?}"));
         cp_link
             .welcome(Welcome {
-                epoch: EPOCH,
+                epoch,
                 mode: Mode::Normal,
                 accepted_version,
-                cp_clock: Some(cp.clock.now()),
+                cp_clock: Some(now),
             })
             .await
             .unwrap_or_else(|e| panic!("{e}"));
     };
     let (entered, ()) = tokio::join!(dp.exec.enter(&mut dp_link, &dp.floor), respond);
-    assert_eq!(entered, Ok(EPOCH));
+    assert_eq!(entered, Ok(epoch));
     assert_eq!(cp_link.session(), Some(CURRENT));
-    cp.sessions
-        .open(HostId::sample(), HostSession { epoch: EPOCH, mode });
+    sessions.open(HostId::sample(), HostSession { epoch, mode });
     let (directives, observations) = cp_link.split().unwrap_or_else(|e| panic!("{e}"));
     let (dp_directives, dp_observations) = dp_link.split().unwrap_or_else(|e| panic!("{e}"));
     (
