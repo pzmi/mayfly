@@ -14,6 +14,7 @@ production = [
   "mayfly-adapter-tart", "mayfly-adapter-host",
   "mayfly-adapter-link",
   "mayfly-composition", "mayfly-cli",
+  "mayfly-launcher",
 ]
 test_only = [
   "mayfly-testkit", "mayfly-testkit-shared", "mayfly-testkit-data", "mayfly-conformance",
@@ -42,6 +43,11 @@ shared = [
   "mayfly-testkit-shared",
 ]
 both = ["mayfly-composition", "mayfly-cli", "mayfly-conformance"]
+# What runs inside a VM (ADR 0097). A guest crate reaches no workspace crate at all, and no crate
+# of another plane reaches it: host and guest share bytes and exit codes, never code, so the
+# launcher stays a small static program and a host type cannot leak into the guest. Its tests may
+# use the shared kit, as a shared crate's may.
+guest = ["mayfly-launcher"]
 
 # Names one plane owns (ARCH-plane-vocabulary): a crate of the other plane, or a shared crate,
 # never writes them, through whatever crate they arrive.
@@ -57,7 +63,8 @@ data = ["VmProvider", "GuestTransport", "HostProbe", "ProcessRunner", "TartCli"]
 pure = ["mayfly-domain", "mayfly-protocol", "mayfly-control-domain", "mayfly-data-domain"]
 # Crates with process authority. One module beyond them holds it too, by the checker's
 # PROCESS_MODULES: mayfly-adapter-secrets::command, the `exec:` and Keychain runner (ADR 0058).
-process_authority = ["mayfly-adapter-tart", "mayfly-composition"]
+# mayfly-launcher starts the runner inside the guest (ADR 0097).
+process_authority = ["mayfly-adapter-tart", "mayfly-composition", "mayfly-launcher"]
 independent = ["mayfly-faultlab", "mayfly-fake-tart", "mayfly-fake-github", "mayfly-fake-registry"]
 
 # Allowed workspace edges (foundation.md section 2.2, plan section 4). A dev-dependency may
@@ -97,6 +104,9 @@ mayfly-composition = [
   "mayfly-adapter-link",
 ]
 mayfly-cli = ["mayfly-composition"]
+
+# The in-guest program (ADR 0097): no workspace crate.
+mayfly-launcher = []
 
 # The control plane's test kit (ADR 0019): its closure stays in the control plane and the
 # shared crates, so control and shared crates may dev-depend on it and data crates may not.
@@ -219,6 +229,11 @@ mayfly-adapter-host = { rustix = ["default", "fs", "time"], sysctl = ["default"]
 # the base of mayflyd's JSON-lines layer and its per-target filter; tokio `net` also serves the
 # loopback metrics endpoint (ADR 0092).
 mayfly-composition = { rustix = ["default", "fs", "process", "net"], serde = ["default", "derive"], serde_json = ["default"], sha2 = ["default"], tokio = ["rt", "rt-multi-thread", "macros", "sync", "time", "signal", "net", "io-util"], toml = ["default"], tracing = ["std"], tracing-subscriber = ["registry", "std"] }
+# The in-guest launcher (IMG-01, ADR 0097): rustix for `setsid`, the effective user (process), the
+# bounded wait on a pipe (event) and macOS's clock (time), all safe calls; sha2 names the
+# launcher's own file and checks the runner's package. No runtime, no serde, no TLS: it is linked
+# statically into a program that every guest carries.
+mayfly-launcher = { rustix = ["default", "event", "process", "time"], sha2 = ["default"] }
 # signal-hook records the catchable signals a foreground `run` receives (DP-04), so a test can
 # prove mayfly never signals `tart run` (ADR 0037).
 mayfly-fake-tart = { rustix = ["default", "fs", "process"], serde = ["default", "derive"], serde_json = ["default"], sha2 = ["default"], signal-hook = ["iterator"], toml = ["default"] }
@@ -284,6 +299,10 @@ mayfly-fake-github = { tempfile = ["default"], tokio = ["default", "macros", "rt
 # mayfly-fake-registry tests: a tempdir fake-tart home to seed, a TLS client over Tokio's socket
 # (io-util for its reads and writes).
 mayfly-fake-registry = { tempfile = ["default"], tokio = ["default", "io-util", "macros", "rt", "net"] }
+
+# The launcher's contract runs the real binary in temporary guest trees, and ends the supervisor
+# it started itself (rustix, SIGKILL) to stage a crash.
+mayfly-launcher = { tempfile = ["default"] }
 
 [external.build]
 

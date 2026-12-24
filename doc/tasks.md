@@ -79,6 +79,7 @@ Accepted. The owner's answers to `doc/domain-model.md` §10 (OD1–OD20) and `do
 | [ADR 0092](adr/0092-the-metrics-endpoint-opt-in-loopback-only-pulled.md) | The metrics endpoint (RT-04): opt-in `[metrics] listen`, loopback only, a loopback `Host` required, shown in `status` and noted "metrics off" by `doctor`; pulled, never pushed; a taken port refuses the start (73), a local squatter recorded as a limitation in `doc/security.md`; counters counted from journal rows where a projection holds them (fnd §5.5 amended); labels bounded, an attempt row's pool included; logs JSON on stderr only, INFO by default. | Accepted (owner, 2026-12-21) |
 | [ADR 0093](adr/0093-a-delivery-worker-wakes-when-a-marked-stream-falls-due.md) | A delivery worker wakes when a marked stream falls due (LNK-01): a dead run's lease or a failed stream's backoff ends the wait, not the once-a-minute catch-up; a stream that keeps failing is handled about 10 times in its first minute, then about 3 times a minute. | Accepted (owner, 2026-12-22) |
 | [ADR 0094](adr/0094-split-roles-the-two-planes-as-two-processes-over-a-unix-socket.md) | Split roles (LNK-01), EXPERIMENTAL: `--role control` serves `link.sock`, `--role data` connects, each admitting only its own user (no privilege separation); a lost peer is waited for; one lock per plane; frames of at most 4 MiB, 10 s for a hello, 0.1 s to 5 s between tries. | Accepted (owner, 2026-12-22) |
+| [ADR 0097](adr/0097-mayfly-s-own-in-guest-launcher-installed-into-every-base.md) | mayfly's own in-guest launcher (IMG-01): the crate `mayfly-launcher` on a `guest` plane of its own, installed into every base while it is materialised, shipped in the release archive; one runner per guest for ever. | Proposed |
 
 Decided by the owner on 2026-11-09 after the rows above: **OD2** upgrade and rollback (ADR 0043),
 **P1/P3** Homebrew and `mayfly uninstall --purge` (ADR 0044), **P4** the published App permission
@@ -4672,6 +4673,13 @@ the `ImageStore` contract on Linux with a fake runner, including a runner that o
 and reports its exit code; the recipe builds a macOS image that the hardware lane can check. The
 change that lands it removes the `IMG-01` entry of `release-blockers.toml` and corrects
 `doc/runbook.md`'s "Before the first tag".
+
+As built so far (ADR 0097, Proposed; the card lands in several commits): `crates/mayfly-launcher`
+with the launch, `verify`, `status`, `diagnostics` and `version`, and the `guest-launcher` stage
+that builds it for Linux guests. The recipe is no image of mayfly's: mayfly will install the
+launcher into each base while it is materialised. Not built: `setup` and `install-runner`, the
+installation into a base, the shipped files, `GuestTransport` and `ImageStore` over the real
+launcher, the hardware checks.
 
 #### IMG-02 In-guest job-started hook: the hard trust boundary
 Cites: ADR 0090 (amended 2026-11-12, owner: accepted and required), ADRs 0030, 0082,

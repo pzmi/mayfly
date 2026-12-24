@@ -47,7 +47,8 @@ instance id matches. Three things it leaves open are DP-05's to settle:
    when the VM's shim is alive (ADR 0037), the lock's holder is the `child_pid` of the shim's
    `shim.json`, and `tart get` lists the VM running with the recorded MAC. It runs first, before
    the launcher's status is read.
-4. **The launcher contract**, at `/usr/local/libexec/mayfly/launcher` in every image:
+4. **The launcher contract**, at `/usr/local/libexec/mayfly/launcher` in every image
+   *(proposed: in every base; Amended 2026-12-24, IMG-01, below)*:
    - `exec -i <vm> <launcher>`: a handshake on the launch exec itself. The transport writes
      `<nonce> <expected mac>` and reads one answer line; only `ok <nonce> <expected mac>` lets
      it write the JIT config, which the launcher reads to end of file and hands the runner in
@@ -89,6 +90,33 @@ filling `LaunchStore` is still to be built.
 The consequences above say "OPS-02 builds it" of the launcher in an image. It did not: OPS-02 built
 the image manifest and no launcher. mayfly ships none yet; the card that builds it is IMG-01. No
 decision of this record changes.
+
+## Amended 2026-12-24 (planner, IMG-01): the launcher as built (proposed)
+
+Decision 4 stands, with these refinements from building the program (ADR 0097):
+
+- "in every image" reads **in every base**: mayfly installs its own launcher into the base while it
+  is materialised, so an image needs none.
+- The MAC in every answer is the guest's own, **in lower case**; the expected one is compared
+  without regard to case. Pinned by `mayfly-launcher`'s
+  `tests/contract/launch.rs::should_answer_before_the_config_is_sent_when_the_guest_is_the_expected_one`
+  and `should_answer_launched_when_a_runner_was_launched_whatever_the_mac`.
+- The first line is `<nonce> <expected mac> <length>`, the config's bytes in decimal, 1 to 65536.
+  Another length is refused before any answer, so no secret is sent. After `ok` the launcher reads
+  exactly that many bytes and waits for no end of file. Fewer start nothing, exit 4: a config cut
+  off on its way no longer spends the VM. Pinned by `tests/contract/launch.rs::should_start_nothing_when_the_config_is_missing_or_malformed`
+  and `should_start_the_runner_when_the_host_keeps_stdin_open_after_the_config`. Nothing speaks the
+  older line outside this repository; the transport and the fake change with IMG-01's third part.
+- More exit codes: 4, stdin ended before the whole config; 64, a malformed first line or config; 70,
+  a failure of the launcher, also, before any answer, a guest in which no runner is installed; 78, a
+  launcher outside its place.
+- A guest that holds a recorded exit but no launch marker counts as launched.
+- `status` may add `"supervisor":"gone"` to `running`: no exit code will ever follow.
+- `diagnostics` answers at most the log's last 4 MiB, from the start of a line, behind a line that
+  says it was cut, so the host's bound never drops a log's end.
+- New verbs `version` and `setup` (ADR 0097 decision 7).
+- The config "never reaches an environment" means no host child's and none in the guest but the
+  runner's own.
 
 ## Alternatives considered
 

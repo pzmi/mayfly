@@ -1,0 +1,3 @@
+rule: ARCH-plane-separation
+at: crates/xtask/Cargo.toml
+contains: in-no-plane crate `xtask` reaches guest crate `mayfly-launcher`: xtask -> mayfly-launcher

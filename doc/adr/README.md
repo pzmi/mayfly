@@ -113,3 +113,4 @@ when it lands renumbers its record and every citation of it in the same commit.
 | [0094](0094-split-roles-the-two-planes-as-two-processes-over-a-unix-socket.md) | Split roles: the two planes as two processes over a Unix socket | Accepted |
 | [0095](0095-the-launchd-service-a-launchagent-exit-0-for-what-a-restart-cannot-mend-a-proven-uninstall.md) | The launchd service: a LaunchAgent, exit 0 for what a restart cannot mend, a proven uninstall | Accepted |
 | [0096](0096-releases-the-owner-s-tag-a-draft-with-provenance-a-homebrew-tap.md) | Releases: the owner's tag, a draft with provenance, a Homebrew tap | Proposed |
+| [0097](0097-mayfly-s-own-in-guest-launcher-installed-into-every-base.md) | mayfly's own in-guest launcher, installed into every base | Proposed |

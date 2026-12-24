@@ -150,6 +150,7 @@ fn should_select_the_foundation_crates_when_repository_purity_and_planes_are_rea
         names(&policy, "planes", "data"),
         names(&policy, "planes", "shared"),
         names(&policy, "planes", "both"),
+        names(&policy, "planes", "guest"),
     ];
 
     // then
@@ -160,7 +161,11 @@ fn should_select_the_foundation_crates_when_repository_purity_and_planes_are_rea
             "mayfly-control-domain",
             "mayfly-data-domain",
         ]),
-        sorted(&["mayfly-adapter-tart", "mayfly-composition"]),
+        sorted(&[
+            "mayfly-adapter-tart",
+            "mayfly-composition",
+            "mayfly-launcher",
+        ]),
         sorted(&[
             "mayfly-faultlab",
             "mayfly-fake-tart",
@@ -189,6 +194,35 @@ fn should_select_the_foundation_crates_when_repository_purity_and_planes_are_rea
             "mayfly-testkit-shared",
         ]),
         sorted(&["mayfly-composition", "mayfly-cli", "mayfly-conformance"]),
+        sorted(&["mayfly-launcher"]),
     ];
     assert_eq!(got, want);
+}
+
+/// The seconds of the first `Duration::from_secs(N)` behind `name` in the file at `path`.
+fn seconds(path: &str, name: &str) -> Option<u64> {
+    let text = std::fs::read_to_string(repository_root().join(path)).expect("the file");
+    let (_, rest) = text.split_once(name)?;
+    rest.strip_prefix("Duration::from_secs(")?
+        .split_once(')')?
+        .0
+        .parse()
+        .ok()
+}
+
+#[test]
+fn should_agree_on_the_launch_deadline_when_host_and_guest_state_it() {
+    // given: two crates that may share no code (ADR 0097)
+    let host = "crates/mayfly-composition/src/daemon.rs";
+    let guest = "crates/mayfly-launcher/src/launch.rs";
+
+    // when
+    let stated = [
+        seconds(host, "launch: "),
+        seconds(guest, "const HOST: Duration = "),
+    ];
+
+    // then
+    assert!(stated[0].is_some(), "{host} states no launch deadline");
+    assert_eq!(stated[0], stated[1]);
 }

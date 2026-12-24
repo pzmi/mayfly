@@ -267,6 +267,8 @@ crates/
   mayfly-adapter-link/      inproc and UDS transports for the protocol
   mayfly-composition/       config, wiring, runtime, supervision tree, startup sequence, roles
   mayfly-cli/               binaries `mayflyd` (daemon) and `mayfly` (operator CLI)
+  mayfly-launcher/          the program inside a VM: handshake, runner supervisor, status, log
+                            (ADR 0097); depends on no workspace crate
   mayfly-testkit/           test-only: fake clock, in-memory journal, fake ports, scenario builder
   mayfly-conformance/       test-only: Quint ITF decoding, per-model drivers, replay
   mayfly-fake-tart/         test-only binary: a `tart`-compatible CLI over a state directory
@@ -646,7 +648,8 @@ is delivered by `tart exec -i <exact VM> <fixed in-image launcher>` **on stdin o
 data plane checked that the PID holding the VM's run lock is its shim's child and the instance id
 matches; afterwards the control plane confirms through GitHub that the issued runner id came
 online. The data plane takes the config from an in-memory store by handle, which the link fills,
-and the launcher's contract (verbs, claims, status file) is ADR 0082's. Never interpolated into a shell string, never written to disk unencrypted, never logged.
+and the launcher's contract (verbs, claims, status file) is ADR 0082's; the program is
+`mayfly-launcher` (ADR 0097, Proposed; not yet installed into a base). Never interpolated into a shell string, never written to disk unencrypted, never logged.
 The runner is baked into the image at a pinned, SHA-checked version with self-update off; expiry
 trips the pool's breaker with reason `runner_version` (ADR 0030). Runner exit after a restart is
 read from the launcher's status and GitHub, not from `tart run`. Runner diagnostics are exported

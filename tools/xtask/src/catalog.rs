@@ -60,6 +60,13 @@ pub const CATALOG: &[Check] = &[
         "FND-04",
         true,
     ),
+    row(
+        "guest-launcher",
+        "static",
+        "cargo build --locked --release -p mayfly-launcher --target aarch64-unknown-linux-musl (after a rustup target preflight; then the file must be a static aarch64 program)",
+        "IMG-01",
+        true,
+    ),
     row("docs", "static", "cargo xtask adr index", "ARCH-01", true),
     row(
         "unit-tests",

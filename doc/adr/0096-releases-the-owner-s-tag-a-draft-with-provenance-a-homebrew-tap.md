@@ -4,7 +4,7 @@ Date: 2026-12-24
 
 ## Status
 
-Proposed
+Proposed, amendment proposed 2026-12-24
 
 ## Context
 
@@ -35,7 +35,8 @@ target is macOS arm64, and only the owner tags.
    with its own SBOM, since the linked sets differ. The SBOM and the notices are written by xtask
    from what `cargo tree` resolves for `mayfly-cli` and `cargo metadata` describes, and the
    release refuses a linked set other than the build compiled, so no further tool runs in the
-   release path.
+   release path. *(Proposed: the archives also carry the guest launchers; Amended 2026-12-24
+   below.)*
 6. **The jobs that attest or publish build nothing**: they download the assembled files and use
    only GitHub's own actions and the runner's `gh`, `jq` and `sha256sum`, in the `release`
    environment. No job restores a cache.
@@ -76,6 +77,13 @@ not the product's target (5).
 - Pinned by `tools/xtask/src/release/workflow_tests.rs` and the tests of
   `tools/xtask/src/release/`. Implemented by OPS-03. No release has been made, so what only
   GitHub or a Mac can show is unverified.
+
+## Amended 2026-12-24 (planner, IMG-01): the archives carry the guest launchers (proposed)
+
+Decision 5's archives gain `libexec/mayfly/guest/<guest>/launcher` and a list of the files' SHA-256
+(ADR 0097 decision 8): the macOS archive for macOS and Linux guests, the Linux archive for Linux
+guests. The macOS job builds both, the Linux one by the cross-link the gate already runs. The
+launchers' linked crates join the SBOM and the notices. Planned under IMG-01, not built.
 
 ## Alternatives considered
 

@@ -1,2 +1,7 @@
 [alias]
 xtask = "run --locked --package xtask --"
+
+# The Linux guest's launcher (ADR 0097): a static program, linked by the linker that comes with the
+# toolchain, so building it needs no C toolchain for the target on any host.
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"

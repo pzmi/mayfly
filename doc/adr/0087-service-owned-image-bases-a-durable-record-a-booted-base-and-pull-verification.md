@@ -6,7 +6,8 @@ Date: 2026-11-11
 
 Accepted (owner, 2026-11-11), after the owner's review of the first draft and two
 independent reviews of its implementation. Amended 2026-11-12 (owner, DP-07F): a symlink on
-the way to `TART_HOME` is followed when trusted; see the amendment below.
+the way to `TART_HOME` is followed when trusted; see the amendment below. Amendment proposed
+2026-12-24 (planner, IMG-01): the launcher is installed into the base.
 
 ## Context
 
@@ -86,7 +87,8 @@ from a terminal as their own user and stops it with Ctrl-C; nothing is auto-star
    absent from a complete listing) → Cloning (`tart clone <repo>@<digest> <base>`) → Customizing
    (its own MAC by `tart set --random-mac` and its file identity recorded; the clone's files
    verified against the manifest before the first boot; one boot under the per-VM shim; the runner
-   installed and checked through `tart exec`) → Verifying (stopped) → Ready (the final fingerprint
+   installed and checked through `tart exec` *(proposed: the launcher first; Amended 2026-12-24
+   below)*) → Verifying (stopped) → Ready (the final fingerprint
    recorded) → Retiring → deleted; plus Quarantined. **Ready is written only after the stop, the
    runner check and the final fingerprint.** Crash recovery is by observation, from what persists:
 
@@ -156,7 +158,8 @@ from a terminal as their own user and stops it with Ctrl-C; nothing is auto-star
    a managed `mf-*` name or an `mfb-*` base name, never anything else; the boot ends by `tart stop`.
 10. **The runner is installed by the launcher**: `tart exec <base> <launcher> install-runner
     <version> <sha256>` (ADR 0082's launcher gains the verb), which checks the package against the
-    pinned checksum and answers the version it installed; the adapter compares it.
+    pinned checksum and answers the version it installed; the adapter compares it. *(Proposed: the
+    launcher is mayfly's own, installed just before; Amended 2026-12-24 below.)*
 11. **The `ImageStore` port's `list`** reports the verified, unchanged images and only the Ready
     bases that pass the clone proof, with their guest (macOS or Linux); any other `mfb-*` VM is
     counted by the ledger from the inventory, in full (DP-06F), so each base is counted once.
@@ -228,6 +231,16 @@ The rest of the layout rule (owners, modes, the ancestor rule, `O_NOFOLLOW` on e
 file) is unchanged. Pinned by `mayfly-adapter-tart`'s
 `verify::tests::should_follow_only_a_trusted_link_in_a_safe_directory_when_given_their_facts`
 and `tests/tart/images.rs::should_follow_only_trusted_links_when_checking_a_private_directory`.
+
+## Amended 2026-12-24 (planner, IMG-01): the launcher is installed into the base (proposed)
+
+Decision 4's `Customizing` gains a step between the boot and the runner: mayfly writes its own
+launcher into the base through `tart exec`, has it make its directories (`setup`) and compares the
+SHA-256 it answers with the file that was sent. Decision 10's `<launcher>` is that one, not one the
+image brought. The step is inside `Customizing`, so the crash table is unchanged: a base that died
+in it is never cloned from. A base records its launcher's SHA-256, and a Ready base that holds
+another than mayfly ships is retired and rebuilt under decision 6's rules. The reason is ADR 0097:
+an operator needs no image, registry or credentials of their own. Planned under IMG-01, not built.
 
 ## Upstream Tart proposals (listed, not filed)
 

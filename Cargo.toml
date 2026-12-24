@@ -15,6 +15,7 @@ members = [
     "crates/mayfly-adapter-link",
     "crates/mayfly-composition",
     "crates/mayfly-cli",
+    "crates/mayfly-launcher",
     "crates/mayfly-testkit",
     "crates/mayfly-testkit-shared",
     "crates/mayfly-testkit-data",

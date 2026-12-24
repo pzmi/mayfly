@@ -10,6 +10,7 @@ Amended 2026-12-22 (owner, ADR 0094): decision 3, for the split roles: under
 `--role control` a link that ends, at any point, is followed by the wait for the next data plane.
 Amended 2026-12-23 (owner): decision 8, the configuration file, a file's owner and the folders.
 Amended 2026-12-23 (owner, OPS-01, ADR 0095): decision 5, the macOS service's state directory.
+Amendment proposed 2026-12-24 (planner, IMG-01, ADR 0097): decision 6, `[launcher] sha256` optional.
 
 ## Context
 
@@ -137,7 +138,8 @@ Numbered on from the decisions above.
    refused, every problem named with its field and its fix): `schema`, `provider = "tart"`,
    `os`, `arch = "arm64"` (the host requirement of schema 1: Tart runs arm64 guests on Apple
    silicon), `source = "<repository>@sha256:<64 hex>"`, `revision`, `[runner] version sha256`,
-   `[launcher] sha256`, `[capabilities] guest_agent = true`. A tag-only source, a tag beside the
+   `[launcher] sha256` *(proposed: optional; Amended 2026-12-24 below)*,
+   `[capabilities] guest_agent = true`. A tag-only source, a tag beside the
    digest and any other digest form are refused (ADR 0039: never by tag); an image without the
    guest agent is refused (ADR 0038). A later requirement is a new key, which an older build
    refuses.
@@ -225,6 +227,15 @@ Numbered on from the decisions above.
   control plane reads them.
 - Several repositories per deployment: the image store and its directives name one; a protocol
   change for a case no operator has asked for.
+
+### Amended 2026-12-24 (planner, IMG-01): the launcher pin is optional (proposed)
+
+Decision 6 requires `[launcher] sha256`, the hash of a launcher the image holds, which nothing
+compares. With mayfly's own launcher installed into every base (ADR 0097) the image holds none that
+matters. The key becomes an optional pin: absent, the launcher mayfly ships is used and recorded
+with the base; present, it must equal the shipped one for that guest's system, or `mayflyd` refuses
+to start under decision 7, naming both hashes. A manifest written before stays readable. Planned
+under IMG-01, not built.
 
 ## The GitHub side (RT-07, 2026-11-13)
 

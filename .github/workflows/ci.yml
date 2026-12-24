@@ -155,11 +155,11 @@ jobs:
         with:
           job: cross
 
-      - name: Install the macOS target
-        run: rustup target add aarch64-apple-darwin
+      - name: Install the macOS and the Linux guest target
+        run: rustup target add aarch64-apple-darwin aarch64-unknown-linux-musl
 
       - name: Cross check
-        run: cargo xtask check --only cross-check
+        run: cargo xtask check --only cross-check,guest-launcher
 
       - name: Save caches (main only)
         uses: ./.github/actions/save-rust-cache

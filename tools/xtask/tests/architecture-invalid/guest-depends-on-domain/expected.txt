@@ -1,0 +1,4 @@
+rule: ARCH-plane-separation
+at: crates/mayfly-launcher/Cargo.toml
+contains: guest crate `mayfly-launcher` reaches shared crate `mayfly-domain`: mayfly-launcher -> mayfly-domain
+only: true

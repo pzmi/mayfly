@@ -28,7 +28,7 @@ pull requests and by hand. A test in `tools/xtask/src/check.rs`
 |:--|:--|:--|
 | `architecture` | Architecture and policy | `check --only architecture` |
 | `static` | Static quality | `check --only fmt-check,clippy,docs` (docs: the ADR index matches the ADR files), after `doctor` has asserted every pinned tool a `check` stage needs (Node 22 and the locked Quint included) |
-| `cross` | Cross check (aarch64-apple-darwin) | `check --only cross-check` (Clippy over every target for the macOS target, warnings denied) |
+| `cross` | Cross check (aarch64-apple-darwin) | `check --only cross-check,guest-launcher` (Clippy over every target for the macOS target, warnings denied; then the launcher for Linux guests links as one static aarch64 file, ADR 0097) |
 | `tests` | Tests | `check --only unit-tests,integration-tests,doctests` (nextest under the `ci` profile, the end-to-end binaries left to `e2e`; doctests on `cargo test --doc`) |
 | `e2e` | End to end (Linux) | `check --only e2e-tests,awkward-tests` (the `tests/e2e_*` binaries under nextest's `ci` profile: the built `mayflyd` and `mayfly` against fake-tart, the fake GitHub and the fake registry, Linux only; then every test that touches the operating system again, as a user other than root, under umask 002, with `TMPDIR` behind a link root owns, VER-12) |
 | `formal` | Formal models (Quint) | `check --only formal-typecheck,formal-test,formal-freshness,conformance-replay` (typecheck every `formal/*.qnt`, run each registered model's Quint tests, check the committed regression traces are fresh and replay them with seeded generated traces through the conformance drivers; Node 22 and `npm ci --prefix formal` first) |

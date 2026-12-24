@@ -1325,6 +1325,16 @@ name = "mayfly-faultlab"
 version = "0.1.0"
 
 [[package]]
+name = "mayfly-launcher"
+version = "0.1.0"
+dependencies = [
+ "mayfly-testkit-shared",
+ "rustix",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "mayfly-protocol"
 version = "0.1.0"
 dependencies = [

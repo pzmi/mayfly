@@ -21,6 +21,7 @@ mod conformance;
 mod coverage;
 mod formal;
 mod formal_verify;
+mod guest_launcher;
 mod hw01;
 mod land;
 mod process;

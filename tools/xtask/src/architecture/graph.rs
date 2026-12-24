@@ -227,6 +227,11 @@ pub fn check(
 /// crates (`mayfly-testkit-shared` and the kernel; ADR 0019, amended 2026-11-09): not on a
 /// plane's kit, `mayfly-conformance` or a fake, so a kernel test never drives either plane.
 /// Pinned by `should_report_plane_separation_when_a_shared_crate_dev_depends_outside_shared`.
+/// A guest crate's dev edges follow the same rule, and its production edges reach no workspace
+/// crate at all (ADR 0097), pinned by
+/// `should_report_plane_separation_when_host_and_guest_reach_each_other`. A crate in no plane (a
+/// tool, a fake) may see every plane but the guest's, pinned by
+/// `should_report_plane_separation_when_a_crate_in_no_plane_reaches_the_guest`.
 fn check_plane_closure(
     policy: &Policy,
     graph: &Graph,
@@ -234,32 +239,32 @@ fn check_plane_closure(
     at: &dyn Fn(&str) -> String,
 ) -> Vec<Diagnostic> {
     let from = graph.name_of(start);
-    let Some(plane) = policy.planes.of(from) else {
-        return Vec::new();
-    };
-    let forbidden = plane.forbidden();
+    let plane = policy.planes.of(from);
+    let forbidden = forbidden_to(plane);
+    let kind_of = plane_label(plane);
     if forbidden.is_empty() {
         return Vec::new();
     }
+    let shared_kit_only = matches!(plane, Some(Plane::Shared | Plane::Guest));
     let mut out = Vec::new();
     let mut paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut queue = VecDeque::new();
     for (to, kind) in graph.edges_from(start) {
-        if plane == Plane::Shared && *kind == Kind::Dev && graph.is_member(to) {
+        if shared_kit_only && *kind == Kind::Dev && graph.is_member(to) {
             let name = graph.name_of(to);
             let target = policy.planes.of(name);
             if target != Some(Plane::Shared) {
                 out.push(Diagnostic::new(
                     Rule::PlaneSeparation,
                     format!(
-                        "shared crate `{from}` dev-depends on `{name}` ({}): a shared crate's tests use only shared crates, such as mayfly-testkit-shared (ADR 0019)",
-                        target.map_or("in no plane".to_owned(), |p| format!("{} plane", p.key()))
+                        "{kind_of} `{from}` dev-depends on `{name}` ({}): a {kind_of}'s tests use only shared crates, such as mayfly-testkit-shared (ADR 0019)",
+                        target.map_or("in no plane".to_owned(), |p| format!("{} plane", p.key())),
                     ),
                     at(from),
                 ));
             }
         }
-        let first_hop = *kind != Kind::Dev || plane != Plane::Shared;
+        let first_hop = *kind != Kind::Dev || !shared_kit_only;
         if first_hop && !paths.contains_key(to) {
             paths.insert(to.clone(), vec![start.to_owned(), to.clone()]);
             queue.push_back(to.clone());
@@ -288,8 +293,7 @@ fn check_plane_closure(
         out.push(Diagnostic::new(
             Rule::PlaneSeparation,
             format!(
-                "{} crate `{from}` reaches {} crate `{to}`: {} (dev edges count for the first hop, ADR 0019)",
-                plane.key(),
+                "{kind_of} `{from}` reaches {} crate `{to}`: {} (dev edges count for the first hop, ADR 0019)",
                 reached.key(),
                 render_path(&names)
             ),
@@ -299,9 +303,23 @@ fn check_plane_closure(
     out
 }
 
+/// The planes a crate of `plane` must never reach. One in no plane is held only from the guest's:
+/// nothing on the host may share code with the program inside a VM (ADR 0097).
+fn forbidden_to(plane: Option<Plane>) -> &'static [Plane] {
+    plane.map_or(&[Plane::Guest], Plane::forbidden)
+}
+
+/// What a diagnostic calls a crate of `plane`.
+fn plane_label(plane: Option<Plane>) -> String {
+    plane.map_or_else(
+        || "in-no-plane crate".to_owned(),
+        |plane| format!("{} crate", plane.key()),
+    )
+}
+
 /// `ARCH-plane-separation` over the policy itself: every production crate is in exactly one
 /// `[planes]` list once any is given, and the allowlist closure (normal and build) of a
-/// control, data or shared crate holds no crate of a forbidden plane, so the policy cannot
+/// crate, in a plane or in none, holds no crate of a plane forbidden to it, so the policy cannot
 /// even permit a crossing that the resolved graph would then follow.
 fn check_policy_planes(policy: &Policy) -> Vec<Diagnostic> {
     let mut out = Vec::new();
@@ -334,7 +352,7 @@ fn check_policy_planes(policy: &Policy) -> Vec<Diagnostic> {
             out.push(Diagnostic::new(
                 Rule::PlaneSeparation,
                 format!(
-                    "production crate `{name}` is in no `[planes]` list (control, data, shared or both)"
+                    "production crate `{name}` is in no `[planes]` list (control, data, shared, both or guest)"
                 ),
                 POLICY_FILE,
             ));
@@ -349,21 +367,27 @@ fn check_policy_planes(policy: &Policy) -> Vec<Diagnostic> {
                 .extend(deps.iter().map(String::as_str));
         }
     }
-    for (plane, list) in planes.lists() {
-        for name in list {
-            for (to, path) in policy_paths(&adjacency, name) {
-                if let Some(reached) = planes.of(to).filter(|p| plane.forbidden().contains(p)) {
-                    out.push(Diagnostic::new(
-                        Rule::PlaneSeparation,
-                        format!(
-                            "`[dependencies]` lets {} crate `{name}` reach {} crate `{to}`: {}",
-                            plane.key(),
-                            reached.key(),
-                            render_path(&path)
-                        ),
-                        POLICY_FILE,
-                    ));
-                }
+    let in_none = adjacency
+        .keys()
+        .filter(|name| planes.of(name).is_none())
+        .map(|name| (None, *name));
+    let placed = planes
+        .lists()
+        .into_iter()
+        .flat_map(|(plane, list)| list.iter().map(move |name| (Some(plane), name.as_str())));
+    for (plane, name) in placed.chain(in_none) {
+        for (to, path) in policy_paths(&adjacency, name) {
+            if let Some(reached) = planes.of(to).filter(|p| forbidden_to(plane).contains(p)) {
+                out.push(Diagnostic::new(
+                    Rule::PlaneSeparation,
+                    format!(
+                        "`[dependencies]` lets {} `{name}` reach {} crate `{to}`: {}",
+                        plane_label(plane),
+                        reached.key(),
+                        render_path(&path)
+                    ),
+                    POLICY_FILE,
+                ));
             }
         }
     }
@@ -567,6 +591,82 @@ both = ["drive"]
     }
 
     #[test]
+    fn should_report_plane_separation_when_host_and_guest_reach_each_other() {
+        // given: the guest crate reaches the kernel and drives a plane from its tests, and the
+        // root links the guest crate; its dev edge to a shared crate alone would be legal
+        let text = PLANES
+            .replace(
+                "\"kernel\", \"cp\", \"dp\"]\ntest_only",
+                "\"kernel\", \"cp\", \"dp\", \"vm\", \"root\"]\ntest_only",
+            )
+            .replace(
+                "both = [\"drive\"]",
+                "both = [\"drive\", \"root\"]\nguest = [\"vm\"]",
+            );
+        let policy = policy::parse(&text).unwrap();
+        let mut graph = Graph::default();
+        for name in ["kernel", "cp", "kit", "vm", "root"] {
+            graph.add_node(name, name, true);
+        }
+        graph.add_edge("vm", "kernel", Kind::Normal);
+        graph.add_edge("vm", "kernel", Kind::Dev);
+        graph.add_edge("vm", "kit", Kind::Dev);
+        graph.add_edge("root", "vm", Kind::Normal);
+
+        // when
+        let mut got: Vec<String> = check(&policy, &graph, &BTreeMap::new())
+            .into_iter()
+            .filter(|d| d.rule == Rule::PlaneSeparation)
+            .map(|d| d.message)
+            .collect();
+        got.sort();
+
+        // then
+        assert_eq!(
+            got,
+            [
+                "both crate `root` reaches guest crate `vm`: root -> vm (dev edges count for the first hop, ADR 0019)",
+                "guest crate `vm` dev-depends on `kit` (control plane): a guest crate's tests use only shared crates, such as mayfly-testkit-shared (ADR 0019)",
+                "guest crate `vm` reaches shared crate `kernel`: vm -> kernel (dev edges count for the first hop, ADR 0019)",
+            ]
+        );
+    }
+
+    #[test]
+    fn should_report_plane_separation_when_a_crate_in_no_plane_reaches_the_guest() {
+        // given: a tool that may use both planes, and links the guest crate from its tests
+        let text = PLANES.replace(
+            "[planes]\n",
+            "tool = [\"cp\", \"vm\"]\n[planes]\nguest = [\"vm\"]\n",
+        );
+        let policy = policy::parse(&text).unwrap();
+        let mut graph = Graph::default();
+        for name in ["cp", "vm", "tool"] {
+            graph.add_node(name, name, true);
+        }
+        graph.add_edge("tool", "cp", Kind::Normal);
+        graph.add_edge("tool", "vm", Kind::Dev);
+
+        // when
+        let mut got: Vec<String> = check(&policy, &graph, &BTreeMap::new())
+            .into_iter()
+            .filter(|d| d.rule == Rule::PlaneSeparation)
+            .map(|d| d.message)
+            .filter(|message| message.contains("tool"))
+            .collect();
+        got.sort();
+
+        // then
+        assert_eq!(
+            got,
+            [
+                "`[dependencies]` lets in-no-plane crate `tool` reach guest crate `vm`: tool -> vm",
+                "in-no-plane crate `tool` reaches guest crate `vm`: tool -> vm (dev edges count for the first hop, ADR 0019)",
+            ]
+        );
+    }
+
+    #[test]
     fn should_report_plane_separation_when_the_policy_lets_a_plane_reach_the_other() {
         // given
         let text = PLANES
@@ -590,7 +690,7 @@ both = ["drive"]
             [
                 "`[dependencies]` lets data crate `dp` reach control crate `cp`: dp -> kit -> cp",
                 "`[dependencies]` lets data crate `dp` reach control crate `kit`: dp -> kit",
-                "production crate `loose` is in no `[planes]` list (control, data, shared or both)",
+                "production crate `loose` is in no `[planes]` list (control, data, shared, both or guest)",
             ]
         );
     }

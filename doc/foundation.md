@@ -46,12 +46,13 @@ from the policy, or listed but absent, fails the checker.
 | **application** (production) | `mayfly-control`, `mayfly-data` | yes |
 | **adapter** (production) | CP: `mayfly-adapter-sqlite`, `mayfly-adapter-github`, `mayfly-adapter-secrets`; DP: `mayfly-adapter-tart` (with the guest transport, ADR 0082), `mayfly-adapter-host`; plane-neutral: `mayfly-adapter-link` | yes |
 | **root** (production) | `mayfly-composition`, `mayfly-cli` | yes |
+| **guest** (production) | `mayfly-launcher`, the program inside a VM (ADR 0097) | shipped beside it, never linked |
 | **test_only** | `mayfly-testkit`, `mayfly-testkit-shared`, `mayfly-testkit-data`, `mayfly-conformance`, `mayfly-fake-tart`, `mayfly-fake-github` | never |
 | **tool_only** | `xtask`, `mayfly-faultlab` (the package in `tools/faultlab`) | never |
 | **fuzz_only** | `mayfly-fuzz` (own workspace under `fuzz/`) | never |
 
 `[workspace]` holds the categories as `production`, `test_only`, `tool_only` and `fuzz_only`
-(pure, application, adapter and root are all `production`; the role lists of §2.3 tell them
+(pure, application, adapter, root and guest are all `production`; the role lists of §2.3 tell them
 apart).
 
 Plane membership is a second, orthogonal attribute, held in `[planes]` (ADR 0019). Every
@@ -64,6 +65,7 @@ closure stays; tools and the independent oracles are in none.
 | **data** | `mayfly-data-domain`, `mayfly-data`, `mayfly-adapter-tart`, `mayfly-adapter-host`, `mayfly-testkit-data` (the data plane's test kit) |
 | **shared** | `mayfly-domain`, `mayfly-protocol`, `mayfly-adapter-link`, `mayfly-testkit-shared` (the shared test kit) |
 | **both** (sees CP and DP) | `mayfly-composition`, `mayfly-cli` (through composition), `mayfly-conformance` |
+| **guest** (runs inside a VM, ADR 0097) | `mayfly-launcher` |
 
 `mayfly-fuzz` sees both planes too; it lives outside the root workspace and its policy entry
 is checked by `ARCH-fuzz-crate`. A repository test
@@ -89,8 +91,9 @@ workspace crates (`[dependencies.normal]`). They are plan §4's diagram written 
 | `mayfly-adapter-tart` | `mayfly-domain`, `mayfly-data` |
 | `mayfly-adapter-host` | `mayfly-domain`, `mayfly-data` |
 | `mayfly-adapter-link` | `mayfly-domain`, `mayfly-protocol` |
-| `mayfly-composition` | every production crate except `mayfly-cli` |
+| `mayfly-composition` | every production crate except `mayfly-cli` and `mayfly-launcher` |
 | `mayfly-cli` | `mayfly-composition` |
+| `mayfly-launcher` | — (no workspace crate; ADR 0097) |
 | `mayfly-testkit` | `mayfly-domain`, `mayfly-protocol`, `mayfly-control-domain`, `mayfly-control`, `mayfly-testkit-shared` (ADR 0019; the child-environment probe, ADR 0058) |
 | `mayfly-testkit-shared` | — (no workspace crate; ADR 0019) |
 | `mayfly-testkit-data` | `mayfly-domain`, `mayfly-protocol`, `mayfly-data-domain`, `mayfly-data` (ADR 0019) |
@@ -109,7 +112,10 @@ Rules over the table:
    its normal, build and dev edges as the first hop, then normal and build edges, reach no crate
    of the other plane; from a shared crate, normal and build edges reach neither plane, and its
    dev edges target only shared crates (`mayfly-testkit-shared` and the kernel; never a plane's
-   kit, `mayfly-conformance` or a fake: ADR 0019, amended 2026-11-09). Only the *both* row of
+   kit, `mayfly-conformance` or a fake: ADR 0019, amended 2026-11-09). A guest crate's normal and
+   build edges reach no crate of any other plane, no other crate reaches it, one in no plane (a
+   tool, a fake) included, and its dev edges
+   follow the shared crates' rule (ADR 0097). Only the *both* row of
    §2.1 sees both planes. The adapters of one plane never name a sibling adapter, composition
    or the CLI (`ARCH-layer-isolation`).
 3. **Dev edges.** A dev-dependency may target a test_only crate or a crate already in the
@@ -205,7 +211,7 @@ executor. `serde` derive is permitted in `mayfly-protocol` and `mayfly-control-d
 journal shapes); `mayfly-domain` may derive it too, validating types only through their parsers (ADR 0017).
 
 **Process authority** (`ARCH-process-authority`): only the production crates in
-`[purity] process_authority` — `mayfly-adapter-tart` and `mayfly-composition` — and one module beyond them, `mayfly-adapter-secrets::command` (the
+`[purity] process_authority` — `mayfly-adapter-tart`, `mayfly-composition` and, inside the guest, `mayfly-launcher` (ADR 0097) — and one module beyond them, `mayfly-adapter-secrets::command` (the
 `exec:` and Keychain runner; the checker's `PROCESS_MODULES`, ADR 0058), name `std::process` (beyond `ExitCode` and `Termination`),
 `std::os::{unix,linux}::process`, `tokio::process`, `async_process`, `rustix::process`,
 `nix::{unistd, sys::signal}` or `duct`, also through another crate's re-export. Test-only and
@@ -250,6 +256,7 @@ v0.x; a crate enters the policy only in the commit of the task that first uses i
 | `mayfly-adapter-link` | `tokio` (`net`, `io-util`, `sync`), `serde_json`, `tracing`, `thiserror` |
 | `mayfly-composition` | `tokio` (`rt-multi-thread`, `signal`, `net`, `time`, `process`), `tokio-util`, `tracing`, `tracing-subscriber` (`json`, `env-filter`), `toml`, `serde`, `thiserror` |
 | `mayfly-cli` | `clap` (`derive`), `serde_json`, `anyhow` |
+| `mayfly-launcher` | `rustix` (`event`, `process`, `time`), `sha2` (ADR 0097) |
 | `mayfly-testkit` | `serde_json` (golden fixtures) |
 | `mayfly-testkit-shared` | `serde_json` (raw link frames), `tokio` (`rt`, `time`, `test-util`: the link suite's paused-clock runtime) |
 | `mayfly-testkit-data` | `tokio` (`sync`: shared fake state, held calls, the fake clock) |
@@ -326,6 +333,7 @@ control = [ ... ]
 data    = [ ... ]
 shared  = [ ... ]
 both    = [ ... ]
+guest   = [ ... ]
 
 [planes.vocabulary]           # names one plane owns (ARCH-plane-vocabulary)
 control = ["Journal", "MemoryJournal", "AggregateStore", "UnitOfWork", "ProjectionSpec",
@@ -404,7 +412,7 @@ the same table). Path rules read production code unless the row says otherwise.
 | `ARCH-source-parse` | a reachable file that does not parse, a missing module file, a non-literal `include!`/`#[path]` | FND-02 |
 | `ARCH-foreign-source` | a target root, `#[path]` module or `include!` resolving outside the package directory; a production crate's `include_str!`/`include_bytes!` of a file outside it, or through a path that is not one string literal | ARCH-01 (data includes from ARCH-02, non-literal paths from ARCH-03) |
 | `ARCH-include-macro` | `include!`, `include_str!` or `include_bytes!` reached under another name (a `use` of `std`/`core::include*`, with or without `as`), or `include!` inside a macro's tokens (a `macro_rules!` body, another macro's arguments), in any crate | ARCH-02 |
-| `ARCH-plane-separation` | §2.2 rule 2 (a shared crate's dev edges included) and the `[planes]` completeness of §3.1 | ARCH-01 (shared dev edges from ARCH-02) |
+| `ARCH-plane-separation` | §2.2 rule 2 (a shared or guest crate's dev edges included) and the `[planes]` completeness of §3.1 | ARCH-01 (shared dev edges from ARCH-02) |
 | `ARCH-plane-vocabulary` | a crate naming or declaring (struct, enum, union, trait, type, fn, mod, const, static, macro, associated item) a word another plane owns (`[planes.vocabulary]`): a CP word in a data or shared crate, a DP word in a control or shared crate; production and test code, through any crate | ARCH-01 (declarations from ARCH-02) |
 | `ARCH-domain-purity` | §2.3 in a `[purity] pure` crate; in its test code, an `env!`/`option_env!` other than `env!("CARGO_MANIFEST_DIR")`/`env!("CARGO_PKG_*")` | FND-02 (widened by ARCH-01, ARCH-02, ARCH-03) |
 | `ARCH-pure-clippy-config` | a pure crate without its `clippy.toml`, with a `.clippy.toml` shadowing it, missing a required `disallowed-methods`/`disallowed-types`/`disallowed-macros` entry or setting `allow-invalid`; a Cargo configuration's `[env]` setting `CLIPPY_CONF_DIR` (§2.3, the semantic layer) | ARCH-02 (macros from ARCH-03) |
@@ -755,11 +763,12 @@ boundaries), not as an object model.
    `tests/e2e_*` binaries, Linux; E2E-01; and `awkward-tests`, VER-12); `formal` (the Quint stages and
    `conformance-replay`); `security` (deny, secrets,
    workflows, action-pins); `coverage` (`coverage`, `changed-lines`, full history); `macos` (native build and tests on arm64 with
-   `RUSTFLAGS=-D warnings`, `test --only platform-tests`); `cross` (`check --only cross-check`:
+   `RUSTFLAGS=-D warnings`, `test --only platform-tests`); `cross` (`check --only cross-check,guest-launcher`:
    `cargo clippy --locked --workspace --all-targets --features
    mayfly-adapter-tart/real-tart,mayfly-adapter-secrets/real-keychain --target
    aarch64-apple-darwin -- -D warnings` from Linux, so macOS-only code, the hardware lane's
-   gated tests included, is linted, not just compiled). A later stage joins a job in the
+   gated tests included, is linted, not just compiled; then the launcher for Linux guests links as
+   one static file, ADR 0097). A later stage joins a job in the
    commit of the task that brings it.
 2. **One aggregate job, `required`**, runs `if: always()`, needs every other job of `ci.yml`, and
    fails unless every result is `success` (skipped and cancelled fail), with the one exception of
@@ -893,7 +902,8 @@ steers the build (`CLIPPY_CONF_DIR`, `RUSTC_WRAPPER`, `RUSTFLAGS` other than `-D
 | `cargo xtask set-version X.Y.Z` | the workspace version, path dependencies' versions and `Cargo.lock`, all or none | OPS-03 |
 
 Stages of `check` in order (each a catalog row): `fmt-check`, `architecture`, `clippy`,
-`cross-check` (Clippy for `aarch64-apple-darwin`, every target, warnings denied), `docs` (the
+`cross-check` (Clippy for `aarch64-apple-darwin`, every target, warnings denied), `guest-launcher` (the launcher
+for Linux guests builds as one static `aarch64-unknown-linux-musl` file, IMG-01), `docs` (the
 ADR index matches the ADR files, the same code as `cargo xtask adr index`), `unit-tests`,
 `integration-tests`, `doctests`, `e2e-tests`,
 `awkward-tests` (ver §2 rule 6), `formal-typecheck`, `formal-test`,

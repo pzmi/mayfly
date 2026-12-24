@@ -50,6 +50,8 @@ pub enum Plane {
     Shared,
     /// Sees both planes: composition, the CLI, conformance.
     Both,
+    /// Runs inside a VM, not on the host: the launcher (ADR 0097).
+    Guest,
 }
 
 impl Plane {
@@ -60,17 +62,21 @@ impl Plane {
             Self::Data => "data",
             Self::Shared => "shared",
             Self::Both => "both",
+            Self::Guest => "guest",
         }
     }
 
     /// The planes a crate of this plane must never reach, by any edge kind or name: the other
-    /// plane for a plane crate, both planes for a shared crate.
+    /// plane for a plane crate, both planes for a shared crate. The guest plane and the rest never
+    /// reach each other: host and guest share a contract of bytes, never code (ADR 0097). Pinned
+    /// by `should_report_plane_separation_when_host_and_guest_reach_each_other`.
     pub fn forbidden(self) -> &'static [Plane] {
         match self {
-            Self::Control => &[Self::Data],
-            Self::Data => &[Self::Control],
-            Self::Shared => &[Self::Control, Self::Data],
-            Self::Both => &[],
+            Self::Control => &[Self::Data, Self::Guest],
+            Self::Data => &[Self::Control, Self::Guest],
+            Self::Shared => &[Self::Control, Self::Data, Self::Guest],
+            Self::Both => &[Self::Guest],
+            Self::Guest => &[Self::Control, Self::Data, Self::Shared, Self::Both],
         }
     }
 }
@@ -92,6 +98,9 @@ pub struct Planes {
     /// Crates that see both planes.
     #[serde(default)]
     pub both: Vec<String>,
+    /// Crates that run inside a VM.
+    #[serde(default)]
+    pub guest: Vec<String>,
     /// `[planes.vocabulary]`: names that belong to one plane only.
     #[serde(default)]
     pub vocabulary: Vocabulary,
@@ -99,12 +108,13 @@ pub struct Planes {
 
 impl Planes {
     /// Each plane with its list, in a fixed order.
-    pub fn lists(&self) -> [(Plane, &Vec<String>); 4] {
+    pub fn lists(&self) -> [(Plane, &Vec<String>); 5] {
         [
             (Plane::Control, &self.control),
             (Plane::Data, &self.data),
             (Plane::Shared, &self.shared),
             (Plane::Both, &self.both),
+            (Plane::Guest, &self.guest),
         ]
     }
 
@@ -142,7 +152,7 @@ impl Vocabulary {
         match plane {
             Plane::Control => &self.control,
             Plane::Data => &self.data,
-            Plane::Shared | Plane::Both => &[],
+            Plane::Shared | Plane::Both | Plane::Guest => &[],
         }
     }
 }
@@ -421,7 +431,10 @@ mod tests {
         assert_eq!(policy.planes.of("x"), None);
         assert_eq!(policy.planes.vocabulary.of(Plane::Control), ["Journal"]);
         assert_eq!(policy.purity.pure, ["a"]);
-        assert_eq!(Plane::Shared.forbidden(), [Plane::Control, Plane::Data]);
+        assert_eq!(
+            Plane::Shared.forbidden(),
+            [Plane::Control, Plane::Data, Plane::Guest]
+        );
     }
 
     #[test]

@@ -9,7 +9,9 @@
 use std::process::Command;
 
 use crate::process::{Stage, finish, run_report};
-use crate::{adr, conformance, coverage, formal, quick, repo, security, test, tools};
+use crate::{
+    adr, conformance, coverage, formal, guest_launcher, quick, repo, security, test, tools,
+};
 
 /// The product's target (D2): linted from Linux so a macOS-only compile error or warning is
 /// caught before the native `macos` job.
@@ -18,6 +20,24 @@ const DARWIN_TARGET: &str = "aarch64-apple-darwin";
 /// Whether `rustup target list --installed` output names `target`.
 fn target_installed(list: &str, target: &str) -> bool {
     list.lines().any(|line| line.trim() == target)
+}
+
+/// Fails with the command that installs it when rustup's toolchain for `root` lacks `target`, never
+/// a skip (D15): a preflight rather than cargo's own "can't find crate for `core`", so the fix is
+/// obvious. Pinned by `should_detect_an_installed_target_when_rustup_lists_it`.
+pub(crate) fn require_target(root: &std::path::Path, target: &str) -> Result<(), String> {
+    let out = Command::new("rustup")
+        .args(["target", "list", "--installed"])
+        .current_dir(root)
+        .output()
+        .map_err(|err| format!("cannot run rustup: {err}"))?;
+    if target_installed(&String::from_utf8_lossy(&out.stdout), target) {
+        Ok(())
+    } else {
+        Err(format!(
+            "target {target} missing: run 'rustup target add {target}'"
+        ))
+    }
 }
 
 /// The arguments of the `cross-check` stage: Clippy with warnings denied over every target of
@@ -63,28 +83,12 @@ const CROSS_CHECK_ENV: &[(&str, &str)] = &[
     ("AR_aarch64_apple_darwin", "true"),
 ];
 
-/// The `cross-check` stage body: `cargo` with [`CROSS_CHECK_ARGS`]. A missing rustup target
-/// fails with the command that installs it, never a skip (D15); this is a preflight rather
-/// than cargo's own "can't find crate for `core`" so the fix is obvious. Pinned by
-/// `should_detect_an_installed_target_when_rustup_lists_it`.
+/// The `cross-check` stage body: `cargo` with [`CROSS_CHECK_ARGS`], after [`require_target`].
 fn run_cross_check() -> i32 {
     let root = repo::root();
-    let listed = Command::new("rustup")
-        .args(["target", "list", "--installed"])
-        .current_dir(&root)
-        .output();
-    match listed {
-        Ok(out) if target_installed(&String::from_utf8_lossy(&out.stdout), DARWIN_TARGET) => {}
-        Ok(_) => {
-            eprintln!(
-                "xtask: cross-check: target {DARWIN_TARGET} missing: run 'rustup target add {DARWIN_TARGET}'"
-            );
-            return 1;
-        }
-        Err(err) => {
-            eprintln!("xtask: cross-check: cannot run rustup: {err}");
-            return 1;
-        }
+    if let Err(why) = require_target(&root, DARWIN_TARGET) {
+        eprintln!("xtask: cross-check: {why}");
+        return 1;
     }
     let status = Command::new("cargo")
         .args(CROSS_CHECK_ARGS)
@@ -116,6 +120,11 @@ pub fn stages() -> Vec<Stage> {
         "cross-check",
         "cargo clippy --locked --workspace --all-targets --features mayfly-adapter-tart/real-tart,mayfly-adapter-secrets/real-keychain --target aarch64-apple-darwin -- -D warnings (after a rustup target preflight; the C sources of bundled SQLite and aws-lc not compiled)",
         run_cross_check,
+    ));
+    stages.push(Stage::in_process(
+        "guest-launcher",
+        "cargo build --locked --release -p mayfly-launcher --target aarch64-unknown-linux-musl (after a rustup target preflight; then the file must be a static aarch64 program)",
+        guest_launcher::run,
     ));
     stages.push(Stage::in_process("docs", "cargo xtask adr index", run_docs));
     stages.extend(test::stages());
@@ -216,6 +225,7 @@ mod tests {
             "architecture",
             "clippy",
             "cross-check",
+            "guest-launcher",
             "docs",
             "unit-tests",
             "integration-tests",
@@ -1046,8 +1056,11 @@ jobs:
         assert!(macos.contains("runs-on: macos-latest"), "{macos}");
         assert!(macos.contains("RUSTFLAGS: \"-D warnings\""), "{macos}");
         assert!(text.contains("cargo xtask test --only platform-tests"));
-        assert_eq!(parsed.stages["cross"], ["cross-check"]);
-        assert!(text.contains("rustup target add aarch64-apple-darwin"));
+        assert_eq!(parsed.stages["cross"], ["cross-check", "guest-launcher"]);
+        assert!(text.contains(&format!(
+            "rustup target add {DARWIN_TARGET} {}",
+            guest_launcher::LINUX_GUEST
+        )));
         assert!(
             !text.to_ascii_lowercase().contains("windows"),
             "D2: no Windows"

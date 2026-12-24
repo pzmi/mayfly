@@ -166,8 +166,8 @@ rules! {
         "A crate other than mayfly-composition and mayfly-conformance names a #[doc(hidden)] item of mayfly-composition.",
         ["cli-calls-hidden-seam", "cli-names-hidden-trait"];
     PlaneSeparation => "ARCH-plane-separation", "ARCH-01",
-        "A production crate is in no [planes] list or in two, a control, data or shared crate reaches a crate of a forbidden plane (in the [dependencies] allowlist, or over the resolved graph with its own dev edges as the first hop), or a shared crate dev-depends on a crate outside the shared plane (ADR 0019).",
-        ["data-dev-depends-on-conformance", "policy-lets-data-reach-control", "shared-dev-depends-on-testkit"];
+        "A production crate is in no [planes] list or in two, a crate reaches a crate of a plane forbidden to it, the guest plane and every other one included, also from a crate in no plane (in the [dependencies] allowlist, or over the resolved graph with its own dev edges as the first hop), or a shared or guest crate dev-depends on a crate outside the shared plane (ADR 0019, ADR 0097).",
+        ["data-dev-depends-on-conformance", "guest-depends-on-domain", "policy-lets-data-reach-control", "shared-dev-depends-on-testkit", "tool-depends-on-guest"];
     PlaneVocabulary => "ARCH-plane-vocabulary", "ARCH-01",
         "A crate names or declares a word of another plane's [planes.vocabulary] (a CP-only type such as Journal in a data or shared crate, a DP-only type such as VmProvider in a control or shared crate), in any context and through any crate.",
         ["control-names-vm-provider", "data-declares-journal", "data-names-journal-via-shared", "shared-declares-vm-provider"];

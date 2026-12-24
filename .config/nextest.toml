@@ -26,6 +26,7 @@ or (package(mayfly-cli) and binary(operator))
 or (package(mayfly-composition) and (binary(daemon) or binary(launch_link)))
 or (package(mayfly-adapter-tart) and binary(tart))
 or (package(mayfly-fake-tart) and binary(cli))
+or (package(mayfly-launcher) and binary(contract))
 or (package(mayfly-fake-github) and test(/^process::/))
 or (package(xtask) and test(/^hw01::tests::/))
 '''
