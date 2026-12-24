@@ -215,6 +215,7 @@ impl World {
         };
         private_dir(&world.path("bin"));
         private_dir(&world.path("tmp"));
+        mayfly_testkit_shared::world::shipped_launchers(&world.launchers()).expect("launchers");
         std::os::unix::fs::symlink(sibling("tart"), world.path("bin").join("tart"))
             .expect("the fake tart on PATH");
         let (repository, host) = served.unwrap_or((
@@ -273,12 +274,25 @@ max_running = 2
     fn make_places(&mut self) {
         private_dir(&self.state());
         private_dir(&self.tart_home());
+        mayfly_testkit_shared::world::guests_without_launcher(&self.tart_home()).expect("guests");
         self.leash =
             Some(mayfly_testkit_shared::world::leash(&self.tart_home()).expect("the leash"));
     }
 
     fn path(&self, name: &str) -> PathBuf {
         self.dir.path().join(name)
+    }
+
+    /// The folder of the launchers this world's `mayflyd` ships.
+    fn launchers(&self) -> PathBuf {
+        self.path("launchers")
+    }
+
+    fn launchers_place(&self) -> mayfly_composition::guest_launchers::Place {
+        mayfly_composition::guest_launchers::Place {
+            folder: self.launchers(),
+            installer: mayfly_composition::trusted_file::effective_uid(),
+        }
     }
 
     fn state(&self) -> PathBuf {
@@ -404,6 +418,8 @@ max_running = 2
             .env("MAYFLY_APP_KEY", self.app_key.as_deref().unwrap_or(SECRET))
             .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
             .envs(self.trust.as_ref().map(|ca| ("SSL_CERT_FILE", ca)))
+            .arg("--guest-launchers")
+            .arg(self.launchers())
             .args(args);
         command
     }
@@ -1105,6 +1121,7 @@ fn in_process_installed(
         config: world.config(),
         tart: world.path("bin").join("tart"),
         shim_program: sibling("mayfly"),
+        guest_launchers: world.launchers_place(),
         environment: child_environment(std::env::vars_os()),
         installed,
         version: "0.1.0".to_owned(),
@@ -2033,6 +2050,47 @@ fn should_refuse_to_start_when_a_manifest_is_writable_in_the_all_role() {
     assert_refused_as_writable(&world, 0o664, ended);
 }
 
+/// The configuration names no `[images.runners]`: the pin is the manifest's, of a Linux image.
+#[test]
+fn should_refuse_to_start_when_a_pinned_guest_has_no_launcher() {
+    for role in ["all", "data"] {
+        // given
+        let world = World::new(true);
+        let list = world.launchers().join("launchers.toml");
+        let text = std::fs::read_to_string(&list).expect("the list");
+        let without: Vec<&str> = text.lines().filter(|l| !l.starts_with("linux")).collect();
+        std::fs::write(&list, without.join("\n")).expect("the list");
+
+        // when
+        let (code, report) = run_until_exit(&world, role);
+
+        // then
+        assert_eq!(code, Some(1), "{report}");
+        assert!(report.contains("pins a runner for linux-arm64"), "{report}");
+        assert!(report.contains("linux-arm64/launcher"), "{report}");
+        assert!(!world.state().join("journal.db").exists(), "{role}");
+    }
+}
+
+/// The list beside it still names its SHA-256: who can write one can write the other.
+#[test]
+fn should_refuse_to_start_when_a_guests_launcher_is_writable() {
+    // given
+    let world = World::new(true);
+    let launcher = world.launchers().join("linux-arm64/launcher");
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o666);
+    std::fs::set_permissions(&launcher, mode).expect("chmod");
+
+    // when
+    let (code, report) = run_until_exit(&world, "all");
+
+    // then
+    assert_eq!(code, Some(1), "{report}");
+    let fix = format!("Fix: chmod go-w '{}'", launcher.display());
+    assert!(report.contains(&fix), "{report}");
+    assert!(!world.state().join("journal.db").exists());
+}
+
 #[test]
 fn should_refuse_to_start_when_a_manifest_is_writable_in_the_control_role() {
     // given: others may write it, the group may not
@@ -2571,6 +2629,7 @@ mod roles {
             config: world.config(),
             tart: world.path("bin").join("tart"),
             shim_program: sibling("mayfly"),
+            guest_launchers: world.launchers_place(),
             environment: child_environment(std::env::vars_os()),
             installed: None,
             version: "0.1.0".to_owned(),
@@ -2627,6 +2686,20 @@ mod roles {
         });
         let host = std::fs::read_to_string(world.state().join("host-id")).expect("the host id");
         (control, host)
+    }
+
+    /// It puts nothing into a guest; the role with the data plane does and is refused.
+    #[test]
+    fn should_start_the_control_role_when_there_are_no_launchers() {
+        // given
+        let world = World::new(true);
+        std::fs::remove_dir_all(world.launchers()).expect("the folder");
+
+        // when
+        let (control, _) = control_of(&world);
+
+        // then
+        assert_eq!(control.terminate(), Some(0));
     }
 
     /// Every `HostRun` event of the world's one host, once its daemons exited.
@@ -3372,9 +3445,15 @@ mod placement {
         let exit = daemon.terminate();
 
         // then: the manifest was fetched over HTTPS by digest, Tart pulled and the base was
-        // materialised at the pinned runner, measured at the image's disk, and the reconciler
-        // reserved for the pool on the host
+        // materialised at the pinned runner, with the launcher this mayflyd ships, measured at
+        // the image's disk, and the reconciler reserved for the pool on the host
         assert_eq!(exit, Some(0));
+        let bases = std::fs::read_to_string(world.state().join("images/bases.json"));
+        let bases = bases.expect("the bases' record");
+        let list = std::fs::read_to_string(world.launchers().join("launchers.toml"));
+        let list = list.expect("the shipped list");
+        let shipped = list.split('"').nth(1).expect("a SHA-256");
+        assert!(bases.contains(shipped), "{bases}");
         let manifest = format!("/v2/{IMAGE_NAME}/manifests/{digest}");
         assert!(
             registry.served().contains(&Served {

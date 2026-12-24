@@ -6,6 +6,11 @@
       "detail": "installed and loaded (whether mayflyd runs is the daemon check)"
     },
     {
+      "name": "guest_launchers",
+      "verdict": "ok",
+      "detail": "DIR/libexec/mayfly/guest holds the launcher of each guest a runner is pinned for"
+    },
+    {
       "name": "tart_version",
       "verdict": "ok",
       "detail": "2.41.1, a supported version"

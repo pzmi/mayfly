@@ -27,12 +27,14 @@ mod operate_tests;
 pub const USAGE: u8 = 64;
 
 pub use mayfly_composition::daemon::Role;
+use mayfly_composition::guest_launchers;
 use mayfly_composition::paths::Whereabouts;
 
 /// What `mayflyd` was asked to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonArgs {
-    /// `mayflyd --config <path> [--role all|control|data] [--launchd]`.
+    /// `mayflyd --config <path> [--role all|control|data] [--launchd]
+    /// [--guest-launchers <folder>]`.
     Run {
         /// The configuration file.
         config: PathBuf,
@@ -43,6 +45,9 @@ pub enum DaemonArgs {
         /// `--installed-state-dir`, `--installed-tart-home` and `--installed-socket`: the
         /// places the plist says the service is installed for.
         installed: Option<Whereabouts>,
+        /// `--guest-launchers`: where the launchers for the guests are, when they are not beside
+        /// the program ([`guest_launchers::beside`]), as for one run from a build folder.
+        guest_launchers: Option<PathBuf>,
     },
     /// `mayflyd --version`.
     Version,
@@ -59,6 +64,7 @@ impl DaemonArgs {
         let mut config = None;
         let mut role = Role::All;
         let mut launchd = false;
+        let mut guest_launchers = None;
         // state_dir, TART_HOME, socket: given together or not at all
         let mut installed: [Option<PathBuf>; 3] = [None, None, None];
         let mut args = args.into_iter();
@@ -83,6 +89,10 @@ impl DaemonArgs {
                 Some("--config") => {
                     config = Some(PathBuf::from(args.next().ok_or("--config needs a path")?));
                 }
+                Some("--guest-launchers") => {
+                    let folder = args.next().ok_or("--guest-launchers needs a path")?;
+                    guest_launchers = Some(PathBuf::from(folder));
+                }
                 Some("--role") => {
                     role = match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
                         Some("all") => Role::All,
@@ -93,7 +103,7 @@ impl DaemonArgs {
                 }
                 _ => {
                     return Err(format!(
-                        "unexpected argument {:?}; usage: mayflyd --config <path> [--role all|control|data] (control and data, one process per plane, are experimental)",
+                        "unexpected argument {:?}; usage: mayflyd --config <path> [--role all|control|data] [--guest-launchers <folder>] (control and data, one process per plane, are experimental)",
                         arg.to_string_lossy()
                     ));
                 }
@@ -116,6 +126,7 @@ impl DaemonArgs {
             role,
             launchd,
             installed,
+            guest_launchers,
         })
     }
 }
@@ -149,7 +160,8 @@ pub fn find_on_path(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
 }
 
 /// The daemon's options from this process: `tart` from `PATH`, `mayfly` (for `mayfly
-/// vm-shim`) beside this executable, and only the allowlisted names of this process's
+/// vm-shim`) beside this executable, the launchers for the guests in `guest_launchers`, else in the
+/// folder that is installed with this executable, and only the allowlisted names of this process's
 /// environment (ADR 0058), so no secret value is held in the options.
 ///
 /// # Errors
@@ -159,6 +171,7 @@ pub fn daemon_options(
     version: &str,
     env: mayfly_composition::paths::PlatformEnv,
     installed: Option<Whereabouts>,
+    guest_launchers: Option<PathBuf>,
 ) -> Result<Options, String> {
     let tart = std::env::var_os("PATH")
         .and_then(|path| find_on_path("tart", &path))
@@ -169,6 +182,15 @@ pub fn daemon_options(
         .map(|dir| dir.join("mayfly"))
         .filter(|p| p.is_file())
         .ok_or("no `mayfly` executable beside mayflyd")?;
+    let guest_launchers = guest_launchers::beside(&exe)
+        .and_then(|beside| match guest_launchers {
+            None => Ok(beside),
+            Some(folder) => std::path::absolute(folder).map(|folder| guest_launchers::Place {
+                folder,
+                installer: beside.installer,
+            }),
+        })
+        .map_err(|e| format!("cannot find the folder of the guests' launchers: {e}"))?;
     let config = if config.is_absolute() {
         config
     } else {
@@ -180,6 +202,7 @@ pub fn daemon_options(
         config,
         tart,
         shim_program,
+        guest_launchers,
         environment: mayfly_composition::daemon::child_environment(std::env::vars_os()),
         version: version.to_owned(),
         env,
@@ -957,9 +980,13 @@ mod tests {
             "--config".into(),
             "/etc/mayfly.toml".into(),
         ];
+        let elsewhere =
+            ["--config", "/c", "--guest-launchers", "/guests"].map(std::ffi::OsString::from);
 
         // when
         let parsed = DaemonArgs::parse(args);
+        let with_a_folder = DaemonArgs::parse(elsewhere.to_vec());
+        let with_none = DaemonArgs::parse(elsewhere[..3].to_vec());
 
         // then
         assert_eq!(
@@ -969,8 +996,14 @@ mod tests {
                 role: Role::All,
                 launchd: false,
                 installed: None,
+                guest_launchers: None,
             })
         );
+        assert!(matches!(
+            with_a_folder,
+            Ok(DaemonArgs::Run { guest_launchers: Some(at), .. }) if at == std::path::Path::new("/guests")
+        ));
+        assert!(with_none.is_err_and(|why| why.contains("needs a path")));
         assert!(DaemonArgs::parse(Vec::new()).is_err());
         assert!(DaemonArgs::parse(vec!["--role".into(), "both".into()]).is_err());
         assert_eq!(

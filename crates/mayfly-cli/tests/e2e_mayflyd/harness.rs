@@ -322,6 +322,9 @@ impl World {
         private_dir(&world.tart_home());
         world.leash =
             Some(mayfly_testkit_shared::world::leash(&world.tart_home()).expect("the leash"));
+        mayfly_testkit_shared::world::guests_without_launcher(&world.tart_home()).expect("guests");
+        mayfly_testkit_shared::world::shipped_launchers(&world.path("launchers"))
+            .expect("launchers");
         private_dir(&world.path("bin"));
         std::os::unix::fs::symlink(sibling("tart"), world.path("bin").join("tart"))
             .expect("the fake tart on PATH");
@@ -424,16 +427,14 @@ max_running = {max_running}
     }
 
     /// Makes `home` a `TART_HOME` of its own, empty but for fake-tart's registry and the old
-    /// one's rules, with a leash for its VMs.
+    /// one's rules and kind of guests, with a leash for its VMs.
     pub fn new_tart_home(&self, home: &Path) -> std::fs::File {
         private_dir(home);
         let repository = format!("{}/{IMAGE_NAME}", self.registry.host());
         seed_tart_home(home, &repository, &self.image).expect("fake-tart's registry");
-        std::fs::copy(
-            self.tart_home().join("faults.toml"),
-            home.join("faults.toml"),
-        )
-        .expect("fake-tart's rules");
+        for file in ["faults.toml", "guest.toml"] {
+            std::fs::copy(self.tart_home().join(file), home.join(file)).expect("fake-tart's rules");
+        }
         mayfly_testkit_shared::world::leash(home).expect("the leash")
     }
 
@@ -523,7 +524,9 @@ max_running = {max_running}
             .env("PATH", self.path("bin"))
             .envs(profile_env())
             .arg("--config")
-            .arg(self.config());
+            .arg(self.config())
+            .arg("--guest-launchers")
+            .arg(self.path("launchers"));
         with(&mut command);
         let mut child = command
             .stdout(Stdio::piped())
@@ -697,6 +700,13 @@ max_running = {max_running}
         std::fs::read_to_string(self.log()).unwrap_or_default()
     }
 
+    /// The last lines of mayflyd's stderr, for a failure's message.
+    fn daemon_output_end(&self) -> String {
+        let output = self.daemon_output();
+        let lines: Vec<&str> = output.lines().collect();
+        lines[lines.len().saturating_sub(40)..].join("\n")
+    }
+
     /// Waits, by a bounded poll of `mayfly events`, until `done` holds of the journal's history;
     /// on a timeout names what the status and the history showed.
     pub fn await_events(
@@ -712,9 +722,11 @@ max_running = {max_running}
         });
         if let Err(timed_out) = waited {
             panic!(
-                "{timed_out}; status: {}; attempts: {:?}",
+                "{timed_out}; status: {}; attempts: {:?}; placements: {}; the end of mayflyd's log:\n{}",
                 self.status(),
-                last.attempts()
+                last.attempts(),
+                last.placements(),
+                self.daemon_output_end()
             );
         }
         last
@@ -1025,6 +1037,17 @@ impl Events {
             *expected += 1;
         }
         gaps
+    }
+
+    /// The events of the image placements, a line each, for a failure's message: a refused one
+    /// says why.
+    fn placements(&self) -> String {
+        let of_a_placement = |l: &&Value| {
+            let stream = l["stream"].as_str();
+            stream.is_some_and(|stream| stream.contains("placement"))
+        };
+        let lines = self.0.iter().filter(of_a_placement);
+        lines.map(|l| format!("\n{l}")).collect()
     }
 
     /// Whether the host released the lease of `attempt`.

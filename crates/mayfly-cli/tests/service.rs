@@ -138,6 +138,8 @@ impl Service {
         for name in ["mayflyd", "mayfly", "tart"] {
             write(&bin.join(name), "", 0o755);
         }
+        let launchers = dir.path().join(mayfly_composition::guest_launchers::FOLDER);
+        mayfly_testkit_shared::world::shipped_launchers(&launchers).expect("launchers");
         let launchctl = bin.join("launchctl");
         write(
             &launchctl,

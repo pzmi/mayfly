@@ -19,18 +19,20 @@ fn main() -> ExitCode {
             role,
             launchd,
             installed,
-        }) => (config, role, launchd, installed),
+            guest_launchers,
+        }) => (config, role, launchd, (installed, guest_launchers)),
         Err(usage) => {
             eprintln!("mayflyd: {usage}");
             return ExitCode::from(mayfly_cli::USAGE);
         }
     };
-    let (config, role, launchd, installed) = args;
+    let (config, role, launchd, (installed, guest_launchers)) = args;
     let options = match mayfly_cli::daemon_options(
         config,
         env!("CARGO_PKG_VERSION"),
         mayfly_composition::paths::PlatformEnv::from_process(),
         installed,
+        guest_launchers,
     ) {
         Ok(options) => options,
         Err(why) => {

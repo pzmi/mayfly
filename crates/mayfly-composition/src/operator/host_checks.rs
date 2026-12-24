@@ -27,10 +27,12 @@ use mayfly_domain::SecretRef;
 use super::doctor::{Check, Verdict, check};
 use crate::config::Config;
 use crate::daemon::child_environment;
+use crate::guest_launchers::{self, LaunchersError};
+use crate::manifest::{self, Manifest};
 use crate::paths::{self, PlatformEnv, Whereabouts};
 use crate::service::launchctl::{LAUNCHCTL, Launchctl};
 use crate::service::{self, NextStart, State, replace_command};
-use crate::trusted_file;
+use crate::trusted_file::{self, Fault};
 
 /// How long each program `doctor` runs, the secret and the request may take.
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -57,6 +59,9 @@ pub trait Host {
 
     /// The service's log and its size in bytes, when there is one.
     fn log(&mut self) -> Option<(PathBuf, u64)>;
+
+    /// The `mayflyd` installed with this `mayfly`, when there is one.
+    fn mayflyd(&mut self) -> Option<PathBuf>;
 
     /// What `tart --version` prints, asked with `home`, mayfly's `TART_HOME`, when it is there.
     ///
@@ -107,8 +112,8 @@ pub struct Subject<'a> {
     pub env: &'a PlatformEnv,
 }
 
-/// The checks, in order: `service`, `tart_version`, `tart_home`, `disk`, `memory`, `socket`,
-/// `secrets`, `sleep`, `clock`.
+/// The checks, in order: `service`, `guest_launchers`, `tart_version`, `tart_home`, `disk`,
+/// `memory`, `socket`, `secrets`, `sleep`, `clock`.
 pub fn checks(subject: Subject<'_>, host: &mut dyn Host) -> Vec<Check> {
     let config = subject.config;
     let places = config.and_then(|c| {
@@ -119,8 +124,11 @@ pub fn checks(subject: Subject<'_>, host: &mut dyn Host) -> Vec<Check> {
         )
     });
     let tart_home = places.map(|p| p.tart_home);
+    let service = host.service();
+    let installed = matches!(service, Some(Ok(State::Installed { .. })));
     vec![
-        service_check(host.service(), host.log()),
+        service_check(service, host.log()),
+        launchers_check(config, host.mayflyd(), installed, subject.euid),
         // as root, whatever `tart` is first on PATH would run as root
         if subject.euid == 0 {
             unchecked(
@@ -146,6 +154,94 @@ fn unchecked(name: &str, why: impl std::fmt::Display) -> Check {
 }
 
 const NO_CONFIG: &str = "no usable --config";
+
+/// The `guest_launchers` check: whether the `mayflyd` installed beside this `mayfly` has the
+/// launcher of each guest the configuration and the manifests pin a runner for, judged as it judges
+/// them at start. After an upgrade the old daemon runs on, so nothing else says that the new one will
+/// not start. What is wrong is judged by [`launchers_finding`]. Pinned by
+/// `tests/host_checks.rs::should_fail_when_the_installed_service_lacks_a_launcher`.
+fn launchers_check(
+    config: Option<&Config>,
+    mayflyd: Option<PathBuf>,
+    installed: bool,
+    euid: u32,
+) -> Check {
+    let name = "guest_launchers";
+    let Some(config) = config else {
+        return unchecked(name, NO_CONFIG);
+    };
+    let Some(mayflyd) = mayflyd else {
+        return unchecked(name, "no `mayflyd` beside this `mayfly`");
+    };
+    let place = match guest_launchers::beside(&mayflyd) {
+        Ok(place) => place,
+        Err(e) => return unchecked(name, format!("{}: {e}", mayflyd.display())),
+    };
+    // a manifest that is no regular file is not opened: a FIFO would hold doctor
+    let irregular = |path: &Path| std::fs::metadata(path).is_ok_and(|m| !m.is_file());
+    let runners = config
+        .images
+        .as_ref()
+        .filter(|_| !config.pools.iter().any(|p| irregular(&p.image_manifest)))
+        .and_then(|images| {
+            let read = |path: &Path| Manifest::load_trusted(path, euid);
+            manifest::resolve(&config.pools, images, read).ok()
+        })
+        .map(|resolved| resolved.runners);
+    let Some(runners) = runners else {
+        return unchecked(name, "the image manifests did not load");
+    };
+    match guest_launchers::read(&place, &runners, euid) {
+        Ok(_) => check(
+            name,
+            Verdict::Ok,
+            format!(
+                "{} holds the launcher of each guest a runner is pinned for",
+                place.folder.display()
+            ),
+        ),
+        Err(error) => launchers_finding(&error, &mayflyd, installed, euid),
+    }
+}
+
+/// `error` as the `guest_launchers` check. It is a `fail` only for an installed service, whose plist
+/// names no other folder: any other `mayflyd` may be run with `--guest-launchers`. Pinned by
+/// `tests::should_only_warn_when_the_launchers_owner_may_be_mayflyds_user`.
+fn launchers_finding(error: &LaunchersError, mayflyd: &Path, installed: bool, euid: u32) -> Check {
+    let name = "guest_launchers";
+    let owner = matches!(
+        error,
+        LaunchersError::Refused {
+            fault: Fault::OwnedByOther { .. },
+            ..
+        }
+    );
+    if euid == 0 && owner {
+        return check(
+            name,
+            Verdict::Warn,
+            format!(
+                "{}, judged for root: run doctor as mayflyd's user",
+                error.problem()
+            ),
+        );
+    }
+    let verdict = if installed {
+        Verdict::Fail
+    } else {
+        Verdict::Warn
+    };
+    check(
+        name,
+        verdict,
+        format!(
+            "{} would not start unless it is given another folder with --guest-launchers: {}. {}",
+            mayflyd.display(),
+            error.problem(),
+            error.remedy()
+        ),
+    )
+}
 
 fn service_check(state: Option<Result<State, String>>, log: Option<(PathBuf, u64)>) -> Check {
     let name = "service";
@@ -683,6 +779,11 @@ impl Host for SystemHost {
         })
     }
 
+    fn mayflyd(&mut self) -> Option<PathBuf> {
+        let beside = std::env::current_exe().ok()?.with_file_name("mayflyd");
+        beside.is_file().then_some(beside)
+    }
+
     fn log(&mut self) -> Option<(PathBuf, u64)> {
         let path = service::log_path(self.home.as_deref()?);
         let bytes = std::fs::metadata(&path).ok()?.len();
@@ -785,6 +886,39 @@ mod tests {
         ) -> impl Future<Output = Result<Secret<String>, SecretError>> + Send {
             std::future::pending()
         }
+    }
+
+    #[test]
+    fn should_only_warn_when_the_launchers_owner_may_be_mayflyds_user() {
+        // given: a launcher of uid 502, and one its group may write, in an installed service
+        let refused = |fault| LaunchersError::Refused {
+            path: "/guest/launcher".into(),
+            fault,
+        };
+        let of = |euid| refused(Fault::OwnedByOther { owner: 502, euid });
+        let writable = refused(Fault::Writable {
+            mode: 0o664,
+            sudo: true,
+        });
+        let found = |error: LaunchersError, euid| {
+            launchers_finding(&error, Path::new("/mayflyd"), true, euid)
+        };
+
+        // when
+        let (root, user) = (found(of(0), 0), found(of(501), 501));
+        let writable = found(writable, 0);
+
+        // then: root cannot tell whose user that is, so it names no `chown`
+        assert_eq!(root.verdict, Verdict::Warn);
+        assert!(
+            root.detail
+                .ends_with("judged for root: run doctor as mayflyd's user"),
+            "{}",
+            root.detail
+        );
+        assert_eq!(user.verdict, Verdict::Fail);
+        assert!(user.detail.contains("sudo chown 501"), "{}", user.detail);
+        assert_eq!(writable.verdict, Verdict::Fail, "whoever mayflyd's user is");
     }
 
     #[test]

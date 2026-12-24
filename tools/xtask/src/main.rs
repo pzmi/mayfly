@@ -120,6 +120,9 @@ fn main() -> ExitCode {
             "release-assemble",
             release::assemble(from, dir, *without_macos),
         ),
+        Command::GuestLaunchers { out } => {
+            release::report("guest-launchers", guest_launcher::install(out.as_deref()))
+        }
         Command::LauncherRevision { action } => launcher_revision::run(
             &repo::root(),
             match action {

@@ -42,6 +42,45 @@ pub fn leash(tart_home: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// What [`shipped_launchers`] writes for each guest, and its SHA-256.
+const LAUNCHER: (&str, &str) = (
+    "a launcher of a test world",
+    "e901bc48bbd2535d040c9e8962aa57714383f6fc31f8b18c0a6e28fec0d744ac",
+);
+
+/// Makes `folder` one that `mayflyd --guest-launchers` takes: a file for each platform and the list
+/// that names them, of the revision `mayfly-fake-tart`'s emulated launcher answers with. The file is
+/// no program: the fake's guests answer for it with `launcher = "absent"` in the home's `guest.toml`,
+/// which [`guests_without_launcher`] writes.
+///
+/// # Errors
+/// Any I/O error of writing them.
+pub fn shipped_launchers(folder: &Path) -> io::Result<()> {
+    let (text, sha256) = LAUNCHER;
+    let mut list = "schema = 1\nrevision = 1\n\n[sha256]\n".to_owned();
+    for platform in ["linux-arm64", "osx-arm64"] {
+        std::fs::create_dir_all(folder.join(platform))?;
+        shipped_file(&folder.join(platform).join("launcher"), text)?;
+        list.push_str(&format!("{platform} = \"{sha256}\"\n"));
+    }
+    shipped_file(&folder.join("launchers.toml"), &list)
+}
+
+/// `text` in `path` as an installation has it: `mayflyd` refuses one its group may write, which a
+/// umask of 002 would allow.
+fn shipped_file(path: &Path, text: &str) -> io::Result<()> {
+    std::fs::write(path, text)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
+}
+
+/// Makes the fake guests of `tart_home` ones that mayfly has to put its launcher into.
+///
+/// # Errors
+/// Any I/O error of writing the file.
+pub fn guests_without_launcher(tart_home: &Path) -> io::Result<()> {
+    std::fs::write(tart_home.join("guest.toml"), "launcher = \"absent\"\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

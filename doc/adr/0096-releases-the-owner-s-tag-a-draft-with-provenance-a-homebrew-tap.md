@@ -80,10 +80,15 @@ not the product's target (5).
 
 ## Amended 2026-12-24 (planner, IMG-01): the archives carry the guest launchers (proposed)
 
-Decision 5's archives gain `libexec/mayfly/guest/<guest>/launcher` and a list of the files' SHA-256
+Decision 5's archives gain `libexec/mayfly/guest/<guest>/launcher` (`linux-arm64`, `osx-arm64`) and
+`launchers.toml`, which lists the launchers' revision and the files' SHA-256
 (ADR 0097 decision 8): the macOS archive for macOS and Linux guests, the Linux archive for Linux
 guests. The macOS job builds both, the Linux one by the cross-link the gate already runs. The
-launchers' linked crates join the SBOM and the notices. Planned under IMG-01, not built.
+launchers' linked crates join the SBOM and the notices, and so does the licence of musl, which the
+Linux one is linked with and the toolchain's own notices leave out; the build fails when the
+toolchain's musl is not the version of that notice. The formula puts the folder into the keg's
+`libexec`. Built under IMG-01, pinned by the tests of `tools/xtask/src/guest_launcher.rs` and
+`tools/xtask/src/release/`; the macOS archive has not been built yet, which needs a Mac.
 
 ## Alternatives considered
 

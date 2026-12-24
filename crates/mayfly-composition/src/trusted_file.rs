@@ -1,5 +1,6 @@
-//! Who could have written a file mayfly acts on (ADR 0091 decision 8): the configuration and the
-//! image manifests are judged by one rule, on the file that is then read.
+//! Who could have written a file mayfly acts on (ADR 0091 decision 8): the configuration, the
+//! image manifests and the launchers for the guests ([`judge_installed`]) are judged by one rule, on
+//! the file that is then read.
 //!
 //! The rule: the file is owned by root or by the user mayfly runs as, and neither its group nor
 //! others may write it. An owner can change a file whatever its mode says, so both are judged.
@@ -99,6 +100,23 @@ pub const fn judge(owner: u32, mode: u32, euid: u32) -> Option<Fault> {
     None
 }
 
+/// [`judge`] for a file of an installation, which may also belong to `installer`, the owner of the
+/// installed program: the program may be another user's than the one it runs as, and that user can
+/// replace it. Pinned by `tests::should_accept_the_installers_own_files_when_an_installation_is_judged`.
+#[must_use]
+pub const fn judge_installed(owner: u32, mode: u32, euid: u32, installer: u32) -> Option<Fault> {
+    if owner != installer {
+        return judge(owner, mode, euid);
+    }
+    if mode & GROUP_OTHER_WRITE == 0 {
+        return None;
+    }
+    Some(Fault::Writable {
+        mode: mode & 0o7777,
+        sudo: owner != euid,
+    })
+}
+
 /// The user this process runs as.
 #[must_use]
 pub fn effective_uid() -> u32 {
@@ -119,11 +137,22 @@ pub fn effective_uid() -> u32 {
 /// The open or the `fstat` failing, or what was opened not being a regular file.
 pub fn open(path: &Path, euid: u32) -> io::Result<(File, Option<Fault>)> {
     let file = File::open(path)?;
-    let fault = judge_open(&file, euid)?;
+    let fault = judge_open(&file, |owner, mode| judge(owner, mode, euid))?;
     Ok((file, fault))
 }
 
-fn judge_open(file: &File, euid: u32) -> io::Result<Option<Fault>> {
+/// [`open`] for a file of an installation, by [`judge_installed`]'s rule.
+///
+/// # Errors
+/// As [`open`].
+pub fn open_installed(path: &Path, euid: u32, installer: u32) -> io::Result<(File, Option<Fault>)> {
+    let file = File::open(path)?;
+    let rule = |owner, mode| judge_installed(owner, mode, euid, installer);
+    let fault = judge_open(&file, rule)?;
+    Ok((file, fault))
+}
+
+fn judge_open(file: &File, rule: impl Fn(u32, u32) -> Option<Fault>) -> io::Result<Option<Fault>> {
     let facts = file.metadata()?;
     if !facts.is_file() {
         return Err(io::Error::new(
@@ -131,7 +160,7 @@ fn judge_open(file: &File, euid: u32) -> io::Result<Option<Fault>> {
             "not a regular file",
         ));
     }
-    Ok(judge(facts.uid(), facts.mode(), euid))
+    Ok(rule(facts.uid(), facts.mode()))
 }
 
 /// What is wrong with the folders above the files at `paths`, for the user this process runs as,
@@ -333,6 +362,24 @@ mod tests {
     }
 
     #[test]
+    fn should_accept_the_installers_own_files_when_an_installation_is_judged() {
+        // given: a mayfly run as uid 501, its program installed by uid 502
+        let judged = |owner, mode| judge_installed(owner, mode, 501, 502);
+
+        // when
+        let accepted = [0, 501, 502].map(|owner| judged(owner, 0o100_644));
+        let writable = judged(502, 0o100_664);
+        let another = judged(503, 0o100_644);
+
+        // then
+        assert_eq!(accepted, [None; 3]);
+        let mode = 0o664;
+        assert_eq!(writable, Some(Fault::Writable { mode, sudo: true }));
+        let (owner, euid) = (503, 501);
+        assert_eq!(another, Some(Fault::OwnedByOther { owner, euid }));
+    }
+
+    #[test]
     fn should_give_the_quoted_command_when_a_file_is_at_fault() {
         // given: a path with a space and a quote
         let path = Path::new("/etc/may fly/o'hara.toml");
@@ -371,7 +418,9 @@ mod tests {
         or_panic(fs::rename(&other, &path));
 
         // when
-        let judged = or_panic(judge_open(&opened, effective_uid()));
+        let judged = or_panic(judge_open(&opened, |owner, mode| {
+            judge(owner, mode, effective_uid())
+        }));
 
         // then
         assert_eq!(

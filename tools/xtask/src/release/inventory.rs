@@ -1,13 +1,15 @@
 //! What is linked into the shipped binaries: the CycloneDX SBOM and the third-party notices,
 //! read from `cargo` for one target, so neither needs another tool in the release path. The
-//! linked set is what `cargo tree` resolves for `mayfly-cli` alone, proc macros left out, since
+//! linked set is what `cargo tree` resolves for `mayfly-cli` alone and for `mayfly-launcher` on each
+//! guest's target, proc macros left out, since
 //! the workspace-wide resolution of `cargo metadata` turns on features, and so crates, that only
 //! other members ask for. `release-check` also compares the set with what its build compiled for
 //! the target ([`check_compiled`]). The crates that only build it (build dependencies, proc
 //! macros and theirs) are listed with CycloneDX scope `excluded`.
 //!
 //! The C libraries two crates compile in (SQLite in `libsqlite3-sys`, AWS-LC in `aws-lc-sys`)
-//! appear as those crates, not as components of their own.
+//! appear as those crates, not as components of their own. The C library of the launcher for Linux
+//! guests (musl) comes with the toolchain and no crate, so it is one.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -17,10 +19,14 @@ use cargo_metadata::{DependencyKind, Metadata, MetadataCommand, PackageId};
 use serde_json::{Value, json};
 
 use super::version;
-use crate::repo;
+use crate::{guest_launcher, repo};
 
 /// The package whose binaries a release ships.
 const SHIPPED: &str = "mayfly-cli";
+/// The notice of the C library in the launcher for Linux guests, which every archive holds: the
+/// toolchain brings the library and leaves it out of its own notices. [`check_musl`] keeps it on the
+/// version the toolchain has.
+const MUSL: &str = include_str!("musl-notice.txt");
 
 /// One package of the release build.
 #[derive(Debug, Clone)]
@@ -47,13 +53,36 @@ impl Linked {
     }
 }
 
+/// The version [`MUSL`] is the notice of.
+fn musl_version() -> Result<&'static str, String> {
+    MUSL.strip_prefix("musl libc ")
+        .and_then(|rest| rest.split(',').next())
+        .ok_or_else(|| "musl-notice.txt names no version".to_owned())
+}
+
+/// Refuses a C library (`libc.a`) of another version than [`MUSL`] is the notice of, so that a new
+/// toolchain asks for the new notice. Pinned by
+/// `tests::should_refuse_the_c_library_when_the_notice_is_of_another_version`.
+pub fn check_musl(library: &[u8]) -> Result<(), String> {
+    let version = musl_version()?;
+    let text = [b"\0", version.as_bytes(), b"\0"].concat();
+    if library.windows(text.len()).any(|w| w == text) {
+        Ok(())
+    } else {
+        Err(format!(
+            "the toolchain's musl is not {version}: put its COPYRIGHT and version into \
+             tools/xtask/src/release/musl-notice.txt"
+        ))
+    }
+}
+
 /// A package's name and version.
 type Named = (String, String);
 
-/// The packages `cargo tree` resolves for [`SHIPPED`] alone over `edges`.
-fn tree(root: &Path, target: &str, edges: &str) -> Result<BTreeSet<Named>, String> {
+/// The packages `cargo tree` resolves for `package` alone over `edges`.
+fn tree(root: &Path, package: &str, target: &str, edges: &str) -> Result<BTreeSet<Named>, String> {
     let out = Command::new("cargo")
-        .args(["tree", "--locked", "--package", SHIPPED, "--target", target])
+        .args(["tree", "--locked", "--package", package, "--target", target])
         .args(["--edges", edges, "--prefix", "none", "--format", "{p}"])
         .current_dir(root)
         .output()
@@ -81,8 +110,35 @@ fn named(lines: &str) -> BTreeSet<Named> {
 }
 
 /// The packages of `target`'s release build, sorted by name then version: the linked ones,
-/// [`SHIPPED`] included, and the build-time ones, marked excluded.
+/// [`SHIPPED`] and the launcher for the guests included, and the build-time ones, marked excluded.
 pub fn linked(root: &Path, target: &str) -> Result<Vec<Linked>, String> {
+    let mut all = linked_into(root, SHIPPED, target)?;
+    for guest in guest_launcher::guests(target) {
+        merge(
+            &mut all,
+            linked_into(root, guest_launcher::PACKAGE, guest.target)?,
+        );
+    }
+    Ok(all)
+}
+
+/// Adds `more` to `all`: a package both have is linked when it is in either, and depends on what it
+/// does in both. Pinned by `tests::should_list_a_package_once_when_two_programs_link_it`.
+fn merge(all: &mut Vec<Linked>, more: Vec<Linked>) {
+    for package in more {
+        match all.iter_mut().find(|p| p.id == package.id) {
+            Some(there) => {
+                there.excluded &= package.excluded;
+                there.depends_on.extend(package.depends_on);
+            }
+            None => all.push(package),
+        }
+    }
+    all.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
+}
+
+/// The packages of the build of `package` for `target`.
+fn linked_into(root: &Path, package: &str, target: &str) -> Result<Vec<Linked>, String> {
     let metadata = MetadataCommand::new()
         .manifest_path(root.join("Cargo.toml"))
         .other_options(vec![
@@ -92,8 +148,8 @@ pub fn linked(root: &Path, target: &str) -> Result<Vec<Linked>, String> {
         ])
         .exec()
         .map_err(|e| format!("cargo metadata: {e}"))?;
-    let shipped = tree(root, target, "normal,no-proc-macro")?;
-    let built = tree(root, target, "normal,build")?;
+    let shipped = tree(root, package, target, "normal,no-proc-macro")?;
+    let built = tree(root, package, target, "normal,build")?;
     closure(&metadata, &shipped, &built)
 }
 
@@ -200,7 +256,7 @@ pub fn document(
     version: &str,
     target: &str,
     timestamp: &str,
-) -> Value {
+) -> Result<Value, String> {
     let application = format!("pkg:cargo/mayfly@{version}");
     let components: Vec<Value> = packages
         .iter()
@@ -225,11 +281,12 @@ pub fn document(
             component
         })
         .collect();
+    let mut components = components;
     let mut dependencies = vec![json!({
         "ref": application,
         "dependsOn": packages
             .iter()
-            .filter(|p| p.name == SHIPPED)
+            .filter(|p| [SHIPPED, guest_launcher::PACKAGE].contains(&p.name.as_str()))
             .map(Linked::purl)
             .collect::<Vec<_>>(),
     })];
@@ -239,7 +296,27 @@ pub fn document(
             .filter(|p| !p.excluded)
             .map(|p| json!({ "ref": p.purl(), "dependsOn": p.depends_on })),
     );
-    json!({
+    let launcher = guest_launcher::PACKAGE;
+    if let Some(at) = packages.iter().position(|p| p.name == launcher) {
+        let version = musl_version()?;
+        let purl = format!("pkg:generic/musl@{version}");
+        components.push(json!({
+            "type": "library",
+            "bom-ref": purl,
+            "name": "musl",
+            "version": version,
+            "purl": purl,
+            "licenses": [{ "expression": "MIT" }],
+        }));
+        let mut of_launcher = packages[at].depends_on.clone();
+        of_launcher.insert(purl.clone());
+        let launcher = packages[at].purl();
+        for edge in dependencies.iter_mut().filter(|d| d["ref"] == launcher) {
+            edge["dependsOn"] = json!(of_launcher);
+        }
+        dependencies.push(json!({ "ref": purl, "dependsOn": [] }));
+    }
+    Ok(json!({
         "bomFormat": "CycloneDX",
         "specVersion": "1.5",
         "version": 1,
@@ -257,7 +334,7 @@ pub fn document(
         },
         "components": components,
         "dependencies": dependencies,
-    })
+    }))
 }
 
 /// The commit's own time, strict ISO 8601.
@@ -291,7 +368,7 @@ pub fn render_sbom(
         version,
         target,
         &commit_time(root)?,
-    );
+    )?;
     serde_json::to_string_pretty(&document)
         .map(|text| text + "\n")
         .map_err(|e| e.to_string())
@@ -351,7 +428,8 @@ fn licence_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 /// that publishes none fails the release, so a licence is never silently left out.
 pub fn notices(packages: &[Linked], target: &str) -> Result<String, String> {
     let mut out = format!(
-        "Third-party software linked into the mayfly binaries for {target}.\n\
+        "Third-party software linked into the mayfly binaries for {target}, and into the program\n\
+         they put into a guest (libexec/mayfly/guest).\n\
          The Rust standard library is linked too (MIT OR Apache-2.0); the licences of what it\n\
          holds are in THIRD-PARTY-NOTICES-std.html beside this file.\n"
     );
@@ -380,6 +458,7 @@ pub fn notices(packages: &[Linked], target: &str) -> Result<String, String> {
             ));
         }
     }
+    out.push_str(&format!("\n================\n{MUSL}"));
     Ok(out)
 }
 
@@ -419,6 +498,7 @@ mod tests {
         let (linux, mac) = (names(&linux), names(&mac));
         for name in [
             SHIPPED,
+            "mayfly-launcher",
             "mayfly-composition",
             "libsqlite3-sys",
             "aws-lc-sys",
@@ -440,6 +520,39 @@ mod tests {
     }
 
     #[test]
+    fn should_refuse_the_c_library_when_the_notice_is_of_another_version() {
+        // given
+        let (own, other) = (b"x\x001.2.5\0y", b"x\x001.2.6\0y");
+
+        // when
+        let verdicts = [check_musl(own), check_musl(other)];
+
+        // then
+        assert!(verdicts[0].is_ok() && verdicts[1].is_err(), "{verdicts:?}");
+    }
+
+    #[test]
+    fn should_list_a_package_once_when_two_programs_link_it() {
+        // given: one that only builds the first program and is linked into the second
+        let one = |name: &str, excluded, depends_on: &str| Linked {
+            excluded,
+            depends_on: BTreeSet::from([depends_on.to_owned()]),
+            ..package(name, Path::new("/x"), false)
+        };
+        let mut all = vec![one("b", true, "c")];
+
+        // when
+        merge(&mut all, vec![one("b", false, "d"), one("a", false, "b")]);
+
+        // then
+        let seen: Vec<_> = all
+            .iter()
+            .map(|p| (p.name.as_str(), p.excluded, p.depends_on.len()))
+            .collect();
+        assert_eq!(seen, [("a", false, 1), ("b", false, 2)]);
+    }
+
+    #[test]
     fn should_publish_a_notice_for_every_third_party_package_when_the_workspace_is_read() {
         // given
         let root = repo::root();
@@ -451,6 +564,7 @@ mod tests {
         // then
         for text in texts {
             assert!(text.contains("\naws-lc-sys "), "aws-lc is named");
+            assert!(text.contains("\nmusl libc "), "the guest's C library");
             assert!(
                 text.contains("---- aws-lc/LICENSE ----"),
                 "its nested licence"
@@ -475,7 +589,7 @@ mod tests {
         assert_eq!(excluded("serde_derive"), Some(true));
         assert_eq!(excluded("cc"), Some(true));
         assert_eq!(excluded("serde"), Some(false));
-        let bom = document(&packages, &BTreeMap::new(), "0.1.0", "t", "now");
+        let bom = document(&packages, &BTreeMap::new(), "0.1.0", "t", "now").expect("bom");
         let scope = |name: &str| {
             bom["components"]
                 .as_array()
@@ -529,7 +643,8 @@ mod tests {
             "0.1.0",
             "t",
             "2026-01-01T00:00:00+00:00",
-        );
+        )
+        .expect("bom");
 
         // then
         assert_eq!(bom["bomFormat"], "CycloneDX");
@@ -549,6 +664,23 @@ mod tests {
             bom["dependencies"][1]["dependsOn"][0],
             "pkg:cargo/dep@1.2.3"
         );
+    }
+
+    #[test]
+    fn should_name_the_guests_c_library_when_the_launcher_is_shipped() {
+        // given
+        let dir = Path::new("/nowhere");
+        let launcher = package(guest_launcher::PACKAGE, dir, true);
+
+        // when
+        let bom = document(&[launcher], &BTreeMap::new(), "0.1.0", "t", "now").expect("bom");
+
+        // then
+        let musl = format!("pkg:generic/musl@{}", musl_version().expect("a version"));
+        assert_eq!(bom["components"][1]["name"], "musl");
+        assert_eq!(bom["components"][1]["purl"], musl);
+        assert_eq!(bom["dependencies"][1]["dependsOn"][0], musl);
+        assert_eq!(bom["dependencies"][2]["ref"], musl);
     }
 
     #[test]

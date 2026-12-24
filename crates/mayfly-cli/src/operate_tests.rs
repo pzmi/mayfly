@@ -723,8 +723,9 @@ fn without_host_checks(out: &str) -> String {
         .collect()
 }
 
-const HOST_CHECKS: [&str; 9] = [
+const HOST_CHECKS: [&str; 10] = [
     "service",
+    "guest_launchers",
     "tart_version",
     "tart_home",
     "disk",

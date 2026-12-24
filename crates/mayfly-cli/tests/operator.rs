@@ -69,6 +69,8 @@ impl World {
         private_dir(&world.path("state"));
         private_dir(&world.path("state").join("tart"));
         private_dir(&world.path("bin"));
+        mayfly_testkit_shared::world::shipped_launchers(&world.path("launchers"))
+            .expect("launchers");
         std::os::unix::fs::symlink(sibling("tart"), world.path("bin").join("tart"))
             .expect("the fake tart on PATH");
         let repository = "127.0.0.1/mayfly/runner";
@@ -187,6 +189,8 @@ max_running = 2
             .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
             .arg("--config")
             .arg(self.config())
+            .arg("--guest-launchers")
+            .arg(self.path("launchers"))
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -273,8 +277,9 @@ fn doctor_in_process(
     }
 }
 
-const HOST_CHECKS: [&str; 9] = [
+const HOST_CHECKS: [&str; 10] = [
     "service",
+    "guest_launchers",
     "tart_version",
     "tart_home",
     "disk",

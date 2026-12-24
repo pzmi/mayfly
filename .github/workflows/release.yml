@@ -95,6 +95,10 @@ jobs:
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install
 
+      # The launcher for Linux guests is in every archive (ADR 0097).
+      - name: Add the Linux guest's target
+        run: rustup target add aarch64-unknown-linux-musl
+
       - name: Build, package and run the archive
         run: cargo xtask release-check --target x86_64-unknown-linux-gnu --out dist
 
@@ -135,6 +139,10 @@ jobs:
 
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install
+
+      # The launcher for Linux guests is in every archive (ADR 0097).
+      - name: Add the Linux guest's target
+        run: rustup target add aarch64-unknown-linux-musl
 
       - name: Build, package and run the archive
         run: cargo xtask release-check --target aarch64-apple-darwin --out dist

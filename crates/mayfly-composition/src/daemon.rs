@@ -157,9 +157,9 @@ use mayfly_adapter_secrets::UriSecretProvider;
 use mayfly_adapter_sqlite::{OpenError, SqliteJournal, SqliteLedger, SqliteOptions};
 use mayfly_adapter_tart::bases::SignaturePolicy;
 use mayfly_adapter_tart::{
-    BaseRecords, Deadlines, FloorFile, FloorUnreadable, GuestConfig, GuestDeadlines, ImageConfig,
-    ImageDeadlines, RegistryManifests, RunnerPlatform, ShimProgram, TartConfig, TartGuestTransport,
-    TartImageStore, TartProvider,
+    BaseRecords, Deadlines, FloorFile, FloorUnreadable, GuestConfig, GuestDeadlines, GuestLauncher,
+    ImageConfig, ImageDeadlines, RegistryManifests, RunnerPlatform, ShimProgram, TartConfig,
+    TartGuestTransport, TartImageStore, TartProvider,
 };
 use mayfly_control::breaker::BreakerPolicy;
 use mayfly_control::delivery::{
@@ -210,6 +210,7 @@ use crate::data_role::Pace;
 use crate::details::{ConfigDetails, Placements};
 use crate::exit_code;
 use crate::github::{GithubRun, GithubSide, JobEndPace, RunInputs};
+use crate::guest_launchers::{self, LaunchersError};
 use crate::identity::{IdentityError, host_id, random_bytes};
 use crate::link_socket::{Greeted, LinkListener};
 use crate::listings::Listings;
@@ -284,6 +285,8 @@ pub struct Options {
     pub tart: PathBuf,
     /// The `mayfly` executable that runs `mayfly vm-shim` (ADR 0037), absolute.
     pub shim_program: PathBuf,
+    /// Where the launchers mayfly ships for its guests are ([`crate::guest_launchers`]).
+    pub guest_launchers: guest_launchers::Place,
     /// The environment children may get: [`child_environment`] of the daemon's.
     pub environment: Vec<(OsString, OsString)>,
     /// This build's version.
@@ -379,6 +382,9 @@ pub enum DaemonError {
         /// history names one and has seen no floor in this folder.
         before: Option<PathBuf>,
     },
+    /// A launcher for a guest the configuration pins a runner for is missing or not whole; nothing
+    /// was opened.
+    Launchers(LaunchersError),
     /// The image store refused its configuration or its directories.
     Images(mayfly_adapter_tart::ConfigError),
     /// Something the daemon needs at start could not be had, by name.
@@ -438,6 +444,7 @@ impl DaemonError {
             | Self::Journal(_)
             | Self::Floor(_)
             | Self::FloorMissing { .. }
+            | Self::Launchers(_)
             | Self::Images(_)
             | Self::Start(_)
             | Self::Startup(_)
@@ -468,6 +475,7 @@ impl DaemonError {
             Self::History(e) => matches!(e, HistoryError::Io(..)),
             Self::Journal(e) => !matches!(e, OpenError::SchemaAboveBuild { .. }),
             Self::Floor(e) => e.unread,
+            Self::Launchers(e) => e.may_pass(),
             Self::Images(e) => matches!(e, Images::UnsafeLayout(l) if layout(l)),
             Self::Socket(e) | Self::LinkSocket(e) => match e {
                 BindError::Directory(l) | BindError::FallbackDirectory(l) => layout(l),
@@ -527,6 +535,7 @@ impl std::fmt::Display for DaemonError {
                 path.display(),
                 floor_advice(*held, before.as_deref())
             ),
+            Self::Launchers(e) => e.fmt(f),
             Self::Images(mayfly_adapter_tart::images::ConfigError::UnsafeLayout(e)) => write!(
                 f,
                 "the image store refused to start: {}",
@@ -959,10 +968,29 @@ async fn host_facts(loaded: &Loaded) -> Result<StartFacts, DaemonError> {
     })
 }
 
+/// The launchers of the guests the configuration pins a runner for, which every role with a data
+/// plane reads before it opens or waits for anything. Pinned by
+/// `tests/daemon.rs::should_refuse_to_start_when_a_pinned_guest_has_no_launcher`.
+pub(crate) fn shipped_launchers(
+    loaded: &Loaded,
+    options: &Options,
+) -> Result<Shipped, DaemonError> {
+    guest_launchers::read(
+        &options.guest_launchers,
+        &loaded.images.runners,
+        trusted_file::effective_uid(),
+    )
+    .map_err(DaemonError::Launchers)
+}
+
+/// The launcher of each platform.
+pub(crate) type Shipped = BTreeMap<RunnerPlatform, GuestLauncher>;
+
 /// The data plane, built from observation only.
 pub(crate) async fn data_plane(
     loaded: &Loaded,
     options: &Options,
+    launchers: Shipped,
     host: &HostId,
 ) -> Result<(Exec, FloorFile, String), DaemonError> {
     let (config, images) = (&loaded.config, &loaded.images);
@@ -998,9 +1026,7 @@ pub(crate) async fn data_plane(
         ImageConfig {
             repository: images.repository.clone(),
             runners: RunnerPlatform::pin_table(&images.runners),
-            // The files mayfly ships are read here once the release holds them (ADR 0097 decision
-            // 8); until then a base keeps its image's own launcher.
-            launchers: BTreeMap::new(),
+            launchers,
             agent_poll: Duration::from_secs(1),
             deployment_id: host.to_string(),
             signature: SignaturePolicy::DigestOnly,
@@ -1418,6 +1444,11 @@ async fn run_control_plane(
 ) -> Result<(), DaemonError> {
     let shutdown = &stops.force;
     let loaded = prepared(&options)?;
+    let launchers = if split {
+        Shipped::new()
+    } else {
+        shipped_launchers(&loaded, &options)?
+    };
     let config = &loaded.config;
     let state_dir = &loaded.places.state_dir;
     let _owner = StateDirLock::acquire(state_dir).map_err(DaemonError::StateDir)?;
@@ -1472,7 +1503,7 @@ async fn run_control_plane(
             host_facts(&loaded).await?,
         ),
         None => {
-            let (exec, floor, boot_id) = data_plane(&loaded, &options, &host).await?;
+            let (exec, floor, boot_id) = data_plane(&loaded, &options, launchers, &host).await?;
             let facts = StartFacts {
                 reading: exec.ledger().probe.clone(),
                 unmeasured: exec.ledger().unmeasured_listed(),
@@ -3180,6 +3211,20 @@ mod tests {
                     before: None,
                 },
                 true,
+            ),
+            (
+                DaemonError::Launchers(LaunchersError::Io {
+                    path: at(),
+                    source: io(ErrorKind::NotFound),
+                }),
+                true,
+            ),
+            (
+                DaemonError::Launchers(LaunchersError::Changed {
+                    platform: RunnerPlatform::LinuxArm64,
+                    file: at(),
+                }),
+                false,
             ),
             (DaemonError::Images(Images::Repository), false),
             (DaemonError::Images(Images::Runner("x".to_owned())), false),

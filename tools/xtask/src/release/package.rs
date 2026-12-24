@@ -17,6 +17,8 @@ use std::process::{Command, Stdio};
 use sha2::{Digest, Sha256};
 
 use super::{LINUX, MACOS, TARGETS, archive_name, brew, inventory, version};
+use crate::guest_launcher::{self, FOLDER};
+use crate::launcher_revision;
 use crate::repo;
 
 /// The binaries a host needs: `mayfly service install` takes the `mayflyd` beside `mayfly`, and
@@ -114,11 +116,15 @@ fn output(command: &mut Command) -> Result<String, String> {
     }
 }
 
-/// What goes into the archive: the binaries of `binaries`, [`FILES`] of `root` and the notices,
-/// the linked crates' and the standard library's.
+/// The files `guests` ([`guest_launcher::files`]), by their path below [`FOLDER`].
+type Guests = [(String, Vec<u8>)];
+
+/// What goes into the archive: the binaries of `binaries`, the launchers for the guests, [`FILES`]
+/// of `root` and the notices, the linked crates' and the standard library's.
 fn entries(
     root: &Path,
     binaries: &Path,
+    guests: &Guests,
     (notices, std_notices): (&str, &[u8]),
 ) -> Result<Vec<Entry>, String> {
     let mut entries = Vec::new();
@@ -127,6 +133,14 @@ fn entries(
             path: format!("bin/{name}"),
             mode: 0o755,
             bytes: read(&binaries.join(name))?,
+        });
+    }
+    for (name, bytes) in guests {
+        // nothing runs them on the host, so none is executable there
+        entries.push(Entry {
+            path: format!("{FOLDER}/{name}"),
+            mode: 0o644,
+            bytes: bytes.clone(),
         });
     }
     for name in FILES {
@@ -253,11 +267,6 @@ impl Places {
     }
 }
 
-/// The host's target triple, from `rustc -vV`.
-fn host_of(rustc: &str) -> Option<&str> {
-    rustc.lines().find_map(|l| l.strip_prefix("host: "))
-}
-
 fn check_host(target: &str, host: &str) -> Result<(), String> {
     if !TARGETS.contains(&target) {
         return Err(format!(
@@ -278,7 +287,9 @@ struct Built {
     binaries: PathBuf,
     /// What none of the binaries may name.
     needles: Vec<String>,
-    /// The packages compiled for the target, by package id.
+    /// The launchers for the guests and their list.
+    guests: Vec<(String, Vec<u8>)>,
+    /// The packages compiled for the target and for the guests, by package id.
     compiled: BTreeSet<String>,
 }
 
@@ -300,15 +311,9 @@ fn compiled_for(messages: &[u8], target_directory: &Path) -> Result<BTreeSet<Str
     Ok(compiled)
 }
 
-/// Builds the release binaries.
+/// Builds the release binaries, and the launchers for the guests of a host of `target`.
 fn build(root: &Path, target: &str) -> Result<Built, String> {
-    let target_dir = cargo_metadata::MetadataCommand::new()
-        .manifest_path(root.join("Cargo.toml"))
-        .no_deps()
-        .exec()
-        .map_err(|e| format!("cargo metadata: {e}"))?
-        .target_directory
-        .into_std_path_buf();
+    let target_dir = repo::target_directory(root)?;
     let cargo_home = std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")))
@@ -334,18 +339,29 @@ fn build(root: &Path, target: &str) -> Result<Built, String> {
         return Err("the release build failed".into());
     }
     let compiled_to = target_dir.join(target);
+    let mut compiled = compiled_for(&out.stdout, &compiled_to)?;
+    let mut launchers = Vec::new();
+    for guest in guest_launcher::guests(target) {
+        let built = guest_launcher::build(*guest, &places.environment(guest.target))?;
+        compiled.extend(compiled_for(
+            &built.messages,
+            &target_dir.join(guest.target),
+        )?);
+        launchers.push((built.guest, built.bytes));
+    }
     Ok(Built {
-        compiled: compiled_for(&out.stdout, &compiled_to)?,
+        guests: guest_launcher::files(launcher_revision::check(root)?, launchers),
+        compiled,
         binaries: compiled_to.join("release"),
         needles: places.needles(),
     })
 }
 
-/// Packs, extracts and runs one target's archive, and writes its SBOM beside it. A binary that
-/// names one of `needles`, a directory of the building host, is not packed.
+/// Packs, extracts and runs one target's archive, and writes its SBOM beside it. A binary or a
+/// launcher that names one of `needles`, a directory of the building host, is not packed.
 fn package(
     root: &Path,
-    (binaries, needles): (&Path, &[String]),
+    (binaries, guests, needles): (&Path, &Guests, &[String]),
     out: &Path,
     (version, target): (&str, &str),
     (notices, std_notices, sbom): (&str, &[u8], &str),
@@ -353,8 +369,9 @@ fn package(
 ) -> Result<PathBuf, String> {
     fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let name = archive_name(version, target);
-    let entries = entries(root, binaries, (notices, std_notices))?;
-    for entry in entries.iter().filter(|e| e.path.starts_with("bin/")) {
+    let entries = entries(root, binaries, guests, (notices, std_notices))?;
+    let built = |e: &&Entry| e.path.starts_with("bin/") || e.path.starts_with(FOLDER);
+    for entry in entries.iter().filter(built) {
         if let Some(needle) = leaked(&entry.bytes, needles) {
             return Err(format!(
                 "{} names {needle}, a directory of the building host",
@@ -371,8 +388,7 @@ fn package(
 /// `cargo xtask release-check`.
 pub fn check(target: &str, out: &Path) -> Result<(), String> {
     let root = repo::root();
-    let rustc = output(Command::new("rustc").arg("-vV").current_dir(&root))?;
-    check_host(target, host_of(&rustc).ok_or("rustc -vV names no host")?)?;
+    check_host(target, &repo::host(&root)?)?;
     let version = version()?;
     let mtime: u64 =
         output(
@@ -391,12 +407,18 @@ pub fn check(target: &str, out: &Path) -> Result<(), String> {
             .args(["--print", "sysroot"])
             .current_dir(&root),
     )?;
+    inventory::check_musl(&read(
+        &Path::new(&sysroot)
+            .join("lib/rustlib")
+            .join(guest_launcher::LINUX_GUEST)
+            .join("lib/self-contained/libc.a"),
+    )?)?;
     let std_notices = read(&Path::new(&sysroot).join("share/doc/rust/COPYRIGHT-library.html"))?;
     let built = build(&root, target)?;
     inventory::check_compiled(&packages, &built.compiled)?;
     let archive = package(
         &root,
-        (&built.binaries, &built.needles),
+        (&built.binaries, &built.guests, &built.needles),
         out,
         (&version, target),
         (&notices, &std_notices, &sbom),
@@ -493,6 +515,7 @@ pub fn assemble(from: &Path, dir: &Path, without_macos: bool) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::repo::host_of;
 
     /// A repository root with the files an archive takes, and two fake binaries that answer
     /// `--version` as shell scripts.
@@ -512,6 +535,12 @@ mod tests {
         (dir, binaries)
     }
 
+    fn guests() -> Vec<(String, Vec<u8>)> {
+        ["launchers.toml", "linux-arm64/launcher"]
+            .map(|name| (name.to_owned(), name.as_bytes().to_vec()))
+            .into()
+    }
+
     fn listing(archive: &Path) -> Vec<String> {
         output(Command::new("tar").arg("-tzf").arg(archive))
             .expect("tar lists it")
@@ -521,7 +550,7 @@ mod tests {
     }
 
     #[test]
-    fn should_pack_the_binaries_licences_and_notices_when_a_release_is_packaged() {
+    fn should_pack_the_binaries_launchers_licences_and_notices_when_a_release_is_packaged() {
         // given
         let (root, binaries) = tree("1.0.0");
         let out = root.path().join("dist");
@@ -529,7 +558,7 @@ mod tests {
         // when
         let archive = package(
             root.path(),
-            (&binaries, &[]),
+            (&binaries, &guests(), &[]),
             &out,
             ("1.0.0", LINUX),
             ("notices", b"std", "{}\n"),
@@ -555,6 +584,8 @@ mod tests {
                 "bin/mayflyd",
                 "doc/runbook.md",
                 "doc/security.md",
+                "libexec/mayfly/guest/launchers.toml",
+                "libexec/mayfly/guest/linux-arm64/launcher",
             ]
             .map(|f| format!("{top}/{f}"))
         );
@@ -565,7 +596,7 @@ mod tests {
     fn should_give_the_same_bytes_when_the_same_files_are_packed_again() {
         // given
         let (root, binaries) = tree("1.0.0");
-        let entries = entries(root.path(), &binaries, ("n", b"s")).expect("entries");
+        let entries = entries(root.path(), &binaries, &guests(), ("n", b"s")).expect("entries");
         let (a, b) = (root.path().join("a"), root.path().join("b"));
         fs::create_dir(&a).expect("a");
         fs::create_dir(&b).expect("b");
@@ -586,7 +617,7 @@ mod tests {
         // when
         let verdict = package(
             root.path(),
-            (&binaries, &[]),
+            (&binaries, &guests(), &[]),
             &root.path().join("dist"),
             ("1.0.0", LINUX),
             ("n", b"s", "{}"),
@@ -601,7 +632,7 @@ mod tests {
     fn should_refuse_the_archive_when_a_packed_file_is_not_what_was_given() {
         // given
         let (root, binaries) = tree("1.0.0");
-        let mut entries = entries(root.path(), &binaries, ("n", b"s")).expect("entries");
+        let mut entries = entries(root.path(), &binaries, &guests(), ("n", b"s")).expect("entries");
         let archive = pack(root.path(), "x", &entries, 0).expect("packed");
         entries[0].bytes.push(b'!');
 
@@ -621,7 +652,16 @@ mod tests {
         // when
         let verdict = package(
             root.path(),
-            (&binaries, &["echo mayflyd".to_owned()]),
+            (&binaries, &guests(), &["echo mayflyd".to_owned()]),
+            &out,
+            ("1.0.0", LINUX),
+            ("n", b"s", "{}"),
+            0,
+        );
+
+        let launcher = package(
+            root.path(),
+            (&binaries, &guests(), &["arm64/launcher".to_owned()]),
             &out,
             ("1.0.0", LINUX),
             ("n", b"s", "{}"),
@@ -630,6 +670,7 @@ mod tests {
 
         // then
         assert!(verdict.is_err_and(|e| e.contains("bin/mayflyd names echo mayflyd")));
+        assert!(launcher.is_err_and(|e| e.contains("linux-arm64/launcher names")));
         assert!(!out.join(format!("mayfly-1.0.0-{LINUX}.tar.gz")).exists());
     }
 

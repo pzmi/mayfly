@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- `mayflyd` puts its own launcher into every base it builds, from files installed beside it under
+  `libexec/mayfly/guest`, and refuses to start (exit 1) without the one for a guest the
+  configuration pins a runner for, or when group or others may write it. Installing the
+  service (`mayfly --config <config> service install`) is refused for the same before it stops the
+  running service, and `mayfly doctor` has a new `guest_launchers` check. Keep the archive's folders
+  together, or name that folder with `--guest-launchers` (`doc/runbook.md`).
 - `mayflyd` refuses to start (exit 78), in every role, when a pool's image manifest is writable by
   group or others, and `mayfly doctor` reports the same in its new `image_manifests` check. **If
   your manifest is `0664`** (the usual result of creating it under umask `002`), run

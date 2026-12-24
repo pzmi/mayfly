@@ -56,6 +56,7 @@ use tokio::time::Instant;
 
 use crate::daemon::{
     DaemonError, Exec, Options, SHUTDOWN_DEADLINE, SharedLaunches, data_plane, prepared,
+    shipped_launchers,
 };
 use crate::identity::known_host_id;
 use crate::operator::server::Operators;
@@ -160,6 +161,7 @@ async fn sessions(
     ready: &(dyn Fn(&DataReady) + Sync),
 ) -> Result<(), DaemonError> {
     let loaded = prepared(&options)?;
+    let launchers = shipped_launchers(&loaded, &options)?;
     let state_dir = &loaded.places.state_dir;
     let _owner = StateDirLock::acquire_data(state_dir).map_err(DaemonError::StateDir)?;
     let mut pace = Pace::new();
@@ -176,7 +178,7 @@ async fn sessions(
     let Some(first) = connected(&socket, &mut pace, &mut stop).await else {
         return Ok(());
     };
-    let (mut exec, floor, _) = data_plane(&loaded, &options, &host).await?;
+    let (mut exec, floor, _) = data_plane(&loaded, &options, launchers, &host).await?;
     let stored = floor.stored().map_err(DaemonError::Floor)?;
     if stored.is_some_and(|floor| floor.next().is_none()) {
         // no session can ever be entered: ended here, by the process whose file it is, with the

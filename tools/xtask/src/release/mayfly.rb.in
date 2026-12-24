@@ -20,6 +20,7 @@ class Mayfly < Formula
 
   def install
     bin.install "bin/mayfly", "bin/mayflyd"
+    libexec.install "libexec/mayfly"
     prefix.install "THIRD-PARTY-NOTICES.txt", "THIRD-PARTY-NOTICES-std.html"
     doc.install "doc/runbook.md", "doc/security.md"
   end

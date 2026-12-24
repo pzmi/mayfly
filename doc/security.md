@@ -175,6 +175,29 @@ Limitations:
   `crates/mayfly-cli/tests/operator.rs::should_warn_without_opening_it_when_a_manifest_is_not_a_regular_file`);
   a FIFO at the `--config` path makes every command that reads it wait too.
 
+### Who may have written the launchers for the guests (IMG-01; ADR 0097 decision 8, Proposed)
+
+`mayflyd` puts a program of its own into every base, which starts the runner of every job. It reads
+that program from `libexec/mayfly/guest` beside its own `bin`, or from the folder that
+`--guest-launchers` names. The list there holds the SHA-256 of each file and finds a damaged
+installation; it lies in the same folder and proves nothing against a person who can write there.
+So the list and each launcher are judged as they are opened: a role with a data plane refuses to
+start (exit 1) when one of them may be written by group or others, or belongs to neither root, nor
+the user `mayflyd` runs as, nor the owner of the `mayflyd` file (links followed; Homebrew may be
+another user's). The refusal names the `chmod` or `chown`. A file over 64 MiB is refused too. Pinned by
+`guest_launchers::tests::should_refuse_a_file_when_others_may_write_it`,
+`should_accept_the_owner_of_mayflyd_and_no_other_when_a_file_is_judged`,
+`should_refuse_with_the_platform_and_the_file_when_a_pinned_launcher_is_not_whole` and
+`crates/mayfly-composition/tests/daemon.rs::should_refuse_to_start_when_a_guests_launcher_is_writable`.
+
+Limitations: the folders above are neither judged nor warned about, the installation's and the one
+`--guest-launchers` names alike. A person who can write to such a folder, but to none of the files, can
+remove a file, so that `mayflyd` does not start, or move in files of another trusted owner, such as
+an older list with its older launchers; a file of their own is refused by its owner. Name only a folder
+that nobody else can write to. Access the mode bits do not show, and a change after the start, are as for
+the configuration above. What is no regular file is refused without being opened; a FIFO put there
+between that look and the open would make `mayflyd` wait, as above.
+
 ### The link between split roles trusts the daemon's user (LNK-01, ADR 0094; experimental)
 
 `mayflyd --role control` and `--role data` meet on `<state_dir>/link.sock`, which carries JIT

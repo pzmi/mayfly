@@ -1,0 +1,8 @@
+# The launchers mayfly puts into its guests (ADR 0097): mayflyd checks each file it uses against
+# this list when it starts.
+schema = 1
+revision = 7
+
+[sha256]
+linux-arm64 = "caf90169eefa5f807d577486b9f795ab86ae2983c5c20806cff959117e90af18"
+osx-arm64 = "348a629f5ceed032c3e8706ec47d9bfafb00fb4250b018dd965435ca50cb836e"

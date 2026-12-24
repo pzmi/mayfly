@@ -5,8 +5,9 @@ card); until then this file holds the entries of the tasks that needed one.
 
 ## Running `mayflyd`: in a terminal, or as a service
 
-**In a terminal** (to try mayfly, or to debug): `mayflyd --config <config>`, with `tart` on `PATH`
-and the `mayfly` binary beside `mayflyd`. The log is stderr. Ctrl-C stops gracefully: it waits
+**In a terminal** (to try mayfly, or to debug): `mayflyd --config <config>`, with `tart` on `PATH`,
+the `mayfly` binary beside `mayflyd` and the archive's `libexec` folder beside their `bin`. For one
+built from source, `cargo xtask guest-launchers` makes that folder. The log is stderr. Ctrl-C stops gracefully: it waits
 up to `[shutdown] busy_wait` for running jobs; a second Ctrl-C warns, a third stops at once. Closing the
 terminal or logging out ends it.
 
@@ -238,8 +239,8 @@ A dry run attests nothing and creates no release.
 - **`release-blockers.toml` is empty.** `release-verify` refuses a tag while it lists anything, or
   cannot be read; a dry run prints each entry as a warning, and `cargo xtask release-blockers`
   shows them. The card that closes a blocker removes its entry. Listed now:
-  - IMG-01: mayfly ships no product in-guest launcher or image recipe (`tools/hw01/launcher` is
-    a test script), so there is no usable image.
+  - IMG-01: the in-guest launcher ships, but no test runs it behind the adapters yet, and it has
+    run no job in a real guest.
   - IMG-05: until it lands, a base keeps the launcher it was built with, so an upgrade would leave
     old launchers on every host.
   - IMG-02: until it lands, a runner started for a trusted job can be handed a fork's job
@@ -378,6 +379,7 @@ load or may not be trusted (`image_manifests` still opens the manifests it names
 | Check | Fails when | What to do |
 |:--|:--|:--|
 | `service` | the plist names a program that is gone (a warning: not loaded, not as installed, or a log over 100 MiB) | the line says which |
+| `guest_launchers` | the service is installed, and the `mayflyd` beside this `mayfly` has no whole launcher for a guest you pin a runner for: it would not start (a warning without the service, since `--guest-launchers` may name another folder). After an upgrade the old `mayflyd` runs on until it stops, and only this check says so | "`mayflyd` says it has no launcher for its guests" below |
 | `tart_version` | the Tart release is not one mayfly reads (not run as root) | install a supported one |
 | `tart_home` | not private to the user, a link, or its marker does not read | the line says which; for a link, set `tart_home` in the configuration to a real folder (on the other disk, if that is what the link was for): `mayflyd` follows no link at `tart_home`, `vms` or `cache`. A marker that is missing or cannot be written under a running `mayflyd` (an unmounted disk) stops it entering sessions (`epoch_floor_unusable` or `epoch_floor_not_raised`, with the path, once); it goes on by itself once the file reads and can be written again, except when the returned file holds a floor above the journal's epoch: then it is in safe mode, as after a restart |
 | `disk` | less is free than `[host] reserve_disk_gib` | free space |
@@ -463,6 +465,48 @@ To have a base of an old recipe built again, delete it, with mayfly's `TART_HOME
    breaker is tripped, run `mayfly pool reset-breaker <pool>`:
    the clones refused before count as the image's failures, and building the base again does not
    clear them.
+
+## `mayflyd` says it has no launcher for its guests
+
+<!-- Pinned by:
+  the refusal, exit 1, and that no journal was made:
+    crates/mayfly-composition/tests/daemon.rs::should_refuse_to_start_when_a_pinned_guest_has_no_launcher
+  a service that is not stopped for files without one:
+    crates/mayfly-composition/tests/service.rs::should_keep_the_old_service_when_the_new_files_lack_a_launcher
+  what the refusals say to do:
+    crates/mayfly-composition/src/guest_launchers.rs tests::should_say_what_helps_when_the_archive_has_no_launcher_for_the_platform
+    and should_refuse_a_file_when_others_may_write_it
+  each reason, with the platform and the file:
+    crates/mayfly-composition/src/guest_launchers.rs tests::should_refuse_with_the_platform_and_the_file_when_a_pinned_launcher_is_not_whole
+  where it looks: the same file's tests::should_find_the_folder_beside_the_real_program_when_it_is_linked
+-->
+
+**What you see.** `mayflyd`, with the role `all` or `data`, exits 1 and names a file under
+`libexec/mayfly/guest`. `mayfly --config <config> service install` refuses with the same line and
+leaves the service that runs as it is. For example:
+
+```text
+mayfly's launcher for its guests: the configuration pins a runner for osx-arm64, and /opt/mayfly/libexec/mayfly/guest/launchers.toml names no launcher for it (/opt/mayfly/libexec/mayfly/guest/osx-arm64/launcher is not shipped). Nothing was started. This archive has no launcher for osx-arm64 guests: …
+```
+
+**Why.** mayfly puts its own program into every base it builds, and the program starts the runner.
+Without the file for a guest you pin a runner for, no job of that guest could run.
+
+**What to do.**
+
+- Install mayfly again. If you extract the archive yourself, keep its folders together: `mayflyd`
+  looks for `../libexec/mayfly/guest` from the folder it is really in, or in the folder
+  `--guest-launchers` names.
+- *names no launcher for osx-arm64* on Linux: only the macOS archive has the launcher for macOS
+  guests. Pin runners for Linux guests alone there (`[images.runners]` with a table for each
+  version; a plain checksum pins both platforms).
+- *writable by group or others*, or *owned by uid …*: the program would start every job, so find out
+  who wrote it. If in doubt install mayfly again; else run the command the line names.
+- As a service: launchd starts `mayflyd` again by itself only when a file could not be read. After a
+  file that is not listed, is another than the list names, or that others may write, the service stays
+  stopped. Once it is mended, run
+  `launchctl kickstart gui/$(id -u)/io.github.pzmi.mayfly`.
+- Built from source: run `cargo xtask guest-launchers`. On an Apple silicon Mac it builds both.
 
 ## `mayflyd` refuses its configuration or an image manifest
 

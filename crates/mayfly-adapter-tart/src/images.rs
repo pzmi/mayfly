@@ -121,8 +121,10 @@ pub struct ImageConfig {
     /// or a platform of it, not here is never installed (HW-01X). Pinned by
     /// `tests/tart/images.rs::should_pick_the_pin_of_the_image_guest_when_a_version_has_one_per_platform`.
     pub runners: BTreeMap<String, BTreeMap<RunnerPlatform, String>>,
-    /// The launcher mayfly ships for each guest OS, put into every base of that guest (ADR 0097). A
-    /// guest without an entry keeps the launcher its image brought, and its base records none.
+    /// The launcher mayfly ships for each guest OS, put into every base of that guest (ADR 0097).
+    /// `mayflyd` refuses to start without one for a platform it pins a runner for, so only a test
+    /// has a guest without an entry: that guest keeps the launcher its image brought, and its base
+    /// records none.
     /// Pinned by
     /// `tests/tart/images/inject.rs::should_keep_the_images_own_launcher_when_none_is_shipped_for_its_guest`.
     pub launchers: BTreeMap<RunnerPlatform, GuestLauncher>,

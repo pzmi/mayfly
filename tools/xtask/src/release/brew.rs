@@ -47,6 +47,21 @@ mod tests {
         assert!(!formula.contains("\n  version "));
     }
 
+    /// The keg's `libexec`, not a name in it: `mayflyd` looks for `libexec/mayfly/guest` beside its
+    /// own `bin`.
+    #[test]
+    fn should_install_the_guest_launchers_beside_the_programs_when_the_formula_is_rendered() {
+        // given
+        let digest = "a".repeat(64);
+
+        // when
+        let formula = formula("1.2.3", &digest, &digest);
+
+        // then
+        assert!(crate::guest_launcher::FOLDER.starts_with("libexec/mayfly/"));
+        assert!(formula.contains("\n    libexec.install \"libexec/mayfly\"\n"));
+    }
+
     #[test]
     fn should_give_the_service_caveats_and_no_service_block_when_the_formula_is_rendered() {
         // given

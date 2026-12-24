@@ -5092,12 +5092,14 @@ image store puts the launcher it is given into each base before the runner
 (`crates/mayfly-adapter-tart/src/inject.rs`), refuses a base whose guest does not answer with that
 file's SHA-256 and revision, records both, and lists a base with another revision as stale while it
 serves on (contract cases IC-17, IC-18); the build recipe is version 2. The revision is the launcher's
-own number, kept by `cargo xtask launcher-revision`. The daemon gives the store no launcher yet, so
-its bases keep the image's own. Not built: the shipped files, `GuestTransport` and `ImageStore` over
-the real launcher, the hardware checks.
-With the shipped files (commit 5) the daemon refuses to start when it has no launcher for a platform
-the configuration pins a runner for, naming the platform and the file. The store's mode without a
-launcher, where a base keeps its image's own, then goes away, or stays for tests alone.
+own number, kept by `cargo xtask launcher-revision`. The release archive
+holds the launchers and their list under `libexec/mayfly/guest` (`tools/xtask/src/guest_launcher.rs`),
+and `mayflyd` checks and uses them (`crates/mayfly-composition/src/guest_launchers.rs`); it refuses to
+start when it has none for a platform the configuration pins a runner for, or one that others may
+write, naming the platform and the file; `service install` and `doctor` ask the same. The store's
+mode without a launcher, where a base keeps its image's own, stays for tests alone. Not built: `GuestTransport` and `ImageStore` over the real launcher, the hardware checks; the
+`IMG-01` entry of `release-blockers.toml` stays until then. The macOS archive, with both launchers,
+has not been built.
 No committed test runs the real launcher inside the fake yet: neither crate may depend on the other,
 and until the sixth part the fake has only run scripts for it. That part's tests use
 `launcher = "real"` and hold at least:
@@ -5649,7 +5651,9 @@ in the runner's log (`launcher: inherited descriptors: […]`, in `diagnostics`)
 a runner, wants no such line on Linux and macOS, and wants the exec to end while the runner runs. The
 config's bytes arrive unchanged through `tart exec -i`. What `tart exec` says and how it exits while
 a guest boots and its agent is not up, on Linux and macOS: mayfly assumes exit 1 with "Guest Agent" in
-the text and has never recorded it. The report holds the real text and code.
+the text and has never recorded it. The report holds the real text and code. And by hand, once there
+is a formula with the launchers in it: `brew install`, then a start of `mayflyd`. Homebrew may rewrite or
+sign programs it installs, and a launcher that is not byte for byte the shipped one is refused.
 TART-01: everything above on Tart 2.41.1, capturing the fixtures of
 `tests/fixtures/tart-2.41.1/` (derived from the source until then), and in particular: `tart
 --version` prints `2.41.1`; `get --format json` prints `MACAddress`, `Memory` in MiB and `Disk`

@@ -287,16 +287,16 @@ fn inputs(root: &Path) -> Result<String, String> {
     Ok(hex)
 }
 
-/// Whether the revision under `root` still stands for what the launcher is built from. Pinned by
+/// The revision under `root`, when it still stands for what the launcher is built from. Pinned by
 /// `tests::should_ask_again_when_anything_the_launcher_is_built_from_changed`.
 ///
 /// # Errors
 /// What differs and what to run.
-pub fn check(root: &Path) -> Result<(), String> {
+pub fn check(root: &Path) -> Result<u32, String> {
     let record = recorded(root)?;
     let (revision, _) = named(&text(&root.join(ANSWER))?)?;
     if (revision, inputs(root)?) == (record.revision, record.inputs) {
-        return Ok(());
+        return Ok(revision);
     }
     Err(format!(
         "what the launcher is built from changed since revision {} was recorded in {RECORD}. If the \
@@ -531,7 +531,7 @@ tempfile = "3"
         put(dir.path(), "Cargo.lock", &lock);
 
         // then
-        assert_eq!(check(dir.path()), Ok(()));
+        assert_eq!(check(dir.path()), Ok(1));
     }
 
     #[test]
@@ -611,7 +611,7 @@ tempfile = "3"
 
         // then
         assert!(silent.is_err());
-        assert_eq!((kept, after_keep), (Ok(1), (1, Ok(()))));
-        assert_eq!((new, revision(), check(root)), (Ok(2), 2, Ok(())));
+        assert_eq!((kept, after_keep), (Ok(1), (1, Ok(1))));
+        assert_eq!((new, revision(), check(root)), (Ok(2), 2, Ok(2)));
     }
 }

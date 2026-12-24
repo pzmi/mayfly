@@ -9,6 +9,7 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// The repository root: two levels above `tools/xtask`.
 pub fn root() -> PathBuf {
@@ -18,6 +19,33 @@ pub fn root() -> PathBuf {
         .nth(2)
         .unwrap_or(manifest)
         .to_path_buf()
+}
+
+/// The host's target triple, as the toolchain of `root` says.
+pub fn host(root: &Path) -> Result<String, String> {
+    let out = Command::new("rustc")
+        .arg("-vV")
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("cannot run rustc: {e}"))?;
+    host_of(&String::from_utf8_lossy(&out.stdout))
+        .map(str::to_owned)
+        .ok_or_else(|| "rustc -vV names no host".into())
+}
+
+/// The host's target triple, from `rustc -vV`.
+pub fn host_of(rustc: &str) -> Option<&str> {
+    rustc.lines().find_map(|l| l.strip_prefix("host: "))
+}
+
+/// Where cargo builds the workspace at `root`.
+pub fn target_directory(root: &Path) -> Result<PathBuf, String> {
+    cargo_metadata::MetadataCommand::new()
+        .manifest_path(root.join("Cargo.toml"))
+        .no_deps()
+        .exec()
+        .map(|metadata| metadata.target_directory.into_std_path_buf())
+        .map_err(|e| format!("cargo metadata: {e}"))
 }
 
 /// The value of `RUSTFLAGS` the gate accepts: it only denies warnings, which CI's native

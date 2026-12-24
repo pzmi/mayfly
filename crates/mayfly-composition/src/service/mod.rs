@@ -39,6 +39,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::config::LoadError;
 use crate::daemon;
+use crate::guest_launchers::{self, LaunchersError};
 use crate::identity::{HOST_ID_FILE, known_host_id};
 use crate::operator::{client, wire};
 pub use crate::paths::Whereabouts;
@@ -369,6 +370,8 @@ pub enum ServiceError {
     },
     /// A program the plist would name is not an executable file.
     NotAProgram(PathBuf),
+    /// `mayflyd` would refuse to start: it has no launcher for a guest it is to run.
+    Launchers(LaunchersError),
     /// A path the plist cannot carry.
     Unwritable(Unwritable),
     /// A plist mayfly did not write is in the way.
@@ -492,6 +495,7 @@ impl std::fmt::Display for ServiceError {
             Self::NotAProgram(path) => {
                 write!(f, "{}: not an executable file", path.display())
             }
+            Self::Launchers(e) => e.fmt(f),
             Self::Unwritable(Unwritable(path)) => write!(
                 f,
                 "{path:?}: a launchd property list, or its PATH, cannot carry this path"
@@ -800,7 +804,9 @@ struct Plan {
 /// What `request` would install, once what can be told without starting the daemon is in
 /// order: the configuration as `mayflyd` loads it for this user, a `state_dir` and
 /// `TART_HOME` it can use, a socket path that fits and does not come from the environment, no
-/// `env:` secret, and the programs there.
+/// `env:` secret, the programs there, and the launchers for the guests where the service will look:
+/// its plist names no other folder, so one given to `mayflyd --guest-launchers` in a terminal does not
+/// count. Pinned by `tests/service.rs::should_keep_the_old_service_when_the_new_files_lack_a_launcher`.
 /// The App key, GitHub, the journal and the metrics port are only a start's to judge.
 fn preflight(request: &Request, env: &PlatformEnv) -> Result<Plan, ServiceError> {
     if request.uid == 0 {
@@ -832,6 +838,13 @@ fn preflight(request: &Request, env: &PlatformEnv) -> Result<Plan, ServiceError>
     let shim = request.mayflyd.with_file_name("mayfly");
     let programs = vec![request.mayflyd.clone(), shim, request.tart.clone()];
     programs.iter().try_for_each(|p| program(p))?;
+    guest_launchers::beside(&request.mayflyd)
+        .map_err(|source| LaunchersError::Io {
+            path: request.mayflyd.clone(),
+            source,
+        })
+        .and_then(|place| guest_launchers::read(&place, &loaded.images.runners, request.uid))
+        .map_err(ServiceError::Launchers)?;
     let text = Plist {
         mayflyd: request.mayflyd.clone(),
         config: request.config.clone(),

@@ -125,6 +125,13 @@ pub const CATALOG: &[Check] = &[
         false,
     ),
     row(
+        "guest-launchers",
+        "tooling",
+        "cargo xtask guest-launchers [--out <DIR>]",
+        "IMG-01",
+        false,
+    ),
+    row(
         "launcher-revision",
         "tooling",
         "cargo xtask launcher-revision new | keep <reason>",

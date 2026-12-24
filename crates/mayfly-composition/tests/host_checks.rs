@@ -10,6 +10,7 @@ use std::time::Duration;
 use mayfly_adapter_github::Url;
 use mayfly_adapter_host::{Memory, Volume};
 use mayfly_composition::config::Config;
+use mayfly_composition::guest_launchers::FOLDER;
 use mayfly_composition::operator::doctor::{self, Check, Report, SocketFrom, Verdict};
 use mayfly_composition::operator::host_checks::{
     Host, LOG_WARNING_BYTES, Subject, SystemHost, checks,
@@ -53,6 +54,7 @@ struct Fake {
     resolved: u32,
     log: Option<u64>,
     versions: u32,
+    mayflyd: Option<PathBuf>,
 }
 
 impl Fake {
@@ -73,11 +75,16 @@ impl Fake {
             resolved: 0,
             log: Some(0),
             versions: 0,
+            mayflyd: None,
         }
     }
 }
 
 impl Host for Fake {
+    fn mayflyd(&mut self) -> Option<PathBuf> {
+        self.mayflyd.clone()
+    }
+
     fn service(&mut self) -> Option<Result<State, String>> {
         self.service.clone()
     }
@@ -145,6 +152,22 @@ impl World {
             "{\"v\":1,\"epoch\":3}",
             0o600,
         );
+        let manifest = dir.path().join("lin.toml");
+        write(
+            &manifest,
+            &format!(
+                "schema = 1\nprovider = \"tart\"\nos = \"linux\"\narch = \"arm64\"\nsource = \"127.0.0.1/mayfly/runner@sha256:{}\"\nrevision = 1\n\n[runner]\nversion = \"2.330.0\"\nsha256 = \"{}\"\n\n[launcher]\nsha256 = \"{}\"\n\n[capabilities]\nguest_agent = true\n",
+                "a".repeat(64),
+                "c".repeat(64),
+                "d".repeat(64)
+            ),
+            0o644,
+        );
+        ok(std::fs::create_dir(dir.path().join("bin")));
+        write(&dir.path().join("bin/mayflyd"), "", 0o755);
+        ok(mayfly_testkit_shared::world::shipped_launchers(
+            &dir.path().join(FOLDER),
+        ));
         let text = format!(
             r#"schema_version = 1
 state_dir = "{state}"
@@ -162,13 +185,14 @@ repository = "127.0.0.1/mayfly/runner"
 allowed_repositories = ["example-org/app"]
 name = "lin"
 tier = "trusted"
-image_manifest = "/nowhere/lin.toml"
+image_manifest = "{manifest}"
 guest_os = "linux"
 cpu = 2
 memory_mib = 4096
 max_running = 2
 "#,
-            state = state.display()
+            state = state.display(),
+            manifest = manifest.display()
         );
         let path = dir.path().join("config.toml");
         write(&path, &text, 0o644);
@@ -189,6 +213,11 @@ max_running = 2
             euid,
             _listener: listener,
         }
+    }
+
+    /// The installed daemon, with its launchers.
+    fn mayflyd(&self) -> PathBuf {
+        self.dir.path().join("bin/mayflyd")
     }
 
     fn home(&self) -> PathBuf {
@@ -218,7 +247,10 @@ max_running = 2
 
     fn normalised(&self, checks: Vec<Check>) -> String {
         let json = ok(serde_json::to_string_pretty(&Report { checks }));
-        json.replace(&self.dir.path().display().to_string(), "DIR")
+        // the launchers' folder is named by its real path (`guest_launchers::beside`)
+        let real = ok(self.dir.path().canonicalize());
+        json.replace(&real.display().to_string(), "DIR")
+            .replace(&self.dir.path().display().to_string(), "DIR")
             .replace(&format!("uid {}", self.euid), "uid UID")
             + "\n"
     }
@@ -232,7 +264,10 @@ fn should_match_the_golden_json_when_the_host_is_healthy() {
     let world = World::new(FILE_KEY);
 
     // when
-    let report = world.checks(&mut Fake::healthy());
+    let report = world.checks(&mut Fake {
+        mayflyd: Some(world.mayflyd()),
+        ..Fake::healthy()
+    });
 
     // then
     assert_eq!(
@@ -271,7 +306,7 @@ fn should_say_not_checked_when_nothing_can_be_asked() {
         assert_eq!(check.verdict, Verdict::Warn, "{check:?}");
         assert!(check.detail.starts_with("not checked: "), "{check:?}");
     }
-    assert_eq!(report.len(), 9);
+    assert_eq!(report.len(), 10);
     assert_eq!(host.resolved, 0);
 }
 
@@ -776,6 +811,47 @@ fn should_say_it_ran_the_command_when_the_secret_is_an_exec_reference() {
     assert!(!read.contains("ran the command"), "{read}");
 }
 
+/// After an upgrade the old daemon runs on, so `doctor` alone can say that the new one lacks a file.
+#[test]
+fn should_fail_when_the_installed_service_lacks_a_launcher() {
+    // given: an installation, and a pool whose manifest pins a runner for Linux guests
+    let mut world = World::new(FILE_KEY);
+    let mayflyd = world.mayflyd();
+    // named by its real path (`guest_launchers::beside`)
+    let prefix = ok(world.dir.path().canonicalize());
+    let launcher = prefix.join(FOLDER).join("linux-arm64/launcher");
+    let mut host = Fake {
+        mayflyd: Some(mayflyd.clone()),
+        ..Fake::healthy()
+    };
+
+    // when
+    let whole = world.check(&mut host, "guest_launchers");
+    set_mode(&launcher, 0o666);
+    let writable = world.check(&mut host, "guest_launchers");
+    ok(std::fs::remove_file(&launcher));
+    let gone = world.check(&mut host, "guest_launchers");
+    host.service = Some(Ok(State::NotInstalled));
+    let by_hand = world.check(&mut host, "guest_launchers");
+    let elsewhere = world.check(&mut Fake::healthy(), "guest_launchers");
+    world.config.pools[0].image_manifest = "/nowhere/lin.toml".into();
+    let unread = world.check(&mut host, "guest_launchers");
+
+    // then: one started by hand may be given another folder, so it is told the same as a warning
+    assert_eq!(by_hand, (Verdict::Warn, gone.1.clone()));
+    assert_eq!(unread.0, Verdict::Warn, "{}", unread.1);
+    assert_eq!(whole.0, Verdict::Ok, "{}", whole.1);
+    for ((verdict, detail), said) in [(writable, "chmod go-w"), (gone, "Install mayfly again")] {
+        assert_eq!(verdict, Verdict::Fail, "{detail}");
+        let named = [mayflyd.as_path(), launcher.as_path()]
+            .iter()
+            .all(|path| detail.contains(&path.display().to_string()));
+        assert!(named && detail.contains(said), "{detail}");
+        assert!(!detail.contains("Nothing was started"), "{detail}");
+    }
+    assert_eq!(elsewhere.0, Verdict::Warn, "{}", elsewhere.1);
+}
+
 #[test]
 fn should_name_the_log_and_the_restart_when_an_installed_service_does_not_answer() {
     // given: no daemon on the socket
@@ -821,6 +897,7 @@ fn should_name_the_log_and_the_restart_when_an_installed_service_does_not_answer
             "folders",
             "tart",
             "service",
+            "guest_launchers",
             "tart_version",
             "tart_home",
             "disk",

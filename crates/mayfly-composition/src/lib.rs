@@ -16,6 +16,7 @@
 //!   persisted identity, and what a directive needs from the configuration.
 //! - [`github`]: the daemon's GitHub client, its scale-set directory and the reaper's desk
 //!   (RT-07).
+//! - [`guest_launchers`]: the launchers mayfly ships for its guests, checked at start (ADR 0097).
 //! - [`paths`]: the platform's standard places when the configuration names none.
 //! - [`operator`]: the operator socket, its wire format, server and client, and `doctor`
 //!   (RT-03).
@@ -35,6 +36,7 @@ pub mod data_role;
 pub mod details;
 pub mod exit_code;
 pub mod github;
+pub mod guest_launchers;
 pub mod identity;
 pub mod link_socket;
 pub mod listings;

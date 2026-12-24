@@ -895,6 +895,7 @@ steers the build (`CLIPPY_CONF_DIR`, `RUSTC_WRAPPER`, `RUSTFLAGS` other than `-D
 | `cargo xtask faultlab check <run-dir>` | re-run the checker over a saved history | VER-03 |
 | `cargo xtask faultlab replay <run-dir>` | re-run the saved scenario and seed on fresh state; succeed only if the verdict reproduces | VER-03 |
 | `cargo xtask release-check --target T [--out D]` | build the host's own target, package, extract and run the archive, write its SBOM | OPS-03 |
+| `cargo xtask guest-launchers [--out D]` | build the in-guest launchers this host can (Linux guests; on an Apple silicon Mac macOS ones too) and write them with their list to `libexec/mayfly/guest` in the target directory, where a `mayflyd` built there looks | IMG-01 |
 | `cargo xtask launcher-revision new` / `keep "<reason>"` | say whether a changed in-guest launcher is another one, which makes every base with the old one stale (ADR 0097 decision 9) | IMG-01 |
 | `cargo xtask sbom --target T --out F` | the CycloneDX SBOM of one target | OPS-03 |
 | `cargo xtask release-assemble --from D --dir D [--without-macos]` | check a release's files; write `SHA256SUMS` and the formula | OPS-03 |

@@ -184,6 +184,13 @@ pub enum Command {
         /// Tools to install; all when empty.
         tools: Vec<String>,
     },
+    /// Build the in-guest launchers this host can build and write them, with their list, where a
+    /// `mayflyd` of the same target directory looks for them.
+    GuestLaunchers {
+        /// Another folder, for `mayflyd --guest-launchers`.
+        #[arg(long, value_name = "DIR")]
+        out: Option<PathBuf>,
+    },
     /// Say whether the in-guest launcher is another one since it changed (the `guest-launcher`
     /// stage asks).
     LauncherRevision {
@@ -280,6 +287,7 @@ impl Command {
             Self::Conformance { .. } => "conformance",
             Self::Hw01 { .. } => "hw01",
             Self::InstallTools { .. } => "install-tools",
+            Self::GuestLaunchers { .. } => "guest-launchers",
             Self::LauncherRevision { .. } => "launcher-revision",
             Self::Adr { .. } => "adr",
             Self::Land { .. } => "land",

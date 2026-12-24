@@ -61,7 +61,17 @@ program in clear.
    `"supervisor":"gone"` when no exit will ever be recorded. Verbs, fields and exit codes are never
    renamed; 64 means "unknown to this launcher".
 8. **It ships in the release archive** under `libexec/mayfly/guest/`, with a list of the files'
-   SHA-256, checked when `mayflyd` starts. It is not embedded in `mayflyd` (every development build
+   SHA-256, checked when `mayflyd` starts. A role with a data plane does not start without the
+   launcher of a platform the configuration pins a runner for, or with another file in its place: a
+   base would keep what its image has there, and no job of it might run. The folder is found from
+   where the program really is, links followed, or named by `--guest-launchers`, for a `mayflyd` run
+   from a build folder. The list guards against a damaged installation. It proves nothing against a
+   person who can write to it, since it lies beside the files it names, so `mayflyd` also judges the
+   list and each launcher as it opens them: it refuses one that group or others may write, or that
+   belongs to neither root, nor the user it runs as, nor the owner of the installed `mayflyd` (the
+   program may be installed by another user than the one it runs as). `mayfly service install` asks
+   the same before it stops the service it replaces, and `mayfly doctor` says it after an upgrade.
+   The launcher is not embedded in `mayflyd` (every development build
    would need the guests' builds) and not downloaded (philosophy §4).
 9. **A launcher has a revision, a number of its own.** A base records the revision it holds, beside
    the SHA-256 of the file. One with another revision than the shipped, or none, is **stale**: it is
@@ -85,14 +95,17 @@ decision 5; each carries its own proposed amendment.
   and the launcher always matches the mayfly that built the base.
 - Built so far (IMG-01): the crate with all its verbs, the plane, the stage, a fake Tart whose
   guests can lack a launcher and run the real one, the injection
-  (`crates/mayfly-adapter-tart/src/inject.rs`) and the report of stale bases (`ImageListing::stale`
+  (`crates/mayfly-adapter-tart/src/inject.rs`), the shipped files, checked at start
+  and by `service install` and `doctor` (`crates/mayfly-composition/src/guest_launchers.rs`), and the
+  report of stale bases (`ImageListing::stale`
   and one warning at start-up). Pinned by the tests in
   `crates/mayfly-launcher/tests/contract/`, the fixture `guest-depends-on-domain` and
   `tools/xtask/src/guest_launcher.rs`, `tools/xtask/src/launcher_revision.rs`,
-  `crates/mayfly-adapter-tart/tests/tart/images/inject.rs` and the `ImageStore` contract's IC-17 and
-  IC-18. The shipped files follow under the same card: until they do the daemon has no launcher to
-  put in, a base keeps its image's own, and `release-blockers.toml` keeps the card. The refresh and
-  what `doctor` says are IMG-05, a blocker too.
+  `crates/mayfly-adapter-tart/tests/tart/images/inject.rs`, the `ImageStore` contract's IC-17 and
+  IC-18 and `crates/mayfly-composition/tests/daemon.rs::should_refuse_to_start_when_a_pinned_guest_has_no_launcher`.
+  The adapters' contracts over the real launcher follow under the same card, which
+  `release-blockers.toml` keeps until then. The refresh and what `doctor` says are IMG-05, a blocker
+  too.
 - Nothing here holds against a hostile image. The launcher's answer detects a broken copy; the image's
   own programs give it, and they could do anything else to a job's VM as well. An image is trusted by
   the operator's digest pin.

@@ -160,6 +160,8 @@ impl World {
         for name in ["mayflyd", "mayfly", "tart"] {
             write(&at("bin").join(name), "", 0o755);
         }
+        let launchers = at(mayfly_composition::guest_launchers::FOLDER);
+        ok(mayfly_testkit_shared::world::shipped_launchers(&launchers));
         write(&at("state").join("host-id"), "h1\n", 0o600);
         let repository = "127.0.0.1/mayfly/runner";
         write(
@@ -930,6 +932,39 @@ fn should_write_nothing_when_the_daemon_would_refuse_what_is_asked() {
         assert!(world.files().is_empty(), "{says}");
         assert!(launchd.calls.is_empty(), "{says}");
     }
+}
+
+/// Someone copies only `bin/` of a new archive over the old one: the running host must not be
+/// stopped for a `mayflyd` that would not start.
+#[test]
+fn should_keep_the_old_service_when_the_new_files_lack_a_launcher() {
+    // given: a service that runs
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    ok(world.install(&mut launchd));
+    let (before, calls) = (ok(std::fs::read(world.plist())), launchd.calls.len());
+    // named by its real path (`guest_launchers::beside`)
+    let prefix = ok(world.dir.path().canonicalize());
+    let launchers = prefix.join(mayfly_composition::guest_launchers::FOLDER);
+    ok(std::fs::remove_dir_all(&launchers));
+    world.ask_for_another_config();
+
+    // when
+    let refused = world.install(&mut launchd);
+
+    // then
+    let error = refused.expect_err("no launcher");
+    let text = error.to_string();
+    let list = launchers.join("launchers.toml");
+    assert!(
+        text.contains(&format!("cannot read {}", list.display()))
+            && text.contains("Nothing was started. Install mayfly again"),
+        "{text}"
+    );
+    assert_eq!(error.exit_code(), 1);
+    assert_eq!(launchd.calls.len(), calls, "nothing unloaded");
+    assert!(launchd.loaded);
+    assert_eq!(ok(std::fs::read(world.plist())), before);
 }
 
 #[test]
