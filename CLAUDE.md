@@ -70,7 +70,10 @@ Coverage is live: `cargo xtask coverage [--changed-since REV]`, stages `coverage
 [--seed S] [--traces K] [--steps N]` repeats a run from its printed seed. Later tasks add stages
 (mutants VER-05, `contract-postgres` ES-09). `awkward-tests` runs the file and daemon tests as a
 non-root user with umask 002 and a linked temporary directory (VER-12); `guest-launcher` builds the
-static in-guest launcher and needs `rustup target add aarch64-unknown-linux-musl` (IMG-01). The
+static in-guest launcher and needs `rustup target add aarch64-unknown-linux-musl` (IMG-01); when
+what goes into the launcher changed, it asks for `cargo xtask launcher-revision new` (another
+launcher: every base with the old one becomes stale) or `keep "<reason>"` (the same one to a guest);
+never answer `keep` only to get green. The
 full gate takes 30 to 60 minutes and its placement tests need 4 GiB of free disk.
 `quick` is not `check`;
 never report one as the other. A repeatable job becomes an `xtask` subcommand. A missing tool
