@@ -72,6 +72,7 @@ use crate::bases::{
     SignaturePolicy, SignatureResult, random_id,
 };
 use crate::config::TartConfig;
+use crate::floor::FloorFile;
 use crate::guest::LAUNCHER;
 use crate::oci::{ManifestSource, RegistryManifests, matches};
 use crate::process::blocking::blocking;
@@ -409,14 +410,33 @@ impl<M: ManifestSource> TartImageStore<M> {
             .map_err(|_| VmError::Definite)
     }
 
-    /// [`Self::holds_vms`], saying so when it does not: the record of a base whose VM is not
-    /// listed is then left as it is.
+    /// Whether the record of a base whose VM is not listed may be dropped: the home's epoch
+    /// floor file reads, and `vms` reads or is missing. The file proves the disk is there: an
+    /// unmounted one leaves a bare folder, where a `vms` may have been made, and [`FloorFile`]
+    /// never makes the file again. A missing `vms` is then one not made yet (`tart pull` makes
+    /// none) or removed. A new home has the file from its first session on. Says so when the
+    /// record is kept. Pinned by
+    /// `tests/tart/images.rs::should_build_the_base_again_when_the_home_moved_to_an_empty_folder`,
+    /// `should_build_the_base_again_when_vms_is_missing_beside_the_floor_file` and
+    /// `should_keep_the_record_when_there_is_no_readable_floor_file`.
     async fn may_forget(&self) -> bool {
-        let holds = self.holds_vms().await;
-        if !holds {
-            tracing::warn!("vms_folder_unusable");
+        let reads = self.holds_vms().await;
+        let home = self.home().to_path_buf();
+        let vms = home.join("vms");
+        let looked = vms.clone();
+        let (marked, missing) = blocking(move || {
+            let marked = matches!(FloorFile::in_home(&home).stored(), Ok(Some(_)));
+            let missing = std::fs::symlink_metadata(looked)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            Ok::<_, ()>((marked, missing))
+        })
+        .await
+        .unwrap_or((false, false));
+        let may = marked && (reads || missing);
+        if !may {
+            tracing::warn!(path = %vms.display(), floor_file = marked, "vms_folder_unusable");
         }
-        holds
+        may
     }
 
     /// Whether `TART_HOME/vms` is a directory of its own that reads. A link to a disk that is
@@ -966,11 +986,15 @@ impl<M: ManifestSource> ImageStore for TartImageStore<M> {
                 return Err(VmError::Definite);
             }
             self.booter.forget_shim(name);
+            // only a `vms` folder that reads says which old clones are gone
+            let reads = self.holds_vms().await;
             return self
                 .bases
                 .update(|record| {
                     record.forget_base(name);
-                    record.prune_clone_disks(&names);
+                    if reads {
+                        record.prune_clone_disks(&names);
+                    }
                 })
                 .map(drop)
                 .map_err(|_| VmError::Definite);

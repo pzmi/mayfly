@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use mayfly_adapter_tart::bases::{BaseEntry, BaseState};
+use mayfly_adapter_tart::floor::FLOOR_FILE_NAME;
 use mayfly_adapter_tart::guest::LAUNCHER;
 use mayfly_adapter_tart::images::base_name;
 use mayfly_adapter_tart::verify::{
@@ -907,6 +908,7 @@ fn should_delete_and_rebuild_when_a_crash_left_a_proven_base_customizing_or_veri
 fn should_settle_a_retiring_base_when_it_is_observed_gone_or_still_proven() {
     // given
     let world = ImageTartWorld::new();
+    enter_a_session(&world.fake.home());
     let runtime = ImageTartWorld::runtime();
     let gone = world.ready_base(&runtime, b"retiring-gone");
     let kept = world.ready_base(&runtime, b"retiring-kept");
@@ -1551,8 +1553,12 @@ fn should_not_retire_a_base_when_a_recorded_clone_of_it_is_still_listed() {
 
 #[test]
 fn should_build_the_base_again_when_its_vm_is_gone() {
-    // given
-    let world = ImageTartWorld::new;
+    // given: a host that has entered a session, as one that builds bases has
+    let world = || {
+        let world = ImageTartWorld::new();
+        enter_a_session(&world.fake.home());
+        world
+    };
 
     // when
     let outcome = check_case(&world, ImageCase::RebuildsGoneBase);
@@ -1571,6 +1577,8 @@ fn base_gone_under_a_clone() -> (
 ) {
     let world = ImageTartWorld::new();
     let runtime = ImageTartWorld::runtime();
+    // a host that builds bases has entered a session
+    enter_a_session(&world.fake.home());
     let digest = world.publish(b"{\"image\":1}", GuestOs::Macos);
     let base = base_name(&digest, RUNNER).expect("a base name");
     runtime.block_on(async {
@@ -1717,6 +1725,106 @@ fn should_name_the_link_when_vms_or_cache_is_one() {
 
         // then
         assert_eq!(checked, Err(UnsafeLayout::Symlink(home.join(sub))));
+    }
+}
+
+/// The epoch floor file the daemon writes in `home` at its first session.
+fn enter_a_session(home: &Path) {
+    std::fs::write(home.join(FLOOR_FILE_NAME), r#"{"v":1,"epoch":1}"#).expect("the floor");
+}
+
+#[test]
+fn should_build_the_base_again_when_the_home_moved_to_an_empty_folder() {
+    // given: a base in the old home, and a new, empty one with the same registry
+    let (world, runtime, digest, base) = base_gone_under_a_clone();
+    let disk = world.disk_recorded(&vm(1));
+    let dir = world.fake.dir.path();
+    let new_home = dir.join("new-home");
+    private_dir(&new_home, 0o700);
+    let _leash = mayfly_testkit_shared::world::leash(&new_home).expect("the leash");
+    copy_tree(&world.registry(), &new_home.join("registry"));
+    let store = store_over(&new_home, &dir.join("state")).expect("a store");
+
+    // when: the image is pulled, which makes no `vms`, and the base is materialised
+    runtime.block_on(store.pull(&digest)).expect("pull");
+    enter_a_session(&new_home);
+    let made_vms = new_home.join("vms").exists();
+    let built = runtime.block_on(store.materialise(&digest, &base, RUNNER));
+
+    // then: the old home's clone keeps its recorded disk
+    assert!(!made_vms);
+    assert_eq!(built, Ok(()));
+    assert_eq!(world.disk_recorded(&vm(1)), disk);
+}
+
+#[test]
+fn should_build_the_base_again_when_vms_is_missing_beside_the_floor_file() {
+    for rebuild in [false, true] {
+        // given: `vms` removed by hand in the home that held the base
+        let (world, runtime, digest, base) = base_gone_under_a_clone();
+        let disk = world.disk_recorded(&vm(1));
+        std::fs::remove_dir_all(world.fake.home().join("vms")).expect("vms");
+        enter_a_session(&world.fake.home());
+
+        // when
+        let done = runtime.block_on(async {
+            if rebuild {
+                world.store.materialise(&digest, &base, RUNNER).await
+            } else {
+                world.store.evict(&base).await
+            }
+        });
+
+        // then: nothing says which clones are gone, so their disks stay recorded
+        assert_eq!(done, Ok(()), "rebuild {rebuild}");
+        assert_eq!(world.disk_recorded(&vm(1)), disk, "rebuild {rebuild}");
+    }
+}
+
+#[test]
+fn should_keep_the_record_when_there_is_no_readable_floor_file() {
+    for (floor, vms) in [
+        (None, false),
+        (Some("not a floor"), false),
+        (None, true),
+        (Some("not a floor"), true),
+    ] {
+        // given: as an unmounted disk, with or without a `vms` made in the bare folder, or a
+        // damaged home would leave it
+        let (world, runtime, digest, base) = base_gone_under_a_clone();
+        let file = world.fake.home().join(FLOOR_FILE_NAME);
+        std::fs::remove_file(&file).expect("the floor");
+        if let Some(text) = floor {
+            std::fs::write(&file, text).expect("the floor");
+        }
+        if !vms {
+            std::fs::remove_dir_all(world.fake.home().join("vms")).expect("vms");
+        }
+
+        // when
+        let evicted = runtime.block_on(world.store.evict(&base));
+        let built = runtime.block_on(world.store.materialise(&digest, &base, RUNNER));
+
+        // then
+        assert_eq!(
+            (evicted, built),
+            (Err(VmError::Definite), Err(VmError::Definite)),
+            "{floor:?}, vms {vms}"
+        );
+        assert!(world.entry(base.as_str()).is_some(), "{floor:?}, vms {vms}");
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("dir");
+    for entry in std::fs::read_dir(from).expect("a folder") {
+        let entry = entry.expect("an entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("its type").is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).expect("copy");
+        }
     }
 }
 

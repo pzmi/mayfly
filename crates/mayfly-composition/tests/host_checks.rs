@@ -496,6 +496,11 @@ fn should_judge_tart_home_when_it_is_missing_open_or_unmarked() {
     assert_eq!(corrupt.0, Verdict::Fail, "{}", corrupt.1);
     assert_eq!(unmarked.0, Verdict::Warn, "{}", unmarked.1);
     assert!(unmarked.1.contains("without the deployment marker"));
+    assert!(
+        unmarked.1.contains("bases that are not listed are kept"),
+        "{}",
+        unmarked.1
+    );
     assert_eq!(open.0, Verdict::Fail, "{}", open.1);
     assert!(open.1.contains("not private"), "{}", open.1);
     assert_eq!(missing.0, Verdict::Warn, "{}", missing.1);

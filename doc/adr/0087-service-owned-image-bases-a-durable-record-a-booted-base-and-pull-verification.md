@@ -249,8 +249,13 @@ The registry lives in the data plane's state directory, so a base's record outli
 the VM is deleted by hand or left in another `TART_HOME`; such a base could never be materialised
 again. In the crash table, **Ready** is revalidated before every use, and `materialise` of a Ready
 base builds it again over its record when `tart get` answers that the VM does not exist, a
-complete listing does not name it and `TART_HOME/vms` is a directory of its own that reads; an
-eviction and recovery drop no record of a VM that is gone without the same. A
+complete listing does not name it, the home's epoch floor file reads (ADR 0026) and
+`TART_HOME/vms` is a directory of its own that reads or is missing. The file proves the disk is
+there: an unmounted one leaves a bare folder, where a `vms` may have been made, and without a
+readable file nothing is dropped. A missing `vms` must count: Tart makes it only with a home's
+first VM, and `tart pull` makes none. So a new home drops no record before its first session,
+which writes the file. An eviction and recovery drop no record of a VM that is gone without the
+same, and no clone's disk is forgotten on a `vms` that does not read. A
 quarantined record is not replaced. The disks recorded for the clones of a removed or replaced
 base are kept while Tart lists their names (`former_clone_disks`, which an older build drops).
 Limit: the replaced record was the only proof of the old base, so a base left in another home is

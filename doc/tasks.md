@@ -4759,9 +4759,13 @@ Eight commits, each safe alone:
      disk mounted later that carries no id is never used: `doctor` says so, and the explicit
      command (8) releases it. A registry per home, so that a quarantined entry does not follow
      a move and refuse the rebuilt placement, and so that the record of a base is kept, not
-     replaced, before the first rebuild in a new home: until then, after A, B and A again, the
+     replaced, before the first rebuild in a new home (and `prune_clone_disks` must then judge by
+     the listings of every home, not the current one's): until then, after A, B and A again, the
      healthy base in A no longer matches its record and is quarantined, never deleted, and its
-     image stays blocked for an operator.
+     image stays blocked for an operator. When commit 5 lifts `FloorMissing` for a new home,
+     keep the proof that forgetting a base rests on (ADR 0087): the floor file is made only in a
+     home known to be the right one and never again where it was (ADR 0026), and once homes have
+     ids, require the id to read and be the expected one.
    - 6: an entry's "drained" mark names the run epoch it was made in, and counts only if that
      home's own `mayfly-epoch-floor.json` is readable and not above that epoch; otherwise the home
      is listed again. The history alone cannot tell: an entry never shows its own run's epoch, so
@@ -4880,7 +4884,9 @@ Intake findings (read at 95fc8fb, for the commit named):
 two homes, `tart stop` and `tart exec` on a VM whose shim runs with the old `TART_HOME` included;
 what `tart list` does with a missing home; that a renamed home still lists its running VM and keeps
 file identities; how an unmounted volume's mount point appears; launchd's retries on the mendable
-exits.
+exits; that `tart pull` and `tart list` in a new `TART_HOME` make no `vms` folder and only the first
+clone or create does (read in Tart 2.41.1's `Config` and `VMStorageLocal`, and what a gone base is
+judged by).
 
 #### IMG-01 The product in-guest launcher and a reproducible image recipe
 Cites: ADR 0082 decision 4 (the launcher contract), ADR 0087 decision 10 (`install-runner`), ADRs

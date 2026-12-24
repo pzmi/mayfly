@@ -9,7 +9,10 @@
 //!   state.json           counters: invocation ids, MAC and address allocation, rule counters
 //!   faults.toml          the fault file (written by the lab, see `faults`)
 //!   invocations.jsonl    append-only record of every invocation (see `log`)
-//!   vms/<name>.json      one VM record each (name percent-encoded)
+//!   vms/<name>.json      one VM record each (name percent-encoded); `vms/` is made with the
+//!                        first VM, never by opening the home, as Tart's (`VMStorageLocal`)
+//!   cache/records/<name>.json  the record of a pulled image (a name with a `/`)
+//!   cache/, tmp/         made by every run, as Tart's `Config` does
 //!   vms/<name>/config.json  the VM's configuration (JSON with its `macAddress`, as Tart's) and
 //!                        its run lock: a foreground `run` holds a POSIX record lock on it for its
 //!                        whole life, as Tart's `PIDLock` does, so `fcntl(F_GETLK)` names the
@@ -77,6 +80,8 @@ pub(crate) const NVRAM: &str = "nvram.bin";
 /// A VM's disk file.
 pub(crate) const DISK: &str = "disk.img";
 const OCI_CACHE: &str = "cache/OCIs";
+/// The records of pulled images, apart from `vms`: Tart keeps no image there.
+const OCI_RECORDS: &str = "cache/records";
 
 /// Directories only a real Tart home has before the fake ever ran there.
 const REAL_HOME_SIGNS: &[&str] = &["vms", "cache", "tmp"];
@@ -145,7 +150,11 @@ impl Home {
             fs::create_dir_all(&home.dir).map_err(|e| io("cannot create TART_HOME", &e))?;
             write_atomic(&home.dir.join(MARKER), b"mayfly-fake-tart\n")?;
         }
-        fs::create_dir_all(home.dir.join(VMS)).map_err(|e| io("cannot create vms", &e))?;
+        // as Tart's `Config`: `cache` and `tmp` on every run, `vms` only once a VM is made
+        for dir in ["cache", "tmp"] {
+            fs::create_dir_all(home.dir.join(dir))
+                .map_err(|e| io("cannot create TART_HOME", &e))?;
+        }
         Ok(home)
     }
 
@@ -236,7 +245,7 @@ impl Home {
 
     fn vm_path(&self, name: &str) -> PathBuf {
         self.dir
-            .join(VMS)
+            .join(records_dir(name))
             .join(format!("{}.json", encode_name(name)))
     }
 
@@ -247,6 +256,8 @@ impl Home {
 
     /// Replaces one VM record.
     pub fn write_vm(&self, vm: &VmRecord) -> Result<(), Fail> {
+        fs::create_dir_all(self.dir.join(records_dir(&vm.name)))
+            .map_err(|e| io("cannot create a records folder", &e))?;
         write_json(&self.vm_path(&vm.name), vm)
     }
 
@@ -445,16 +456,23 @@ impl Home {
 
     /// Every VM record, in no particular order.
     pub fn list_vms(&self) -> Result<Vec<VmRecord>, Fail> {
-        let entries = fs::read_dir(self.dir.join(VMS)).map_err(|e| io("cannot list vms", &e))?;
         let mut vms = Vec::new();
-        for entry in entries {
-            let path = entry.map_err(|e| io("cannot list vms", &e))?.path();
-            let visible = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| !n.starts_with('.'));
-            if visible && path.is_file() && path.extension().is_some_and(|e| e == "json") {
-                vms.extend(read_json::<VmRecord>(&path)?);
+        for records in [VMS, OCI_RECORDS] {
+            let entries = match fs::read_dir(self.dir.join(records)) {
+                Ok(entries) => entries,
+                // as Tart's `VMStorageLocal.list`
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(io("cannot list vms", &e)),
+            };
+            for entry in entries {
+                let path = entry.map_err(|e| io("cannot list vms", &e))?.path();
+                let visible = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| !n.starts_with('.'));
+                if visible && path.is_file() && path.extension().is_some_and(|e| e == "json") {
+                    vms.extend(read_json::<VmRecord>(&path)?);
+                }
             }
         }
         Ok(vms)
@@ -501,6 +519,11 @@ fn encode_name(name: &str) -> String {
         }
     }
     out
+}
+
+/// Where the record of `name` is kept: only a remote name has a `/`.
+fn records_dir(name: &str) -> &'static str {
+    if name.contains('/') { OCI_RECORDS } else { VMS }
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, Fail> {

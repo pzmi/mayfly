@@ -324,8 +324,9 @@ fn home_check(home: Option<&Path>, euid: u32) -> Check {
             Verdict::Warn,
             format!(
                 "{shown}: private, without the deployment marker mayflyd writes at its first \
-                 session: a mayflyd that has a journal refuses to start so, and one that had \
-                 the marker enters no session until it reads again (is the disk mounted?)"
+                 session: a mayflyd that has a journal refuses to start so, one that had the \
+                 marker enters no session until it reads again (is the disk mounted?), and the \
+                 records of bases that are not listed are kept until there is one"
             ),
         ),
         Err(e) => check(name, Verdict::Fail, format!("{shown}: {e}")),

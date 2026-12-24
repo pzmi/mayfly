@@ -119,7 +119,13 @@ impl Fake {
 
     /// The stored record of a VM, if it exists.
     pub fn vm(&self, name: &str) -> Option<Value> {
-        let path = self.home().join("vms").join(format!("{name}.json"));
+        // a pulled image's record, whose name holds an encoded `/`, is not a VM's
+        let records = if name.contains("%2F") {
+            "cache/records"
+        } else {
+            "vms"
+        };
+        let path = self.home().join(records).join(format!("{name}.json"));
         std::fs::read(path)
             .ok()
             .map(|b| serde_json::from_slice(&b).expect("vm json"))
