@@ -1,0 +1,56 @@
+# Rendered by `cargo xtask release-assemble` for one release (ADR 0044). Not edited by hand.
+class Mayfly < Formula
+  desc "Single-use GitHub Actions runners in disposable virtual machines"
+  homepage "@REPOSITORY@"
+  license any_of: ["MIT", "Apache-2.0"]
+
+  on_macos do
+    depends_on arch: :arm64
+
+    url "@MACOS_URL@"
+    sha256 "@MACOS_SHA256@"
+  end
+
+  on_linux do
+    depends_on arch: :x86_64
+
+    url "@LINUX_URL@"
+    sha256 "@LINUX_SHA256@"
+  end
+
+  def install
+    bin.install "bin/mayfly", "bin/mayflyd"
+    prefix.install "THIRD-PARTY-NOTICES.txt", "THIRD-PARTY-NOTICES-std.html"
+    doc.install "doc/runbook.md", "doc/security.md"
+  end
+
+  def caveats
+    <<~'EOS'
+      mayfly never updates itself, and Tart is not installed by this formula.
+
+      To run mayflyd as a service (macOS): mayfly --config <config> service install
+
+      After `brew upgrade mayfly`:
+        launchctl kickstart -k gui/$(id -u)/io.github.pzmi.mayfly
+      If the service then does not start, run
+      `mayfly --config <config> service install --replace`.
+
+      Before `brew uninstall mayfly`: mayfly service uninstall
+      If mayfly is already gone:
+        launchctl bootout gui/$(id -u)/io.github.pzmi.mayfly
+        rm ~/Library/LaunchAgents/io.github.pzmi.mayfly.plist
+        rm ~/Library/Application\ Support/mayfly/service.json
+
+      `brew uninstall` removes the program only: configuration, state, logs, VMs and images
+      stay. `mayfly uninstall --purge`, which is to remove what mayfly created, is not built yet.
+
+      Before a pool lists a public repository, set `cancel_refused_runs = true` on it
+      (see doc/security.md).
+    EOS
+  end
+
+  test do
+    assert_match "mayfly #{version}", shell_output("#{bin}/mayfly --version")
+    assert_match "mayflyd #{version}", shell_output("#{bin}/mayflyd --version")
+  end
+end

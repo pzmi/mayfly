@@ -36,7 +36,7 @@ const fn row(
 /// All rows. `quick` runs the stage rows `fmt-check`, `architecture`, `clippy`, `unit-tests`
 /// and `doctests`. `platform-tests` is a stage of `test` that `check` leaves out (the macOS CI
 /// job runs it). `formal-verify` and its two stages are the scheduled Apalache lane, outside
-/// `check`. Stages that later tasks bring (fuzz, mutation, release) are absent
+/// `check`. Stages that later tasks bring (fuzz, mutation) are absent
 /// until those tasks register them.
 pub const CATALOG: &[Check] = &[
     row(
@@ -95,6 +95,48 @@ pub const CATALOG: &[Check] = &[
         crate::awkward::DISPLAY,
         "VER-12",
         true,
+    ),
+    row(
+        "release-verify",
+        "tooling",
+        "cargo xtask release-verify --tag <TAG> --sha <SHA> --repository <OWNER/NAME> --actor <USER> --owner <USER>",
+        "OPS-03",
+        false,
+    ),
+    row(
+        "release-blockers",
+        "tooling",
+        "cargo xtask release-blockers",
+        "OPS-03",
+        false,
+    ),
+    row(
+        "set-version",
+        "tooling",
+        "cargo xtask set-version <X.Y.Z>",
+        "OPS-03",
+        false,
+    ),
+    row(
+        "release-check",
+        "tooling",
+        "cargo xtask release-check --target <TARGET> [--out <DIR>]",
+        "OPS-03",
+        false,
+    ),
+    row(
+        "sbom",
+        "tooling",
+        "cargo xtask sbom --target <TARGET> --out <FILE>",
+        "OPS-03",
+        false,
+    ),
+    row(
+        "release-assemble",
+        "tooling",
+        "cargo xtask release-assemble --from <DIR> --dir <DIR> [--without-macos]",
+        "OPS-03",
+        false,
     ),
     row("fmt", "tooling", "cargo xtask fmt", "FND-02", false),
     row("quick", "gate", "cargo xtask quick", "FND-02", false),

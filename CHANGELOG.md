@@ -21,5 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- A release workflow (`release.yml`): macOS arm64 and Linux archives, SBOMs, checksums, build
+  provenance and a Homebrew formula from a version tag. Nothing has been released yet.
 - Cargo workspace with a stub for every crate of the plan, the pinned toolchain, dual licences and
   repository hygiene files.

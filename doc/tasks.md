@@ -315,7 +315,8 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | SEC-01 | Threat model and secret-handling audit | RT-04, DP-05 | opus | |
 | OPS-01 | launchd service and foreground mode, install/uninstall, real `doctor` checks | RT-03 | sonnet | |
 | OPS-02 | Image manifest, `mayfly image verify`, digest pinning | RT-01 | sonnet | |
-| IMG-02 | In-guest job-started hook: the hard trust boundary (ADR 0090) | DP-05, GH-08 | opus | |
+| IMG-01 | The product in-guest launcher and a reproducible image recipe | DP-05, DP-07 | opus | |
+| IMG-02 | In-guest job-started hook: the hard trust boundary (ADR 0090) | DP-05, GH-08, IMG-01 | opus | |
 | IMG-03 | Refusal sink: a disposable Linux runner VM whose hook fails its job | IMG-02, GH-10, KER-06G | opus | |
 | OPS-03 | Release workflow: macOS binaries, checksums, provenance, SBOM | FND-04, OPS-01, CP-11 | sonnet | ⛳ |
 | OPS-04 | Runbooks and operator docs | OPS-01, VER-04 | haiku | |
@@ -333,7 +334,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | HW-01X | `cargo xtask hw01`: real-Tart checks from a terminal | DP-05, DP-07, SEC-02 | opus | |
 | HW-01 | (owner) Run `cargo xtask hw01` on the owner's Mac and send the report | HW-01X | sonnet | |
 | GH-00 | (owner) Live remainder of the scale-set spec, folded into HW-02 | GH-00R, GH-03 | sonnet | |
-| HW-02 | (owner) Live GitHub scale set on a disposable organisation | GH-04, HW-01, GH-00 | sonnet | |
+| HW-02 | (owner) Live GitHub scale set on a disposable organisation | GH-04, HW-01, GH-00, IMG-01 | sonnet | |
 | HW-03 | (owner) Canary next to Tartelet, then cutover | E2E-02, HW-02, OPS-03, OPS-12, CP-11, CP-16; CP-06 and CP-12 before the cutover | sonnet | |
 
 ## Tasks
@@ -4417,6 +4418,47 @@ removes) or the linked one; what the Login Items background controls show and do
 `tart` and the Keychain key are reached from the LaunchAgent; that the log is appended to after
 truncation; and that `doctor`'s `sleep` check reads `pmset -g custom` as that Mac prints it.
 
+#### IMG-01 The product in-guest launcher and a reproducible image recipe
+Cites: ADR 0082 decision 4 (the launcher contract), ADR 0087 decision 10 (`install-runner`), ADRs
+0030, 0038, plan §8.3, `crates/mayfly-adapter-tart/src/guest.rs` and `guest/claims.rs`.
+mayfly ships no product in-guest launcher and no card built one: `tools/hw01/launcher` is a test
+script with two verbs (with no verb it exits 64, so no job can start), and `mayfly-fake-tart`
+(`src/guest.rs`) only emulates the contract. Build the launcher and the recipe that makes an image
+holding it. An image holds:
+- the Tart guest agent (ADR 0038: an image without it is refused);
+- the launcher at `/usr/local/libexec/mayfly/launcher`, runnable by the user `tart exec` runs as,
+  with these verbs:
+  - the launch handshake, with no verb under `exec -i`: read `<nonce> <mac>`; with the guest's
+    own MAC and no runner yet, answer exactly `ok <nonce> <mac>\n` with the MAC in lower case,
+    flushed before the config is read (the launch nonce is the secret handle's id, not the
+    32-hex form of `verify`'s), read the JIT config to end of file
+    (nothing: exit 4), start the runner with it in `ACTIONS_RUNNER_INPUT_JITCONFIG` and exit 0.
+    Another MAC: `mismatch …`, exit 5. A runner already launched: `launched …`, exit 3. The guard
+    against a second launch is atomic. The config reaches no argv, file or log (ADR 0014);
+  - `verify`: read a nonce, print one line `{"v":1,"nonce","os":"linux"|"macos","uptime_ms","mac"}`;
+  - `status`: one line `{"v":1,"state":"none"|"running"}` or
+    `{"v":1,"state":"exited","code":N}`, from a file that outlives the daemon; a fresh clone
+    reports `none`;
+  - `diagnostics`: the runner's log on stdout (the host bounds and redacts it);
+  - `install-runner <X.Y.Z> <sha256>`: fetch that runner package, refuse another checksum,
+    install it and answer `{"v":1,"runner_version":"X.Y.Z"}` (run on a base while it is
+    materialised); malformed arguments exit 64;
+- a runner that **outlives the `tart exec` that started it**, with its exit code and its log
+  recorded in the guest for `status` and `diagnostics`; the detached runner holds none of the
+  exec's stdin, stdout or stderr;
+- the runner itself, as the base holds it after `install-runner` (ADR 0030).
+
+The image recipe is reproducible: pinned source image by digest, pinned agent and runner versions
+and checksums, one command. The launcher's language, where it lives, whether it ships in the
+release archive and how an image is published are decided here, with an ADR. Its SHA-256 is what a
+manifest's `[launcher] sha256` names; comparing that with the image stays planned (OPS-02).
+IMG-02 adds the job-started hook and the launcher's setting of it; HW-02 runs a live job with it.
+Accept: the real launcher passes the `GuestTransport` contract and the `install-runner` cases of
+the `ImageStore` contract on Linux with a fake runner, including a runner that outlives the exec
+and reports its exit code; the recipe builds a macOS image that the hardware lane can check. The
+change that lands it removes the `IMG-01` entry of `release-blockers.toml` and corrects
+`doc/runbook.md`'s "Before the first tag".
+
 #### IMG-02 In-guest job-started hook: the hard trust boundary
 Cites: ADR 0090 (amended 2026-11-12, owner: accepted and required), ADRs 0030, 0082,
 `doc/github-scaleset.md` §6.2. Bake a fixed job-started hook into every image beside the runner,
@@ -4434,6 +4476,8 @@ unreadable payload: non-zero with its reason; each allowed event: zero); the lau
 test that the variable is set and the verdict reported; the image checks (OPS-02) refuse an image
 without the hook. The timing, the failed job and what a fork PR's author sees are HW-02 checks
 (spec §12 item 11, owner).
+Closes a release blocker: the change that lands this card removes the `IMG-02` entry of
+`release-blockers.toml`.
 Note (GH-08, 2026-11-16): **no hard boundary on github.com until this card lands.** GH-08 starts
 a runner only for an assignment its run lookup classified trusted, but GitHub, not mayfly, picks
 which assigned job a runner takes: a runner started for a trusted job can be handed a fork's job
@@ -4528,6 +4572,17 @@ points to `mayfly uninstall --purge`); no self-update or update check exists any
 Note (OPS-01): the formula has no `service` block (`mayfly service install` owns the
 LaunchAgent); its caveats say `mayfly service uninstall` before `brew uninstall`, a
 `launchctl kickstart -k` after `brew upgrade`, and the manual removal (`doc/runbook.md`).
+As built (OPS-03, ADR 0096, Proposed): `.github/workflows/release.yml` over `cargo xtask
+release-verify|release-check|release-assemble|sbom` (`tools/xtask/src/release/`); a tap's formula
+rendered into the release, its caveat naming `mayfly uninstall --purge` as not built (OPS-08).
+The binaries are built on their own target; the SBOM and notices come from `cargo tree` and
+`cargo metadata`, checked against what the build compiled.
+(owner) still open: the dry run (no workflow has run; the workflow must be on `main` first), the
+macOS build, its platform tests and formula under Homebrew, the attestation and the draft, the
+first tag, the tap, signing and notarisation. Before the first tag (`doc/runbook.md`): the
+entries of `release-blockers.toml`, which `release-verify` refuses on (IMG-02, GH-08's note;
+IMG-01, the launcher and image), and tag and environment protection. `cargo xtask set-version`
+changes the version.
 
 #### OPS-04 Runbooks
 Cites: plan §10. `doc/runbook.md`: stale runner, disk full, GitHub outage, lost guest, orphan
@@ -4861,6 +4916,7 @@ list, verified, is committed for ADR 0045; an item the session could not settle 
 remainder list with the reason. Pending owner item.
 
 #### HW-02 (owner) Live GitHub scale set
+Depends on IMG-01: a live job needs the product launcher in an image.
 Disposable repository and GitHub App with the permissions of ADR 0045's list (verified here, with the reason for each); gated live test of GH-03/GH-04;
 (owner) creates the App and secrets. GH-00's remainder is recorded in the same session, with its
 capture mode. GH-00S adds (spec §12 items 11 and 12): when the job-started hook runs relative to a

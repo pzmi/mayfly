@@ -4,7 +4,7 @@ Date: 2026-11-11
 
 ## Status
 
-Accepted (owner, 2026-11-11)
+Accepted (owner, 2026-11-11), amendment proposed 2026-12-24
 
 ## Context
 
@@ -81,7 +81,14 @@ through a 1.3 data plane (every launch is quarantined): both planes ship in one 
 so the pair is never mixed in practice; a split deployment upgrades the control plane first.
 HW-01 confirms on real Tart that `tart run` holds that lock and `F_GETLK` reads its pid, the
 exit code and message of an unreachable agent, and the launcher's behaviour in a real image
-(OPS-02 builds it). The link's data-plane end filling `LaunchStore` is still to be built.
+(OPS-02 builds it) *(proposed correction: Amended 2026-12-24 below)*. The link's data-plane end
+filling `LaunchStore` is still to be built.
+
+## Amended 2026-12-24 (planner, OPS-03): OPS-02 built no launcher (proposed)
+
+The consequences above say "OPS-02 builds it" of the launcher in an image. It did not: OPS-02 built
+the image manifest and no launcher. mayfly ships none yet; the card that builds it is IMG-01. No
+decision of this record changes.
 
 ## Alternatives considered
 

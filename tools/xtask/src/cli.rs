@@ -38,6 +38,64 @@ pub enum Command {
         #[arg(long, value_name = "DIR")]
         real_tart_home: Option<PathBuf>,
     },
+    /// Show what `release-blockers.toml` says still blocks a release, as warnings (OPS-03).
+    ReleaseBlockers,
+    /// Set the workspace's version everywhere it is written, or change nothing (OPS-03).
+    SetVersion {
+        /// The new version, `x.y.z`, greater than the current one.
+        version: String,
+    },
+    /// Whether a pushed tag may be released: it is `v<workspace version>`, the repository's
+    /// owner pushed it, its commit is on `main` and that commit's CI on `main` succeeded.
+    ReleaseVerify {
+        /// The pushed tag's name.
+        #[arg(long)]
+        tag: String,
+        /// The tagged commit, 40 hex digits.
+        #[arg(long)]
+        sha: String,
+        /// `owner/name` of the repository.
+        #[arg(long)]
+        repository: String,
+        /// Who pushed the tag.
+        #[arg(long)]
+        actor: String,
+        /// Who owns the repository.
+        #[arg(long)]
+        owner: String,
+    },
+    /// Build the release binaries of this host's target, package them with the licences and an
+    /// SBOM, then extract the archive and run what came out.
+    ReleaseCheck {
+        /// The target to release, which must be this host's.
+        #[arg(long, value_name = "TARGET")]
+        target: String,
+        /// Where the archive and its SBOM are written.
+        #[arg(long, value_name = "DIR", default_value = "target/release-dist")]
+        out: PathBuf,
+    },
+    /// The CycloneDX SBOM of one target's binaries.
+    Sbom {
+        /// The target whose linked packages are listed.
+        #[arg(long, value_name = "TARGET")]
+        target: String,
+        /// The file to write.
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+    },
+    /// Check the files of a release and write `SHA256SUMS` and the Homebrew formula.
+    ReleaseAssemble {
+        /// The directory holding one directory per target, each with that target's archive and
+        /// SBOM, and nothing else.
+        #[arg(long, value_name = "DIR")]
+        from: PathBuf,
+        /// The new or empty directory the release's files are written to.
+        #[arg(long, value_name = "DIR")]
+        dir: PathBuf,
+        /// A dry run whose macOS build did not run: Linux only, no formula.
+        #[arg(long)]
+        without_macos: bool,
+    },
     /// Line coverage of the in-process suites against `coverage-floor.toml`, then the
     /// changed-line gate.
     Coverage {
@@ -205,6 +263,12 @@ impl Command {
             Self::InstallTools { .. } => "install-tools",
             Self::Adr { .. } => "adr",
             Self::Land { .. } => "land",
+            Self::ReleaseVerify { .. } => "release-verify",
+            Self::ReleaseBlockers => "release-blockers",
+            Self::SetVersion { .. } => "set-version",
+            Self::ReleaseCheck { .. } => "release-check",
+            Self::Sbom { .. } => "sbom",
+            Self::ReleaseAssemble { .. } => "release-assemble",
         }
     }
 }

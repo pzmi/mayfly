@@ -56,8 +56,8 @@ can look like a root-owned folder until the volume is mounted, and that stays st
 **`mayflyd` started by hand** can be refused the state directory's lock if `service install`
 looks at it in the same instant: start it again.
 
-**Another configuration or program** (after moving either): `service install --replace`. The
-new `mayflyd` adopts the running VMs. If `state_dir`, `tart_home` or the socket change, also by
+**Another configuration or program** (after moving either): run
+`mayfly --config <config> service install --replace`. The new `mayflyd` adopts the running VMs. If `state_dir`, `tart_home` or the socket change, also by
 an edit of the same file, it could not, so the command is refused while the old daemon has VMs
 or cannot be asked: drain it first with the command the refusal prints,
 `mayfly --socket '<its socket>' host drain`, or pass `--leave-vms`. After an install that was
@@ -70,14 +70,16 @@ new values. The plist names the places it was installed for, and a `mayflyd` sta
 service with others starts nothing and stays stopped (the log says
 `the service was installed for state_dir ...`). Its VMs are then unmanaged until you put the old
 values back and `launchctl kickstart gui/$(id -u)/io.github.pzmi.mayfly`, or run install. To
-move with a drain: old values back, kickstart, drain, edit again, `service install --replace`.
+move with a drain: old values back, kickstart, drain, edit again, and install with `--replace`.
 A link pointed elsewhere above either directory is not seen.
 
-**With Homebrew** (from OPS-03): run `mayfly service uninstall` *before* `brew uninstall`, and
+**With Homebrew:** run `mayfly service uninstall` *before* `brew uninstall`, and
 `launchctl kickstart -k gui/$(id -u)/io.github.pzmi.mayfly` after `brew upgrade`. If `mayfly` is
 already gone: `launchctl bootout gui/$(id -u)/io.github.pzmi.mayfly`, then remove
 `~/Library/LaunchAgents/io.github.pzmi.mayfly.plist` and
-`~/Library/Application Support/mayfly/service.json`.
+`~/Library/Application Support/mayfly/service.json`. If the service does not start after an
+upgrade, run `mayfly --config <config> service install --replace` (which path a Homebrew install records is not yet
+seen on a Mac).
 
 **The log** is not rotated. `: > ~/Library/Logs/mayfly/mayflyd.log` empties it; launchd appends
 to the file (not verified on a Mac).
@@ -94,6 +96,89 @@ reinstall starts drained until `mayfly host resume`. `--leave-vms` uninstalls an
 behind whatever VMs run (and their runner registrations), which nothing manages until a
 `mayflyd` runs again with the same state directory. Without a drain, a job may take a VM between
 the check and the unload.
+
+## Releasing (the owner only)
+
+`release.yml` builds a release from a tag `v<version>` (ADR 0096). What GitHub and Homebrew do
+with it is checked only by a release itself: read the draft before publishing it.
+
+<!-- Pinned by the tests of tools/xtask/src/release/ (release-verify's refusals, the blocker list,
+     set-version, the archive, the checksums, the formula) and
+     tools/xtask/src/release/workflow_tests.rs (triggers, permissions, what runs when). What GitHub
+     and Homebrew do with them is not tested. -->
+
+### Dry run
+
+The workflow can be run by hand only once it is on `main`; the run then builds the branch you
+pick.
+
+1. Actions, Release, Run workflow: choose the branch, and tick `macos` to build and test on
+   macOS too (one macOS runner job). Or `gh workflow run release.yml --ref <branch> -f
+   macos=true`.
+2. Download the `assets` artefact (`gh run download <run id> -n assets -D dry`) and check it:
+   `cd dry && shasum -a 256 -c SHA256SUMS`. With `macos` it holds two archives, two SBOMs,
+   `mayfly.rb` and `SHA256SUMS`; without, the Linux archive, its SBOM and `SHA256SUMS`.
+3. On a Mac, extract the macOS archive and run `bin/mayfly --version` and `bin/mayflyd
+   --version`. A file downloaded by a browser is quarantined, and macOS refuses it unsigned:
+   `gh run download` does not set that mark (not verified).
+
+A dry run attests nothing and creates no release.
+
+### Before the first tag
+
+- **`release-blockers.toml` is empty.** `release-verify` refuses a tag while it lists anything, or
+  cannot be read; a dry run prints each entry as a warning, and `cargo xtask release-blockers`
+  shows them. The card that closes a blocker removes its entry. Listed now:
+  - IMG-01: mayfly ships no product in-guest launcher or image recipe (`tools/hw01/launcher` is
+    a test script), so there is no usable image.
+  - IMG-02: until it lands, a runner started for a trusted job can be handed a fork's job
+    assigned beside it (`doc/security.md`).
+- A dry run with `macos` ticked is green on the commit to tag: the release needs a macOS runner,
+  and CI's own macOS job may be switched off (ADR 0003).
+- Settings, Rules, Rulesets: a tag ruleset for `v*` that only you can create, update or delete.
+- Settings, Environments, `release`: yourself as required reviewer, deployments limited to tags
+  `v*`. Without it the environment is created at first use with no protection.
+- To change the version, run `cargo xtask set-version <x.y.z>`: it writes the workspace version,
+  the path dependencies' versions and `Cargo.lock`, or changes nothing, and prints what is left to
+  do. `CHANGELOG.md` names the version. Killed while it renames, it leaves some manifests or
+  `Cargo.lock` at the new version and the workspace at the old one, perhaps with `.tmp*` files
+  beside them. `cargo` then cannot resolve the workspace, so `cargo xtask` does not start: run
+  the binary it built, `target/debug/xtask set-version <x.y.z>`, which completes the change, and
+  delete the `.tmp*` files.
+- CI on `main` is green for the commit to tag.
+
+### The first tag
+
+1. `git fetch && git tag -a v0.1.0 <commit on main> && git push origin v0.1.0`.
+2. Approve the `release` environment if you protected it (once for the attestation, once for the
+   draft). The run refuses a tag that is not `v<workspace version>`, a tag someone else pushed, a
+   version already published, a listed release blocker, a commit not on `main`, and a commit whose
+   newest CI run on `main` did not succeed.
+3. Publish only when the whole run is green: then read the draft release's files and publish it.
+   A run that fails after creating the draft removes it; one that was killed may leave it, so never
+   publish a draft of a run that is not green.
+4. Check a download:
+   `gh attestation verify <file> --repo pzmi/mayfly --signer-workflow
+   pzmi/mayfly/.github/workflows/release.yml --source-ref refs/tags/v<version>`.
+5. The tap: create the public repository `pzmi/homebrew-mayfly` once, copy the release's
+   `mayfly.rb` to `Formula/mayfly.rb`, and push. Then `brew install pzmi/mayfly/mayfly`, `brew
+   audit --strict pzmi/mayfly/mayfly` and `brew test pzmi/mayfly/mayfly`.
+
+If a run fails after the tag, fix the cause and re-run its failed jobs: the publish job replaces
+the draft this workflow left, and touches no other release. If the fix needs a new commit, delete
+the draft, if any, and the tag, and tag the new commit: never move the tag of a published release.
+
+The Linux archive is built on Ubuntu 24.04 and needs glibc 2.39 or newer.
+
+### Signing and notarisation (follow-up)
+
+The binaries carry no Developer ID signature and are not notarised. Homebrew's downloads are not
+quarantined, so they should run; a browser download is refused by Gatekeeper until the user
+clears it (neither is verified). To sign them: an Apple Developer Program membership (paid,
+yearly), a "Developer ID Application" certificate and an App Store Connect API key as secrets of
+the `release` environment, `codesign --options runtime --timestamp` on both binaries in the macOS
+job before packaging, and `xcrun notarytool submit --wait` of a zip of them. A bare binary cannot
+be stapled, so Gatekeeper fetches the ticket online.
 
 ## `mayfly doctor`'s checks of the host
 

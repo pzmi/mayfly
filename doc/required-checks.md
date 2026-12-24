@@ -69,8 +69,9 @@ pushes and pull requests, as its own workflow. `scorecard.yml` (OpenSSF Scorecar
 to `main`, weekly and by hand. A red run of any of them is reported to the owner and fixed as a
 task, but does not make `Required` red. `formal.yml` (the Apalache lane, `cargo xtask
 formal-verify`) runs on changes under `formal/`, weekly and by hand. Later tasks add
-`faultlab.yml`, `mutation.yml`, `fuzz.yml`, `release.yml` and the owner-gated `hardware.yml`
-(foundation §7.1).
+`faultlab.yml`, `mutation.yml`, `fuzz.yml` and the owner-gated `hardware.yml` (foundation §7.1).
+`release.yml` runs only on a tag `v*` and by hand; it releases a commit only after its `Required`
+succeeded on `main` (ADR 0096).
 
 ## When a check goes red
 

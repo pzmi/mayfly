@@ -65,6 +65,25 @@ warn about it: it does not read a repository's visibility.
   fork's job assigned beside it. The in-guest hook that fails such a job before any step is IMG-02's,
   not built yet.
 
+### Releases (OPS-03, ADR 0096)
+
+- **Not signed, not notarised.** Provenance is GitHub's build attestation, which says which
+  workflow run built a file: `gh attestation verify <file> --repo pzmi/mayfly
+  --signer-workflow pzmi/mayfly/.github/workflows/release.yml --source-ref refs/tags/v<version>`.
+- **What provenance does not prove**: that the build's dependencies or the runner were honest.
+  A build script of a dependency runs in the job that compiles with it, so it can change what
+  that job builds, and in the job that assembles the release it could change `SHA256SUMS` and the
+  formula. The jobs that attest and publish build nothing, and check the archives and SBOMs
+  against the digests their build jobs recorded, which keeps one job from changing another's.
+  Pinned by `tools/xtask/src/release/workflow_tests.rs`.
+- **The release checks guard against mistakes, not against someone who may push tags**: the
+  workflow is read from the tagged commit. Protect `v*` tags and the `release` environment
+  (`doc/runbook.md`).
+- **The SBOM lists crates.** The SQLite and AWS-LC sources compiled in are `libsqlite3-sys` and
+  `aws-lc-sys` there, with the crate's version, not the C library's. Crates that only build the
+  binaries are listed with scope `excluded`; the standard library's licences are in the
+  archive's `THIRD-PARTY-NOTICES-std.html`, not in the SBOM.
+
 ### The launchd service (OPS-01, ADR 0095)
 
 - **Automatic login means the disk is not encrypted by FileVault** on a Mac that holds the App

@@ -1,0 +1,785 @@
+//! `release-check` and `release-assemble`: the release build of the host's own target, its
+//! archive (extracted again and run before it counts), and the checksums of a release's files.
+//!
+//! Only the host's target is built. The macOS binaries link Apple's frameworks
+//! (`Security`, `CoreFoundation`), whose SDK is licensed for Apple hardware, and a Linux host
+//! could not run what it cross-built, so they are built on macOS.
+//!
+//! The archive is deterministic given the binaries: sorted entries, no owner, the commit's time,
+//! `gzip -n`. Whether two builds of one commit give the same binaries is not checked.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use sha2::{Digest, Sha256};
+
+use super::{LINUX, MACOS, TARGETS, archive_name, brew, inventory, version};
+use crate::repo;
+
+/// The binaries a host needs: `mayfly service install` takes the `mayflyd` beside `mayfly`, and
+/// `mayflyd` runs each VM through `mayfly vm-shim` beside itself.
+const BINARIES: &[&str] = &["mayfly", "mayflyd"];
+/// The repository's files that go with them.
+const FILES: &[&str] = &[
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+    "README.md",
+    "doc/runbook.md",
+    "doc/security.md",
+];
+const NOTICES: &str = "THIRD-PARTY-NOTICES.txt";
+/// The standard library's own notices, as the toolchain ships them: it bundles licensed code.
+const STD_NOTICES: &str = "THIRD-PARTY-NOTICES-std.html";
+const SUMS: &str = "SHA256SUMS";
+const FORMULA: &str = "mayfly.rb";
+
+/// One file of the archive, below its top directory.
+struct Entry {
+    path: String,
+    mode: u32,
+    bytes: Vec<u8>,
+}
+
+/// A ustar header block; names longer than ustar holds are refused, not truncated.
+fn header(path: &str, mode: u32, size: usize, mtime: u64, kind: u8) -> Result<[u8; 512], String> {
+    let mut block = [0_u8; 512];
+    if path.len() > 100 {
+        return Err(format!("{path}: too long for a tar header"));
+    }
+    block[..path.len()].copy_from_slice(path.as_bytes());
+    let mut octal = |at: usize, width: usize, value: u64| {
+        let text = format!("{value:0digits$o}", digits = width - 1);
+        block[at..at + width - 1].copy_from_slice(&text.as_bytes()[text.len() - (width - 1)..]);
+    };
+    octal(100, 8, u64::from(mode));
+    octal(108, 8, 0);
+    octal(116, 8, 0);
+    octal(124, 12, size as u64);
+    octal(136, 12, mtime);
+    block[148..156].fill(b' ');
+    block[156] = kind;
+    block[257..263].copy_from_slice(b"ustar\0");
+    block[263..265].copy_from_slice(b"00");
+    let sum: u32 = block.iter().map(|b| u32::from(*b)).sum();
+    block[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    Ok(block)
+}
+
+/// A tar of `entries` under the directory `top`, directories first as they are met.
+fn tar(top: &str, entries: &[Entry], mtime: u64) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut directories = Vec::new();
+    for entry in entries {
+        let path = format!("{top}/{}", entry.path);
+        for (at, _) in path.match_indices('/') {
+            let directory = path[..=at].to_owned();
+            if !directories.contains(&directory) {
+                out.extend(header(&directory, 0o755, 0, mtime, b'5')?);
+                directories.push(directory);
+            }
+        }
+        out.extend(header(&path, entry.mode, entry.bytes.len(), mtime, b'0')?);
+        out.extend(&entry.bytes);
+        out.resize(out.len().next_multiple_of(512), 0);
+    }
+    out.resize(out.len() + 1024, 0);
+    Ok(out)
+}
+
+fn read(path: &Path) -> Result<Vec<u8>, String> {
+    fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Runs `command` and returns its standard output; a missing program or a failure is an error.
+fn output(command: &mut Command) -> Result<String, String> {
+    let shown = format!("{command:?}");
+    let out = command
+        .output()
+        .map_err(|e| format!("cannot run {shown}: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    } else {
+        Err(format!(
+            "{shown}: {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// What goes into the archive: the binaries of `binaries`, [`FILES`] of `root` and the notices,
+/// the linked crates' and the standard library's.
+fn entries(
+    root: &Path,
+    binaries: &Path,
+    (notices, std_notices): (&str, &[u8]),
+) -> Result<Vec<Entry>, String> {
+    let mut entries = Vec::new();
+    for name in BINARIES {
+        entries.push(Entry {
+            path: format!("bin/{name}"),
+            mode: 0o755,
+            bytes: read(&binaries.join(name))?,
+        });
+    }
+    for name in FILES {
+        entries.push(Entry {
+            path: (*name).to_owned(),
+            mode: 0o644,
+            bytes: read(&root.join(name))?,
+        });
+    }
+    entries.push(Entry {
+        path: NOTICES.to_owned(),
+        mode: 0o644,
+        bytes: notices.as_bytes().to_vec(),
+    });
+    entries.push(Entry {
+        path: STD_NOTICES.to_owned(),
+        mode: 0o644,
+        bytes: std_notices.to_vec(),
+    });
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(entries)
+}
+
+/// Writes `<name>.tar.gz` into `out`.
+fn pack(out: &Path, name: &str, entries: &[Entry], mtime: u64) -> Result<PathBuf, String> {
+    let plain = out.join(format!("{name}.tar"));
+    write(&plain, &tar(name, entries, mtime)?)?;
+    output(Command::new("gzip").args(["-n", "-9", "-f"]).arg(&plain))?;
+    Ok(out.join(format!("{name}.tar.gz")))
+}
+
+/// Extracts `archive` with the system's `tar` and runs what came out: the files and their modes
+/// are those packed, and each binary says it is `version`.
+fn smoke(archive: &Path, name: &str, entries: &[Entry], version: &str) -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    output(
+        Command::new("tar")
+            .arg("-xzf")
+            .arg(archive)
+            .arg("-C")
+            .arg(dir.path()),
+    )?;
+    let top = dir.path().join(name);
+    for entry in entries {
+        let path = top.join(&entry.path);
+        if read(&path)? != entry.bytes {
+            return Err(format!("{}: not the bytes packed", entry.path));
+        }
+        let mode = fs::metadata(&path)
+            .map_err(|e| format!("{}: {e}", entry.path))?
+            .permissions()
+            .mode();
+        if (mode & 0o100 != 0) != (entry.mode & 0o100 != 0) {
+            return Err(format!("{}: mode {mode:o}", entry.path));
+        }
+    }
+    for binary in BINARIES {
+        let said = output(Command::new(top.join("bin").join(binary)).arg("--version"))?;
+        if said != format!("{binary} {version}") {
+            return Err(format!(
+                "{binary} --version says {said:?}, not version {version}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The first of `needles` that `bytes` contain: a path of the building host left in a binary.
+fn leaked<'a>(bytes: &[u8], needles: &'a [String]) -> Option<&'a str> {
+    needles
+        .iter()
+        .find(|n| bytes.windows(n.len()).any(|w| w == n.as_bytes()))
+        .map(String::as_str)
+}
+
+/// The directories of the building host, each with the name it is given in the binaries. A
+/// later pair wins where one directory holds another.
+struct Places(Vec<(String, &'static str)>);
+
+impl Places {
+    fn new(cargo_home: &Path, root: &Path, target_dir: &Path) -> Result<Self, String> {
+        let text = |path: &Path| {
+            path.to_str()
+                .filter(|p| !p.contains(char::is_whitespace) && p.len() > 1)
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    format!(
+                        "{}: cannot be remapped out of the binaries (whitespace, or no name)",
+                        path.display()
+                    )
+                })
+        };
+        Ok(Self(vec![
+            (text(cargo_home)?, "/cargo"),
+            (text(root)?, "/mayfly"),
+            (text(target_dir)?, "/target"),
+        ]))
+    }
+
+    /// The child's environment: rustc's and the C compiler's remapping (bundled SQLite and
+    /// AWS-LC name their source files).
+    fn environment(&self, target: &str) -> Vec<(String, String)> {
+        let rust: Vec<String> = self
+            .0
+            .iter()
+            .map(|(from, to)| format!("--remap-path-prefix={from}={to}"))
+            .collect();
+        let c: Vec<String> = self
+            .0
+            .iter()
+            .map(|(from, to)| format!("-ffile-prefix-map={from}={to}"))
+            .collect();
+        let suffix = target.replace('-', "_");
+        vec![
+            ("CARGO_ENCODED_RUSTFLAGS".into(), rust.join("\x1f")),
+            (format!("CFLAGS_{suffix}"), c.join(" ")),
+            (format!("CXXFLAGS_{suffix}"), c.join(" ")),
+            ("CARGO_INCREMENTAL".into(), "0".into()),
+        ]
+    }
+
+    fn needles(&self) -> Vec<String> {
+        self.0.iter().map(|(from, _)| format!("{from}/")).collect()
+    }
+}
+
+/// The host's target triple, from `rustc -vV`.
+fn host_of(rustc: &str) -> Option<&str> {
+    rustc.lines().find_map(|l| l.strip_prefix("host: "))
+}
+
+fn check_host(target: &str, host: &str) -> Result<(), String> {
+    if !TARGETS.contains(&target) {
+        return Err(format!(
+            "no release for {target}; the targets are {TARGETS:?}"
+        ));
+    }
+    if target == host {
+        Ok(())
+    } else {
+        Err(format!(
+            "{target} is not this host ({host}): a release is built and run on its own target"
+        ))
+    }
+}
+
+/// What the release build left.
+struct Built {
+    binaries: PathBuf,
+    /// What none of the binaries may name.
+    needles: Vec<String>,
+    /// The packages compiled for the target, by package id.
+    compiled: BTreeSet<String>,
+}
+
+/// The packages of cargo's messages that were compiled into a library or binary of the target:
+/// build scripts and proc macros are built for the host, outside the target's directory.
+fn compiled_for(messages: &[u8], target_directory: &Path) -> Result<BTreeSet<String>, String> {
+    let mut compiled = BTreeSet::new();
+    for message in cargo_metadata::Message::parse_stream(messages) {
+        let message = message.map_err(|e| format!("cargo's messages: {e}"))?;
+        if let cargo_metadata::Message::CompilerArtifact(artifact) = message
+            && artifact
+                .filenames
+                .iter()
+                .any(|f| f.as_std_path().starts_with(target_directory))
+        {
+            compiled.insert(artifact.package_id.repr);
+        }
+    }
+    Ok(compiled)
+}
+
+/// Builds the release binaries.
+fn build(root: &Path, target: &str) -> Result<Built, String> {
+    let target_dir = cargo_metadata::MetadataCommand::new()
+        .manifest_path(root.join("Cargo.toml"))
+        .no_deps()
+        .exec()
+        .map_err(|e| format!("cargo metadata: {e}"))?
+        .target_directory
+        .into_std_path_buf();
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")))
+        .ok_or("neither CARGO_HOME nor HOME is set")?;
+    let places = Places::new(&cargo_home, root, &target_dir)?;
+    let out = Command::new("cargo")
+        .args([
+            "build",
+            "--release",
+            "--locked",
+            "-p",
+            "mayfly-cli",
+            "--bins",
+            "--message-format=json-render-diagnostics",
+        ])
+        .args(["--target", target])
+        .envs(places.environment(target))
+        .current_dir(root)
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|e| format!("cannot run cargo: {e}"))?;
+    if !out.status.success() {
+        return Err("the release build failed".into());
+    }
+    let compiled_to = target_dir.join(target);
+    Ok(Built {
+        compiled: compiled_for(&out.stdout, &compiled_to)?,
+        binaries: compiled_to.join("release"),
+        needles: places.needles(),
+    })
+}
+
+/// Packs, extracts and runs one target's archive, and writes its SBOM beside it. A binary that
+/// names one of `needles`, a directory of the building host, is not packed.
+fn package(
+    root: &Path,
+    (binaries, needles): (&Path, &[String]),
+    out: &Path,
+    (version, target): (&str, &str),
+    (notices, std_notices, sbom): (&str, &[u8], &str),
+    mtime: u64,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let name = archive_name(version, target);
+    let entries = entries(root, binaries, (notices, std_notices))?;
+    for entry in entries.iter().filter(|e| e.path.starts_with("bin/")) {
+        if let Some(needle) = leaked(&entry.bytes, needles) {
+            return Err(format!(
+                "{} names {needle}, a directory of the building host",
+                entry.path
+            ));
+        }
+    }
+    let archive = pack(out, &name, &entries, mtime)?;
+    smoke(&archive, &name, &entries, version)?;
+    write(&out.join(format!("{name}.cdx.json")), sbom.as_bytes())?;
+    Ok(archive)
+}
+
+/// `cargo xtask release-check`.
+pub fn check(target: &str, out: &Path) -> Result<(), String> {
+    let root = repo::root();
+    let rustc = output(Command::new("rustc").arg("-vV").current_dir(&root))?;
+    check_host(target, host_of(&rustc).ok_or("rustc -vV names no host")?)?;
+    let version = version()?;
+    let mtime: u64 =
+        output(
+            Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(["log", "-1", "--format=%ct"]),
+        )?
+        .parse()
+        .map_err(|e| format!("git's commit time: {e}"))?;
+    let packages = inventory::linked(&root, target)?;
+    let notices = inventory::notices(&packages, target)?;
+    let sbom = inventory::render_sbom(&root, &packages, target, &version)?;
+    let sysroot = output(
+        Command::new("rustc")
+            .args(["--print", "sysroot"])
+            .current_dir(&root),
+    )?;
+    let std_notices = read(&Path::new(&sysroot).join("share/doc/rust/COPYRIGHT-library.html"))?;
+    let built = build(&root, target)?;
+    inventory::check_compiled(&packages, &built.compiled)?;
+    let archive = package(
+        &root,
+        (&built.binaries, &built.needles),
+        out,
+        (&version, target),
+        (&notices, &std_notices, &sbom),
+        mtime,
+    )?;
+    println!("release-check: {}", archive.display());
+    Ok(())
+}
+
+fn hex_sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The names in `dir`, sorted.
+fn listing_of(dir: &Path) -> Result<Vec<String>, String> {
+    let failed = |e: std::io::Error| format!("{}: {e}", dir.display());
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir).map_err(failed)? {
+        let name = entry.map_err(failed)?.file_name();
+        names.push(name.to_string_lossy().into_owned());
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn expect_holds(dir: &Path, names: &[String]) -> Result<(), String> {
+    let found = listing_of(dir)?;
+    let mut wanted = names.to_vec();
+    wanted.sort();
+    if found == wanted {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} must hold exactly {wanted:?}, and holds {found:?}",
+            dir.display()
+        ))
+    }
+}
+
+/// `from` holds one directory per target, each with exactly that target's archive and SBOM, so
+/// one target's build job cannot supply another's file. Copies them into `dir`, which must be
+/// new or empty, then writes the formula (with both archives only) and `SHA256SUMS` over
+/// everything but itself.
+pub(super) fn assemble_at(
+    from: &Path,
+    dir: &Path,
+    version: &str,
+    targets: &[&str],
+) -> Result<(), String> {
+    let names: Vec<String> = targets.iter().map(|t| (*t).to_owned()).collect();
+    expect_holds(from, &names)?;
+    let files = |target: &str| {
+        let name = archive_name(version, target);
+        [format!("{name}.cdx.json"), format!("{name}.tar.gz")]
+    };
+    for target in targets {
+        expect_holds(&from.join(target), &files(target))?;
+    }
+    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    expect_holds(dir, &[])?;
+    let mut sums = BTreeMap::new();
+    for target in targets {
+        for name in files(target) {
+            let bytes = read(&from.join(target).join(&name))?;
+            write(&dir.join(&name), &bytes)?;
+            sums.insert(name, hex_sha256(&bytes));
+        }
+    }
+    let archive = |target| sums.get(&format!("{}.tar.gz", archive_name(version, target)));
+    if let (Some(macos), Some(linux)) = (archive(MACOS), archive(LINUX)) {
+        let formula = brew::formula(version, macos, linux);
+        write(&dir.join(FORMULA), formula.as_bytes())?;
+        sums.insert(FORMULA.to_owned(), hex_sha256(formula.as_bytes()));
+    }
+    let lines: String = sums
+        .iter()
+        .map(|(name, sum)| format!("{sum}  {name}\n"))
+        .collect();
+    write(&dir.join(SUMS), lines.as_bytes())
+}
+
+/// `cargo xtask release-assemble`. Without macOS only for a dry run whose macOS job did not run:
+/// such a set has no formula, and `release.yml` publishes nothing from a dry run.
+pub fn assemble(from: &Path, dir: &Path, without_macos: bool) -> Result<(), String> {
+    let targets = if without_macos { &[LINUX][..] } else { TARGETS };
+    assemble_at(from, dir, &version()?, targets)?;
+    println!("release-assemble: {}", dir.join(SUMS).display());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A repository root with the files an archive takes, and two fake binaries that answer
+    /// `--version` as shell scripts.
+    fn tree(version: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join("doc")).expect("doc");
+        for name in FILES {
+            fs::write(dir.path().join(name), format!("{name}\n")).expect("file");
+        }
+        let binaries = dir.path().join("bin");
+        fs::create_dir(&binaries).expect("bin");
+        for name in BINARIES {
+            let path = binaries.join(name);
+            fs::write(&path, format!("#!/bin/sh\necho {name} {version}\n")).expect("binary");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("mode");
+        }
+        (dir, binaries)
+    }
+
+    fn listing(archive: &Path) -> Vec<String> {
+        output(Command::new("tar").arg("-tzf").arg(archive))
+            .expect("tar lists it")
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn should_pack_the_binaries_licences_and_notices_when_a_release_is_packaged() {
+        // given
+        let (root, binaries) = tree("1.0.0");
+        let out = root.path().join("dist");
+
+        // when
+        let archive = package(
+            root.path(),
+            (&binaries, &[]),
+            &out,
+            ("1.0.0", LINUX),
+            ("notices", b"std", "{}\n"),
+            1_700_000_000,
+        )
+        .expect("packaged");
+
+        // then
+        let top = format!("mayfly-1.0.0-{LINUX}");
+        let files: Vec<_> = listing(&archive)
+            .into_iter()
+            .filter(|l| !l.ends_with('/'))
+            .collect();
+        assert_eq!(
+            files,
+            [
+                "LICENSE-APACHE",
+                "LICENSE-MIT",
+                "README.md",
+                STD_NOTICES,
+                NOTICES,
+                "bin/mayfly",
+                "bin/mayflyd",
+                "doc/runbook.md",
+                "doc/security.md",
+            ]
+            .map(|f| format!("{top}/{f}"))
+        );
+        assert!(out.join(format!("{top}.cdx.json")).is_file());
+    }
+
+    #[test]
+    fn should_give_the_same_bytes_when_the_same_files_are_packed_again() {
+        // given
+        let (root, binaries) = tree("1.0.0");
+        let entries = entries(root.path(), &binaries, ("n", b"s")).expect("entries");
+        let (a, b) = (root.path().join("a"), root.path().join("b"));
+        fs::create_dir(&a).expect("a");
+        fs::create_dir(&b).expect("b");
+
+        // when
+        let first = pack(&a, "x", &entries, 7).expect("packed");
+        let second = pack(&b, "x", &entries, 7).expect("packed");
+
+        // then
+        assert_eq!(read(&first), read(&second));
+    }
+
+    #[test]
+    fn should_refuse_the_archive_when_a_binary_reports_another_version() {
+        // given
+        let (root, binaries) = tree("0.9.0");
+
+        // when
+        let verdict = package(
+            root.path(),
+            (&binaries, &[]),
+            &root.path().join("dist"),
+            ("1.0.0", LINUX),
+            ("n", b"s", "{}"),
+            0,
+        );
+
+        // then
+        assert!(verdict.is_err_and(|e| e.contains("not version 1.0.0")));
+    }
+
+    #[test]
+    fn should_refuse_the_archive_when_a_packed_file_is_not_what_was_given() {
+        // given
+        let (root, binaries) = tree("1.0.0");
+        let mut entries = entries(root.path(), &binaries, ("n", b"s")).expect("entries");
+        let archive = pack(root.path(), "x", &entries, 0).expect("packed");
+        entries[0].bytes.push(b'!');
+
+        // when
+        let verdict = smoke(&archive, "x", &entries, "1.0.0");
+
+        // then
+        assert!(verdict.is_err_and(|e| e.contains("not the bytes packed")));
+    }
+
+    #[test]
+    fn should_refuse_the_archive_when_a_binary_names_a_directory_of_the_building_host() {
+        // given: the fake binary says its own version, so the script itself names it
+        let (root, binaries) = tree("1.0.0");
+        let out = root.path().join("dist");
+
+        // when
+        let verdict = package(
+            root.path(),
+            (&binaries, &["echo mayflyd".to_owned()]),
+            &out,
+            ("1.0.0", LINUX),
+            ("n", b"s", "{}"),
+            0,
+        );
+
+        // then
+        assert!(verdict.is_err_and(|e| e.contains("bin/mayflyd names echo mayflyd")));
+        assert!(!out.join(format!("mayfly-1.0.0-{LINUX}.tar.gz")).exists());
+    }
+
+    #[test]
+    fn should_refuse_a_name_when_it_does_not_fit_a_tar_header() {
+        // given
+        let long = "a".repeat(101);
+
+        // when
+        let verdict = header(&long, 0o644, 0, 0, b'0');
+
+        // then
+        assert!(verdict.is_err());
+    }
+
+    #[test]
+    fn should_build_only_the_hosts_own_target_when_a_release_is_checked() {
+        // given
+        let host = host_of("rustc 1\nhost: x86_64-unknown-linux-gnu\n").expect("host");
+
+        // when
+        let own = check_host(LINUX, host);
+        let cross = check_host(MACOS, host);
+        let unknown = check_host("x86_64-pc-windows-msvc", "x86_64-pc-windows-msvc");
+
+        // then
+        assert_eq!(own, Ok(()));
+        assert!(cross.is_err() && unknown.is_err());
+    }
+
+    #[test]
+    fn should_remap_and_look_for_each_host_directory_when_the_release_is_built() {
+        // given
+        let places = Places::new(
+            Path::new("/h/.cargo"),
+            Path::new("/h/repo"),
+            Path::new("/h/repo/target"),
+        )
+        .expect("places");
+
+        // when
+        let env = places.environment(MACOS);
+        let needles = places.needles();
+        let found = leaked(b"xx/h/repo/src/main.rs", &needles);
+        let clean = leaked(b"/mayfly/src/main.rs /cargo/registry", &needles);
+
+        // then
+        assert_eq!(
+            env[0].1.split('\x1f').next_back(),
+            Some("--remap-path-prefix=/h/repo/target=/target")
+        );
+        assert_eq!(env[1].0, "CFLAGS_aarch64_apple_darwin");
+        assert!(env[1].1.contains("-ffile-prefix-map=/h/.cargo=/cargo"));
+        assert_eq!(found, Some("/h/repo/"));
+        assert_eq!(clean, None);
+        assert!(Places::new(Path::new("/a b"), Path::new("/r"), Path::new("/t")).is_err());
+    }
+
+    /// One directory per target, as the workflow downloads them.
+    fn built(version: &str, targets: &[&str]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for target in targets {
+            let name = archive_name(version, target);
+            let of = dir.path().join("built").join(target);
+            fs::create_dir_all(&of).expect("target dir");
+            fs::write(of.join(format!("{name}.tar.gz")), &name).expect("archive");
+            fs::write(of.join(format!("{name}.cdx.json")), "{}").expect("sbom");
+        }
+        dir
+    }
+
+    fn assemble_in(dir: &tempfile::TempDir, targets: &[&str]) -> Result<(), String> {
+        let (from, out) = (dir.path().join("built"), dir.path().join("dist"));
+        assemble_at(&from, &out, "1.0.0", targets)
+    }
+
+    #[test]
+    fn should_sum_every_file_and_render_the_formula_when_both_targets_are_there() {
+        // given
+        let dir = built("1.0.0", TARGETS);
+
+        // when
+        assemble_in(&dir, TARGETS).expect("assembled");
+
+        // then: `sha256sum` agrees with every line
+        let out = dir.path().join("dist");
+        let sums = fs::read_to_string(out.join(SUMS)).expect("sums");
+        assert_eq!(sums.lines().count(), 5, "{sums}");
+        assert!(sums.contains("  mayfly.rb\n"), "{sums}");
+        output(
+            Command::new("sha256sum")
+                .args(["--check", "--strict", SUMS])
+                .current_dir(out),
+        )
+        .expect("checksums hold");
+    }
+
+    #[test]
+    fn should_render_no_formula_when_only_linux_was_built() {
+        // given
+        let dir = built("1.0.0", &[LINUX]);
+
+        // when
+        assemble_in(&dir, &[LINUX]).expect("assembled");
+
+        // then
+        assert!(!dir.path().join("dist").join(FORMULA).exists());
+    }
+
+    #[test]
+    fn should_refuse_the_set_when_a_target_does_not_hold_exactly_its_files() {
+        // given: a missing target, a stray file, and one target's file beside another's
+        let missing = built("1.0.0", &[LINUX]);
+        let stray = built("1.0.0", TARGETS);
+        fs::write(stray.path().join("built/notes.txt"), "x").expect("stray");
+        let swapped = built("1.0.0", TARGETS);
+        let other = format!("{}.tar.gz", archive_name("1.0.0", MACOS));
+        fs::write(swapped.path().join("built").join(LINUX).join(&other), "x").expect("write");
+        let used = built("1.0.0", TARGETS);
+        fs::create_dir(used.path().join("dist")).expect("dist");
+        fs::write(used.path().join("dist/old"), "x").expect("old");
+
+        // when
+        let verdicts = [missing, stray, swapped, used].map(|d| assemble_in(&d, TARGETS));
+
+        // then
+        let said: Vec<String> = verdicts.into_iter().filter_map(Result::err).collect();
+        assert_eq!(said.len(), 4, "{said:?}");
+        assert!(said[2].contains("apple-darwin"), "{said:?}");
+    }
+
+    #[test]
+    fn should_count_only_what_was_compiled_for_the_target_when_cargo_reports_its_build() {
+        // given: an artifact of the target's and a proc macro's, built for the host
+        let artifact = |id: &str, file: &str| {
+            format!(
+                "{{\"reason\":\"compiler-artifact\",\"package_id\":\"{id}\",\"manifest_path\":\"/m\",\
+                 \"target\":{{\"kind\":[\"lib\"],\"crate_types\":[\"lib\"],\"name\":\"x\",\"src_path\":\"/s\",\
+                 \"edition\":\"2024\",\"doc\":true,\"doctest\":true,\"test\":true}},\"profile\":{{\"opt_level\":\"3\",\
+                 \"debuginfo\":0,\"debug_assertions\":false,\"overflow_checks\":false,\"test\":false}},\"features\":[],\
+                 \"filenames\":[\"{file}\"],\"executable\":null,\"fresh\":false}}\n"
+            )
+        };
+        let messages = artifact("a", "/t/x86/release/deps/liba.rlib")
+            + &artifact("m", "/t/release/deps/libm.so");
+
+        // when
+        let compiled = compiled_for(messages.as_bytes(), Path::new("/t/x86"));
+
+        // then
+        assert_eq!(compiled, Ok(BTreeSet::from(["a".to_owned()])));
+    }
+}

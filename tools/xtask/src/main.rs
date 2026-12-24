@@ -4,7 +4,8 @@
 //! Apache-2.0; mayfly D3) and cut to the foundation: the gate (`quick`, `check`), the
 //! architecture checker, the pinned-tool doctor, ADRs, `land` and the supply-chain stages.
 //! The formal toolchain (FND-06) is in `formal`, `apalache` and `formal_verify`. Later tasks
-//! register their own stages (fuzz, mutation, release; conformance is in `conformance`, VER-01); a stage that does not exist yet is absent from the
+//! register their own stages (fuzz, mutation; conformance is in `conformance`, VER-01; the release
+//! steps, outside `check`, are in `release`, OPS-03); a stage that does not exist yet is absent from the
 //! catalog, never a skipped row.
 
 mod action_pins;
@@ -24,6 +25,7 @@ mod hw01;
 mod land;
 mod process;
 mod quick;
+mod release;
 mod repo;
 mod security;
 mod test;
@@ -84,6 +86,38 @@ fn main() -> ExitCode {
             cleanup: cleanup.clone(),
         }),
         Command::InstallTools { tools } => tools::install(tools),
+        Command::ReleaseVerify {
+            tag,
+            sha,
+            repository,
+            actor,
+            owner,
+        } => release::report(
+            "release-verify",
+            release::verify(&release::VerifyRequest {
+                tag,
+                sha,
+                repository,
+                actor,
+                owner,
+            }),
+        ),
+        Command::ReleaseBlockers => release::report("release-blockers", release::show_blockers()),
+        Command::SetVersion { version } => {
+            release::report("set-version", release::set_version(version))
+        }
+        Command::ReleaseCheck { target, out } => {
+            release::report("release-check", release::check(target, out))
+        }
+        Command::Sbom { target, out } => release::report("sbom", release::sbom(target, out)),
+        Command::ReleaseAssemble {
+            from,
+            dir,
+            without_macos,
+        } => release::report(
+            "release-assemble",
+            release::assemble(from, dir, *without_macos),
+        ),
         Command::Adr { action } => match action {
             AdrAction::New {
                 title,

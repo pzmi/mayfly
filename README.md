@@ -14,6 +14,12 @@ Why the name: a mayfly lives for a day. So does every runner VM here: one job, t
 - [doc/domain-model.md](doc/domain-model.md): the language and boundaries; [doc/adr/](doc/adr/README.md): the decisions.
 - [doc/tasks.md](doc/tasks.md): the task order, decisions and acceptance criteria.
 
+## Installing
+
+A release is installed with Homebrew from a tap (ADR 0044, ADR 0096; `doc/runbook.md`); the
+repository's releases page lists what exists. The Linux archive needs glibc 2.39 or newer. Before a pool lists a public repository, set `cancel_refused_runs = true` on it
+([why, and what it costs](doc/security.md)).
+
 ## Development
 
 The toolchain is pinned in `rust-toolchain.toml`. The gate is `cargo xtask check`; `cargo xtask quick`

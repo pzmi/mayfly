@@ -743,7 +743,7 @@ boundaries), not as an object model.
 | `security.yml` | weekly, dispatch | advisories, licences, secret scan over full history, workflow lint | FND-04 |
 | `codeql.yml` | push to `main`, pull request, weekly | CodeQL for Rust and Actions | FND-04 |
 | `scorecard.yml` | push to `main`, weekly | OpenSSF Scorecard, SARIF upload | FND-04 |
-| `release.yml` | tag `v*`, dispatch | build, SBOM, checksums, provenance, draft release | OPS-03 |
+| `release.yml` | tag `v*`, dispatch (a dry run) | build and test, SBOM, checksums, formula, provenance, draft release (ADR 0096) | OPS-03 |
 | `hardware.yml` (optional) | manual dispatch only, self-hosted Mac, if the owner ever registers one | the same `cargo xtask hw01`, uploading its report; live GitHub lane | HW-01, HW-02 |
 | `.github/dependabot.yml` | weekly | cargo, github-actions, npm (`formal/`), grouped minor+patch | FND-04 |
 
@@ -816,8 +816,9 @@ boundaries), not as an object model.
   crate with an ADR), bans (no wildcards), sources (crates.io only).
 - `gitleaks` over the full history; `.gitleaks.toml` allowlists only synthetic fixtures.
 - CodeQL, Scorecard, Dependabot as in 7.1.
-- Releases (OPS-03): `SHA256SUMS`, build-provenance attestation, CycloneDX SBOM, third-party
-  notices; signing and notarisation are an owner follow-up.
+- Releases (OPS-03, ADR 0096): `SHA256SUMS`, build-provenance attestation, CycloneDX SBOM,
+  third-party notices; signing and notarisation are an owner follow-up (`doc/runbook.md`). The
+  release jobs restore no cache, and those that attest or publish build nothing.
 - **Owner-gated hardware lane** (D14, ADR 0015 as amended 2026-11-11): the owner runs `cargo
   xtask hw01` from a terminal on their Mac (`doc/hw01.md`), in a throwaway `TART_HOME` it
   creates, and sends back its redacted report; never on pull requests, never from a fork, never
@@ -831,7 +832,7 @@ boundaries), not as an object model.
 1. `tools/versions.toml` pins every tool a stage needs, each with an install `method`
    (`cargo`, `rustup`, `manual`, `lockfile`), a version and a `probe` whose output must contain
    that version. Initial entries: `cargo-nextest`, `cargo-deny`, `cargo-llvm-cov`,
-   `cargo-mutants`, `cargo-fuzz` and its nightly, `cargo-cyclonedx`, `gitleaks`, `actionlint`
+   `cargo-mutants`, `cargo-fuzz` and its nightly, `gitleaks`, `actionlint`
    with `shellcheck`, Node (major), Quint (owned by `formal/package-lock.json`), Apalache (version
    and SHA-256), Java (major, for Apalache).
 2. `cargo xtask doctor [--json] [--all]` reports each tool as found, missing or wrong version, with
@@ -884,7 +885,12 @@ steers the build (`CLIPPY_CONF_DIR`, `RUSTC_WRAPPER`, `RUSTFLAGS` other than `-D
 | `cargo xtask faultlab suite [--only <prefix>]` | run a scenario set, never stopping at a failure; summary file | VER-04 |
 | `cargo xtask faultlab check <run-dir>` | re-run the checker over a saved history | VER-03 |
 | `cargo xtask faultlab replay <run-dir>` | re-run the saved scenario and seed on fresh state; succeed only if the verdict reproduces | VER-03 |
-| `cargo xtask release-check [--target T]` / `sbom` | package, extract and smoke the archive; produce the SBOM | OPS-03 |
+| `cargo xtask release-check --target T [--out D]` | build the host's own target, package, extract and run the archive, write its SBOM | OPS-03 |
+| `cargo xtask sbom --target T --out F` | the CycloneDX SBOM of one target | OPS-03 |
+| `cargo xtask release-assemble --from D --dir D [--without-macos]` | check a release's files; write `SHA256SUMS` and the formula | OPS-03 |
+| `cargo xtask release-verify --tag T --sha S --repository R --actor A --owner O` | whether a pushed tag may be released (needs `gh`) | OPS-03 |
+| `cargo xtask release-blockers` | what `release-blockers.toml` says still blocks a tag, as warnings | OPS-03 |
+| `cargo xtask set-version X.Y.Z` | the workspace version, path dependencies' versions and `Cargo.lock`, all or none | OPS-03 |
 
 Stages of `check` in order (each a catalog row): `fmt-check`, `architecture`, `clippy`,
 `cross-check` (Clippy for `aarch64-apple-darwin`, every target, warnings denied), `docs` (the
