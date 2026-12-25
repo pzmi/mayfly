@@ -103,6 +103,7 @@ fn lease(n: u128, pool_name: &str, stage: RunnerStage) -> LeaseView {
         refusal: None,
         launch_refusal: None,
         unanswered: false,
+        launch_unanswered: false,
         retiring: false,
         prepared_at: None,
     }
@@ -548,6 +549,52 @@ fn should_end_the_pace_of_a_refused_launch_when_a_runner_was_launched_since() {
 }
 
 #[test]
+fn should_start_another_vm_when_the_launch_for_the_only_job_is_unanswered() {
+    // given: one job, and the VM started for it launching its runner
+    let mut passes = Passes::of_two_pools();
+    passes.inputs.pools.truncate(1);
+    let mut first = lease(1, "big", RunnerStage::Activating);
+    passes.inputs.hosts[0].leases = vec![first.clone()];
+    let launching = passes.reserved();
+
+    // when: nothing answers the launch
+    first.unanswered = true;
+    first.launch_unanswered = true;
+    passes.inputs.hosts[0].leases = vec![first.clone()];
+    let unanswered = passes.reserved();
+    passes.inputs.hosts[0].leases = vec![first, lease(2, "big", RunnerStage::Prepared)];
+    let served = passes.reserved();
+
+    // then: the job gets one other VM
+    assert_eq!(launching, Vec::<String>::new());
+    assert_eq!(unanswered, ["big"]);
+    assert_eq!(served, Vec::<String>::new());
+}
+
+#[test]
+fn should_give_a_job_one_vm_when_every_verification_hangs() {
+    // given: one job, room for more VMs, and every VM started for it stuck in the verification before
+    // its launch, which nobody answers and nothing ends yet (CP-17's second half)
+    let mut passes = Passes::of_two_pools();
+    passes.inputs.pools.truncate(1);
+    let room = passes.inputs.hosts[0].clone();
+
+    // when: ten passes, each VM they ask for started and stuck at once
+    for _ in 0..10 {
+        for _ in passes.reserved() {
+            let n = u128::try_from(passes.inputs.hosts[0].leases.len()).unwrap_or(0) + 1;
+            let mut stuck = lease(n, "big", RunnerStage::Activating);
+            stuck.unanswered = true;
+            passes.inputs.hosts[0].leases.push(stuck);
+        }
+    }
+
+    // then: one, not as many as the pool may hold
+    assert!(room.leases.is_empty(), "{room:?}");
+    assert_eq!(passes.inputs.hosts[0].leases.len(), 1);
+}
+
+#[test]
 fn should_try_the_next_vm_when_the_launch_of_the_last_is_unanswered() {
     // given: two launches of "big" refused, a third VM activating, and "lin" refused over and over,
     // which keeps the pace of "big" from ever going quiet
@@ -580,6 +627,7 @@ fn should_try_the_next_vm_when_the_launch_of_the_last_is_unanswered() {
 
     // when: the launch stays unanswered; the next VM is on its way; that one is retired
     third.unanswered = true;
+    third.launch_unanswered = true;
     passes.inputs.hosts[0].leases = vec![third.clone()];
     let big = |passes: &mut Passes| {
         let reserved = passes.reserved();

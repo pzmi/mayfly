@@ -75,6 +75,10 @@ case delete_with_proof accepted
 case directive_not_pending refused directive_not_pending
 case directive_not_sent refused directive_not_sent
 case directive_pending refused directive_pending
+case exit_settles_an_unanswered_launch accepted
+  jit_handle_taken/v1 {"handle_id":"000000000000000000000000000005ec"}
+  runner_launched/v1 {"directive_id":"0000000000000000000000000000d005"}
+  runner_exited/v1 {"code":0}
 case expired_clone_backs_off accepted
   directive_refused/v1 {"directive_id":"0000000000000000000000000000d001","reason":"deadline_expired"}
   attempt_backed_off/v1 {"stage":"clone","n":1}
@@ -147,6 +151,7 @@ case release_cleanup_not_adopted refused not_adopted
 case release_cleanup_startup_only refused startup_only
 case release_held_cleanup accepted
   cleanup_released/v1 {}
+case removals_answer_without_a_retirement refused no_retirement_requested
 case retire_busy_before_its_job_is_over_refused refused busy
 case retire_busy_once_its_job_is_over_waits_for_deregistration accepted
   retirement_requested/v1 {"reason":"job_done"}
@@ -158,6 +163,8 @@ case retire_exited_without_its_completion_waits_for_deregistration accepted
   retirement_requested/v1 {"reason":"guest_died"}
 case retire_finished accepted
   attempt_retired/v1 {"reason":"job_done"}
+case retirement_beside_an_unanswered_launch accepted
+  retirement_requested/v1 {"reason":"jit_presumed_leaked"}
 case retirement_in_backoff_waits_for_deregistration accepted
   retirement_requested/v1 {"reason":"surplus"}
 case retirement_waits_for_deregistration accepted
@@ -180,6 +187,9 @@ case startup_only refused startup_only
 case terminal refused terminal
 case timeout_makes_unknown accepted
   directive_outcome_unknown/v1 {"directive_id":"0000000000000000000000000000d001","since":60000}
+case unanswered_launch_is_not_confirmed_by_a_command refused outcome_unknown
+case unanswered_launch_retires_on_the_removals_answer accepted
+  attempt_retired/v1 {"reason":"jit_presumed_leaked"}
 case unknown_left_by_inventory accepted
   vm_cloned/v1 {"directive_id":"0000000000000000000000000000d001","instance_id":"0a:00:00:00:00:01"}
 case vanished_vm_closes accepted

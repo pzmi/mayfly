@@ -128,6 +128,8 @@ fn should_replay_every_committed_breaker_trace_when_the_policy_conforms() {
         "anExpiredTryDoesNotCount",
         "configsLostInTheirSessionTrip",
         "unknownLaunchesTrip",
+        "unansweredLaunchesTrip",
+        "cutOffLaunchesTrip",
         "anAnsweredLeakDoesNotCount",
         "aCountStandsWhenReadLate",
         "oldOnesDoNotTrip",

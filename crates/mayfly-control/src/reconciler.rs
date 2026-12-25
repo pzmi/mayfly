@@ -1113,6 +1113,13 @@ fn unanswered(row: &AttemptRow) -> bool {
         )
 }
 
+/// Whether that directive is its launch: GitHub's answer to the removal of its runner then frees the
+/// slot (CP-17), as nothing does for a verification yet. Pinned by
+/// `tests::should_be_unanswered_only_when_no_listing_answers_the_unknown_directive`.
+fn launch_unanswered(row: &AttemptRow) -> bool {
+    row.pending_unknown && row.pending.as_deref() == Some("launch_runner")
+}
+
 /// What a lease counts against capacity, as `Host` counts it (`Lease::holds`): a VM's slot,
 /// macOS-guest slot and resources, and only its disk once it is a stopped quarantined lease.
 fn holds_of(slot: &SlotRow) -> Footprint {
@@ -1166,6 +1173,7 @@ pub fn inputs_of(
                                 refusal: attempt.and_then(|a| a.capacity_refused_at),
                                 launch_refusal: attempt.and_then(|a| a.launch_refused_at),
                                 unanswered: attempt.is_some_and(unanswered),
+                                launch_unanswered: attempt.is_some_and(launch_unanswered),
                                 retiring: attempt.is_some_and(|a| a.retirement_requested.is_some()),
                                 prepared_at: attempt.and_then(|a| a.prepared_at),
                             }
@@ -1322,9 +1330,14 @@ mod tests {
         // when: its outcome is unknown, or it is only sent
         let unknown = table.map(|(tag, _)| (tag, unanswered(&row(tag, true))));
         let sent = table.map(|(tag, _)| unanswered(&row(tag, false)));
+        let launch = table.map(|(tag, _)| [true, false].map(|u| launch_unanswered(&row(tag, u))));
 
         // then
         assert_eq!((unknown, sent), (table, [false; 7]));
+        assert_eq!(
+            launch,
+            table.map(|(tag, _)| [tag == "launch_runner", false])
+        );
     }
 
     #[test]

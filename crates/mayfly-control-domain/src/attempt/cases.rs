@@ -426,6 +426,22 @@ fn clone_in_flight_adopted() -> Vec<Step> {
     path
 }
 
+/// A launch whose deadline passed with no answer (CP-17).
+fn unanswered_launch() -> Vec<Step> {
+    let mut path = then(jit_issued(), [issue(5), sent(5)]);
+    path.push(timeout(5, 60_000));
+    path
+}
+
+fn unanswered_launch_retiring() -> Vec<Step> {
+    then(
+        unanswered_launch(),
+        [AttemptCommand::RequestRetirement {
+            reason: RetireReason::JitPresumedLeaked,
+        }],
+    )
+}
+
 /// A deleting attempt whose delete the relay sent before the restart, its cleanup held by
 /// start-up under the new run's epoch and then adopted: the delete is `Unknown` (CP-04C).
 fn held_delete_adopted() -> Vec<Step> {
@@ -724,6 +740,33 @@ pub(super) fn cases() -> Vec<DeterminismCase<Attempt>> {
             AttemptCommand::RequestRetirement {
                 reason: RetireReason::GuestDied,
             },
+        ),
+        accepted(
+            "retirement_beside_an_unanswered_launch",
+            unanswered_launch(),
+            AttemptCommand::RequestRetirement {
+                reason: RetireReason::JitPresumedLeaked,
+            },
+        ),
+        accepted(
+            "unanswered_launch_retires_on_the_removals_answer",
+            unanswered_launch_retiring(),
+            observe(Fact::RunnerRemoved),
+        ),
+        refused(
+            "unanswered_launch_is_not_confirmed_by_a_command",
+            unanswered_launch_retiring(),
+            AttemptCommand::ConfirmRetirement,
+        ),
+        refused(
+            "removals_answer_without_a_retirement",
+            unanswered_launch(),
+            observe(Fact::RunnerRemoved),
+        ),
+        accepted(
+            "exit_settles_an_unanswered_launch",
+            unanswered_launch(),
+            observe(Fact::RunnerExited { code: 0 }),
         ),
         accepted("delete_with_proof", stopped(), issue(8)),
         accepted(

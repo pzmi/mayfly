@@ -76,7 +76,7 @@ pub use command::{
     AttemptCommand, DiagnosticsLoss, Fact, GuestFacts, GuestOs, GuestRejection, Observation,
     RefusalReason, StartAttempt,
 };
-pub use decide::{Decision, decide, issuable};
+pub use decide::{Decision, decide, issuable, launch_unanswered};
 pub use events::{
     ActivationStarted, AttemptAdopted, AttemptBackedOff, AttemptClosed, AttemptEvent, AttemptLost,
     AttemptPrepared, AttemptQuarantined, AttemptRetired, AttemptStarted, CleanupHeld,

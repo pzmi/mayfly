@@ -113,7 +113,8 @@ fn started(start: StartAttempt, epoch: Epoch) -> AttemptEvent {
 /// is refused (I18); `Adopt`, `HoldCleanup` and observations may carry a newer epoch, any other
 /// command must wait for the adoption; with an outcome `Unknown`, nothing but an observation,
 /// an adoption or the hold and release of a cleanup is decided (I10: neither touches the
-/// pending outcome); with a directive in flight, no other command is.
+/// pending outcome), nor, beside an unanswered launch, but the request and the withdrawal of a
+/// retirement (CP-17: they leave it pending too); with a directive in flight, no other command is.
 fn decide_started(
     state: &AttemptState,
     issued_at: Millis,
@@ -176,31 +177,40 @@ fn decide_started(
             }
             decide_sent(state, directive_id, deadline)
         }
+        // a retirement waits for GitHub beside an unanswered launch: neither its request nor its
+        // withdrawal touches what is pending (CP-17)
+        command @ (AttemptCommand::RequestRetirement { .. }
+        | AttemptCommand::WithdrawRetirement) => {
+            if run_epoch > state.epoch {
+                return Err(AttemptRejection::NotAdopted);
+            }
+            if launch_unanswered(state).is_none() {
+                nothing_pending(state)?;
+            }
+            decide_command(state, actor, command)
+        }
         command @ (AttemptCommand::IssueNext { .. }
         | AttemptCommand::BeginActivation { .. }
         | AttemptCommand::RecordJitHandle { .. }
         | AttemptCommand::BindJob { .. }
-        | AttemptCommand::RequestRetirement { .. }
         | AttemptCommand::ConfirmRetirement
-        | AttemptCommand::WithdrawRetirement
         | AttemptCommand::Quarantine { .. }
         | AttemptCommand::ResolveQuarantine
         | AttemptCommand::Close) => {
             if run_epoch > state.epoch {
                 return Err(AttemptRejection::NotAdopted);
             }
-            match state.pending {
-                Some(Pending {
-                    outcome: Outcome::Unknown { .. },
-                    ..
-                }) => Err(AttemptRejection::OutcomeUnknown),
-                Some(Pending {
-                    outcome: Outcome::InFlight,
-                    ..
-                }) => Err(AttemptRejection::DirectivePending),
-                None => decide_command(state, actor, command),
-            }
+            nothing_pending(state)?;
+            decide_command(state, actor, command)
         }
+    }
+}
+
+fn nothing_pending(state: &AttemptState) -> Result<(), AttemptRejection> {
+    match state.pending.map(|p| p.outcome) {
+        Some(Outcome::Unknown { .. }) => Err(AttemptRejection::OutcomeUnknown),
+        Some(Outcome::InFlight) => Err(AttemptRejection::DirectivePending),
+        None => Ok(()),
     }
 }
 
@@ -1106,6 +1116,9 @@ fn decide_observation(
             observed: observation.epoch,
         });
     }
+    if observation.fact == Fact::RunnerRemoved && observation.epoch > state.epoch {
+        return Err(AttemptRejection::NotAdopted);
+    }
     match observation.fact.directive_id() {
         Some(directive_id) => match state.pending {
             Some(pending) if pending.directive_id == directive_id => {
@@ -1114,6 +1127,22 @@ fn decide_observation(
             Some(..) | None => stale(Staleness::Directive { directive_id }),
         },
         None => decide_inventory(state, &observation.fact),
+    }
+}
+
+/// The pending launch took effect.
+fn launched(state: &AttemptState, directive_id: DirectiveId) -> Decision {
+    match state.jit {
+        Jit::Issued(handle_id) => Ok(vec![
+            AttemptEvent::JitHandleTaken(JitHandleTaken { handle_id }),
+            AttemptEvent::RunnerLaunched(RunnerLaunched { directive_id }),
+        ]),
+        // a restart orphaned the handle while the launch was in flight: the runner is recorded, and
+        // never gets a job (`jit_presumed_leaked`)
+        Jit::Orphaned(..) => Ok(vec![AttemptEvent::RunnerLaunched(RunnerLaunched {
+            directive_id,
+        })]),
+        Jit::None | Jit::Taken(..) => Err(AttemptRejection::ObservationMismatch),
     }
 }
 
@@ -1172,18 +1201,7 @@ fn decide_answer(
         },
         Fact::RunnerLaunched { .. } => {
             expect_tag(pending, DirectiveTag::LaunchRunner)?;
-            match state.jit {
-                Jit::Issued(handle_id) => Ok(vec![
-                    AttemptEvent::JitHandleTaken(JitHandleTaken { handle_id }),
-                    AttemptEvent::RunnerLaunched(RunnerLaunched { directive_id }),
-                ]),
-                // a restart orphaned the handle while the launch was in flight: the runner is
-                // recorded, and never gets a job (`jit_presumed_leaked`)
-                Jit::Orphaned(..) => Ok(vec![AttemptEvent::RunnerLaunched(RunnerLaunched {
-                    directive_id,
-                })]),
-                Jit::None | Jit::Taken(..) => Err(AttemptRejection::ObservationMismatch),
-            }
+            launched(state, directive_id)
         }
         Fact::RunnerLaunchUnknown { .. } => {
             expect_tag(pending, DirectiveTag::LaunchRunner)?;
@@ -1217,9 +1235,40 @@ fn decide_answer(
             Ok(vec![AttemptEvent::VmDeleted(VmDeleted { directive_id })])
         }
         Fact::RunnerExited { .. }
+        | Fact::RunnerRemoved
         | Fact::VmObservedStopped
         | Fact::VmPresent { .. }
         | Fact::VmAbsent => Err(AttemptRejection::ObservationMismatch),
+    }
+}
+
+/// The `LaunchRunner` whose outcome is unknown, if one is pending: its deadline passed, or a restart
+/// cut it off, with no answer (CP-17). No listing settles it, and a runner may live in the VM.
+#[must_use]
+pub fn launch_unanswered(state: &AttemptState) -> Option<DirectiveId> {
+    match state.pending {
+        Some(Pending {
+            directive_id,
+            tag: DirectiveTag::LaunchRunner,
+            outcome: Outcome::Unknown { .. },
+            ..
+        }) => Some(directive_id),
+        Some(..) | None => None,
+    }
+}
+
+/// GitHub holds the runner of an unanswered launch no more: the retirement that waited for that goes
+/// on, and the launch is pending no longer (I21, CP-17). Whether it started a runner stays unknown:
+/// no event says it failed or took effect. Any other retirement is confirmed by
+/// `ConfirmRetirement`, which is refused while an outcome is unknown. Pinned by
+/// `tests/attempt/lifecycle.rs::should_retire_an_unanswered_launch_only_on_the_removals_answer_when_a_retirement_waits`.
+fn decide_runner_removed(state: &AttemptState) -> Decision {
+    match (launch_unanswered(state), state.retirement_requested) {
+        (Some(..), Some(reason)) => Ok(vec![AttemptEvent::AttemptRetired(AttemptRetired {
+            reason,
+        })]),
+        (Some(..), None) => Err(AttemptRejection::NoRetirementRequested),
+        (None, Some(..) | None) => Err(AttemptRejection::ObservationMismatch),
     }
 }
 
@@ -1451,6 +1500,7 @@ fn stage_failed(state: &AttemptState, stage: Stage) -> Vec<AttemptEvent> {
 fn decide_inventory(state: &AttemptState, fact: &Fact) -> Decision {
     match fact {
         Fact::RunnerExited { code } => decide_runner_exited(state, *code),
+        Fact::RunnerRemoved => decide_runner_removed(state),
         Fact::VmObservedStopped => decide_vm_observed_stopped(state),
         Fact::VmPresent {
             instance_id,
@@ -1472,6 +1522,11 @@ fn decide_inventory(state: &AttemptState, fact: &Fact) -> Decision {
     }
 }
 
+/// The runner exited. Seen under an unanswered launch it settles that launch too: a runner that ended
+/// was started, so the launch is recorded as it would have been answered, then the exit (CP-17).
+/// Refused, the exit would be lost for the whole session: the inbox acks a refusal, and the data
+/// plane reports an exit once. Pinned by
+/// `tests/attempt/lifecycle.rs::should_settle_an_unanswered_launch_when_its_runner_is_seen_exiting`.
 fn decide_runner_exited(state: &AttemptState, code: i32) -> Decision {
     let exited = || Ok(vec![AttemptEvent::RunnerExited(RunnerExited { code })]);
     match state.phase {
@@ -1479,7 +1534,12 @@ fn decide_runner_exited(state: &AttemptState, code: i32) -> Decision {
         Phase::Activating => match state.jit {
             Jit::Taken(..) => exited(),
             Jit::None | Jit::Issued(..) | Jit::Orphaned(..) => {
-                Err(AttemptRejection::ObservationMismatch)
+                let Some(directive_id) = launch_unanswered(state) else {
+                    return Err(AttemptRejection::ObservationMismatch);
+                };
+                let mut events = launched(state, directive_id)?;
+                events.push(AttemptEvent::RunnerExited(RunnerExited { code }));
+                Ok(events)
             }
         },
         Phase::Finished | Phase::Retiring | Phase::Deleting | Phase::Quarantined { .. } => {

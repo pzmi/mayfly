@@ -486,7 +486,7 @@ pub struct Vm {
     pub job: Option<u64>,
     /// The desync, when its VM vanished outside mayfly (`inventory`, `stop_vm`, `start_vm`).
     pub desync: Option<String>,
-    /// The desync in plain words.
+    /// The desync in plain words, or what a launch of unknown outcome waits for (CP-17).
     pub note: Option<String>,
 }
 

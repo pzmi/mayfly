@@ -621,6 +621,36 @@ nothing was started, so nothing has to be cleared.
   mean that it stopped. If jobs wait, look at the Mac's load and close what else runs on it, or lower
   `vm_slots`.
 
+## A VM waits on `launch_runner (outcome unknown)`
+
+<!-- Pinned by:
+  what `mayfly vm list` and `mayfly status` say:
+    crates/mayfly-composition/src/operator/status.rs::should_say_what_an_unanswered_launch_waits_for_when_its_removal_stands_anywhere
+  the VM is left alone while GitHub says busy, and asked about again:
+    crates/mayfly-composition/tests/daemon.rs::should_never_stop_the_vm_when_a_job_runs_on_a_launch_that_mayflyd_never_saw_answered
+  the slot comes free, the job gets another VM, and one failure is counted:
+    crates/mayfly-composition/tests/daemon.rs::should_give_the_waiting_job_another_vm_when_mayflyd_dies_during_the_launch_for_it
+-->
+
+mayfly started a runner and never learnt whether it came up: `mayflyd` or the Mac stopped at that moment,
+or the guest did not answer in time. mayfly does not guess. It asks GitHub to remove the runner and keeps
+the VM until GitHub answers.
+
+**Do not remove the VM to get its slot back.** A job may be running in it whatever the list below says, and it
+would be lost. mayfly removes the VM itself once GitHub has removed the runner.
+
+`mayfly vm list` says how far that is:
+
+- **about to ask GitHub**, or **no answer yet**: nothing to do. mayfly asks again by itself. If it stays
+  so for long, check that this Mac reaches GitHub.
+- **was busy with a job when GitHub last answered**: mayfly has asked again and waits for the answer. The
+  same check, if it stays so for long.
+- **busy with a job**: a job runs in that VM. mayfly asks again every 5 minutes and when the job ends.
+
+Once GitHub has removed the runner, mayfly deletes the VM and frees its slot. If no job ran, that counts as
+one failure of the image. If `mayfly doctor` then says that a pool's breaker is tripped and the cause was a
+restart, not the image, run `mayfly pool reset-breaker <pool>`.
+
 ## `mayflyd` refuses its configuration or an image manifest
 
 <!-- Pinned by:

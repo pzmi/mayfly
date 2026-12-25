@@ -93,6 +93,8 @@ pub(crate) struct Ctx<'a> {
     pub stderr: &'a mut dyn std::io::Write,
     /// The VM's run lock a foreground `run` holds for as long as its process lives.
     pub held: Option<File>,
+    /// The command took effect and never ends: a launch whose rule hangs it.
+    pub hangs: bool,
 }
 
 impl Ctx<'_> {

@@ -142,6 +142,56 @@ fn should_keep_a_registration_row_only_when_it_is_not_settled() {
     );
 }
 
+#[test]
+fn should_say_how_a_removal_stands_when_github_was_asked_and_answered_busy() {
+    // given: every case history of the registration aggregate, folded as the store folds it
+    use mayfly_control::journal::StreamRevision;
+    use mayfly_control::projection::EventMeta;
+    use mayfly_control::projection::views::Removal;
+    use mayfly_control_domain::Aggregate as _;
+    use mayfly_control_domain::registration::{RegistrationEvent, RunnerRegistration};
+    let mut seen = std::collections::BTreeSet::new();
+    for history in histories::<RunnerRegistration>() {
+        let mut state = RunnerRegistration::initial();
+        let mut rows = std::collections::BTreeMap::new();
+        let mut expected = None;
+        for (n, event) in history.iter().enumerate() {
+            state = RunnerRegistration::evolve(state, event);
+            let at = EventMeta {
+                revision: StreamRevision::new(u64::try_from(n).unwrap_or(0)),
+                recorded_at: Millis::new(0),
+            };
+
+            // when
+            for change in OpenRegistrations::apply(&rows, event, &state, at) {
+                match change.row {
+                    Some(row) => rows.insert(change.suffix, row),
+                    None => rows.remove(&change.suffix),
+                };
+            }
+
+            // then: not asked, asked, busy, or asked again after busy
+            if matches!(event, RegistrationEvent::DeregistrationRequested(_)) {
+                let was_busy = history[..n]
+                    .iter()
+                    .any(|e| matches!(e, RegistrationEvent::DeregistrationRefusedBusy(_)));
+                expected = Some(if was_busy {
+                    Removal::AskedAfterBusy
+                } else {
+                    Removal::Asked
+                });
+            } else if matches!(event, RegistrationEvent::DeregistrationRefusedBusy(_)) {
+                expected = Some(Removal::Busy);
+            }
+            for row in rows.values() {
+                assert_eq!(row.removal, expected, "{history:?}");
+                seen.insert(format!("{:?}", row.removal));
+            }
+        }
+    }
+    assert_eq!(seen.len(), 4, "{seen:?}");
+}
+
 /// A journal that commits a copy of the last event to the stream it is asked to read, right before
 /// the read: a head paged by the rebuild is stale by the time the stream is read.
 #[derive(Debug, Clone)]

@@ -546,6 +546,19 @@ pub fn matrix_states() -> Vec<(&'static str, AttemptState)> {
             unknown(then(activating(), [issue(4)]), 4),
         ),
         ("activating/launching", then(jit_issued(), [issue(5)])),
+        (
+            "activating/launch_unanswered",
+            unknown(then(jit_issued(), [issue(5)]), 5),
+        ),
+        (
+            "activating/launch_unanswered_retiring",
+            then(
+                unknown(then(jit_issued(), [issue(5)]), 5),
+                [AttemptCommand::RequestRetirement {
+                    reason: RetireReason::JitPresumedLeaked,
+                }],
+            ),
+        ),
         ("listening", listening()),
         ("listening/leaked", launched_after_restart()),
         ("busy", busy()),
@@ -794,6 +807,7 @@ pub fn stimuli(state: &AttemptState) -> Vec<(&'static str, Step)> {
             }),
         ),
         ("runner_exited", fact(Fact::RunnerExited { code: 1 })),
+        ("runner_removed", fact(Fact::RunnerRemoved)),
         ("vm_observed_stopped", fact(Fact::VmObservedStopped)),
         (
             "vm_present",

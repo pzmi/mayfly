@@ -274,6 +274,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | CP-31 | A failed image placement is requested again, model first; before the first tag | CP-26, OPS-01C (commit 4) | opus | |
 | CP-32 | The reconciler measures time with a clock that is never set back | CP-30 | opus | |
 | CP-33 | A scale set is not told of prepared VMs that cannot be granted, model first; before HW-03 | CP-09 | opus | |
+| CP-34 | A stop leaves no stream leased: every delivery loop ends the event in hand and releases it | CP-06 | opus | |
 | DP-08 | Image listing on the link: resolve `Unknown` placements after a restart | CP-07, VER-09 | opus | |
 | DP-09 | Observe a runner's exit: `RunnerExited` from the guest's runner status | DP-05, LNK-02, RT-07 | opus | |
 | DP-10 | A VM gone between `tart list` and `tart get` is observed absent; the listing stays complete, model first | DP-04, TART-01, DEC-07 | opus | |
@@ -1642,10 +1643,9 @@ attempt does not count, and a job read after the removal is refused `terminal`, 
 recorded, and changes neither the count nor a trip
 (`tests/store/breaker.rs::should_refuse_a_late_job_when_the_unknown_launch_was_counted`). As for an
 unbound exit, one that a drain or another request retired first, or whose VM was seen stopped, does
-not count, nor does a launch that was answered and whose handle a restart orphaned. A sent launch
-that a restart or its deadline left with no answer at all (`DirectiveOutcomeUnknown`) counts only
-if the data plane then reports it unknown; until it is answered the attempt cannot retire, since `Unknown` leaves only
-on an observation, so it holds its slot and starts nothing again.
+not count (beside a launch with no answer at all a stopped VM retires nothing, so that one still
+counts), nor does a launch that was answered and whose handle a restart orphaned. A sent launch that a restart or its deadline left with no answer at all (`DirectiveOutcomeUnknown`) counts the same
+way, once GitHub removed its runner and the attempt retired (CP-17; before that it could not retire).
 Pinned by `mayfly-control-domain`'s `tests/attempt/failures.rs` (rules 1, 2, 4, 5) and
 `tests/pool/rules.rs::should_count_a_failure_only_when_it_is_read_within_a_window` (rule 3), and
 over the store by `tests/store/breaker.rs`; rule 5 also through the built daemon, by
@@ -2827,12 +2827,12 @@ What it costs a healthy pool:
 - only if the next try's launch expires too does it wait 30 s and then try one VM at a time. With jobs
   waiting that lasts until the first launch gets through: about one boot and one launch if the next one
   does, and as many of both, with the waits between, as launches are refused or their outcome is unknown;
-- where the outcome of every verification stays unknown, or the answer to every launch never arrives,
-  the pool's VMs are tried one after the other, each once the last one's outcome is unknown. They stop
-  when such attempts hold every slot the pool may have, or number its waiting jobs plus `min_prepared`,
-  whichever is first: that is the limit then, not the pace, and they serve no job. Until CP-17 ends those
-  attempts, this rule so helps only the jobs beyond the number of stuck attempts. A launch that overran
-  its deadline is not such a one: its attempt retires, and the breaker stops the image after three;
+- where the outcome of every verification stays unknown, the pool's VMs are tried one after the other,
+  each once the last one's outcome is unknown. They stop when such attempts hold every slot the pool may
+  have, or number its waiting jobs plus `min_prepared`, whichever is first: that is the limit then, not
+  the pace, and they serve no job. Until CP-17's second half (17B) settles those attempts, this rule so
+  helps only the jobs beyond the number of stuck attempts. A launch of unknown outcome is not such a one,
+  answered or not (17A): its attempt retires, and the breaker stops the image after three;
 - without a job nothing is launched, so the pool keeps the one VM it tried, below its `min_prepared` too,
   until 5 min passed without a hold. Every hold of the host begins those 5 min again, whichever pool it
   is for: while another pool there is refused again and again, this one stays at one VM. That is
@@ -3071,44 +3071,104 @@ holds the pass back; a failed pass does not hold the listener for good, which wa
 one that succeeds. (On GHES, lost acquisitions are also asked again while the mode is `Open`; GHES
 is a non-goal.)
 
-#### CP-17 A launch nobody answers does not hold its slot for good
-Open; found in CP-06's review; before HW-03. Cites: ADR 0025; plan §6, §10; `attempt/decide.rs`, `evolve.rs`;
-CP-06's rule 5. An attempt whose launch was sent and never answered keeps its slot after its VM has
-stopped, until someone removes the VM; the removal then counts as a failure of the image.
-Facts, read in the code on 2026-12-23:
-- a launch that was sent and is unanswered at a restart is recorded `DirectiveOutcomeUnknown` when
-  the next run adopts the attempt (`decide_adopt`), and by `RecordDirectiveTimeout` at its deadline.
-  Nothing sends it again;
-- while an outcome is unknown only an observation, an adoption or a cleanup's hold and release is
-  decided: a retirement, a quarantine and an operator's resolution are all refused `outcome_unknown`;
-- no listing resolves a launch. One that shows the VM gives no event (`resolve_present`), running or
-  not, and `VmObservedStopped` is only recorded while a directive is pending
-  (`decide_vm_observed_stopped`). `VerifyGuest` and `ExportDiagnostics` read the same way;
-- one that no longer shows the VM records `VmVanished` and ends the attempt. It is not quarantined, so
-  the breaker counts that vanish (`pool::first_failure`), whoever removed the VM. The owner's rule 4
-  does not cover it: that one is about a quarantined VM;
-- (2026-12-25, CP-23F) the reconciler counts such an attempt as the runner of one waiting job
-  (`demand::shortfall` takes the activating ones off), so with one job waiting no other VM is started for
-  it, whatever the pace says. A VM whose verification is unanswered counts as one on its way, likewise.
+#### CP-34 A stop leaves no stream leased
+Open; from CP-06's review. Cites: ADR 0031; plan §10; CP-06. On a stop, the breaker's and the
+quarantine's consumers finish the event in hand and release its stream (`Consuming::run`,
+`DeliveryWorker::stop`), and the other loops do not. The registration manager's turn is cut where it
+stands (`consume_registrations`), so the stream in hand stays leased for up to 30 s and the next run
+waits for it. The loop of the saga, the relay and the placement relay, and the job facts', finish the
+whole turn instead, and leave the lease only when the stop's deadline (`SHUTDOWN_DEADLINE`) drops them in the
+middle.
+Accept: each of these loops leaves no lease on a stop, or the card says why one must (a mint may wait
+minutes on GitHub), with a test like `should_leave_no_lease_when_cancelled_during_a_catch_up`; and a
+stop takes no longer than before.
 
-What a stopped VM proves is the question. It proves that no runner runs in it now, not that none ran:
-the launch stays recorded as unknown, and nothing may read it as failed or as done (ADR 0025). A fix
-lets the attempt retire on that observation without asserting an outcome, through the deregistration
-like any other whose runner may be registered (I20, I21), and says whether it then counts (rule 5
-counts an unknown launch on which no job ran).
-Accept: model first (`formal/lifecycle.qnt`), with a negative control that reads an outcome out of the
-stop; a component test over a restart in the middle of a launch: the VM is seen stopped, the attempt
-retires, its slot is free, and the launch is still recorded unknown; one where the VM still runs and
-the attempt goes on waiting; the two other directives a listing does not resolve decided here or
-written down; CP-06's paragraph on it brought in step.
-Also here, since it is about restarts: on a stop, the breaker's and the quarantine's consumers finish
-the event in hand and release its stream (`Consuming::run`, `DeliveryWorker::stop`), and the other
-loops do not. The registration manager's turn is cut where it stands (`consume_registrations`), so
-the stream in hand stays leased for up to 30 s and the next run waits for it. The loop of the saga,
-the relay and the placement relay, and the job facts', finish the whole turn instead, and leave the
-lease only when the stop's deadline (`SHUTDOWN_DEADLINE`) drops them in the middle. Accept adds: each of these loops
-leaves no lease on a stop, or the card says why one must (a mint may wait minutes on GitHub), with a
-test like `should_leave_no_lease_when_cancelled_during_a_catch_up`.
+#### CP-17 A launch nobody answers does not hold its slot for good
+Partly built: the launch (17A). Open: the verification and the export of diagnostics (17B). Found in
+CP-06's review; before HW-03. Cites: ADR 0025 (and its note of 2026-12-25, proposed); I10, I20, I21;
+plan §6, §10; CP-06's rule 5.
+What was wrong, read in the code on 2026-12-23: a launch that was sent and is unanswered at a restart
+(`decide_adopt`) or past its deadline (`RecordDirectiveTimeout`) is `Unknown`. Nothing sends it again, no
+listing settles it, and beside it the attempt refused every retirement. So it held its slot until
+someone removed its VM, which then counted as a failure of the image, and with one job waiting no
+other VM was started for it: the reconciler counted the attempt as that job's runner.
+
+**17A, the launch, as built** (the orchestrator's decisions, with an advisor, 2026-12-25). GitHub knows whether
+a runner lives, and ADR 0025 names its runner state among the observations:
+- an unanswered launch is presumed leaked like one answered unknown (P13), and its runner removed by the
+  journaled id. The request for the retirement, or its withdrawal, leaves the launch pending and `Unknown`;
+- GitHub's answer to that removal, "gone", is recorded as an observation (`Fact::RunnerRemoved`), and only
+  it lets the attempt retire. `ConfirmRetirement`, a command, stays refused: were it enough, an outcome
+  would leave `Unknown` by a command, which I10 forbids. No event says that the launch failed or took
+  effect, and there is no new event, field or protocol message: an older build goes on waiting;
+- busy withdraws the request and it is asked again as for any leaked runner (after 5 minutes, at once
+  when the job ends, and by a new run). **Only that answer protects a job there**: the attempt binds none
+  while its launch is unknown;
+- the runner's exit, seen under an unanswered launch, settles it: a runner that ended was started. It was
+  refused before, and lost: the inbox acks what it refuses, and the data plane reports an exit once in a
+  session;
+- the reconciler no longer counts such an attempt as a waiting job's runner, so the job gets another VM
+  at once where the pool and the host have room, else once the slot is free. One whose **verification**
+  is unanswered still counts, since nothing frees its slot yet: a job whose verifications hang holds one
+  VM, not the whole pool;
+- `mayfly vm list`, and `mayfly status` from 15 minutes on, say what such a launch waits for: GitHub not
+  asked yet, asked and no answer, busy with a job, or asked again after busy, and each time not to remove
+  the VM, since a job may be running in it. The runbook says the same;
+- the breaker counts it once by the owner's rule 5 of CP-06, whether its deadline passed or a restart cut
+  it off, when it retires with no job known. One answered after all does not count; its runner's exit,
+  which settles it with no job known, is no such answer.
+
+**Open, for the owner: a restart can close a pool whose image is fine.** Rule 5 counts a launch that a
+restart cut off. When `mayflyd` dies (or the Mac does) with three launches of one image under way, all
+three count once their runners are removed, and the breaker trips at its default of three. Such a failure
+is dated when its attempt retires, not when the launch was cut off: after a long GitHub outage, launches
+from far apart retire together and count as close together. A Mac runs at
+most two macOS guests, so there it takes two such restarts within 30 minutes; Linux guests can do it in
+one. The pool then starts no VM of that image, though nothing is wrong with it: its jobs wait. `mayfly
+doctor` warns `tripped in <pool>: mayfly pool reset-breaker <pool> once fixed`, without saying that a
+restart caused it, and the operator has to run that command. The alternative is not to count a launch
+that a restart cut off, only one whose deadline passed; its cost is that an image whose launch brings
+`mayflyd` or the Mac down each time would be tried for ever. Not built.
+
+**Assumed, for HW-02 to check:** that a config whose runner GitHub removed, or answers 404 for, can start
+no runner afterwards. If it can, a slow guest could still register after "gone", take a job and lose its
+VM. The same is assumed of every presumed leak (P13).
+**Cost, accepted:** a healthy runner whose launch only lost its answer is removed when it is idle, and its VM
+with it; the job gets another. Nothing asks the guest first.
+Model: `formal/lifecycle.qnt` (`removalAnswered`, `launchUnanswered`; the controls
+`droppingAnUnansweredLaunchIsFlaggedTest`, `retiringAnUnansweredLaunchUnaskedIsFlaggedTest`),
+`formal/registration.qnt` (`unansweredLaunchsJobIsNeverStoppedTest`) and `formal/breaker.qnt`
+(`launchUnanswered`, `launchCutOff`, `launchesCutOffByARestartTripTest`, `aLaunchCutOffWithAJobKnownDoesNotCountTest`,
+`anUnansweredLaunchIsNotRetiredByItsStoppedVmTest`, `aCutOffLaunchIsNotRetiredByItsStoppedVmTest`; the
+control `ignoringAnUnansweredLaunchIsCaughtTest`).
+Pinned by `mayfly-control-domain`'s
+`tests/attempt/lifecycle.rs::should_retire_an_unanswered_launch_only_on_the_removals_answer_when_a_retirement_waits`,
+`should_keep_an_unanswered_launch_pending_when_github_answers_busy_again_and_again`,
+`should_wait_for_github_when_the_vm_of_an_unanswered_launch_is_seen_stopped`,
+`should_settle_an_unanswered_launch_when_its_runner_is_seen_exiting`,
+`should_keep_the_retirement_of_an_unanswered_launch_when_the_daemon_restarts_again`,
+`tests/attempt/failures.rs::should_count_an_unanswered_launch_once_retired_when_no_job_is_known`,
+`should_count_a_launch_a_restart_cut_off_when_nothing_answered_it`,
+`tests/reconcile.rs::should_start_another_vm_when_the_launch_for_the_only_job_is_unanswered`,
+`should_give_a_job_one_vm_when_every_verification_hangs`; `mayfly-composition`'s
+`src/operator/status.rs::should_say_what_an_unanswered_launch_waits_for_when_its_removal_stands_anywhere`; `mayfly-control`'s
+`tests/store/breaker.rs::should_trip_at_the_third_launch_when_restarts_cut_them_off_and_no_job_is_known`,
+`tests/store/registration/job_end.rs::should_never_stop_an_unanswered_launchs_runner_when_its_job_runs_and_github_keeps_answering_busy`,
+`should_retire_an_unanswered_launch_across_restarts_when_github_answers_only_in_the_last_run`; and under
+`mayflyd`, killed during a launch,
+`tests/daemon.rs::should_give_the_waiting_job_another_vm_when_mayflyd_dies_during_the_launch_for_it`,
+`should_never_stop_the_vm_when_a_job_runs_on_a_launch_that_mayflyd_never_saw_answered`.
+
+**17B, open.** `VerifyGuest` and `ExportDiagnostics` are not settled by a listing either.
+- Decided by the orchestrator, next: a verification of unknown outcome is asked again, as the idempotent
+  read it is, under a new directive id, at P19's pace (2 minutes, doubling to 15), without end. Model
+  first: it has to allow a pending read to be replaced by the same read. Until then such an attempt goes
+  on counting as its job's runner. Whether asking an export again is enough for the diagnostics is
+  looked at with it.
+- Not decided, the owner's: to give a verification up after its budget (`stage_failed`, counted once by the
+  breaker), and to record diagnostics as lost when no answer comes.
+Accept (17B): a guest that never answers a verification is asked again at that pace, with a test over a
+restart; the attempt goes on once it answers; whether such a VM still counts for its job is decided.
 
 #### CP-18 One table of every refusal reason
 Built. One of the four guardrails the owner agreed to (2026-12-23). Cites:
@@ -6145,6 +6205,8 @@ author sees (the annotation, the job page, the Checks tab) from a second account
 runner in a scale set whose jobs ask for macOS labels receives its jobs; the refusal sink's
 latency from assignment to failure; and that the pinned `maxCapacity` stops new assignments while
 a sink is up, with a backlog behind it.
+CP-17 adds one assumption to check: a JIT config whose runner GitHub removed, or answers 404 for, before
+the guest registered, starts no runner afterwards. mayfly deletes the VM on that answer.
 Until CP-11 lands, no pool here allows a public repository and one pool runs on the host at a time
 (a refused job still gets a VM, and a surplus listening runner keeps its slot). The fork checks
 (spec §12 items 8 and 11) use a fork of a private repository, with the disposable organisation set

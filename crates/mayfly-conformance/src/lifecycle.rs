@@ -875,6 +875,9 @@ impl<A: AttemptLike> crate::replay::Driver for LifecycleDriver<A> {
             // P12's grace (GH-12): what the policy read of the job is the reason
             "retireJobDone" => self.retire(RetireReason::JobDone)?,
             "retireExitedMidJob" => self.retire(RetireReason::GuestDied)?,
+            "removalAnswered" => {
+                self.observation(Fact::RunnerRemoved)?;
+            }
             "confirmRetirement" => {
                 self.send(POLICY, AttemptCommand::ConfirmRetirement)?;
             }

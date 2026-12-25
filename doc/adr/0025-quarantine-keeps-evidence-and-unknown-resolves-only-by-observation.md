@@ -83,6 +83,15 @@ handed to the Tart child as its stdin (adapter only, no reaping of orphaned proc
 again, so the residual above, a `Failed` placement left until a new pin or an operator's command,
 would end by itself. Until CP-31 lands it stands as written.
 
+*Note 2026-12-25 (orchestrator, proposed, not accepted):* how decision 5 reads for a launch (CP-17).
+No inventory shows whether a launch that nobody answered started a runner. Of the observations
+decision 5 names, GitHub's runner state is the one that settles what matters: once GitHub answers
+that it holds the runner no more, that answer, recorded as an observation, lets the attempt retire.
+It does not say how the launch ended, and nothing records it as failed or done. While GitHub answers
+busy, or does not answer, the launch stays `Unknown` and its slot held. The answer is trusted to
+mean that the removed runner's config starts no runner later, which HW-02 has yet to check. A
+verification or an export of diagnostics that nobody answers is not covered.
+
 ## Alternatives considered
 
 - Auto-delete after a retention period: loses evidence exactly when the doubt was real.

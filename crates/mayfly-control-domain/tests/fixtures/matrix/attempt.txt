@@ -28,6 +28,7 @@ not_started x diagnostics_lost -> refused not_started
 not_started x vm_stopped -> refused not_started
 not_started x vm_deleted -> refused not_started
 not_started x runner_exited -> refused not_started
+not_started x runner_removed -> refused not_started
 not_started x vm_observed_stopped -> refused not_started
 not_started x vm_present -> refused not_started
 not_started x vm_present_replaced -> refused not_started
@@ -67,6 +68,7 @@ reserved x diagnostics_lost -> accepted stale_observation_ignored/v1
 reserved x vm_stopped -> accepted stale_observation_ignored/v1
 reserved x vm_deleted -> accepted stale_observation_ignored/v1
 reserved x runner_exited -> refused observation_mismatch
+reserved x runner_removed -> refused observation_mismatch
 reserved x vm_observed_stopped -> accepted vm_observed_stopped/v1
 reserved x vm_present -> accepted attempt_quarantined/v1
 reserved x vm_present_replaced -> accepted attempt_quarantined/v1
@@ -106,6 +108,7 @@ cloning/in_flight x diagnostics_lost -> refused observation_mismatch
 cloning/in_flight x vm_stopped -> refused observation_mismatch
 cloning/in_flight x vm_deleted -> refused observation_mismatch
 cloning/in_flight x runner_exited -> refused observation_mismatch
+cloning/in_flight x runner_removed -> refused observation_mismatch
 cloning/in_flight x vm_observed_stopped -> accepted vm_observed_stopped/v1
 cloning/in_flight x vm_present -> accepted, no event
 cloning/in_flight x vm_present_replaced -> accepted, no event
@@ -145,6 +148,7 @@ cloning/unknown x diagnostics_lost -> refused observation_mismatch
 cloning/unknown x vm_stopped -> refused observation_mismatch
 cloning/unknown x vm_deleted -> refused observation_mismatch
 cloning/unknown x runner_exited -> refused observation_mismatch
+cloning/unknown x runner_removed -> refused observation_mismatch
 cloning/unknown x vm_observed_stopped -> accepted vm_observed_stopped/v1
 cloning/unknown x vm_present -> accepted vm_cloned/v1
 cloning/unknown x vm_present_replaced -> accepted vm_cloned/v1
@@ -184,6 +188,7 @@ cloning/sent x diagnostics_lost -> refused observation_mismatch
 cloning/sent x vm_stopped -> refused observation_mismatch
 cloning/sent x vm_deleted -> refused observation_mismatch
 cloning/sent x runner_exited -> refused observation_mismatch
+cloning/sent x runner_removed -> refused observation_mismatch
 cloning/sent x vm_observed_stopped -> accepted vm_observed_stopped/v1
 cloning/sent x vm_present -> accepted, no event
 cloning/sent x vm_present_replaced -> accepted, no event
@@ -223,6 +228,7 @@ booting x diagnostics_lost -> accepted stale_observation_ignored/v1
 booting x vm_stopped -> accepted stale_observation_ignored/v1
 booting x vm_deleted -> accepted stale_observation_ignored/v1
 booting x runner_exited -> refused observation_mismatch
+booting x runner_removed -> refused observation_mismatch
 booting x vm_observed_stopped -> accepted vm_observed_stopped/v1
 booting x vm_present -> accepted, no event
 booting x vm_present_replaced -> accepted attempt_quarantined/v1
@@ -262,6 +268,7 @@ booting/in_flight x diagnostics_lost -> refused observation_mismatch
 booting/in_flight x vm_stopped -> refused observation_mismatch
 booting/in_flight x vm_deleted -> refused observation_mismatch
 booting/in_flight x runner_exited -> refused observation_mismatch
+booting/in_flight x runner_removed -> refused observation_mismatch
 booting/in_flight x vm_observed_stopped -> accepted vm_observed_stopped/v1
 booting/in_flight x vm_present -> accepted, no event
 booting/in_flight x vm_present_replaced -> accepted attempt_quarantined/v1
@@ -301,6 +308,7 @@ booting/unknown x diagnostics_lost -> refused observation_mismatch
 booting/unknown x vm_stopped -> refused observation_mismatch
 booting/unknown x vm_deleted -> refused observation_mismatch
 booting/unknown x runner_exited -> refused observation_mismatch
+booting/unknown x runner_removed -> refused observation_mismatch
 booting/unknown x vm_observed_stopped -> accepted vm_observed_stopped/v1
 booting/unknown x vm_present -> accepted vm_booted/v1
 booting/unknown x vm_present_replaced -> accepted attempt_quarantined/v1
@@ -340,6 +348,7 @@ verifying x diagnostics_lost -> accepted stale_observation_ignored/v1
 verifying x vm_stopped -> accepted stale_observation_ignored/v1
 verifying x vm_deleted -> accepted stale_observation_ignored/v1
 verifying x runner_exited -> refused observation_mismatch
+verifying x runner_removed -> refused observation_mismatch
 verifying x vm_observed_stopped -> accepted vm_observed_stopped/v1 attempt_retired/v1
 verifying x vm_present -> accepted, no event
 verifying x vm_present_replaced -> accepted attempt_quarantined/v1
@@ -379,6 +388,7 @@ verifying/in_flight x diagnostics_lost -> refused observation_mismatch
 verifying/in_flight x vm_stopped -> refused observation_mismatch
 verifying/in_flight x vm_deleted -> refused observation_mismatch
 verifying/in_flight x runner_exited -> refused observation_mismatch
+verifying/in_flight x runner_removed -> refused observation_mismatch
 verifying/in_flight x vm_observed_stopped -> accepted vm_observed_stopped/v1
 verifying/in_flight x vm_present -> accepted, no event
 verifying/in_flight x vm_present_replaced -> accepted attempt_quarantined/v1
@@ -418,6 +428,7 @@ verifying/unknown x diagnostics_lost -> refused observation_mismatch
 verifying/unknown x vm_stopped -> refused observation_mismatch
 verifying/unknown x vm_deleted -> refused observation_mismatch
 verifying/unknown x runner_exited -> refused observation_mismatch
+verifying/unknown x runner_removed -> refused observation_mismatch
 verifying/unknown x vm_observed_stopped -> accepted vm_observed_stopped/v1
 verifying/unknown x vm_present -> accepted, no event
 verifying/unknown x vm_present_replaced -> accepted attempt_quarantined/v1
@@ -457,6 +468,7 @@ prepared x diagnostics_lost -> accepted stale_observation_ignored/v1
 prepared x vm_stopped -> accepted stale_observation_ignored/v1
 prepared x vm_deleted -> accepted stale_observation_ignored/v1
 prepared x runner_exited -> refused observation_mismatch
+prepared x runner_removed -> refused observation_mismatch
 prepared x vm_observed_stopped -> accepted vm_observed_stopped/v1 attempt_retired/v1
 prepared x vm_present -> accepted, no event
 prepared x vm_present_replaced -> accepted attempt_quarantined/v1
@@ -496,6 +508,7 @@ activating x diagnostics_lost -> accepted stale_observation_ignored/v1
 activating x vm_stopped -> accepted stale_observation_ignored/v1
 activating x vm_deleted -> accepted stale_observation_ignored/v1
 activating x runner_exited -> refused observation_mismatch
+activating x runner_removed -> refused observation_mismatch
 activating x vm_observed_stopped -> accepted vm_observed_stopped/v1 attempt_retired/v1
 activating x vm_present -> accepted, no event
 activating x vm_present_replaced -> accepted attempt_quarantined/v1
@@ -535,6 +548,7 @@ activating/in_flight x diagnostics_lost -> refused observation_mismatch
 activating/in_flight x vm_stopped -> refused observation_mismatch
 activating/in_flight x vm_deleted -> refused observation_mismatch
 activating/in_flight x runner_exited -> refused observation_mismatch
+activating/in_flight x runner_removed -> refused observation_mismatch
 activating/in_flight x vm_observed_stopped -> accepted vm_observed_stopped/v1
 activating/in_flight x vm_present -> accepted, no event
 activating/in_flight x vm_present_replaced -> accepted attempt_quarantined/v1
@@ -574,6 +588,7 @@ activating/unknown x diagnostics_lost -> refused observation_mismatch
 activating/unknown x vm_stopped -> refused observation_mismatch
 activating/unknown x vm_deleted -> refused observation_mismatch
 activating/unknown x runner_exited -> refused observation_mismatch
+activating/unknown x runner_removed -> refused observation_mismatch
 activating/unknown x vm_observed_stopped -> accepted vm_observed_stopped/v1
 activating/unknown x vm_present -> accepted, no event
 activating/unknown x vm_present_replaced -> accepted attempt_quarantined/v1
@@ -613,6 +628,7 @@ activating/launching x diagnostics_lost -> refused observation_mismatch
 activating/launching x vm_stopped -> refused observation_mismatch
 activating/launching x vm_deleted -> refused observation_mismatch
 activating/launching x runner_exited -> refused observation_mismatch
+activating/launching x runner_removed -> refused observation_mismatch
 activating/launching x vm_observed_stopped -> accepted vm_observed_stopped/v1
 activating/launching x vm_present -> accepted, no event
 activating/launching x vm_present_replaced -> accepted attempt_quarantined/v1 stop_deregistration_requested/v1
@@ -623,6 +639,86 @@ activating/launching x hold_cleanup -> refused no_cleanup_to_hold
 activating/launching x release_cleanup -> refused cleanup_not_held
 activating/launching x hold_cleanup_by_saga -> refused startup_only
 activating/launching x release_cleanup_by_operator -> refused startup_only
+activating/launch_unanswered x start_attempt -> refused already_started
+activating/launch_unanswered x issue_next -> refused outcome_unknown
+activating/launch_unanswered x begin_activation -> refused outcome_unknown
+activating/launch_unanswered x record_jit_handle -> refused outcome_unknown
+activating/launch_unanswered x bind_job -> refused outcome_unknown
+activating/launch_unanswered x request_retirement -> accepted retirement_requested/v1
+activating/launch_unanswered x request_retirement_job_done -> accepted retirement_requested/v1
+activating/launch_unanswered x request_retirement_guest_died -> accepted retirement_requested/v1
+activating/launch_unanswered x confirm_retirement -> refused outcome_unknown
+activating/launch_unanswered x withdraw_retirement -> refused no_retirement_requested
+activating/launch_unanswered x quarantine -> refused outcome_unknown
+activating/launch_unanswered x adopt -> accepted attempt_adopted/v1 jit_handle_orphaned/v1
+activating/launch_unanswered x resolve_quarantine -> refused outcome_unknown
+activating/launch_unanswered x close -> refused outcome_unknown
+activating/launch_unanswered x vm_cloned -> refused observation_mismatch
+activating/launch_unanswered x vm_booted -> refused observation_mismatch
+activating/launch_unanswered x guest_verified -> refused observation_mismatch
+activating/launch_unanswered x guest_rejected -> refused observation_mismatch
+activating/launch_unanswered x directive_refused -> accepted directive_refused/v1 attempt_retired/v1
+activating/launch_unanswered x directive_refused_proof -> accepted directive_refused/v1 attempt_quarantined/v1 stop_deregistration_requested/v1
+activating/launch_unanswered x directive_refused_absent -> accepted directive_refused/v1 attempt_retired/v1
+activating/launch_unanswered x outcome_unknown -> accepted, no event
+activating/launch_unanswered x runner_launched -> accepted jit_handle_taken/v1 runner_launched/v1
+activating/launch_unanswered x runner_launch_unknown -> accepted runner_launch_unknown/v1
+activating/launch_unanswered x diagnostics_exported -> refused observation_mismatch
+activating/launch_unanswered x diagnostics_lost -> refused observation_mismatch
+activating/launch_unanswered x vm_stopped -> refused observation_mismatch
+activating/launch_unanswered x vm_deleted -> refused observation_mismatch
+activating/launch_unanswered x runner_exited -> accepted jit_handle_taken/v1 runner_launched/v1 runner_exited/v1
+activating/launch_unanswered x runner_removed -> refused no_retirement_requested
+activating/launch_unanswered x vm_observed_stopped -> accepted vm_observed_stopped/v1
+activating/launch_unanswered x vm_present -> accepted, no event
+activating/launch_unanswered x vm_present_replaced -> accepted attempt_quarantined/v1 stop_deregistration_requested/v1
+activating/launch_unanswered x vm_absent -> accepted vm_vanished/v1
+activating/launch_unanswered x directive_sent -> accepted, no event
+activating/launch_unanswered x directive_timeout -> accepted, no event
+activating/launch_unanswered x hold_cleanup -> refused no_cleanup_to_hold
+activating/launch_unanswered x release_cleanup -> refused cleanup_not_held
+activating/launch_unanswered x hold_cleanup_by_saga -> refused startup_only
+activating/launch_unanswered x release_cleanup_by_operator -> refused startup_only
+activating/launch_unanswered_retiring x start_attempt -> refused already_started
+activating/launch_unanswered_retiring x issue_next -> refused outcome_unknown
+activating/launch_unanswered_retiring x begin_activation -> refused outcome_unknown
+activating/launch_unanswered_retiring x record_jit_handle -> refused outcome_unknown
+activating/launch_unanswered_retiring x bind_job -> refused outcome_unknown
+activating/launch_unanswered_retiring x request_retirement -> refused already_retiring
+activating/launch_unanswered_retiring x request_retirement_job_done -> refused already_retiring
+activating/launch_unanswered_retiring x request_retirement_guest_died -> refused already_retiring
+activating/launch_unanswered_retiring x confirm_retirement -> refused outcome_unknown
+activating/launch_unanswered_retiring x withdraw_retirement -> accepted retirement_withdrawn/v1
+activating/launch_unanswered_retiring x quarantine -> refused outcome_unknown
+activating/launch_unanswered_retiring x adopt -> accepted attempt_adopted/v1 jit_handle_orphaned/v1
+activating/launch_unanswered_retiring x resolve_quarantine -> refused outcome_unknown
+activating/launch_unanswered_retiring x close -> refused outcome_unknown
+activating/launch_unanswered_retiring x vm_cloned -> refused observation_mismatch
+activating/launch_unanswered_retiring x vm_booted -> refused observation_mismatch
+activating/launch_unanswered_retiring x guest_verified -> refused observation_mismatch
+activating/launch_unanswered_retiring x guest_rejected -> refused observation_mismatch
+activating/launch_unanswered_retiring x directive_refused -> accepted directive_refused/v1 attempt_retired/v1
+activating/launch_unanswered_retiring x directive_refused_proof -> accepted directive_refused/v1 attempt_quarantined/v1 stop_deregistration_requested/v1
+activating/launch_unanswered_retiring x directive_refused_absent -> accepted directive_refused/v1 attempt_retired/v1
+activating/launch_unanswered_retiring x outcome_unknown -> accepted, no event
+activating/launch_unanswered_retiring x runner_launched -> accepted jit_handle_taken/v1 runner_launched/v1
+activating/launch_unanswered_retiring x runner_launch_unknown -> accepted runner_launch_unknown/v1
+activating/launch_unanswered_retiring x diagnostics_exported -> refused observation_mismatch
+activating/launch_unanswered_retiring x diagnostics_lost -> refused observation_mismatch
+activating/launch_unanswered_retiring x vm_stopped -> refused observation_mismatch
+activating/launch_unanswered_retiring x vm_deleted -> refused observation_mismatch
+activating/launch_unanswered_retiring x runner_exited -> accepted jit_handle_taken/v1 runner_launched/v1 runner_exited/v1
+activating/launch_unanswered_retiring x runner_removed -> accepted attempt_retired/v1
+activating/launch_unanswered_retiring x vm_observed_stopped -> accepted vm_observed_stopped/v1
+activating/launch_unanswered_retiring x vm_present -> accepted, no event
+activating/launch_unanswered_retiring x vm_present_replaced -> accepted attempt_quarantined/v1 stop_deregistration_requested/v1
+activating/launch_unanswered_retiring x vm_absent -> accepted vm_vanished/v1
+activating/launch_unanswered_retiring x directive_sent -> accepted, no event
+activating/launch_unanswered_retiring x directive_timeout -> accepted, no event
+activating/launch_unanswered_retiring x hold_cleanup -> refused no_cleanup_to_hold
+activating/launch_unanswered_retiring x release_cleanup -> refused cleanup_not_held
+activating/launch_unanswered_retiring x hold_cleanup_by_saga -> refused startup_only
+activating/launch_unanswered_retiring x release_cleanup_by_operator -> refused startup_only
 listening x start_attempt -> refused already_started
 listening x issue_next -> refused nothing_to_issue
 listening x begin_activation -> refused not_prepared
@@ -652,6 +748,7 @@ listening x diagnostics_lost -> accepted stale_observation_ignored/v1
 listening x vm_stopped -> accepted stale_observation_ignored/v1
 listening x vm_deleted -> accepted stale_observation_ignored/v1
 listening x runner_exited -> accepted runner_exited/v1
+listening x runner_removed -> refused observation_mismatch
 listening x vm_observed_stopped -> accepted vm_observed_stopped/v1 attempt_retired/v1
 listening x vm_present -> accepted, no event
 listening x vm_present_replaced -> accepted attempt_quarantined/v1 stop_deregistration_requested/v1
@@ -691,6 +788,7 @@ listening/leaked x diagnostics_lost -> accepted stale_observation_ignored/v1
 listening/leaked x vm_stopped -> accepted stale_observation_ignored/v1
 listening/leaked x vm_deleted -> accepted stale_observation_ignored/v1
 listening/leaked x runner_exited -> accepted runner_exited/v1
+listening/leaked x runner_removed -> refused observation_mismatch
 listening/leaked x vm_observed_stopped -> accepted vm_observed_stopped/v1 attempt_retired/v1
 listening/leaked x vm_present -> accepted, no event
 listening/leaked x vm_present_replaced -> accepted attempt_quarantined/v1 stop_deregistration_requested/v1
@@ -730,6 +828,7 @@ busy x diagnostics_lost -> accepted stale_observation_ignored/v1
 busy x vm_stopped -> accepted stale_observation_ignored/v1
 busy x vm_deleted -> accepted stale_observation_ignored/v1
 busy x runner_exited -> accepted runner_exited/v1
+busy x runner_removed -> refused observation_mismatch
 busy x vm_observed_stopped -> accepted vm_observed_stopped/v1 attempt_retired/v1
 busy x vm_present -> accepted, no event
 busy x vm_present_replaced -> accepted attempt_quarantined/v1
@@ -769,6 +868,7 @@ busy/retirement_waiting x diagnostics_lost -> accepted stale_observation_ignored
 busy/retirement_waiting x vm_stopped -> accepted stale_observation_ignored/v1
 busy/retirement_waiting x vm_deleted -> accepted stale_observation_ignored/v1
 busy/retirement_waiting x runner_exited -> accepted runner_exited/v1
+busy/retirement_waiting x runner_removed -> refused observation_mismatch
 busy/retirement_waiting x vm_observed_stopped -> accepted vm_observed_stopped/v1 attempt_retired/v1
 busy/retirement_waiting x vm_present -> accepted, no event
 busy/retirement_waiting x vm_present_replaced -> accepted attempt_quarantined/v1
@@ -808,6 +908,7 @@ finished x diagnostics_lost -> accepted stale_observation_ignored/v1
 finished x vm_stopped -> accepted stale_observation_ignored/v1
 finished x vm_deleted -> accepted stale_observation_ignored/v1
 finished x runner_exited -> accepted, no event
+finished x runner_removed -> refused observation_mismatch
 finished x vm_observed_stopped -> accepted vm_observed_stopped/v1
 finished x vm_present -> accepted, no event
 finished x vm_present_replaced -> accepted attempt_quarantined/v1
@@ -847,6 +948,7 @@ finished/without_a_job x diagnostics_lost -> accepted stale_observation_ignored/
 finished/without_a_job x vm_stopped -> accepted stale_observation_ignored/v1
 finished/without_a_job x vm_deleted -> accepted stale_observation_ignored/v1
 finished/without_a_job x runner_exited -> accepted, no event
+finished/without_a_job x runner_removed -> refused observation_mismatch
 finished/without_a_job x vm_observed_stopped -> accepted vm_observed_stopped/v1
 finished/without_a_job x vm_present -> accepted, no event
 finished/without_a_job x vm_present_replaced -> accepted attempt_quarantined/v1
@@ -886,6 +988,7 @@ retiring x diagnostics_lost -> accepted stale_observation_ignored/v1
 retiring x vm_stopped -> accepted stale_observation_ignored/v1
 retiring x vm_deleted -> accepted stale_observation_ignored/v1
 retiring x runner_exited -> accepted, no event
+retiring x runner_removed -> refused observation_mismatch
 retiring x vm_observed_stopped -> accepted vm_observed_stopped/v1
 retiring x vm_present -> accepted, no event
 retiring x vm_present_replaced -> accepted attempt_quarantined/v1
@@ -925,6 +1028,7 @@ retiring/in_flight x diagnostics_lost -> accepted diagnostics_lost/v1
 retiring/in_flight x vm_stopped -> refused observation_mismatch
 retiring/in_flight x vm_deleted -> refused observation_mismatch
 retiring/in_flight x runner_exited -> accepted, no event
+retiring/in_flight x runner_removed -> refused observation_mismatch
 retiring/in_flight x vm_observed_stopped -> accepted vm_observed_stopped/v1
 retiring/in_flight x vm_present -> accepted, no event
 retiring/in_flight x vm_present_replaced -> accepted attempt_quarantined/v1
@@ -964,6 +1068,7 @@ retiring/unknown x diagnostics_lost -> refused observation_mismatch
 retiring/unknown x vm_stopped -> accepted vm_stopped/v1
 retiring/unknown x vm_deleted -> refused observation_mismatch
 retiring/unknown x runner_exited -> accepted, no event
+retiring/unknown x runner_removed -> refused observation_mismatch
 retiring/unknown x vm_observed_stopped -> accepted vm_observed_stopped/v1
 retiring/unknown x vm_present -> accepted directive_observed_not_applied/v1
 retiring/unknown x vm_present_replaced -> accepted attempt_quarantined/v1
@@ -1003,6 +1108,7 @@ deleting x diagnostics_lost -> accepted stale_observation_ignored/v1
 deleting x vm_stopped -> accepted stale_observation_ignored/v1
 deleting x vm_deleted -> accepted stale_observation_ignored/v1
 deleting x runner_exited -> accepted, no event
+deleting x runner_removed -> refused observation_mismatch
 deleting x vm_observed_stopped -> accepted vm_observed_stopped/v1
 deleting x vm_present -> accepted, no event
 deleting x vm_present_replaced -> accepted attempt_quarantined/v1
@@ -1042,6 +1148,7 @@ deleting/in_flight x diagnostics_lost -> refused observation_mismatch
 deleting/in_flight x vm_stopped -> refused observation_mismatch
 deleting/in_flight x vm_deleted -> accepted vm_deleted/v1
 deleting/in_flight x runner_exited -> accepted, no event
+deleting/in_flight x runner_removed -> refused observation_mismatch
 deleting/in_flight x vm_observed_stopped -> accepted vm_observed_stopped/v1
 deleting/in_flight x vm_present -> accepted, no event
 deleting/in_flight x vm_present_replaced -> accepted attempt_quarantined/v1
@@ -1081,6 +1188,7 @@ deleting/unknown x diagnostics_lost -> refused observation_mismatch
 deleting/unknown x vm_stopped -> refused observation_mismatch
 deleting/unknown x vm_deleted -> accepted vm_deleted/v1
 deleting/unknown x runner_exited -> accepted, no event
+deleting/unknown x runner_removed -> refused observation_mismatch
 deleting/unknown x vm_observed_stopped -> accepted vm_observed_stopped/v1
 deleting/unknown x vm_present -> accepted directive_observed_not_applied/v1
 deleting/unknown x vm_present_replaced -> accepted attempt_quarantined/v1
@@ -1120,6 +1228,7 @@ deleting/held x diagnostics_lost -> accepted stale_observation_ignored/v1
 deleting/held x vm_stopped -> accepted stale_observation_ignored/v1
 deleting/held x vm_deleted -> accepted stale_observation_ignored/v1
 deleting/held x runner_exited -> accepted, no event
+deleting/held x runner_removed -> refused observation_mismatch
 deleting/held x vm_observed_stopped -> accepted vm_observed_stopped/v1
 deleting/held x vm_present -> accepted, no event
 deleting/held x vm_present_replaced -> accepted attempt_quarantined/v1
@@ -1159,6 +1268,7 @@ deleting/held_in_flight x diagnostics_lost -> refused observation_mismatch
 deleting/held_in_flight x vm_stopped -> refused observation_mismatch
 deleting/held_in_flight x vm_deleted -> accepted vm_deleted/v1
 deleting/held_in_flight x runner_exited -> accepted, no event
+deleting/held_in_flight x runner_removed -> refused observation_mismatch
 deleting/held_in_flight x vm_observed_stopped -> accepted vm_observed_stopped/v1
 deleting/held_in_flight x vm_present -> accepted, no event
 deleting/held_in_flight x vm_present_replaced -> accepted attempt_quarantined/v1
@@ -1198,6 +1308,7 @@ deleting/held_unknown x diagnostics_lost -> refused observation_mismatch
 deleting/held_unknown x vm_stopped -> refused observation_mismatch
 deleting/held_unknown x vm_deleted -> accepted vm_deleted/v1
 deleting/held_unknown x runner_exited -> accepted, no event
+deleting/held_unknown x runner_removed -> refused observation_mismatch
 deleting/held_unknown x vm_observed_stopped -> accepted vm_observed_stopped/v1
 deleting/held_unknown x vm_present -> accepted directive_observed_not_applied/v1
 deleting/held_unknown x vm_present_replaced -> accepted attempt_quarantined/v1
@@ -1237,6 +1348,7 @@ deleted x diagnostics_lost -> accepted stale_observation_ignored/v1
 deleted x vm_stopped -> accepted stale_observation_ignored/v1
 deleted x vm_deleted -> accepted stale_observation_ignored/v1
 deleted x runner_exited -> accepted, no event
+deleted x runner_removed -> refused observation_mismatch
 deleted x vm_observed_stopped -> accepted, no event
 deleted x vm_present -> accepted, no event
 deleted x vm_present_replaced -> accepted, no event
@@ -1276,6 +1388,7 @@ lost x diagnostics_lost -> accepted stale_observation_ignored/v1
 lost x vm_stopped -> accepted stale_observation_ignored/v1
 lost x vm_deleted -> accepted stale_observation_ignored/v1
 lost x runner_exited -> accepted, no event
+lost x runner_removed -> refused observation_mismatch
 lost x vm_observed_stopped -> accepted, no event
 lost x vm_present -> accepted, no event
 lost x vm_present_replaced -> accepted, no event
@@ -1315,6 +1428,7 @@ backoff x diagnostics_lost -> accepted stale_observation_ignored/v1
 backoff x vm_stopped -> accepted stale_observation_ignored/v1
 backoff x vm_deleted -> accepted stale_observation_ignored/v1
 backoff x runner_exited -> refused observation_mismatch
+backoff x runner_removed -> refused observation_mismatch
 backoff x vm_observed_stopped -> accepted vm_observed_stopped/v1
 backoff x vm_present -> accepted attempt_quarantined/v1
 backoff x vm_present_replaced -> accepted attempt_quarantined/v1
@@ -1354,6 +1468,7 @@ backoff/registered x diagnostics_lost -> accepted stale_observation_ignored/v1
 backoff/registered x vm_stopped -> accepted stale_observation_ignored/v1
 backoff/registered x vm_deleted -> accepted stale_observation_ignored/v1
 backoff/registered x runner_exited -> refused observation_mismatch
+backoff/registered x runner_removed -> refused observation_mismatch
 backoff/registered x vm_observed_stopped -> accepted vm_observed_stopped/v1
 backoff/registered x vm_present -> accepted, no event
 backoff/registered x vm_present_replaced -> accepted attempt_quarantined/v1 stop_deregistration_requested/v1
@@ -1393,6 +1508,7 @@ backoff/retirement_waiting x diagnostics_lost -> accepted stale_observation_igno
 backoff/retirement_waiting x vm_stopped -> accepted stale_observation_ignored/v1
 backoff/retirement_waiting x vm_deleted -> accepted stale_observation_ignored/v1
 backoff/retirement_waiting x runner_exited -> refused observation_mismatch
+backoff/retirement_waiting x runner_removed -> refused observation_mismatch
 backoff/retirement_waiting x vm_observed_stopped -> accepted vm_observed_stopped/v1
 backoff/retirement_waiting x vm_present -> accepted, no event
 backoff/retirement_waiting x vm_present_replaced -> accepted attempt_quarantined/v1 stop_deregistration_requested/v1
@@ -1432,6 +1548,7 @@ quarantined x diagnostics_lost -> accepted stale_observation_ignored/v1
 quarantined x vm_stopped -> accepted stale_observation_ignored/v1
 quarantined x vm_deleted -> accepted stale_observation_ignored/v1
 quarantined x runner_exited -> accepted runner_exited/v1
+quarantined x runner_removed -> refused observation_mismatch
 quarantined x vm_observed_stopped -> accepted vm_observed_stopped/v1
 quarantined x vm_present -> accepted, no event
 quarantined x vm_present_replaced -> accepted attempt_quarantined/v1
@@ -1471,6 +1588,7 @@ quarantined/in_flight x diagnostics_lost -> refused observation_mismatch
 quarantined/in_flight x vm_stopped -> accepted vm_stopped/v1
 quarantined/in_flight x vm_deleted -> refused observation_mismatch
 quarantined/in_flight x runner_exited -> accepted runner_exited/v1
+quarantined/in_flight x runner_removed -> refused observation_mismatch
 quarantined/in_flight x vm_observed_stopped -> accepted vm_observed_stopped/v1
 quarantined/in_flight x vm_present -> accepted, no event
 quarantined/in_flight x vm_present_replaced -> accepted attempt_quarantined/v1
@@ -1510,6 +1628,7 @@ quarantined/unknown x diagnostics_lost -> refused observation_mismatch
 quarantined/unknown x vm_stopped -> accepted vm_stopped/v1
 quarantined/unknown x vm_deleted -> refused observation_mismatch
 quarantined/unknown x runner_exited -> accepted runner_exited/v1
+quarantined/unknown x runner_removed -> refused observation_mismatch
 quarantined/unknown x vm_observed_stopped -> accepted vm_observed_stopped/v1
 quarantined/unknown x vm_present -> accepted directive_observed_not_applied/v1
 quarantined/unknown x vm_present_replaced -> accepted attempt_quarantined/v1
@@ -1549,6 +1668,7 @@ quarantined/doubted x diagnostics_lost -> accepted stale_observation_ignored/v1
 quarantined/doubted x vm_stopped -> accepted stale_observation_ignored/v1
 quarantined/doubted x vm_deleted -> accepted stale_observation_ignored/v1
 quarantined/doubted x runner_exited -> accepted runner_exited/v1
+quarantined/doubted x runner_removed -> refused observation_mismatch
 quarantined/doubted x vm_observed_stopped -> accepted vm_observed_stopped/v1
 quarantined/doubted x vm_present -> accepted, no event
 quarantined/doubted x vm_present_replaced -> accepted, no event
@@ -1588,6 +1708,7 @@ quarantined/deregistering x diagnostics_lost -> accepted stale_observation_ignor
 quarantined/deregistering x vm_stopped -> accepted stale_observation_ignored/v1
 quarantined/deregistering x vm_deleted -> accepted stale_observation_ignored/v1
 quarantined/deregistering x runner_exited -> accepted runner_exited/v1
+quarantined/deregistering x runner_removed -> refused observation_mismatch
 quarantined/deregistering x vm_observed_stopped -> accepted vm_observed_stopped/v1
 quarantined/deregistering x vm_present -> accepted, no event
 quarantined/deregistering x vm_present_replaced -> accepted attempt_quarantined/v1
@@ -1627,6 +1748,7 @@ quarantined/busy x diagnostics_lost -> accepted stale_observation_ignored/v1
 quarantined/busy x vm_stopped -> accepted stale_observation_ignored/v1
 quarantined/busy x vm_deleted -> accepted stale_observation_ignored/v1
 quarantined/busy x runner_exited -> accepted runner_exited/v1
+quarantined/busy x runner_removed -> refused observation_mismatch
 quarantined/busy x vm_observed_stopped -> accepted vm_observed_stopped/v1
 quarantined/busy x vm_present -> accepted, no event
 quarantined/busy x vm_present_replaced -> accepted attempt_quarantined/v1
@@ -1666,6 +1788,7 @@ lost/vanished_on_start x diagnostics_lost -> accepted stale_observation_ignored/
 lost/vanished_on_start x vm_stopped -> accepted stale_observation_ignored/v1
 lost/vanished_on_start x vm_deleted -> accepted stale_observation_ignored/v1
 lost/vanished_on_start x runner_exited -> accepted, no event
+lost/vanished_on_start x runner_removed -> refused observation_mismatch
 lost/vanished_on_start x vm_observed_stopped -> accepted, no event
 lost/vanished_on_start x vm_present -> accepted, no event
 lost/vanished_on_start x vm_present_replaced -> accepted, no event
@@ -1705,6 +1828,7 @@ lost/doubt_released x diagnostics_lost -> accepted stale_observation_ignored/v1
 lost/doubt_released x vm_stopped -> accepted stale_observation_ignored/v1
 lost/doubt_released x vm_deleted -> accepted stale_observation_ignored/v1
 lost/doubt_released x runner_exited -> accepted, no event
+lost/doubt_released x runner_removed -> refused observation_mismatch
 lost/doubt_released x vm_observed_stopped -> accepted, no event
 lost/doubt_released x vm_present -> accepted, no event
 lost/doubt_released x vm_present_replaced -> accepted, no event
@@ -1744,6 +1868,7 @@ closed x diagnostics_lost -> refused closed
 closed x vm_stopped -> refused closed
 closed x vm_deleted -> refused closed
 closed x runner_exited -> refused closed
+closed x runner_removed -> refused closed
 closed x vm_observed_stopped -> refused closed
 closed x vm_present -> refused closed
 closed x vm_present_replaced -> refused closed

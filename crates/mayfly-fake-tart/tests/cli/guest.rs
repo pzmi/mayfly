@@ -1,5 +1,7 @@
 //! The emulated guest launcher (`src/guest.rs`) and the run lock a foreground `run` holds.
 
+use std::io::{BufRead as _, BufReader};
+
 use rustix::fs::{Mode, OFlags};
 use rustix::process::{Flock, FlockType, fcntl_getlk};
 use serde_json::Value;
@@ -217,6 +219,37 @@ fn should_take_the_config_and_launch_nothing_when_the_rule_breaks_the_launcher()
         launched.stdout()
     );
     assert_eq!(json(&status.stdout())["state"], "none");
+}
+
+#[test]
+fn should_start_the_runner_and_never_answer_when_the_launch_rule_hangs_it() {
+    // given
+    let fake = Fake::new();
+    running(&fake, &["vm1"]);
+    fake.faults(&format!(
+        "run_mode = \"detached\"\n[[rule]]\ncommand = \"exec\"\narg0 = \"{LAUNCHER}\"\nlaunch_hangs = true\njob_ms = 3600000\n"
+    ));
+    let mac = json(&fake.tart(&["get", "vm1", "--format", "json"]).stdout())["MACAddress"].clone();
+    let mac = mac.as_str().expect("a MAC").to_owned();
+
+    // when: it launches, and is asked for its status meanwhile
+    let mut launching = fake.spawn(&["exec", "-i", "vm1", LAUNCHER]);
+    let mut stdin = launching.stdin.take().expect("its stdin");
+    std::io::Write::write_all(&mut stdin, format!("n1 {mac} 3\ncfg").as_bytes())
+        .expect("the hello");
+    let mut line = String::new();
+    BufReader::new(launching.stderr.take().expect("its stderr"))
+        .read_line(&mut line)
+        .expect("the hang announces itself");
+    let status = fake.tart(&["exec", "vm1", LAUNCHER, "status"]);
+    let ended = launching.try_wait().expect("its state");
+    launching.kill().expect("killed");
+    let _ = launching.wait().expect("reaped");
+
+    // then
+    assert!(line.contains("hang fault"), "{line}");
+    assert_eq!(json(&status.stdout())["state"], "running");
+    assert_eq!(ended, None);
 }
 
 #[test]

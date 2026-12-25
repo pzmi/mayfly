@@ -248,6 +248,10 @@ pub enum Fact {
         /// Its exit code.
         code: i32,
     },
+    /// GitHub answered the removal of the runner of an unanswered launch: it holds that runner no
+    /// more (CP-17). The registration manager records it, not the inbox: GitHub's runner state is one
+    /// of ADR 0025's observations.
+    RunnerRemoved,
     /// The provider reports the VM stopped, not by our directive.
     VmObservedStopped,
     /// A complete inventory lists the VM.
@@ -280,6 +284,7 @@ impl Fact {
             | Self::VmStopped { directive_id }
             | Self::VmDeleted { directive_id } => Some(*directive_id),
             Self::RunnerExited { .. }
+            | Self::RunnerRemoved
             | Self::VmObservedStopped
             | Self::VmPresent { .. }
             | Self::VmAbsent => None,

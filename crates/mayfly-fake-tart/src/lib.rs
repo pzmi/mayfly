@@ -314,8 +314,10 @@ fn drive(
         stdout: &mut *stdout,
         stderr: &mut *stderr,
         held: None,
+        hangs: false,
     };
     let executed = execute(&command, &mut ctx);
+    let hangs = ctx.hangs;
     // the run lock, if this is a foreground `run`, lives as long as this invocation
     let held = ctx.held.take();
     let done = match executed {
@@ -325,6 +327,14 @@ fn drive(
 
     if let Some(r) = rule {
         match action {
+            _ if hangs => {
+                fault(r, rule_id.clone(), "after_effect")?;
+                drop(writeln!(
+                    stderr,
+                    "fake-tart: hang fault '{rule_id}' is active"
+                ));
+                return hang(watch);
+            }
             Action::HangAfterEffect => {
                 // a hung `run` still holds its VM's run lock, as a hung `tart run` would
                 std::mem::forget(held);

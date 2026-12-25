@@ -21,6 +21,22 @@ pub struct OpenRegistrationRow {
     pub phase: String,
     /// The stream revision this row is the fold of.
     pub revision: u64,
+    /// How the removal of its runner stands at GitHub; `None`: not asked for yet. Absent from rows
+    /// written by version 1, read as not asked.
+    #[serde(default)]
+    pub removal: Option<Removal>,
+}
+
+/// How the removal of a runner stands at GitHub, while it is not done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Removal {
+    /// Asked for, and GitHub never answered: it is asked again until it does.
+    Asked,
+    /// Asked for again and not answered yet; GitHub's answer before was that the runner is busy.
+    AskedAfterBusy,
+    /// GitHub's latest answer: the runner is busy with a job.
+    Busy,
 }
 
 impl OpenRegistrationRow {
@@ -38,18 +54,28 @@ pub struct OpenRegistrations;
 
 impl ProjectionSpec for OpenRegistrations {
     const NAME: &'static str = "open_registrations";
-    const VERSION: u32 = 1;
+    const VERSION: u32 = 2;
     const SUBSCRIBES: &'static [EventKind] = <RegistrationEvent as EventSet>::KINDS;
     type Source = RunnerRegistration;
     type Row = OpenRegistrationRow;
 
-    /// Pinned by `tests/store/projections.rs::should_keep_a_registration_row_only_when_it_is_not_settled`.
+    /// Pinned by `tests/store/projections.rs::should_keep_a_registration_row_only_when_it_is_not_settled`
+    /// and `should_say_how_a_removal_stands_when_github_was_asked_and_answered_busy`.
     fn apply(
         rows: &Rows<OpenRegistrationRow>,
-        _event: &RegistrationEvent,
+        event: &RegistrationEvent,
         after: &RegistrationState,
         at: EventMeta,
     ) -> Vec<RowChange<OpenRegistrationRow>> {
+        let before = rows.values().next().and_then(|row| row.removal);
+        let removal = match event {
+            RegistrationEvent::DeregistrationRequested(_) => Some(match before {
+                None | Some(Removal::Asked) => Removal::Asked,
+                Some(Removal::Busy | Removal::AskedAfterBusy) => Removal::AskedAfterBusy,
+            }),
+            RegistrationEvent::DeregistrationRefusedBusy(_) => Some(Removal::Busy),
+            _ => before,
+        };
         let desired = match (after.attempt_id, settled(after.phase)) {
             (Some(attempt_id), false) => [(
                 String::new(),
@@ -57,6 +83,7 @@ impl ProjectionSpec for OpenRegistrations {
                     attempt_id,
                     phase: phase_code(after.phase).to_owned(),
                     revision: at.revision.get(),
+                    removal,
                 },
             )]
             .into_iter()
@@ -114,6 +141,7 @@ mod tests {
                 attempt_id: AttemptId::from_u128(1),
                 phase: phase_code(phase).to_owned(),
                 revision: 0,
+                removal: None,
             };
             (phase, row.given_a_job())
         });

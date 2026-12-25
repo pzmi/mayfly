@@ -127,7 +127,11 @@ So do, by the owner's decisions of 2026-12-23, a stage or a launch the host decl
 that vanishes and a failure first read more than a window after it happened; a launch that failed
 counts, and so does one of unknown outcome (`launchUnknown`) once its attempt is retired as leaked
 (`leakAsks`, `retires`) with no job known. A leaked config whose launch was answered counts nothing. A
-launch with no answer at all is not modelled here: its attempt cannot retire. By CP-23's reading of the
+launch with no answer at all, by its deadline (`launchUnanswered`) or because a restart cut it off
+(`launchCutOff`), counts the same way (CP-17), but is a step of its own: its VM seen stopped is only
+recorded, and the attempt retires once its runner is removed
+(`anUnansweredLaunchIsNotRetiredByItsStoppedVmTest`, `aCutOffLaunchIsNotRetiredByItsStoppedVmTest`,
+replayed by the traces `unansweredLaunchesTrip` and `cutOffLaunchesTrip`). By CP-23's reading of the
 same rules (the orchestrator's), a try whose deadline passed before it started counts nothing, nor does
 a launch whose config an earlier session took with it (`launchOrphaned`); one whose config was lost in
 its own session (`launchUnheld`) counts. `everyWindowTrips` therefore speaks of the failures read in
@@ -135,7 +139,8 @@ time. Negative controls, each the real relation with one rule of the policy chan
 anywhere in the folded state), `noJobCheck`, `every` (each failure of an attempt, not its first),
 `countFromArrival` (the window read from the failure delivered), `declinedCounts`, `anyTry` (a mixed
 budget counted for its earlier try), `noLaunch`, `declinedLaunch`, `expiryCounts`, `anyUnheld`,
-`noUnheld`, `noUnknown`, `anyLeak` (a leaked config counted whatever its launch), `heldVanish` and
+`noUnheld`, `noUnknown`, `noUnanswered` (a launch nobody answered ignored),
+`anyLeak` (a leaked config counted whatever its launch), `heldVanish` and
 `anyAge`; `onlyPoolFailuresCount`, `countedAtMostOnce`, `tripsOnlyInsideOneWindow`, `everyWindowTrips`
 or `noOldFailureCounts` fails. The `mayfly-conformance` driver runs the real consumer over the real
 pool, attempt and registration aggregates.
@@ -1359,6 +1364,20 @@ the order in which the manager tries its rules. Its rule for binding a job once 
 later one for such an attempt, which no invariant here can show; `mayfly-control`'s
 `tests/store/registration/job_end.rs` and the manager's unit test over every state
 (`should_choose_no_command_its_stream_refuses_for_good_when_every_state_is_tried`) pin it instead.
+
+A launch that nobody answers is `launchUnknown` here too (CP-17): its attempt binds no job, so GitHub's
+busy answer alone keeps its VM from being stopped under one, however often the removal is asked
+(`unansweredLaunchsJobIsNeverStoppedTest`). In `lifecycle.qnt` the launch stays pending beside the
+retirement asked for, and only `removalAnswered`, an observation, lets it go on; `confirmRetirement`, a
+command, does not (`unansweredLaunchRetiresOnTheRemovalTest`, `unansweredLaunchWaitsForGitHubTest`,
+`unansweredLaunchIsNotConfirmedByACommandTest`, `unansweredLaunchThatRunsAJobIsLeftAloneTest`,
+`unansweredLaunchRetiresAcrossARestartTest`, `unansweredLaunchStopsAfterARestartTest`,
+`lateLaunchAnswerKeepsTheRetirementTest`, `exitSettlesAnUnansweredLaunchTest`). Its negative controls: a
+request that drops the pending launch (`droppingAnUnansweredLaunchIsFlaggedTest`:
+`i10UnknownLeavesOnlyOnObservation`) and a retirement before the answer
+(`retiringAnUnansweredLaunchUnaskedIsFlaggedTest`: `i21DeregisterBeforeStop`). **Not modelled:** a runner that
+registers after GitHub answered "gone", which HW-02 checks; and, in `registration.qnt`, a late answer to
+the launch, after which the attempt binds its job (`launchUnknown` never ends there).
 
 After a busy answer the reconciler waits before it asks for another retirement (CP-12): the
 withdrawal starts the wait (`waits`), and `waitElapses`, the world's, or an end of the job ends it.

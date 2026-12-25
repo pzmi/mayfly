@@ -41,6 +41,8 @@
 //! is the launch rule's `job_ms` and `job_exit_code`; with no rule it runs until the VM stops.
 //! With `launch_exit_code` the launcher takes the config and exits with that code, no runner
 //! started and none in its status: a broken launcher whose launch nobody can call failed.
+//! With `launch_hangs` it starts the runner and never ends its own command: a launch that took effect
+//! and is not answered; every other call of the launcher is as usual.
 //! A rule's `echo_stdin` makes the launcher print the config it read on stderr (a failing
 //! launcher that leaks what it was given, for the transport's redaction).
 //! The status lives in the guest's record, so a restarted daemon reads it as it was. Pinned by
@@ -371,6 +373,7 @@ fn launch(ctx: &mut Ctx<'_>, guest: &str) -> Result<Done, Fail> {
     });
     ctx.home.write_vm(&vm)?;
     ctx.effect("runner_launched", guest)?;
+    ctx.hangs = ctx.rule.is_some_and(|r| r.launch_hangs);
     Ok(Done::out(String::new()))
 }
 

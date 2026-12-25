@@ -38,8 +38,11 @@ module breaker {
   pure val ASKED_OTHER = "askedOther"
   /// `RetirementRequested{jit_presumed_leaked}`.
   pure val ASKED_LEAKED = "askedLeaked"
-  /// `RunnerLaunchUnknown`: the launch's outcome is unknown.
+  /// `RunnerLaunchUnknown`: the launch was answered, and the answer is that its outcome is unknown.
   pure val LAUNCH_UNKNOWN = "launchUnknown"
+  /// The launch's `DirectiveOutcomeUnknown` (CP-17): nothing answered it, because its deadline
+  /// passed or a restart cut it off.
+  pure val LAUNCH_UNANSWERED = "launchUnanswered"
   /// `AttemptRetired{launch_refused}`: the runner's launch did not happen.
   pure val LAUNCH_REFUSED = "launchRefused"
   /// `AttemptRetired{vm_stopped}`, `{jit_presumed_leaked}` and with any other reason.
@@ -143,6 +146,8 @@ module breaker {
   pure val NO_UNHELD = "noUnheld"
   /// Counts no launch of unknown outcome.
   pure val NO_UNKNOWN = "noUnknown"
+  /// Counts no launch that nobody answered.
+  pure val NO_UNANSWERED = "noUnanswered"
   /// Counts any attempt whose config is presumed leaked, its launch answered or not.
   pure val ANY_LEAK = "anyLeak"
   /// Counts a quarantined VM that vanished.
@@ -185,7 +190,10 @@ module breaker {
     and {
       log[i].kind == RETIRED_LEAKED,
       rule != NO_UNKNOWN,
-      rule == ANY_LEAK or log.indices().exists(e => e < i and log[e].kind == LAUNCH_UNKNOWN),
+      rule == ANY_LEAK or log.indices().exists(e => e < i and or {
+        log[e].kind == LAUNCH_UNKNOWN,
+        rule != NO_UNANSWERED and log[e].kind == LAUNCH_UNANSWERED,
+      }),
       rule == NO_JOB_CHECK or not(consumed),
     },
   }
@@ -311,9 +319,8 @@ module breaker {
     all { x.phase == PREPARING, recordBy(a, { ...x, phase: ENDING }, LAUNCH_REFUSED, ORPHANED, false) }
   }
 
-  /// The launch is sent and its outcome is recorded unknown: it failed or timed out after the
-  /// config was written. A runner may be up, so a job or an exit may still be read. (A launch not
-  /// answered at all holds its attempt, which ends nothing here.)
+  /// The launch is sent and answered unknown: it failed or timed out after the config was written.
+  /// A runner may be up, so a job or an exit may still be read.
   action launchUnknown(a: int): bool = {
     val x = attempts.get(a)
     all {
@@ -321,6 +328,20 @@ module breaker {
       record(a, { ...x, phase: SERVING, unsure: true }, LAUNCH_UNKNOWN, false),
     }
   }
+
+  /// Nothing answers the launch by its deadline (CP-17). It counts like one answered unknown (the
+  /// owner's rule 5 of 2026-12-23), but it stays pending, so its VM seen stopped retires nothing.
+  action launchUnanswered(a: int): bool = {
+    val x = attempts.get(a)
+    all {
+      x.phase == PREPARING,
+      record(a, { ...x, phase: SERVING, unsure: true }, LAUNCH_UNANSWERED, false),
+    }
+  }
+
+  /// A restart cuts the launch off before its answer: the same to the policy ("a launch that was cut
+  /// off or timed out counts too"), and a step of its own only for the driver, which restarts.
+  action launchCutOff(a: int): bool = launchUnanswered(a)
 
   /// The attempt is quarantined for a reason that is no failure of its image. P15 reads the
   /// phase, not the event, so the log does not hold it.
@@ -428,12 +449,16 @@ module breaker {
     }
   }
 
-  /// The provider reports the VM of a runner that never exited stopped: retired at once.
+  /// The provider reports the VM of a runner that never exited stopped: retired at once. Not one whose
+  /// launch nobody answered: that is only recorded, since GitHub may still hold a runner of it, and its
+  /// attempt retires on the removal like any presumed leak (CP-17).
   action vmSeenStopped(a: int): bool = {
     val x = attempts.get(a)
     all {
       x.phase == SERVING, not(x.exited), x.asked == "", not(x.consumed),
-      record(a, { ...x, phase: ENDING }, RETIRED_STOPPED, false),
+      if (x.log.indices().exists(e => x.log[e].kind == LAUNCH_UNANSWERED)) all {
+        attempts' = attempts, breakers' = breakers, receipts' = receipts, g' = g, now' = now,
+      } else record(a, { ...x, phase: ENDING }, RETIRED_STOPPED, false),
     }
   }
 
@@ -495,6 +520,8 @@ module breaker {
       launchUnheld(a),
       launchOrphaned(a),
       launchUnknown(a),
+      launchUnanswered(a),
+      launchCutOff(a),
       quarantines(a),
       guestRejected(a),
       vmVanishes(a),
@@ -522,6 +549,8 @@ module breaker {
       tick,
       serves(a),
       launchUnknown(a),
+      launchUnanswered(a),
+      launchCutOff(a),
       vmVanishes(a),
       runnerExits(a),
       jobRead(a),
@@ -547,7 +576,7 @@ module breaker {
   /// grace, a drain's retirement, a VM seen stopped or recovery's retirement of one, a stage or a
   /// launch the host declined or whose deadline passed first, a launch whose config an earlier
   /// session took with it, a launch of unknown outcome with a job known, a leaked config whose
-  /// launch was answered, or a quarantined VM that vanished.
+  /// launch was answered or cut off by a restart, or a quarantined VM that vanished.
   val onlyPoolFailuresCount = ATTEMPTS.forall(a =>
     g.counted.get(a) > 0 implies g.truth.exists(f => f.attempt == a))
 
@@ -641,6 +670,24 @@ module breaker {
       .expect(breakers.get(1).failures == Set() and allInvariants)
   }
 
+  // the stop is only recorded: the attempt goes on serving until GitHub removed its runner, and then
+  // counts once. `unansweredLaunchesTrip` and `cutOffLaunchesTrip` replay it against the code
+  run anUnansweredLaunchIsNotRetiredByItsStoppedVmTest = {
+    oneImage.then(launchUnanswered(1)).then(vmSeenStopped(1))
+      .expect(attempts.get(1).phase == SERVING and attempts.get(1).log.length() == 1)
+      .then(leakAsks(1)).then(retires(1)).then(deliver3(1))
+      .expect(attempts.get(1).log[2].kind == RETIRED_LEAKED and g.counted.get(1) == 1
+        and allInvariants)
+  }
+
+  run aCutOffLaunchIsNotRetiredByItsStoppedVmTest = {
+    oneImage.then(launchCutOff(1)).then(vmSeenStopped(1))
+      .expect(attempts.get(1).phase == SERVING and attempts.get(1).log.length() == 1)
+      .then(leakAsks(1)).then(retires(1)).then(deliver3(1))
+      .expect(attempts.get(1).log[2].kind == RETIRED_LEAKED and g.counted.get(1) == 1
+        and allInvariants)
+  }
+
   run anExitReadWhileRecoverysRequestWaitsDoesNotCountTest = {
     oneImage.then(serves(1)).then(recoveryAsks(1)).then(runnerExits(1)).then(retires(1))
       .then(deliver3(1))
@@ -684,6 +731,21 @@ module breaker {
 
   run anUnknownLaunchWithAJobKnownDoesNotCountTest = {
     oneImage.then(launchUnknown(1)).then(leakAsks(1)).then(jobRead(1)).then(retires(1))
+      .then(deliver3(1))
+      .expect(breakers.get(1).failures == Set() and allInvariants)
+  }
+
+  // CP-17: a restart cut the launch off, whether its runner is seen exiting or not
+  run launchesCutOffByARestartTripTest = {
+    oneImage.then(launchCutOff(1)).then(leakAsks(1)).then(retires(1)).then(deliver3(1))
+      .expect(breakers.get(1).failures == Set({ attempt: 1, at: 0 }))
+      .then(launchCutOff(2)).then(leakAsks(2)).then(runnerExits(2)).then(retires(2))
+      .then(deliver3(2)).then(deliver(2))
+      .expect(breakers.get(1).tripped and allInvariants)
+  }
+
+  run aLaunchCutOffWithAJobKnownDoesNotCountTest = {
+    oneImage.then(launchCutOff(1)).then(leakAsks(1)).then(jobRead(1)).then(retires(1))
       .then(deliver3(1))
       .expect(breakers.get(1).failures == Set() and allInvariants)
   }
@@ -832,6 +894,13 @@ module breaker {
       .expect(not(onlyPoolFailuresCount))
   }
 
+  run ignoringAnUnansweredLaunchIsCaughtTest = {
+    oneImage.then(launchCutOff(1)).then(leakAsks(1)).then(retires(1))
+      .then(launchCutOff(2)).then(leakAsks(2)).then(retires(2))
+      .then(deliver3By(1, NO_UNANSWERED)).then(deliver3By(2, NO_UNANSWERED))
+      .expect(not(everyWindowTrips))
+  }
+
   run countingEveryLeakIsCaughtTest = {
     oneImage.then(serves(1)).then(leakAsks(1)).then(retires(1))
       .then(deliverBy(1, ANY_LEAK, false, true)).then(deliverBy(1, ANY_LEAK, false, true))
@@ -913,6 +982,19 @@ module breaker_traces {
     s("launchUnknown", 2), s("runnerExits", 2), s("leakAsks", 2), s("retires", 2),
   ].concat(three(3)).concat(three(1)).concat(three(2))
     .concat([s("deliverUnacked", 2), s("deliver", 2)])
+  // CP-17: launches a restart cut off: two trip it, one of them seen exiting; the third served a job.
+  // The first one's VM is seen stopped: that retires nothing, only the removal of its runner does
+  pure val CUT_OFF_LAUNCHES = [
+    s("launchCutOff", 3), s("leakAsks", 3), s("jobRead", 3), s("retires", 3),
+    s("launchCutOff", 1), s("vmSeenStopped", 1), s("leakAsks", 1), s("retires", 1),
+    s("launchCutOff", 2), s("leakAsks", 2), s("runnerExits", 2), s("retires", 2),
+  ].concat(three(3)).concat(three(1)).concat(three(2)).concat([s("deliver", 2)])
+  // CP-17: launches never answered by their deadline: the same, one served a job
+  pure val UNANSWERED_LAUNCHES = [
+    s("launchUnanswered", 3), s("leakAsks", 3), s("jobRead", 3), s("retires", 3),
+    s("launchUnanswered", 1), s("vmSeenStopped", 1), s("leakAsks", 1), s("retires", 1),
+    s("launchUnanswered", 2), s("leakAsks", 2), s("runnerExits", 2), s("retires", 2),
+  ].concat(three(3)).concat(three(1)).concat(three(2)).concat([s("deliver", 2)])
   // a restart orphaned the handle of a launch that was answered
   pure val ANSWERED_LEAK = [
     s("serves", 1), s("leakAsks", 1), s("retires", 1), s("deliver", 1), s("deliver", 1),
@@ -949,6 +1031,8 @@ module breaker_traces {
       all { st.kind == "launchUnheld", B::launchUnheld(a) },
       all { st.kind == "launchOrphaned", B::launchOrphaned(a) },
       all { st.kind == "launchUnknown", B::launchUnknown(a) },
+      all { st.kind == "launchUnanswered", B::launchUnanswered(a) },
+      all { st.kind == "launchCutOff", B::launchCutOff(a) },
       all { st.kind == "leakAsks", B::leakAsks(a) },
       all { st.kind == "quarantines", B::quarantines(a) },
       all { st.kind == "guestRejected", B::guestRejected(a) },
@@ -959,6 +1043,7 @@ module breaker_traces {
       all { st.kind == "drainAsks", B::drainAsks(a) },
       all { st.kind == "recoveryAsks", B::recoveryAsks(a) },
       all { st.kind == "retires", B::retires(a) },
+      all { st.kind == "vmSeenStopped", B::vmSeenStopped(a) },
       all { st.kind == "deliver", B::deliver(a) },
       all { st.kind == "deliverUnacked", B::deliverUnacked(a) },
       all { st.kind == "operatorResets", B::operatorResets(d) },
@@ -976,6 +1061,8 @@ module breaker_traces {
   action anExpiredTryDoesNotCount = script(EXPIRED_TRIES)
   action configsLostInTheirSessionTrip = script(LOST_CONFIGS)
   action unknownLaunchesTrip = script(UNKNOWN_LAUNCHES)
+  action unansweredLaunchesTrip = script(UNANSWERED_LAUNCHES)
+  action cutOffLaunchesTrip = script(CUT_OFF_LAUNCHES)
   action anAnsweredLeakDoesNotCount = script(ANSWERED_LEAK)
   action aCountStandsWhenReadLate = script(READ_TOO_LATE)
   action oldOnesDoNotTrip = script(OLD_ONES_DO_NOT_TRIP)

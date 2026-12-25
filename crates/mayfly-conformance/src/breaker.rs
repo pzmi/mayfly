@@ -112,6 +112,8 @@ fn modelled(event: &AttemptEvent) -> bool {
         event,
         AttemptEvent::RunnerExited(_)
             | AttemptEvent::RunnerLaunchUnknown(_)
+            // in this world only a launch goes unanswered
+            | AttemptEvent::DirectiveOutcomeUnknown(_)
             | AttemptEvent::RetirementRequested(_)
             | AttemptEvent::AttemptRetired(_)
             | AttemptEvent::GuestRejected(_)
@@ -275,6 +277,8 @@ impl<P: PolicyLike> Driver for BreakerDriver<P> {
             "launchUnheld" => w.refuse_launch(n, RefusalReason::LaunchConfigAbsent),
             "launchOrphaned" => w.orphan_launch(n),
             "launchUnknown" => w.lose_launch(n),
+            "launchUnanswered" => w.leave_launch_unanswered(n),
+            "launchCutOff" => w.cut_launch_off(n),
             "leakAsks" => w.ask(n, RetireReason::JitPresumedLeaked),
             "quarantines" => w.quarantine(n),
             "guestRejected" => w.reject_guest(n),
@@ -298,7 +302,7 @@ impl<P: PolicyLike> Driver for BreakerDriver<P> {
             "drainAsks" => w.ask(n, RetireReason::Drain),
             "recoveryAsks" => w.ask(n, RetireReason::VmStopped),
             "withdraws" => w.attempt(n, AttemptCommand::WithdrawRetirement),
-            "retires" => w.attempt(n, AttemptCommand::ConfirmRetirement),
+            "retires" => w.runner_removed(n),
             "vmSeenStopped" => w.observe(n, Fact::VmObservedStopped),
             "deliver" => self.deliver(a, true)?,
             "deliverUnacked" => self.deliver(a, false)?,

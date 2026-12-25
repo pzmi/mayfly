@@ -104,7 +104,8 @@ module registration {
     vm: bool,
     // RequestRetirement commands so far: each retirement's number
     retirements: int,
-    // the attempt recorded RunnerLaunchUnknown
+    // the launch's outcome is unknown: the attempt recorded RunnerLaunchUnknown, or nothing answered
+    // the launch (CP-17). It refuses every `BindJob` then: it does not listen
     launchUnknown: bool,
     // the attempt recorded RunnerExited (GH-12)
     exited: bool,
@@ -385,8 +386,8 @@ module registration {
         deliveredWhileLeaked: g.deliveredWhileLeaked or regs.get(i).leaked }),
   }
 
-  /// The launch's outcome is Unknown (`RunnerLaunchUnknown` on the attempt): the runner may or
-  /// may not live in the VM; the registration stays Issued until P13 presumes it leaked.
+  /// The launch's outcome is Unknown (`RunnerLaunchUnknown` on the attempt, or a deadline or a restart
+  /// with no answer, CP-17): the runner may or may not live in the VM; the registration stays Issued until P13 presumes it leaked.
   action deliverUnknown(i: int, applied: bool): bool = all {
     canDeliver(regs.get(i), atts.get(i), g.deliveries.get(i)),
     commit("command", regs,
@@ -444,6 +445,10 @@ module registration {
 
   // ---- jobs (P12) ---------------------------------------------------------------------------
 
+  /// Whether the attempt binds a job of its runner once it listens: not with its handle orphaned, nor
+  /// while its launch is unknown.
+  pure def bindsJob(at: Att): bool = not(at.orphaned) and not(at.launchUnknown)
+
   /// GitHub gives an online idle runner its one job; `JobStarted` is recorded (`RecordConsumed`),
   /// and bound unless the attempt's handle is orphaned.
   action jobStarts(i: int): bool = {
@@ -457,7 +462,7 @@ module registration {
         regs.set(i,
           if (Set(ISSUED, DELIVERED, CONNECTED).contains(r.phase)) { ...r, phase: CONSUMED }
           else r),
-        atts.set(i, { ...atts.get(i), bound: not(atts.get(i).orphaned) }),
+        atts.set(i, { ...atts.get(i), bound: bindsJob(atts.get(i)) }),
         gh.set(i, { ...gh.get(i), busy: true }),
         vmRunner, g),
     }
@@ -522,7 +527,7 @@ module registration {
         regs.set(i,
           if (Set(ISSUED, DELIVERED, CONNECTED).contains(r.phase)) { ...r, phase: CONSUMED }
           else r),
-        atts.set(i, { ...at, bound: at.bound or (at.vm and not(at.exited) and not(at.orphaned)) }),
+        atts.set(i, { ...at, bound: at.bound or (at.vm and not(at.exited) and bindsJob(at)) }),
         gh.set(i, { ...gh.get(i), startUnread: false }), vmRunner, factRead(g, r, i)),
     }
   }
@@ -625,7 +630,7 @@ module registration {
     all {
       at.retire == NOT_RETIRING,
       at.vm,
-      regs.get(i).phase != CONSUMED or at.orphaned,
+      regs.get(i).phase != CONSUMED or not(bindsJob(at)),
       not(at.waits) or jobOver(regs.get(i), at),
       commit("command", regs,
         atts.set(i, { ...at, retire: RETIRE_REQUESTED, retirements: at.retirements + 1 }),
@@ -1192,6 +1197,23 @@ module registration {
   action orphanedRunnerTakesAJob(i: int): bool =
     requestRegistration(i).then(mintAnswered(i)).then(deliverOrphaned(i)).then(runnerConnects(i))
       .then(jobStarts(i))
+
+  // CP-17: the runner of a launch nobody answered took a job, which the attempt cannot bind. GitHub
+  // answers busy to each removal and the VM is never stopped; once the job is over the removal is
+  // answered, and only then does the retirement go on.
+  run unansweredLaunchsJobIsNeverStoppedTest = {
+    init.then(requestRegistration(1)).then(mintAnswered(1)).then(deliverUnknown(1, true))
+      .then(runnerConnects(1)).then(jobStarts(1)).then(presumeLeaked(1))
+      .expect(not(atts.get(1).bound) and regs.get(1).phase == CONSUMED)
+      .then(3.reps(_ => requestDeregistration(1).then(deregisterCall(1, false))
+        .expect(and { atts.get(1).vm, not(settled(regs.get(1))), allInvariants })))
+      // a drain meanwhile is withdrawn on GitHub's word, not confirmed
+      .then(requestRetirement(1)).then(requestDeregistration(1)).then(deregisterCall(1, false))
+      .expect(stepOf(regs.get(1), atts.get(1)) == WITHDRAW).then(withdrawRetirement(1))
+      .then(jobCompletes(1)).then(requestDeregistration(1)).then(deregisterCall(1, false))
+      .then(waitElapses(1)).then(requestRetirement(1)).then(confirmRetirement(1)).then(stopVm(1))
+      .expect(not(g.stoppedUnderJob) and allInvariants)
+  }
 
   // GH-12's review: the runner of an orphaned handle takes a job, which the attempt never binds,
   // and completes it, and its exit is lost. The consumed registration is presumed leaked all the

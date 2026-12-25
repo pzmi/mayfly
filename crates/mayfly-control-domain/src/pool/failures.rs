@@ -39,8 +39,10 @@
 //! after an operator's reset, which a later event of the same attempt must not undo. Pinned by
 //! `tests/attempt/failures.rs::should_name_only_the_first_failure_when_an_attempt_fails_twice`.
 
+use mayfly_domain::DirectiveId;
+
 use crate::attempt::{
-    AttemptEvent, AttemptState, Phase, RefusalReason, RetireReason, Stage, evolve,
+    AttemptEvent, AttemptState, DirectiveTag, Phase, RefusalReason, RetireReason, Stage, evolve,
 };
 
 /// Why an attempt counts as a failure of its pool.
@@ -213,14 +215,34 @@ fn config_orphaned(before: &[AttemptEvent]) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether the launch's outcome was recorded unknown. A sent launch that a deadline or a restart
-/// left unanswered holds the attempt until an observation says so or answers it, so no
-/// retirement comes before (pinned by
-/// `tests/attempt/failures.rs::should_count_a_launch_a_restart_cut_off_only_when_its_outcome_is_recorded_unknown`).
+/// Whether the launch's outcome stayed unknown: the data plane answered so, or nothing did, by its
+/// deadline or before a restart cut it off (CP-17; the owner's rule 5 of CP-06). Not one answered
+/// after all, unless its runner's exit is the very next event: an exit settles an unanswered launch
+/// so, and a late answer with an exit right behind it looks the same and counts too, since no job ran
+/// either way.
+/// Pinned by
+/// `tests/attempt/failures.rs::should_count_a_launch_a_restart_cut_off_when_nothing_answered_it`
+/// and `should_count_an_unanswered_launch_once_retired_when_no_job_is_known`.
 fn launch_unknown(before: &[AttemptEvent]) -> bool {
-    before
-        .iter()
-        .any(|e| matches!(e, AttemptEvent::RunnerLaunchUnknown(_)))
+    let answered = before.iter().enumerate().any(|(at, event)| {
+        matches!(event, AttemptEvent::RunnerLaunched(_))
+            && !matches!(before.get(at + 1), Some(AttemptEvent::RunnerExited(_)))
+    });
+    !answered
+        && before.iter().any(|event| match event {
+            AttemptEvent::RunnerLaunchUnknown(_) => true,
+            AttemptEvent::DirectiveOutcomeUnknown(e) => is_launch(before, e.directive_id),
+            _ => false,
+        })
+}
+
+fn is_launch(before: &[AttemptEvent], directive: DirectiveId) -> bool {
+    before.iter().any(|event| match event {
+        AttemptEvent::DirectiveIssued(e) => {
+            e.directive_id == directive && e.kind.tag() == DirectiveTag::LaunchRunner
+        }
+        _ => false,
+    })
 }
 
 /// Whether a `RunnerExited` comes before the last `RetirementRequested` of `before`.

@@ -13,6 +13,7 @@ use mayfly_control::store::{Clock as _, Outcome, SaveRequest, decode_event, stre
 use mayfly_control_domain::attempt::{
     Attempt, AttemptCommand, Fact, GuestFacts, GuestOs, GuestRejection, Observation,
     QuarantineReason, RefusalReason, RetireReason, RunnerRequestId, StartAttempt,
+    launch_unanswered,
 };
 use mayfly_control_domain::pool::{
     Breaker, ConfigurePool, Pool, PoolCommand, PoolEvent, PoolState, TrustTier,
@@ -254,15 +255,7 @@ impl FailingAttempts {
     /// When the attempt was never started.
     pub fn orphan_launch(&mut self, n: u128) {
         let (directive_id, _) = self.launch(n);
-        let next = Epoch::new(self.epoch(n).get() + 1);
-        self.epochs.insert(n, next);
-        let inventory_ref = EventId::from_u128(self.mint());
-        self.save_in::<Attempt>(
-            next,
-            &instance(n),
-            Actor::Startup,
-            AttemptCommand::Adopt { inventory_ref },
-        );
+        self.restart(n);
         self.observe(
             n,
             Fact::DirectiveRefused {
@@ -280,12 +273,70 @@ impl FailingAttempts {
     pub fn lose_launch(&mut self, n: u128) {
         let (directive_id, _) = self.launch(n);
         self.observe(n, Fact::RunnerLaunchUnknown { directive_id });
-        self.registration(
+        self.leak(n, LeakReason::LaunchUnknown);
+    }
+
+    /// The same, its launch never answered: its deadline passed (CP-17).
+    ///
+    /// # Panics
+    /// When the attempt was never started.
+    pub fn leave_launch_unanswered(&mut self, n: u128) {
+        let (directive_id, _) = self.launch(n);
+        self.observe(n, Fact::OutcomeUnknown { directive_id });
+        self.leak(n, LeakReason::LaunchUnknown);
+    }
+
+    /// The same, its launch sent and cut off by a restart before any answer (CP-17).
+    ///
+    /// # Panics
+    /// When the attempt was never started.
+    pub fn cut_launch_off(&mut self, n: u128) {
+        let (directive_id, _) = self.launch(n);
+        let deadline = Deadline::after(self.store.clock().now(), Millis::new(600_000));
+        self.attempt(
             n,
-            RegistrationCommand::PresumeLeaked {
-                reason: LeakReason::LaunchUnknown,
+            AttemptCommand::RecordDirectiveSent {
+                directive_id,
+                deadline,
             },
         );
+        self.restart(n);
+        self.leak(n, LeakReason::HandleOrphaned);
+    }
+
+    fn leak(&mut self, n: u128, reason: LeakReason) {
+        self.registration(n, RegistrationCommand::PresumeLeaked { reason });
+    }
+
+    /// The next run adopts attempt `n`.
+    fn restart(&mut self, n: u128) {
+        let next = Epoch::new(self.epoch(n).get() + 1);
+        self.epochs.insert(n, next);
+        let inventory_ref = EventId::from_u128(self.mint());
+        self.save_in::<Attempt>(
+            next,
+            &instance(n),
+            Actor::Startup,
+            AttemptCommand::Adopt { inventory_ref },
+        );
+    }
+
+    fn unanswered(&self, n: u128) -> bool {
+        let state = block_on(self.store.load::<Attempt>(&instance(n)));
+        launch_unanswered(&state.unwrap_or_else(|e| panic!("{e}"))).is_some()
+    }
+
+    /// GitHub removed attempt `n`'s runner, and its waiting retirement goes on: confirmed, or
+    /// observed beside an unanswered launch.
+    ///
+    /// # Panics
+    /// When no retirement waits.
+    pub fn runner_removed(&mut self, n: u128) {
+        if self.unanswered(n) {
+            self.observe(n, Fact::RunnerRemoved);
+        } else {
+            self.attempt(n, AttemptCommand::ConfirmRetirement);
+        }
     }
 
     /// Takes a booted attempt `n` to its launch, issued and not answered.
@@ -355,7 +406,22 @@ impl FailingAttempts {
     }
 
     /// Attempt `n` is quarantined for a doubt that is no failure of its image.
+    ///
+    /// # Panics
+    /// When the attempt cannot be read.
     pub fn quarantine(&mut self, n: u128) {
+        if self.unanswered(n) {
+            // only an observation is decided beside an unknown outcome: another VM has the name
+            self.observe(
+                n,
+                Fact::VmPresent {
+                    instance_id: ProviderInstanceId::new("0a:00:00:00:00:02")
+                        .unwrap_or_else(|e| panic!("{e}")),
+                    running: true,
+                },
+            );
+            return;
+        }
         let reason = QuarantineReason::ProviderIdentityMismatch;
         self.attempt(n, AttemptCommand::Quarantine { reason });
     }

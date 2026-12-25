@@ -3,16 +3,15 @@
 
 use mayfly_control_domain::Actor;
 use mayfly_control_domain::attempt::{
-    AttemptCommand, AttemptEvent, AttemptRejection, Fact, GuestRejection, RefusalReason,
-    RetireReason, Stage,
+    AttemptCommand, AttemptEvent, Fact, GuestRejection, RefusalReason, RetireReason, Stage,
 };
 use mayfly_control_domain::pool::{FailureCause, PoolFailure, first_failure};
 use mayfly_domain::{Deadline, Millis};
 
 use crate::support::{
-    SAGA, Step, apply, at, backoff_holding_registration, booting, busy, directive, event,
-    finished_without_a_job, issue, jit_issued, listening, observe, observe_in, prepared,
-    quarantined, reach, retiring, started, then, vanished, verifying,
+    SAGA, Step, activating, apply, at, backoff_holding_registration, booting, busy, directive,
+    event, facts, finished_without_a_job, handle, issue, jit_issued, listening, observe,
+    observe_in, prepared, quarantined, reach, retiring, started, then, vanished, verifying,
 };
 
 fn history(path: &[Step]) -> Vec<AttemptEvent> {
@@ -342,7 +341,7 @@ fn should_not_count_an_unknown_launch_when_the_attempt_ended_for_another_reason(
 }
 
 #[test]
-fn should_count_a_launch_a_restart_cut_off_only_when_its_outcome_is_recorded_unknown() {
+fn should_count_a_launch_a_restart_cut_off_when_nothing_answered_it() {
     // given: a launch sent under run 1 and unanswered; the next run adopts the attempt, whose
     // handle is orphaned
     let adopted = |answer: Option<Fact>| {
@@ -375,7 +374,11 @@ fn should_count_a_launch_a_restart_cut_off_only_when_its_outcome_is_recorded_unk
 
     // when: nothing answers it, or the new session answers unknown, or launched
     let (waiting, _) = reach(&adopted(None));
-    let held = apply(&waiting, leaked());
+    let held = apply(&waiting, leaked()).map(|(state, _)| state.pending);
+    let mut cut_off = adopted(None);
+    cut_off.push(leaked());
+    cut_off.push(at(2, SAGA, observe_in(2, Fact::RunnerRemoved)));
+    let retired_unanswered = history(&cut_off);
     let unknown = counted(&retired(Fact::RunnerLaunchUnknown {
         directive_id: directive(5),
     }));
@@ -383,15 +386,105 @@ fn should_count_a_launch_a_restart_cut_off_only_when_its_outcome_is_recorded_unk
         directive_id: directive(5),
     }));
 
-    // then: unanswered, it cannot retire (`Unknown` leaves only on an observation), so it is
-    // held and counts nothing; an answered launch did not fail
-    assert_eq!(held.err(), Some(AttemptRejection::OutcomeUnknown));
+    // then: unanswered, its retirement waits beside it (`Unknown` leaves only on an observation)
+    // and, once GitHub removed the runner, it counts once, unless a job is known (the owner's rule
+    // 5). An answered launch did not fail
+    assert_eq!(held, Ok(waiting.pending));
     assert_eq!(counted(&adopted(None)), None);
+    assert!(matches!(
+        retired_unanswered.last(),
+        Some(AttemptEvent::AttemptRetired(e)) if e.reason == RetireReason::JitPresumedLeaked
+    ));
+    assert_eq!(first_failure(&retired_unanswered, true), None);
     assert_eq!(
-        unknown,
+        counted(&cut_off),
         Some((FailureCause::LaunchUnknown, Stage::Activate))
     );
+    assert_eq!(unknown, counted(&cut_off));
     assert_eq!(answered, None);
+}
+
+#[test]
+fn should_count_an_unanswered_launch_once_retired_when_no_job_is_known() {
+    // given: a launch whose deadline passed with no answer (CP-17), presumed leaked
+    let unanswered = then(jit_issued(), [issue(5)]);
+    let mut unanswered = then(
+        unanswered,
+        [observe(Fact::OutcomeUnknown {
+            directive_id: directive(5),
+        })],
+    );
+    unanswered.push(at(1, SAGA, request(RetireReason::JitPresumedLeaked)));
+    let removed = then(unanswered.clone(), [observe(Fact::RunnerRemoved)]);
+    let exited = then(
+        unanswered.clone(),
+        [exit(), AttemptCommand::ConfirmRetirement],
+    );
+    let late = then(
+        unanswered.clone(),
+        [
+            observe(Fact::RunnerLaunched {
+                directive_id: directive(5),
+            }),
+            AttemptCommand::ConfirmRetirement,
+        ],
+    );
+
+    // when
+    let waiting = counted(&unanswered);
+    let retired = counted(&removed);
+    let with_a_job = first_failure(&history(&removed), true);
+    let seen_exiting = counted(&exited);
+    let answered_late = counted(&late);
+
+    // then: only once it is retired, with no job known, and never answered, its exit seen or not
+    assert_eq!(waiting, None);
+    assert_eq!(
+        retired,
+        Some((FailureCause::LaunchUnknown, Stage::Activate))
+    );
+    assert_eq!(seen_exiting, retired);
+    assert_eq!(with_a_job, None);
+    assert_eq!(answered_late, None);
+}
+
+#[test]
+fn should_not_count_a_config_lost_in_a_restart_when_only_an_earlier_directive_overran() {
+    // given: a verification answered only after its deadline, then a restart before any launch, which
+    // orphans the config
+    let mut path = then(
+        activating(),
+        [
+            issue(4),
+            observe(Fact::OutcomeUnknown {
+                directive_id: directive(4),
+            }),
+            observe(Fact::GuestVerified {
+                directive_id: directive(4),
+                facts: facts(),
+            }),
+            AttemptCommand::RecordJitHandle {
+                handle_id: handle(),
+                registration_ref: event(2),
+            },
+        ],
+    );
+    let adopt = AttemptCommand::Adopt {
+        inventory_ref: event(3),
+    };
+    path.push(at(2, Actor::Startup, adopt));
+    path.push(at(2, SAGA, request(RetireReason::JitPresumedLeaked)));
+    path.push(at(2, SAGA, AttemptCommand::ConfirmRetirement));
+
+    // when
+    let events = history(&path);
+
+    // then: retired as leaked, and the verification's unknown outcome is not taken for a launch's
+    assert!(matches!(
+        events.last(),
+        Some(AttemptEvent::AttemptRetired(e)) if e.reason == RetireReason::JitPresumedLeaked
+    ));
+    assert_eq!(first_failure(&events, false), None);
 }
 
 #[test]

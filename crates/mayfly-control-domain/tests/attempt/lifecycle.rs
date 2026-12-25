@@ -2191,3 +2191,172 @@ fn should_keep_the_cleanup_held_when_a_held_attempt_is_quarantined_and_resolved(
         SagaStep::Issue(DirectiveKind::DeleteVm { .. })
     ));
 }
+
+/// A launch sent with its deadline at 60 s, which nothing answered (CP-17).
+fn unanswered_launch() -> Vec<Step> {
+    let mut path = then(jit_issued(), [issue(5), sent(5, 60_000)]);
+    path.push(timeout_at(60_000, 5));
+    path
+}
+
+fn leaked() -> AttemptCommand {
+    AttemptCommand::RequestRetirement {
+        reason: RetireReason::JitPresumedLeaked,
+    }
+}
+
+/// Start-up of run `epoch` adopts the attempt.
+fn adopts(epoch: u64) -> Step {
+    at(
+        epoch,
+        Actor::Startup,
+        AttemptCommand::Adopt {
+            inventory_ref: event(3),
+        },
+    )
+}
+
+#[test]
+fn should_retire_an_unanswered_launch_only_on_the_removals_answer_when_a_retirement_waits() {
+    // given
+    let (unanswered, _) = reach(&unanswered_launch());
+
+    // when: the removal answered with no retirement asked for; then one asked for, tried to be
+    // confirmed by a command, and the removal's answer
+    let unasked = apply(&unanswered, saga(observe(Fact::RunnerRemoved)));
+    let (waiting, asked) = apply(&unanswered, saga(leaked())).expect("asked");
+    let confirmed = apply(&waiting, saga(AttemptCommand::ConfirmRetirement));
+    let next = next_step(&waiting);
+    let (retired, events) = apply(&waiting, saga(observe(Fact::RunnerRemoved))).expect("removed");
+
+    // then: the request leaves the launch pending and stops nothing; only the answer goes on, and
+    // no event says how the launch ended
+    assert_eq!(unasked.err(), Some(AttemptRejection::NoRetirementRequested));
+    assert!(matches!(asked[..], [AttemptEvent::RetirementRequested(..)]));
+    assert_eq!(waiting.pending, unanswered.pending);
+    assert_eq!(confirmed.err(), Some(AttemptRejection::OutcomeUnknown));
+    assert!(!matches!(next, SagaStep::Issue(..)), "{next:?}");
+    assert!(matches!(events[..], [AttemptEvent::AttemptRetired(..)]));
+    assert_eq!((retired.phase, retired.pending), (Phase::Retiring, None));
+}
+
+#[test]
+fn should_keep_an_unanswered_launch_pending_when_github_answers_busy_again_and_again() {
+    // given: the runner of a launch nobody answered runs a job, which the attempt cannot bind
+    let (unanswered, _) = reach(&unanswered_launch());
+    let bound = apply(
+        &unanswered,
+        saga(AttemptCommand::BindJob {
+            request_id: RunnerRequestId(7),
+        }),
+    );
+
+    // when: each removal is answered busy, so each request is withdrawn
+    let mut state = unanswered.clone();
+    for _ in 0..3 {
+        let (asked, _) = apply(&state, saga(leaked())).expect("asked");
+        let (left, _) = apply(&asked, saga(AttemptCommand::WithdrawRetirement)).expect("busy");
+        state = left;
+    }
+
+    // then
+    assert!(bound.is_err());
+    assert_eq!(state, unanswered);
+}
+
+#[test]
+fn should_wait_for_github_when_the_vm_of_an_unanswered_launch_is_seen_stopped() {
+    // given: a launch cut short by its deadline, and one by a restart
+    let (timed_out, _) = reach(&unanswered_launch());
+    let mut cut_off = then(jit_issued(), [issue(5), sent(5, 60_000)]);
+    cut_off.push(adopts(2));
+    let (cut_off, _) = reach(&cut_off);
+
+    for (epoch, state) in [(1, timed_out), (2, cut_off)] {
+        let see = |fact| at(epoch, SAGA, observe_in(epoch, fact));
+
+        // when: the provider reports the VM stopped, then GitHub that it removed the runner
+        let (stopped, recorded) = apply(&state, see(Fact::VmObservedStopped)).expect("the stop");
+        let ask = AttemptCommand::RequestRetirement {
+            reason: RetireReason::JitPresumedLeaked,
+        };
+        let (asked, _) = apply(&stopped, at(epoch, SAGA, ask)).expect("the request");
+        let (_, removed) = apply(&asked, see(Fact::RunnerRemoved)).expect("the answer");
+
+        // then: the stop is recorded and retires nothing; the answer does
+        assert!(matches!(
+            recorded[..],
+            [AttemptEvent::VmObservedStopped(..)]
+        ));
+        assert_eq!(stopped.phase, state.phase);
+        assert_eq!(stopped.pending, state.pending);
+        assert!(matches!(removed[..], [AttemptEvent::AttemptRetired(..)]));
+    }
+}
+
+#[test]
+fn should_settle_an_unanswered_launch_when_its_runner_is_seen_exiting() {
+    // given: a launch cut short by its deadline, and one by a restart, which orphaned its handle
+    let exit = |epoch| {
+        at(
+            epoch,
+            SAGA,
+            observe_in(epoch, Fact::RunnerExited { code: 0 }),
+        )
+    };
+    let (timed_out, _) = reach(&unanswered_launch());
+    let mut cut_off = then(jit_issued(), [issue(5), sent(5, 60_000)]);
+    cut_off.push(adopts(2));
+    let (cut_off, _) = reach(&cut_off);
+
+    // when
+    let (first, taken) = apply(&timed_out, exit(1)).expect("the exit");
+    let (second, launched) = apply(&cut_off, exit(2)).expect("the exit");
+
+    // then: a runner that ended was started, and the attempt is finished
+    assert!(matches!(
+        taken[..],
+        [
+            AttemptEvent::JitHandleTaken(..),
+            AttemptEvent::RunnerLaunched(..),
+            AttemptEvent::RunnerExited(..)
+        ]
+    ));
+    assert!(matches!(
+        launched[..],
+        [
+            AttemptEvent::RunnerLaunched(..),
+            AttemptEvent::RunnerExited(..)
+        ]
+    ));
+    for state in [first, second] {
+        assert_eq!((state.phase, state.pending), (Phase::Finished, None));
+    }
+}
+
+#[test]
+fn should_keep_the_retirement_of_an_unanswered_launch_when_the_daemon_restarts_again() {
+    // given: a launch the first restart cut off, whose retirement the second run asked for
+    let mut path = then(jit_issued(), [issue(5), sent(5, 60_000)]);
+    path.push(adopts(2));
+    path.push(at(2, SAGA, leaked()));
+    let (asked, _) = reach(&path);
+
+    // when: a restart between the request and GitHub's answer, which the third run gives; one of
+    // a run the attempt has not reached; and a restart between that answer and the stop
+    let early = apply(&asked, at(3, SAGA, observe_in(3, Fact::RunnerRemoved)));
+    let (waiting, _) = apply(&asked, adopts(3)).expect("adopted");
+    let (retired, _) =
+        apply(&waiting, at(3, SAGA, observe_in(3, Fact::RunnerRemoved))).expect("removed");
+    let (after, _) = apply(&retired, adopts(4)).expect("adopted");
+
+    // then: neither the request nor the unknown is lost, and the stop's stage goes on
+    assert_eq!(early.err(), Some(AttemptRejection::NotAdopted));
+    assert_eq!(waiting.pending, asked.pending);
+    assert_eq!(
+        waiting.retirement_requested,
+        Some(RetireReason::JitPresumedLeaked)
+    );
+    assert_eq!((after.phase, after.pending), (Phase::Retiring, None));
+    assert!(matches!(next_step(&after), SagaStep::Issue(..)));
+}

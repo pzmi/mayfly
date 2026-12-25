@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicU32;
 
 use mayfly_control::github::{Failure, RemovalOutcome, RunnerInfo, RunnerRegistry};
 use mayfly_control::registration::DEFAULT_JOB_END_GRACE;
-use mayfly_control_domain::attempt::Attempt;
+use mayfly_control_domain::attempt::{Attempt, SagaStep, launch_unanswered, next_step};
 use mayfly_control_domain::registration::JobResult;
 
 use super::*;
@@ -1058,4 +1058,153 @@ fn should_leave_a_quarantined_attempt_alone_when_its_grace_expires() {
     assert_eq!(registry.probes(), 0);
     assert_eq!(w.attempt(1), before);
     assert!(w.api.runner(runner).is_some());
+}
+
+/// Attempt 1's launch sent and never answered: within its run (its deadline passed), or cut off by
+/// a restart. Its runner took a job, whose start is recorded; the attempt can bind none (CP-17).
+fn unanswered_launch_with_a_job(w: &Fixture, restarted: bool) -> (RunnerId, PoolListener<'_>) {
+    w.activating(1);
+    assert_eq!(block_on(w.manager().step(attempt(1))), Ok(Step::Moved));
+    w.apply(1, 0x9200, EPOCH, issue(1, 5));
+    if restarted {
+        w.apply(
+            1,
+            0x9201,
+            EPOCH,
+            AttemptCommand::RecordDirectiveSent {
+                directive_id: directive(1, 5),
+                deadline: Deadline::at(Millis::new(u64::from(u32::MAX))),
+            },
+        );
+        adopted_by(w, 0x9202, RESTARTED);
+    } else {
+        let unknown = Fact::OutcomeUnknown {
+            directive_id: directive(1, 5),
+        };
+        w.apply(1, 0x9203, EPOCH, observe(ob(1, 5), EPOCH, unknown));
+    }
+    let runner = w.runner_id(1);
+    let listener = pool_listener(w, 2);
+    let job = w.api.queue_jobs(1, LABEL, 7).remove(0);
+    poll_once(&listener);
+    w.api
+        .start_job(&job, runner)
+        .unwrap_or_else(|e| panic!("{e}"));
+    if restarted {
+        read_as_restarted(w, &listener);
+    } else {
+        poll_once(&listener);
+        assert!(apply_facts(w).iter().all(Result::is_ok));
+    }
+    assert_eq!(
+        (w.attempt(1).job_binding, w.registration(1).phase),
+        (None, Phase::Consumed)
+    );
+    assert!(launch_unanswered(&w.attempt(1)).is_some());
+    (runner, listener)
+}
+
+/// Whether attempt 1's launch is still pending with nothing to issue: no stop, no other directive.
+fn launch_still_unanswered(w: &Fixture) -> bool {
+    let a = w.attempt(1);
+    launch_unanswered(&a).is_some()
+        && a.phase == AttemptPhase::Activating
+        && !matches!(next_step(&a), SagaStep::Issue(..))
+}
+
+#[test]
+fn should_never_stop_an_unanswered_launchs_runner_when_its_job_runs_and_github_keeps_answering_busy()
+ {
+    for restarted in [false, true] {
+        // given
+        let w = fixture();
+        let (runner, listener) = unanswered_launch_with_a_job(&w, restarted);
+        let registry = Watched::over(&w);
+        let m = manager(&w, &registry);
+        let removals = w.api.runner_removals();
+
+        // when: GitHub is asked once a backoff, and answers busy each time; then the job is over
+        let mut answers = Vec::new();
+        let mut kept = Vec::new();
+        for _ in 0..4 {
+            answers.push(block_on(m.step(attempt(1))));
+            kept.push(launch_still_unanswered(&w));
+            w.h.clock.advance(RegistrationConfig::default().busy_retry);
+        }
+        let asked = w.api.runner_removals() - removals;
+        w.api
+            .complete_job(runner, JobResult::Succeeded)
+            .unwrap_or_else(|e| panic!("{e}"));
+        if restarted {
+            read_as_restarted(&w, &listener);
+        } else {
+            poll_once(&listener);
+            assert!(apply_facts(&w).iter().all(Result::is_ok));
+        }
+        let done = block_on(m.step(attempt(1)));
+
+        // then: the VM is left alone under the job, and retired once GitHub removed the runner
+        assert_eq!(answers, vec![Ok(Step::Waiting("runner_busy")); 4]);
+        assert_eq!(kept, vec![true; 4]);
+        assert_eq!(asked, 4);
+        assert_eq!(done, Ok(Step::Moved));
+        assert!(w.api.runner(runner).is_none());
+        let a = w.attempt(1);
+        assert_eq!(
+            (a.phase, a.retire_reason, a.pending),
+            (
+                AttemptPhase::Retiring,
+                Some(RetireReason::JitPresumedLeaked),
+                None
+            )
+        );
+    }
+}
+
+#[test]
+fn should_retire_an_unanswered_launch_across_restarts_when_github_answers_only_in_the_last_run() {
+    // given: a launch the first restart cut off, whose runner took no job; a drain asks for the
+    // attempt, and GitHub does not answer the removal
+    let w = fixture();
+    w.activating(1);
+    assert_eq!(block_on(w.manager().step(attempt(1))), Ok(Step::Moved));
+    w.apply(1, 0x9200, EPOCH, issue(1, 5));
+    w.apply(
+        1,
+        0x9201,
+        EPOCH,
+        AttemptCommand::RecordDirectiveSent {
+            directive_id: directive(1, 5),
+            deadline: Deadline::at(Millis::new(u64::from(u32::MAX))),
+        },
+    );
+    adopted_by(&w, 0x9202, RESTARTED);
+    let reason = RetireReason::Drain;
+    w.apply(
+        1,
+        0x9203,
+        RESTARTED,
+        AttemptCommand::RequestRetirement { reason },
+    );
+    let registry = Watched::over(&w);
+    registry.removals_fail.store(true, Ordering::SeqCst);
+    let unanswered = block_on(manager(&w, &registry).step(attempt(1)));
+
+    // when: the daemon restarts between the request and the answer, and again after it
+    adopted_by(&w, 0x9204, Epoch::new(3));
+    let held = launch_still_unanswered(&w);
+    registry.removals_fail.store(false, Ordering::SeqCst);
+    let removed = block_on(manager(&w, &registry).step(attempt(1)));
+    adopted_by(&w, 0x9205, Epoch::new(4));
+    let a = w.attempt(1);
+
+    // then
+    assert_eq!(unanswered, UNANSWERED);
+    assert!(held);
+    assert_eq!(removed, Ok(Step::Moved));
+    assert_eq!(
+        (a.phase, a.retire_reason),
+        (AttemptPhase::Retiring, Some(reason))
+    );
+    assert!(matches!(issuable(&a), Ok(Some(_))));
 }

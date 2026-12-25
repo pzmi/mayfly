@@ -16,7 +16,7 @@ use mayfly_domain::AttemptId;
 use crate::journal::{MAX_PAGE, ProjectionName, StorageError};
 use crate::projection::views::{
     AttemptRow, FailureRow, HostRow, ImageRow, PendingEffectRow, PlacementRow, PoolRow,
-    QuarantineCaseRow, ScaleSetRow, SlotRow,
+    QuarantineCaseRow, Removal, ScaleSetRow, SlotRow,
 };
 use crate::projection::{ProjectionSpec, ProjectionStore, views};
 
@@ -175,6 +175,9 @@ pub struct FleetView {
     /// The attempts whose registration consumed a job and is not settled (CP-12): their runners run
     /// it, or did, whether the attempt bound it or not.
     pub given_a_job: BTreeSet<AttemptId>,
+    /// How the removal of each runner stands at GitHub, by the attempt of a registration that is not
+    /// settled.
+    pub removals: BTreeMap<AttemptId, Option<Removal>>,
     /// Every pool, by pool stream.
     pub pools: BTreeMap<String, PoolRow>,
     /// Every scale set, by scale-set stream.
@@ -191,6 +194,7 @@ pub struct FleetView {
 /// # Errors
 /// [`QueryError`].
 pub async fn fleet<P: ProjectionStore>(store: &P) -> Result<FleetView, QueryError> {
+    let registrations = all_rows::<views::OpenRegistrations, P>(store).await?;
     Ok(FleetView {
         hosts: all_rows::<views::Hosts, P>(store)
             .await?
@@ -202,11 +206,14 @@ pub async fn fleet<P: ProjectionStore>(store: &P) -> Result<FleetView, QueryErro
             .into_iter()
             .map(|(_, row)| (row.attempt_id, row))
             .collect(),
-        given_a_job: all_rows::<views::OpenRegistrations, P>(store)
-            .await?
-            .into_iter()
+        given_a_job: registrations
+            .iter()
             .filter(|(_, row)| row.given_a_job())
             .map(|(_, row)| row.attempt_id)
+            .collect(),
+        removals: registrations
+            .iter()
+            .map(|(_, row)| (row.attempt_id, row.removal))
             .collect(),
         pools: all_rows::<views::Pools, P>(store)
             .await?

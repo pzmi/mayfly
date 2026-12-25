@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use mayfly_control_domain::attempt::{
-    Attempt, AttemptCommand, AttemptEvent, AttemptState, Jit, RunnerRequestId,
+    Attempt, AttemptCommand, AttemptEvent, AttemptState, Fact, Jit, Observation, RunnerRequestId,
+    launch_unanswered,
 };
 use mayfly_control_domain::attempt::{Phase as AttemptPhase, RetireReason, StopDeregistration};
 use mayfly_control_domain::registration::{
@@ -15,7 +16,7 @@ use mayfly_control_domain::registration::{
     RunnerRegistration, SessionHealth, retirement_step,
 };
 use mayfly_control_domain::{Actor, Aggregate, Command, Rejection};
-use mayfly_domain::{AttemptId, Deadline, Epoch, EventId, Millis};
+use mayfly_domain::{AttemptId, Deadline, Epoch, EventId, Millis, ObservationId};
 use mayfly_protocol::Mode;
 
 use super::broker::{JitBroker, JitScope};
@@ -248,6 +249,9 @@ enum Next {
     PresumeLeaked(LeakReason),
     RequestDeregistration(DeregistrationReason),
     Confirm,
+    /// GitHub removed the runner of a launch nobody answered: the attempt records that observation,
+    /// which its waiting retirement goes on from (CP-17).
+    RunnerRemoved,
     Withdraw,
     Retire(RetireReason),
     /// P12: the registration consumed a job the listening attempt has not bound yet.
@@ -331,9 +335,13 @@ const fn retirable(a: &AttemptState) -> bool {
 ///    every command a step may choose,
 ///    `tests::should_choose_no_command_its_stream_refuses_for_good_when_every_state_is_tried`;
 ///    one refused while a directive is in flight, or before adoption, is only waiting);
-/// 4. P13: an orphaned handle, a launch of unknown outcome, or an issued config that reached no
+/// 4. P13: an orphaned handle, a launch of unknown outcome (answered so, or never answered: CP-17), or
+///    an issued config that reached no
 ///    handle and is held nowhere is presumed leaked;
-/// 5. P11: a pending retirement or quarantine stop follows `retirement_step` (I21);
+/// 5. P11: a pending retirement or quarantine stop follows `retirement_step` (I21); beside an
+///    unanswered launch the removal's answer is recorded as an observation, not as a confirmation
+///    (pinned by
+///    `should_record_the_removal_as_an_observation_when_the_launch_is_unanswered`);
 /// 6. a leaked runner is removed by its id, unless GitHub answered busy for it and the backoff
 ///    holds (a busy runner is never asked again on every event: its job may last hours);
 /// 7. the attempt of a deregistered leaked, a lost or an absent registration is retired, never
@@ -379,7 +387,7 @@ fn next(
         if matches!(a.jit, Jit::Orphaned(..)) {
             return Next::PresumeLeaked(LeakReason::HandleOrphaned);
         }
-        if h.launch_unknown {
+        if h.launch_unknown || launch_unanswered(a).is_some() {
             return Next::PresumeLeaked(LeakReason::LaunchUnknown);
         }
         if r.phase == Phase::Issued && a.jit == Jit::None && !held {
@@ -391,7 +399,10 @@ fn next(
             RetirementStep::Deregister => {
                 Next::RequestDeregistration(DeregistrationReason::Retirement { retirement: key })
             }
-            RetirementStep::Confirm => Next::Confirm,
+            RetirementStep::Confirm if launch_unanswered(a).is_none() => Next::Confirm,
+            // a launched attempt's registration was issued: only the removal's answer settles it
+            RetirementStep::Confirm if r.phase == Phase::Deregistered => Next::RunnerRemoved,
+            RetirementStep::Confirm => Next::Idle,
             RetirementStep::Withdraw => Next::Withdraw,
             RetirementStep::Wait => Next::Idle,
         };
@@ -838,6 +849,21 @@ where
                         AttemptCommand::ConfirmRetirement,
                     )
                     .await;
+                return progress(saved).map(moved);
+            }
+            Next::RunnerRemoved => {
+                let Some(identity) = a.identity.as_ref() else {
+                    return Ok(Step::Idle);
+                };
+                let body = AttemptCommand::RecordObservation(Observation {
+                    observation_id: ObservationId::from_u128(
+                        command_of("removed", attempt, a_rev).as_u128(),
+                    ),
+                    epoch,
+                    generation: identity.generation,
+                    fact: Fact::RunnerRemoved,
+                });
+                let saved = self.attempt(attempt, epoch, "removed", a_rev, body).await;
                 return progress(saved).map(moved);
             }
             Next::Withdraw => {
@@ -1419,8 +1445,13 @@ where
 
 #[cfg(test)]
 mod tests {
-    use mayfly_control_domain::attempt::{Phase as P, QuarantineReason, VmCondition};
-    use mayfly_domain::{CommandId, SecretHandleId};
+    use mayfly_control_domain::attempt::{
+        DirectiveTag, Identity, Outcome, Pending, Phase as P, QuarantineReason, VmCondition,
+    };
+    use mayfly_domain::{
+        CommandId, DirectiveId, Generation, HostId, ImageDigest, OwnedVmName, PoolName,
+        Sample as _, SecretHandleId, Slot,
+    };
 
     use super::*;
 
@@ -1651,6 +1682,9 @@ mod tests {
                     if phase == quarantined && retirement.is_some() {
                         a.stop_deregistration = StopDeregistration::Requested;
                     }
+                    if phase == P::Activating && !matches!(jit, Jit::None) {
+                        all.push(launch_unanswered_of(&a));
+                    }
                     all.push(a);
                 }
             }
@@ -1694,6 +1728,79 @@ mod tests {
         all
     }
 
+    /// `a` with its launch sent and never answered (CP-17).
+    fn launch_unanswered_of(a: &AttemptState) -> AttemptState {
+        let mut a = a.clone();
+        a.identity = Some(Identity {
+            attempt_id: AttemptId::sample(),
+            host_id: HostId::sample(),
+            slot: Slot::new(0),
+            generation: Generation::FIRST,
+            vm_name: OwnedVmName::sample(),
+            pool: PoolName::sample(),
+            image_digest: ImageDigest::sample(),
+            retry_budget: 1,
+        });
+        a.pending = Some(Pending {
+            directive_id: DirectiveId::from_u128(5),
+            tag: DirectiveTag::LaunchRunner,
+            outcome: Outcome::Unknown {
+                since: Millis::new(0),
+            },
+            deadline: Deadline::at(Millis::new(0)),
+            sent: true,
+        });
+        a
+    }
+
+    #[test]
+    fn should_record_the_removal_as_an_observation_when_the_launch_is_unanswered() {
+        // given: a launch nobody answered, its registration not presumed leaked yet, then leaked
+        let mut a = activating();
+        a.jit = Jit::Issued(SecretHandleId::from_u128(1));
+        let a = launch_unanswered_of(&a);
+        let mut retiring = a.clone();
+        retiring.retirement_requested = Some(RetireReason::JitPresumedLeaked);
+        let issued = registration(Phase::Issued, Some(7));
+        let with_leak = |phase| {
+            let mut r = registration(phase, Some(7));
+            r.leaked = Some(LeakReason::LaunchUnknown);
+            r
+        };
+        let key = EventId::from_u128(9);
+        let asked = History {
+            key: Some(key),
+            ..History::default()
+        };
+
+        // when
+        let steps = [
+            decide(&a, &issued, History::default(), false, false),
+            decide(&a, &with_leak(Phase::Issued), asked, false, false),
+            decide(&a, &with_leak(Phase::Deregistered), asked, false, false),
+            decide(&retiring, &with_leak(Phase::Issued), asked, false, false),
+            decide(
+                &retiring,
+                &with_leak(Phase::Deregistered),
+                asked,
+                false,
+                false,
+            ),
+        ];
+
+        // then: asked of GitHub before anything is retired, and never confirmed by a command
+        assert_eq!(
+            steps,
+            [
+                Next::PresumeLeaked(LeakReason::LaunchUnknown),
+                Next::RequestDeregistration(DeregistrationReason::PresumedLeaked),
+                Next::Retire(RetireReason::JitPresumedLeaked),
+                Next::RequestDeregistration(DeregistrationReason::Retirement { retirement: key }),
+                Next::RunnerRemoved,
+            ]
+        );
+    }
+
     /// Over attempts with no directive in flight, and adopted: a command refused because of
     /// either is only waiting, and is chosen again once that is over.
     #[test]
@@ -1723,6 +1830,14 @@ mod tests {
                             Some(AttemptCommand::RequestRetirement { reason })
                         }
                         Next::Confirm => Some(AttemptCommand::ConfirmRetirement),
+                        Next::RunnerRemoved => {
+                            Some(AttemptCommand::RecordObservation(Observation {
+                                observation_id: ObservationId::from_u128(1),
+                                epoch: a.epoch,
+                                generation: Generation::FIRST,
+                                fact: Fact::RunnerRemoved,
+                            }))
+                        }
                         Next::Withdraw => Some(AttemptCommand::WithdrawRetirement),
                         _ => None,
                     };

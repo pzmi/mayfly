@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use mayfly_control::projection::views::{AttemptRow, PendingEffectRow, QuarantineCaseRow};
+use mayfly_control::projection::views::{AttemptRow, PendingEffectRow, QuarantineCaseRow, Removal};
 use mayfly_control::queries::FleetView;
 use mayfly_control::unknown::limited;
 use mayfly_control_domain::Aggregate;
@@ -225,7 +225,11 @@ pub fn attempts(
                 pool: effect.pool.as_str().to_owned(),
                 directive: effect.directive.clone(),
                 since: effect.unknown_since.map_or(0, Millis::get),
-                note: LIMITED_NOTE.to_owned(),
+                note: (effect.directive == LAUNCH)
+                    .then(|| launch_note(view, effect.attempt_id))
+                    .flatten()
+                    .unwrap_or(LIMITED_NOTE)
+                    .to_owned(),
             })
             .collect(),
     }
@@ -328,6 +332,34 @@ const NO_PROOF_NOTE: &str = "no instance id was recorded, so nothing proves this
 const LIMITED_NOTE: &str = "the VM provider cannot say whether this took effect: mayfly keeps \
      asking and keeps the slot, and assumes neither outcome";
 
+/// The launch, as the read side names it.
+const LAUNCH: &str = "launch_runner";
+
+/// What a launch of unknown outcome waits for (CP-17): GitHub's answer to the removal of its runner,
+/// if its registration is not settled. Each says to leave the VM alone: a job may run in it whatever
+/// GitHub last said, for as long as nothing has said that the runner is gone. Pinned by
+/// `tests::should_say_what_an_unanswered_launch_waits_for_when_its_removal_stands_anywhere`.
+fn launch_note(view: &FleetView, attempt: AttemptId) -> Option<&'static str> {
+    Some(match view.removals.get(&attempt)? {
+        None => {
+            "mayfly got no answer to this launch and is about to ask GitHub to remove its runner; do \
+             not remove this VM: a job may be running in it"
+        }
+        Some(Removal::Asked) => {
+            "mayfly asked GitHub to remove its runner and has no answer yet; it asks again by itself; \
+             do not remove this VM: a job may be running in it"
+        }
+        Some(Removal::AskedAfterBusy) => {
+            "its runner was busy with a job when GitHub last answered, and mayfly has asked again; do \
+             not remove this VM: a job may be running in it"
+        }
+        Some(Removal::Busy) => {
+            "GitHub says its runner is busy with a job; mayfly asks again by itself; do not remove \
+             this VM: a job may be running in it"
+        }
+    })
+}
+
 /// The phases in which an attempt has no VM to list: never started, deleted, closed.
 const NO_VM: &[&str] = &["not_started", "deleted", "closed"];
 
@@ -348,7 +380,12 @@ pub fn vms(view: &FleetView) -> Vec<Vm> {
                 pending: row.pending.clone(),
                 pending_unknown: row.pending_unknown,
                 job: row.job.map(|job| job.0),
-                note: desync.as_deref().map(desync_note),
+                note: desync.as_deref().map(desync_note).or_else(|| {
+                    (row.pending_unknown && row.pending.as_deref() == Some(LAUNCH))
+                        .then(|| launch_note(view, row.attempt_id))
+                        .flatten()
+                        .map(str::to_owned)
+                }),
                 desync,
             }
         })
@@ -577,6 +614,78 @@ mod tests {
         );
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].desync.as_deref(), Some("stop_vm"));
+    }
+
+    #[test]
+    fn should_say_what_an_unanswered_launch_waits_for_when_its_removal_stands_anywhere() {
+        // given: CP-17, launches unknown for 15 minutes, their runner's removal not asked for, asked,
+        // and refused as busy; one whose registration is settled; and a stop of unknown outcome
+        let pending = |n, tag: &str| AttemptRow {
+            pending: Some(tag.to_owned()),
+            pending_unknown: true,
+            ..attempt_row(n, "activating")
+        };
+        let rows = [
+            pending(1, "launch_runner"),
+            pending(2, "launch_runner"),
+            pending(3, "launch_runner"),
+            pending(4, "launch_runner"),
+            pending(5, "launch_runner"),
+            pending(6, "stop_vm"),
+        ];
+        let effects = rows.clone().map(|row| PendingEffectRow {
+            attempt_id: row.attempt_id,
+            pool: row.pool,
+            host_id: row.host_id,
+            directive_id: DirectiveId::from_u128(1),
+            directive: row.pending.unwrap_or_default(),
+            sent: true,
+            unknown_since: Some(Millis::new(0)),
+            deadline: Deadline::at(Millis::new(0)),
+        });
+        let removals = [
+            None,
+            Some(Removal::Asked),
+            Some(Removal::AskedAfterBusy),
+            Some(Removal::Busy),
+        ];
+        let fleet = FleetView {
+            attempts: rows.into_iter().map(|r| (r.attempt_id, r)).collect(),
+            removals: (1..)
+                .map(AttemptId::from_u128)
+                .zip(removals)
+                .chain([(AttemptId::from_u128(6), None)])
+                .collect(),
+            ..FleetView::default()
+        };
+
+        // when
+        let listed: Vec<_> = vms(&fleet).into_iter().map(|vm| vm.note).collect();
+        let now = Millis::new(15 * 60_000);
+        let limited: Vec<_> = attempts(&fleet, &effects, &BTreeMap::new(), now)
+            .provider_limited
+            .into_iter()
+            .map(|l| l.note)
+            .collect();
+
+        // then: each launch by where the removal stands, with the warning, the same in both; one
+        // without a registration and the stop as before
+        for (n, words) in [
+            (0, "about to ask GitHub"),
+            (1, "has no answer yet"),
+            (2, "was busy with a job when GitHub last answered"),
+            (3, "is busy with a job"),
+        ] {
+            let note = listed[n].as_deref().unwrap_or_default();
+            assert!(note.contains(words), "{note}");
+            assert!(
+                note.ends_with("do not remove this VM: a job may be running in it"),
+                "{note}"
+            );
+            assert_eq!(limited[n], note);
+        }
+        assert_eq!((&listed[4], &listed[5]), (&None, &None));
+        assert_eq!(limited[4..], [LIMITED_NOTE, LIMITED_NOTE]);
     }
 
     #[test]

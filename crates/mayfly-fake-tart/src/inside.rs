@@ -45,7 +45,7 @@
 //! decision 4), so it needs no word that it is in a fake. Only on Linux, where the guest's processes
 //! can be found by their environment: `stop`, `delete` and the next `run` end them, as the
 //! end of a VM does ([`end`] says how, and what it misses). After a SIGKILL of a foreground `run` they stay until one of those. A fault
-//! rule for the emulated launcher (`job_*`, `launch_exit_code`, `echo_stdin`, `corrupt_output`) is
+//! rule for the emulated launcher (`job_*`, `launch_exit_code`, `launch_hangs`, `echo_stdin`, `corrupt_output`) is
 //! refused there, not ignored. The log holds no `stdin` record of a real launcher's: its stdin never
 //! passes through the fake. The file runs as the user of this process, whatever `uid` says: only
 //! `setup` is refused without root there, and nothing else shows what that user may not do. Nor is a
@@ -300,7 +300,7 @@ impl Call<'_> {
     fn run(&self, ctx: &Ctx<'_>, file: &Path, args: &[String]) -> Result<Done, Fail> {
         if ctx.rule.is_some_and(only_emulated) {
             return Err(Fail::fake(
-                "a job, launch_exit_code, echo_stdin or corrupt_output rule needs the emulated launcher",
+                "a job, launch_exit_code, launch_hangs, echo_stdin or corrupt_output rule needs the emulated launcher",
             ));
         }
         let spawned = {
@@ -376,6 +376,7 @@ fn only_emulated(rule: &Rule) -> bool {
         || rule.job_stdout.is_some()
         || rule.job_stderr.is_some()
         || rule.launch_exit_code.is_some()
+        || rule.launch_hangs
         || rule.echo_stdin
         || rule.action == Action::CorruptOutput
 }

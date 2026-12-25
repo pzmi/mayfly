@@ -186,6 +186,10 @@ module lifecycle {
 
   pure def idle(x: Attempt): bool = x.pending == NO_DIRECTIVE
 
+  /// The launch was sent and its outcome is unknown: the deadline passed, or a restart cut it off,
+  /// with no answer (CP-17). No listing of the provider settles it. A runner may live in the VM.
+  pure def launchUnanswered(x: Attempt): bool = x.pending == LAUNCH_RUNNER and x.unknown
+
   pure def terminal(x: Attempt): bool = Set(DELETED, LOST, CLOSED).contains(x.phase)
 
   pure def stagePhase(stage: str): str =
@@ -430,8 +434,10 @@ module lifecycle {
     not(x.jitLeaked),
   }
 
+  /// Also while its launch is unanswered (CP-17): the request waits for the deregistration beside the
+  /// pending launch, which stays `Unknown`.
   pure def canRequestRetirement(x: Attempt): bool = and {
-    idle(x),
+    idle(x) or launchUnanswered(x),
     Set(RESERVED, BOOTING, VERIFYING, BACKOFF, PREPARED, ACTIVATING, LISTENING, FINISHED)
       .contains(x.phase),
     not(x.retireRequested),
@@ -871,16 +877,25 @@ module lifecycle {
     }
   }
 
-  /// `RunnerExited{code}`: the runner process ended. Inside quarantine it is only recorded:
+  /// `RunnerExited{code}`: the runner process ended. An exit under an unanswered launch settles it:
+  /// a runner that ended was started, so the launch is recorded as taken before the exit (CP-17), by an
+  /// observation. Inside quarantine it is only recorded:
   /// an exited runner takes no job, so the stop no longer waits for its deregistration. Inside
   /// quarantine it is accepted whatever the JIT, as `decide` accepts it (DEC-06F): the
   /// observation is a fact, and with no JIT issued it changes nothing the stop reads.
   action runnerExited = all {
     Set(LISTENING, BUSY).contains(a.phase) or (a.phase == ACTIVATING and a.jit == "taken")
-      or a.phase == QUARANTINED,
+      or launchUnanswered(a) or a.phase == QUARANTINED,
     not(a.runnerExited),
     commit("observation",
-      { ...a, phase: if (a.phase == QUARANTINED) QUARANTINED else FINISHED, runnerExited: true },
+      {
+        ...a,
+        phase: if (a.phase == QUARANTINED) QUARANTINED else FINISHED,
+        runnerExited: true,
+        jit: if (launchUnanswered(a) and a.jit == "issued") "taken" else a.jit,
+        pending: if (launchUnanswered(a)) NO_DIRECTIVE else a.pending,
+        unknown: a.unknown and not(launchUnanswered(a)),
+      },
       g),
   }
 
@@ -1005,10 +1020,23 @@ module lifecycle {
       { ...g, deregistered: true }),
   }
 
+  /// GitHub answered the removal of the runner of an unanswered launch: it holds that runner no more
+  /// (CP-17; ADR 0025 names GitHub's runner state among the observations). The retirement that waited
+  /// for it goes on, and the launch is pending no longer. Whether it started a runner stays unknown:
+  /// nothing records it as failed or done. Until this answer nothing stops the VM, and a runner that
+  /// runs a job is never gone: GitHub refuses its removal (`registration.qnt`).
+  action removalAnswered = all {
+    launchUnanswered(a),
+    a.retireRequested,
+    w.runnerGone,
+    commit("observation", retire(a), { ...g, deregistered: true }),
+  }
+
   /// `WithdrawRetirement` after GitHub answered 422 (busy). Inside quarantine a job runs on the
-  /// runner: the VM is not stopped (ADR 0076), until the runner is seen exiting.
+  /// runner: the VM is not stopped (ADR 0076), until the runner is seen exiting. An unanswered launch
+  /// stays pending: the busy answer says a runner runs, and it is asked for again (CP-17).
   action withdrawRetirement = all {
-    idle(a),
+    idle(a) or launchUnanswered(a),
     awaitsDeregistration(a),
     not(terminal(a)),
     commit("command",
@@ -1108,6 +1136,7 @@ module lifecycle {
     retireJobDone,
     retireExitedMidJob,
     confirmRetirement,
+    removalAnswered,
     withdrawRetirement,
     quarantineCommand,
     adopt,
@@ -1143,6 +1172,7 @@ module lifecycle {
     retireJobDone,
     retireExitedMidJob,
     confirmRetirement,
+    removalAnswered,
     withdrawRetirement,
     adopt,
     close,
@@ -1210,6 +1240,7 @@ module lifecycle {
     requestRetirement,
     retireJobDone,
     confirmRetirement,
+    removalAnswered,
     quarantineCommand,
     adopt,
   }
@@ -1906,6 +1937,95 @@ module lifecycle {
       .expect(a.phase == BUSY and not(canRequestRetirement(a)) and allInvariants)
   }
 
+  /// An activated attempt whose launch was sent and timed out, applied (a runner lives) or not.
+  action toUnansweredLaunch(applied: bool): bool =
+    initWith(1, 1).then(prepareAtOnceWith(1, true)).then(recordJitHandle).then(issueNext)
+      .then(relaySend).then(directiveTimeoutWith(1, applied))
+
+  // CP-17: a launch nobody answers is retired through GitHub. The request leaves it pending, GitHub's
+  // answer to the removal lets the retirement go on, and nothing is stopped before it.
+  run unansweredLaunchRetiresOnTheRemovalTest = {
+    toUnansweredLaunch(false)
+      .expect(launchUnanswered(a) and not(canIssueNext(a)) and not(canBindJob(a)))
+      .then(requestRetirement)
+      .expect(and { launchUnanswered(a), a.retireRequested, a.phase == ACTIVATING, allInvariants })
+      .expect(not(canIssueNext(a)) and not(canRequestRetirement(a)))
+      .then(runnerDeregistered).then(removalAnswered)
+      .expect(and { a.phase == RETIRING, idle(a), not(a.unknown), g.launches == 1, allInvariants })
+      .then(issueNext).then(ok)
+      .then(issueNext).expect(a.pending == STOP_VM and allInvariants)
+  }
+
+  // CP-17: the removal's answer is what the retirement waits for: none, none goes on.
+  run unansweredLaunchWaitsForGitHubTest = {
+    toUnansweredLaunch(true).then(requestRetirement).then(removalAnswered).fail()
+  }
+
+  run unansweredLaunchIsNotConfirmedByACommandTest = {
+    toUnansweredLaunch(true).then(requestRetirement).then(confirmRetirement).fail()
+  }
+
+  // CP-17: GitHub answers busy: the request is withdrawn, the launch stays pending, and it is asked
+  // again and again; the VM is never stopped meanwhile.
+  run unansweredLaunchThatRunsAJobIsLeftAloneTest = {
+    toUnansweredLaunch(true)
+      .then(3.reps(_ => requestRetirement.then(withdrawRetirement)
+        .expect(and { launchUnanswered(a), a.phase == ACTIVATING, a.vmRunning, allInvariants })))
+      .then(requestRetirement).then(runnerDeregistered).then(removalAnswered)
+      .expect(a.phase == RETIRING and allInvariants)
+  }
+
+  // CP-17: a restart during the launch makes it unknown at once, and one between the request and
+  // GitHub's answer loses neither the request nor the unknown.
+  run unansweredLaunchRetiresAcrossARestartTest = {
+    initWith(1, 1).then(prepareAtOnceWith(1, true)).then(recordJitHandle).then(issueNext)
+      .then(relaySend).then(adopt).expect(launchUnanswered(a) and a.jit == "orphaned")
+      .then(requestRetirement).then(adopt)
+      .expect(and { launchUnanswered(a), a.retireRequested, allInvariants })
+      .then(runnerDeregistered).then(removalAnswered).expect(a.phase == RETIRING and allInvariants)
+  }
+
+  // CP-17: and one between GitHub's answer and the stop asks for neither again.
+  run unansweredLaunchStopsAfterARestartTest = {
+    toUnansweredLaunch(true).then(requestRetirement).then(runnerDeregistered).then(removalAnswered)
+      .then(adopt).expect(a.phase == RETIRING and not(a.retireRequested) and idle(a))
+      .then(issueNext).then(ok)
+      .then(issueNext).expect(a.pending == STOP_VM and allInvariants)
+  }
+
+  // CP-17: the launch's own answer may still come: the retirement goes on from where it leads, with
+  // GitHub's answer first there too.
+  run lateLaunchAnswerKeepsTheRetirementTest = {
+    toUnansweredLaunch(true).then(requestRetirement).then(ok)
+      .expect(and { a.phase == LISTENING, idle(a), a.retireRequested, allInvariants })
+      .then(confirmRetirement).expect(a.phase == RETIRING and allInvariants)
+  }
+
+  // CP-17: an exit seen under an unanswered launch settles it; no job is bound, so the retirement of
+  // the finished attempt waits for the removal like any other.
+  run exitSettlesAnUnansweredLaunchTest = {
+    toUnansweredLaunch(true).then(runnerExited)
+      .expect(and { a.phase == FINISHED, idle(a), a.jit == "taken", allInvariants })
+      .then(requestRetirement).expect(a.phase == FINISHED and a.retireRequested)
+      .then(confirmRetirement).expect(a.phase == RETIRING and allInvariants)
+  }
+
+  // Negative controls of CP-17. A request that drops the pending launch reads an outcome out of a
+  // command, which I10 catches; a retirement that goes on before GitHub's answer stops a VM whose
+  // runner may be registered, which I21 catches.
+  run droppingAnUnansweredLaunchIsFlaggedTest = {
+    toUnansweredLaunch(true)
+      .then(commit("command",
+        { ...a, pending: NO_DIRECTIVE, unknown: false, retireRequested: true }, g))
+      .expect(not(i10UnknownLeavesOnlyOnObservation))
+  }
+
+  run retiringAnUnansweredLaunchUnaskedIsFlaggedTest = {
+    toUnansweredLaunch(true).then(requestRetirement)
+      .then(commit("observation", retire(a), g))
+      .expect(not(i21DeregisterBeforeStop))
+  }
+
   // VER-01F: a retirement requested while activating outlives a failed fresh verification;
   // the deregistration's confirmation retires the attempt from Backoff.
   run confirmRetirementInBackoffTest = {
@@ -2488,6 +2608,22 @@ module lifecycle_traces {
     prepare(true), s("recordJitHandle"), ISSUE, s("replyLaunchUnknown"),
     s("requestRetirement"), s("runnerExited"), s("confirmRetirement"),
   ]
+  /// CP-17: a launch nobody answers, busy at first, retired on the removal's answer; its VM stopped.
+  pure val UNANSWERED_LAUNCH_RETIRES_ON_THE_REMOVAL = [
+    prepare(true), s("recordJitHandle"), ISSUE, s("relaySend"), timedOut(true),
+    s("requestRetirement"), s("withdrawRetirement"), s("requestRetirement"),
+    s("runnerDeregistered"), s("removalAnswered"), ISSUE, OK, ISSUE, OK,
+  ]
+  /// CP-17: the same across restarts: one during the launch, one before the answer, one after it.
+  pure val UNANSWERED_LAUNCH_RETIRES_ACROSS_RESTARTS = [
+    prepare(true), s("recordJitHandle"), ISSUE, s("relaySend"), s("adopt"),
+    s("requestRetirement"), s("adopt"), s("runnerDeregistered"), s("removalAnswered"), ISSUE,
+  ]
+  /// CP-17: the exit of an unanswered launch's runner settles it; retired like an unbound exit.
+  pure val EXIT_SETTLES_AN_UNANSWERED_LAUNCH = [
+    prepare(true), s("recordJitHandle"), ISSUE, s("relaySend"), timedOut(true), s("runnerExited"),
+    s("requestRetirement"), s("runnerDeregistered"), s("confirmRetirement"),
+  ]
   /// A clone whose reply was lost and whose VM was then removed, answered by a re-delivery.
   pure val CLONE_ANSWERED_AFTER_REMOVAL =
     [ISSUE, lost(true), replaced(1, true), OK]
@@ -2613,6 +2749,7 @@ module lifecycle_traces {
       all { x.kind == "retireJobDone", L::retireJobDone },
       all { x.kind == "retireExitedMidJob", L::retireExitedMidJob },
       all { x.kind == "confirmRetirement", L::confirmRetirement },
+      all { x.kind == "removalAnswered", L::removalAnswered },
       all { x.kind == "withdrawRetirement", L::withdrawRetirement },
       all { x.kind == "quarantineCommand", L::quarantineCommand },
       all { x.kind == "adopt", L::adopt },
@@ -2652,6 +2789,9 @@ module lifecycle_traces {
   action unknownStopResolvedByListing = script(UNKNOWN_STOP_RESOLVED_BY_LISTING)
   action confirmRetirementInBackoff = script(CONFIRM_RETIREMENT_IN_BACKOFF)
   action confirmRetirementAfterExit = script(CONFIRM_RETIREMENT_AFTER_EXIT)
+  action unansweredLaunchRetiresOnTheRemoval = script(UNANSWERED_LAUNCH_RETIRES_ON_THE_REMOVAL)
+  action unansweredLaunchRetiresAcrossRestarts = script(UNANSWERED_LAUNCH_RETIRES_ACROSS_RESTARTS)
+  action exitSettlesAnUnansweredLaunch = script(EXIT_SETTLES_AN_UNANSWERED_LAUNCH)
   action cloneAnsweredAfterRemoval = script(CLONE_ANSWERED_AFTER_REMOVAL)
   action requarantineAfterResolution = script(REQUARANTINE_AFTER_RESOLUTION)
   action retirementInBackoffWaitsForDeregistration =

@@ -6532,6 +6532,259 @@ mod placement {
         assert!(!world.names().contains(&launched.vm), "{:?}", world.names());
     }
 
+    /// A `tart exec` that started a runner and never answers (`launch_hangs`), SIGKILLed once when
+    /// dropped: it runs in its own process group, so a killed `mayflyd` leaves it.
+    struct HeldLaunch(Option<rustix::process::Pid>);
+
+    impl HeldLaunch {
+        fn find(world: &World) -> Option<Self> {
+            let records = log_records(world);
+            let inv = records
+                .iter()
+                .find(|e| e["event"] == "effect" && e["kind"] == "runner_launched")
+                .map(|e| e["inv"].clone())?;
+            let pid = records
+                .iter()
+                .find(|e| e["event"] == "invoke" && e["inv"] == inv)
+                .and_then(|e| e["pid"].as_u64())
+                .and_then(|p| i32::try_from(p).ok())
+                .and_then(rustix::process::Pid::from_raw)?;
+            Some(Self(Some(pid)))
+        }
+    }
+
+    impl Drop for HeldLaunch {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0.take() {
+                let _killed = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            }
+        }
+    }
+
+    /// Kills `mayflyd` while the launch of the pool's one VM, for the one queued job, is sent and not
+    /// answered; its runner lives. The next launch is answered.
+    fn killed_during_the_launch(world: &World, started: std::time::Instant) -> (Launched, HostId) {
+        let faults = world.tart_home().join("faults.toml");
+        std::fs::write(
+            &faults,
+            format!("{}launch_hangs = true\n", runner_rule(3_600_000)),
+        )
+        .expect("the rule");
+        let (first, host) = pinned_run(world);
+        let mut held = None;
+        let waited = mayfly_testkit_shared::poll::try_wait_until(
+            left(started),
+            "a runner launched with no answer, in fake-tart's log",
+            || {
+                held = held.take().or_else(|| HeldLaunch::find(world));
+                held.is_some()
+            },
+        );
+        assert!(waited.is_ok(), "{waited:?}; status: {}", world.try_status());
+        first.kill();
+        drop(held);
+        std::fs::write(&faults, runner_rule(3_600_000)).expect("the rule");
+        let launched = await_attempt(world, &host, left(started), "the attempt", |e| {
+            matches!(e, AttemptEvent::JitHandleIssued(_))
+        });
+        (launched, host)
+    }
+
+    /// Waits, for at most `bound`, until `attempt`'s VM is deleted and its slot released.
+    fn await_released(world: &World, host: &HostId, attempt: AttemptId, bound: Duration) {
+        let waited = mayfly_testkit_shared::poll::try_wait_until(
+            bound,
+            "the attempt's VM deleted and its slot released",
+            || released(&open_journal(world), host, attempt),
+        );
+        if let Err(timed_out) = waited {
+            let journal = open_journal(world);
+            panic!(
+                "{timed_out}; status: {}; the attempt: {:?}; its registration: {:?}",
+                world.try_status(),
+                attempt_events(&journal, attempt),
+                registration_events(&journal, attempt)
+            );
+        }
+    }
+
+    /// Leaves what a run killed right after GitHub's busy answer leaves, whether the killed run
+    /// `epoch` had come further or not: `attempt`'s retirement asked for, its runner's removal
+    /// answered busy, no withdrawal, and the registration manager's leases live.
+    fn killed_before_the_withdrawal(world: &World, epoch: Epoch, attempt: AttemptId) {
+        use mayfly_control_domain::registration::{
+            DeregistrationAnswer, DeregistrationReason, RegistrationCommand, RunnerRegistration,
+        };
+        let instance = attempt.to_string();
+        let open = attempt_events(&open_journal(world), attempt)
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                AttemptEvent::RetirementRequested(_) => Some(true),
+                AttemptEvent::RetirementWithdrawn(_) => Some(false),
+                _ => None,
+            });
+        if open != Some(true) {
+            let reason = RetireReason::JitPresumedLeaked;
+            let body = AttemptCommand::RequestRetirement { reason };
+            left_by_the_manager::<Attempt>(world, epoch, &instance, 0xCA60, body);
+            let stream = stream_of::<Attempt>(&instance).expect("the attempt's stream");
+            let retirement = block_on(open_journal(world).read_stream(&stream, None, None))
+                .expect("the attempt's events")
+                .last()
+                .expect("the request")
+                .event_id;
+            let reason = DeregistrationReason::Retirement { retirement };
+            for (id, body) in [
+                (
+                    0xCA61,
+                    RegistrationCommand::RequestDeregistration { reason },
+                ),
+                (
+                    0xCA62,
+                    RegistrationCommand::RecordDeregistration {
+                        answer: DeregistrationAnswer::Busy,
+                    },
+                ),
+            ] {
+                left_by_the_manager::<RunnerRegistration>(world, epoch, &instance, id, body);
+            }
+        }
+        hold_the_managers_leases(world, attempt);
+    }
+
+    #[test]
+    fn should_give_the_waiting_job_another_vm_when_mayflyd_dies_during_the_launch_for_it() {
+        // given: CP-17, one queued job, a pool that holds one VM, and `mayflyd` killed before the
+        // launch for that job was answered
+        let started = std::time::Instant::now();
+        let (image, registry) = registry();
+        let github = ServedGithub::start(daemon_knobs());
+        let mut world = serving(&registry, &image, true);
+        world.serve_github(&github);
+        one_at_a_time(&world);
+        let _reaped = Reaped(&world);
+        github.fake.queue_job(pool_job(9));
+        let (cut_off, host) = killed_during_the_launch(&world, started);
+        let runner = runner_named(&github, &cut_off.vm);
+
+        // when
+        let next = world.start();
+        next.ready();
+        await_released(&world, &host, cut_off.attempt, left(started));
+        let serving = await_attempt(
+            &world,
+            &host,
+            left(started),
+            "another runner launched",
+            |e| matches!(e, AttemptEvent::RunnerLaunched(_)),
+        );
+        let counted = mayfly_testkit_shared::poll::try_wait_until(
+            left(started),
+            "the launch that was cut off counted by the breaker",
+            || !failures(&open_journal(&world)).0.is_empty(),
+        );
+        assert!(counted.is_ok(), "{counted:?}; {}", world.try_status());
+        let exit = next.terminate();
+
+        // then: the launch stays unknown and is retired once GitHub removed its runner, before the VM
+        // is stopped; it counts once (rule 5 of CP-06); the job has another VM's runner
+        assert_eq!(exit, Some(0));
+        let journal = open_journal(&world);
+        let events = attempt_events(&journal, cut_off.attempt);
+        let at = |wanted: &dyn Fn(&AttemptEvent) -> bool| events.iter().position(wanted);
+        let unknown = at(&|e| matches!(e, AttemptEvent::DirectiveOutcomeUnknown(_)));
+        let retired = at(&|e| {
+            matches!(e, AttemptEvent::AttemptRetired(r)
+                if r.reason == RetireReason::JitPresumedLeaked)
+        });
+        let stopped = at(&|e| matches!(e, AttemptEvent::VmStopped(_)));
+        assert!(
+            unknown.is_some() && unknown < retired && retired < stopped,
+            "{events:?}"
+        );
+        assert!(!github.fake.world().runners.contains_key(&runner));
+        assert_ne!(serving.attempt, cut_off.attempt);
+        assert_eq!(failures(&journal), (vec![cut_off.attempt], false));
+    }
+
+    #[test]
+    fn should_never_stop_the_vm_when_a_job_runs_on_a_launch_that_mayflyd_never_saw_answered() {
+        // given: CP-17, the same, and the runner takes the job
+        use mayfly_control_domain::registration::RegistrationEvent;
+        let started = std::time::Instant::now();
+        let (image, registry) = registry();
+        let github = ServedGithub::start(daemon_knobs());
+        let mut world = serving(&registry, &image, true);
+        world.serve_github(&github);
+        one_at_a_time(&world);
+        let _reaped = Reaped(&world);
+        let job = github.fake.queue_job(pool_job(9));
+        let (cut_off, host) = killed_during_the_launch(&world, started);
+        let runner = runner_named(&github, &cut_off.vm);
+        github
+            .fake
+            .start_job(job, runner)
+            .expect("the runner takes the job");
+        let refusals = |world: &World| {
+            registration_events(&open_journal(world), cut_off.attempt)
+                .iter()
+                .filter(|e| matches!(e, RegistrationEvent::DeregistrationRefusedBusy(_)))
+                .count()
+        };
+        let stops = |world: &World| {
+            attempt_events(&open_journal(world), cut_off.attempt)
+                .iter()
+                .any(|e| {
+                    matches!(
+                        e,
+                        AttemptEvent::AttemptRetired(_)
+                            | AttemptEvent::VmStopped(_)
+                            | AttemptEvent::VmDeleted(_)
+                    )
+                })
+        };
+
+        // when: two runs ask GitHub, which answers busy to each, and the second is killed before it
+        // withdraws the retirement; then the job completes
+        let mut kept = Vec::new();
+        let mut epoch = None;
+        for asked in 1..=2 {
+            let run = world.start();
+            epoch = Some(run.ready());
+            let waited = mayfly_testkit_shared::poll::try_wait_until(
+                left(started),
+                "the runner's removal answered busy",
+                || refusals(&world) >= asked,
+            );
+            assert!(waited.is_ok(), "{waited:?}; {}", world.try_status());
+            run.kill();
+            kept.push(!stops(&world) && world.names().contains(&cut_off.vm));
+        }
+        killed_before_the_withdrawal(&world, epoch.expect("two runs"), cut_off.attempt);
+        github
+            .fake
+            .complete_job(job, "succeeded")
+            .expect("the job completes");
+        let last = world.start();
+        last.ready();
+        let bound = left(started).min(BEFORE_THE_SECOND_PASS);
+        await_released(&world, &host, cut_off.attempt, bound);
+        let exit = last.terminate();
+
+        // then: the VM left alone under its job, and retired once GitHub removed the runner
+        assert_eq!(kept, [true; 2]);
+        assert_eq!(exit, Some(0));
+        let events = attempt_events(&open_journal(&world), cut_off.attempt);
+        assert!(
+            events.iter().any(
+                |e| matches!(e, AttemptEvent::AttemptRetired(r) if r.reason == RetireReason::JitPresumedLeaked)
+            ),
+            "{events:?}"
+        );
+        assert!(deleted(&world).contains(&cut_off.vm));
+    }
+
     #[test]
     fn should_record_an_exit_that_happened_while_mayflyd_was_down_when_it_restarts() {
         // given: a runner launched and recorded listening, whose job would run for an hour;

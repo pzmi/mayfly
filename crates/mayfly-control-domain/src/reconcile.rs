@@ -282,6 +282,9 @@ pub struct LeaseView {
     /// it when the call was lost or a restart cut it off. No listing answers those two, so it may stay
     /// so for good (CP-17): it is no try under way.
     pub unanswered: bool,
+    /// That is so for its launch, not for a verification: its slot comes free once GitHub removed its
+    /// runner (CP-17), while nothing ends a verification yet.
+    pub launch_unanswered: bool,
     /// Its attempt's retirement is already requested: not retired again, not counted.
     pub retiring: bool,
     /// When its attempt became Prepared, while it is: the pass grants the oldest first (P9).
@@ -990,7 +993,13 @@ fn read_refusals(hosts: &[HostView], before: &PassMemory, now: Millis) -> PassMe
 
 /// The stage a lease counts as in its pool's need: a VM on its way to Prepared, a prepared VM
 /// or a listening runner on a draining host is retired there (P23), and an attempt whose
-/// retirement is requested is on its way out; neither serves the pool any more.
+/// retirement is requested is on its way out; neither serves the pool any more. Nor does one whose
+/// launch is unanswered (CP-17): it is retired as soon as GitHub removed its runner, and a job that
+/// this runner takes after all waits no longer. So the job it was to serve gets another VM. One whose
+/// verification is unanswered still counts: nothing frees its slot, so a job whose verifications hang
+/// would otherwise fill the pool with dead VMs. Pinned by
+/// `tests/reconcile.rs::should_start_another_vm_when_the_launch_for_the_only_job_is_unanswered` and
+/// `should_give_a_job_one_vm_when_every_verification_hangs`.
 const fn counted_stage(host: &HostView, lease: &LeaseView) -> RunnerStage {
     match lease.stage {
         RunnerStage::NotStarted
@@ -1010,6 +1019,7 @@ const fn counted_stage(host: &HostView, lease: &LeaseView) -> RunnerStage {
         {
             RunnerStage::Ending
         }
+        RunnerStage::Activating if lease.launch_unanswered => RunnerStage::Ending,
         RunnerStage::NotStarted => RunnerStage::NotStarted,
         RunnerStage::Preparing => RunnerStage::Preparing,
         RunnerStage::Prepared => RunnerStage::Prepared,

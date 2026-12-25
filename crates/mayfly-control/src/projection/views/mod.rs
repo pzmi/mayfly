@@ -21,5 +21,5 @@ pub use images::{
 };
 pub use pools::{FailureRow, PoolRow, Pools, RecentFailures, TrippedBreaker};
 pub use quarantines::{QuarantineCaseRow, QuarantineCases};
-pub use registrations::{OpenRegistrationRow, OpenRegistrations, settled};
+pub use registrations::{OpenRegistrationRow, OpenRegistrations, Removal, settled};
 pub use slots::{SlotRow, Slots};
