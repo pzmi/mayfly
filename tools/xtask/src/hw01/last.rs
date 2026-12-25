@@ -39,19 +39,26 @@ pub fn replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// # Errors
 /// It is there and cannot be read.
 pub fn load(path: &Path) -> Result<Option<Last>, String> {
+    Ok(noted(path)?.filter(|last| last.run_dir.exists()))
+}
+
+/// What `path` says, also when the folder it names is gone; `None` when there is no such file.
+///
+/// # Errors
+/// As [`load`].
+pub fn noted(path: &Path) -> Result<Option<Last>, String> {
     let text = match std::fs::read(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
-    let last: Last = serde_json::from_slice(&text).map_err(|e| {
+    serde_json::from_slice(&text).map(Some).map_err(|e| {
         format!(
             "{} does not name a run's folder ({e}): clean up with `cargo xtask hw01 --cleanup \
              <the run's folder>`, then delete that file",
             path.display()
         )
-    })?;
-    Ok(last.run_dir.exists().then_some(last))
+    })
 }
 
 /// Notes `last` at `path`.

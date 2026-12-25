@@ -25,7 +25,7 @@ pub enum Part {
     Keychain,
     /// The macOS image.
     Macos,
-    /// launchd, as the user `--service-user` names. Never in `--all`.
+    /// launchd: mayfly's own service, and a VM as the user `--service-user` names. Never in `--all`.
     Service,
 }
 
@@ -148,13 +148,21 @@ impl Part {
                 measured: None,
             },
             Self::Service => About {
-                does: "starts a VM of the Linux image from launchd, as the user you name",
-                makes: "a folder /private/tmp/mayfly-hw01-<run id>-service.<random> and a file \
-                        /Library/LaunchDaemons/dev.mayfly.hw01.<run id>.plist, both removed at \
-                        the end",
+                does: "installs mayfly's real service for you, keeps it from starting, lets it \
+                       start, stops it, starts it again and uninstalls it; unloads a job whose VM \
+                       has to go on; with `--service-user` starts a VM from launchd as that user",
+                makes: "the files of the service: io.github.pzmi.mayfly.plist in \
+                        ~/Library/LaunchAgents, service.json and places.json in \
+                        ~/Library/Application Support/mayfly, mayflyd.log in \
+                        ~/Library/Logs/mayfly; it does not start where one of them is there. With \
+                        `--service-user` a folder /private/tmp/mayfly-hw01-<run id>-service.<random> \
+                        and a file /Library/LaunchDaemons/dev.mayfly.hw01.<run id>.plist. All of it \
+                        is removed at the end. Builds mayfly and the launchers in this checkout's \
+                        target/",
                 images: (true, false),
-                also: NOTHING,
-                asks: "your password, for sudo; each command that uses it is named first",
+                also: CRATES,
+                asks: "a second yes, at a terminal, before anything starts; with `--service-user` \
+                       also your password, for sudo, and each command that uses it is named first",
                 measured: None,
             },
         }
@@ -162,7 +170,7 @@ impl Part {
 
     /// Whether it puts mayfly's launcher into a guest, and so builds it first.
     pub fn builds_launchers(self) -> bool {
-        matches!(self, Self::Linux | Self::Contracts | Self::Macos)
+        !matches!(self, Self::Host | Self::Homes | Self::Keychain)
     }
 
     /// The images it pulls: Linux, macOS.
@@ -174,17 +182,8 @@ impl Part {
 /// The parts that are named, by themselves, by `all` or by the older flags, each once, in the order
 /// they run. `all` leaves out `service`, which has to be named. Pinned by
 /// `tests::should_leave_out_the_service_part_when_all_are_chosen`.
-///
-/// # Errors
-/// `service` without a user to run as.
-pub fn select(
-    named: &[Part],
-    all: bool,
-    macos: bool,
-    service_user: Option<&str>,
-) -> Result<Vec<Part>, String> {
-    let parts: Vec<Part> = ALL
-        .into_iter()
+pub fn select(named: &[Part], all: bool, macos: bool, service_user: Option<&str>) -> Vec<Part> {
+    ALL.into_iter()
         .filter(|part| {
             named.contains(part)
                 || match part {
@@ -193,15 +192,7 @@ pub fn select(
                     _ => all,
                 }
         })
-        .collect();
-    if parts.contains(&Part::Service) && service_user.is_none() {
-        return Err(
-            "the part `service` needs `--service-user <user>`: an existing user kept for this, \
-             not you"
-                .to_owned(),
-        );
-    }
-    Ok(parts)
+        .collect()
 }
 
 /// `bytes` in decimal GB, as Finder counts them.
@@ -398,7 +389,34 @@ pub fn confirmed(
     if !terminal {
         return Err("no terminal to ask at: `--yes` starts without asking".to_owned());
     }
-    let _nobody_reads = out.write_all(b"Start? [y/N] ");
+    asked("Start? [y/N] ", input, out)
+}
+
+/// Whether to install the service: only by a yes typed at a terminal, never by `--yes`. Pinned by
+/// `tests::should_ask_for_the_service_by_itself_when_yes_was_given`.
+///
+/// # Errors
+/// There is no terminal to ask at.
+pub fn confirmed_service(
+    terminal: bool,
+    input: &mut dyn BufRead,
+    out: &mut dyn std::io::Write,
+) -> Result<bool, String> {
+    if !terminal {
+        return Err(
+            "the part `service` asks for a yes of its own, and there is no terminal to ask at"
+                .to_owned(),
+        );
+    }
+    asked("Install it? [y/N] ", input, out)
+}
+
+fn asked(
+    question: &str,
+    input: &mut dyn BufRead,
+    out: &mut dyn std::io::Write,
+) -> Result<bool, String> {
+    let _nobody_reads = out.write_all(question.as_bytes());
     let mut answer = String::new();
     input.read_line(&mut answer).map_err(|e| e.to_string())?;
     Ok(["y", "yes"].contains(&answer.trim().to_ascii_lowercase().as_str()))
@@ -435,10 +453,10 @@ mod tests {
         let nobody = select(&[Part::Service], false, false, None);
 
         // then
-        assert_eq!(all, Ok(ALL[..6].to_vec()));
-        assert_eq!(two, Ok(vec![Part::Host, Part::Homes]));
-        assert_eq!(flags, Ok(vec![Part::Macos, Part::Service]));
-        assert!(nobody.is_err_and(|e| e.contains("--service-user")));
+        assert_eq!(all, ALL[..6].to_vec());
+        assert_eq!(two, [Part::Host, Part::Homes]);
+        assert_eq!(flags, [Part::Macos, Part::Service]);
+        assert_eq!(nobody, [Part::Service]);
     }
 
     #[test]
@@ -477,7 +495,10 @@ mod tests {
             long.contains("download 28.5 GB of images, once for all"),
             "{long}"
         );
-        assert!(long.contains("asks for   your password"), "{long}");
+        assert!(
+            long.contains("asks for   a second yes, at a terminal"),
+            "{long}"
+        );
         assert!(long.contains("--keep-downloads` keeps them"), "{long}");
         assert!(
             keeping.contains("Images stay in /Users/x/kept until"),
@@ -533,6 +554,23 @@ mod tests {
         assert!(both.is_err_and(|e| e.contains("at least 85.5 GB")));
         assert!(macos.is_err_and(|e| e.contains("25.5 GB") && e.contains("4.0 GB")));
         assert_eq!(host.map(|fits| fits.is_ok()), [true, false]);
+    }
+
+    #[test]
+    fn should_ask_for_the_service_by_itself_when_yes_was_given() {
+        // given
+        let mut shown = Vec::new();
+
+        // when
+        let typed = ["y\n", "\n"].map(|text| {
+            confirmed_service(true, &mut text.as_bytes(), &mut shown).expect("a terminal")
+        });
+        let nobody = confirmed_service(false, &mut "y\n".as_bytes(), &mut shown);
+
+        // then
+        assert_eq!(typed, [true, false]);
+        assert_eq!(shown, b"Install it? [y/N] ".repeat(2));
+        assert!(nobody.is_err_and(|e| e.contains("no terminal")));
     }
 
     #[test]

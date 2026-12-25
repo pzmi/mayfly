@@ -823,3 +823,57 @@ fn should_validate_a_configuration_offline_when_config_validate_runs() {
     assert!(!invalid.stderr.is_empty());
     assert_eq!(usage.status.code(), Some(64));
 }
+
+#[test]
+fn should_start_with_hw01s_configuration_when_its_port_is_free() {
+    // given: what the part `service` of `cargo xtask hw01` gives mayflyd, and its port taken
+    let world = World::new();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let number = port.local_addr().expect("its address").port().to_string();
+    let templates = [
+        ("service.toml", world.config()),
+        ("service-image.toml", world.path("image.toml")),
+    ];
+    for (name, to) in templates {
+        let from = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools/hw01")
+            .join(name);
+        let held = std::fs::read_to_string(from)
+            .expect("the template")
+            .replace("@SVC@", &world.dir.path().display().to_string())
+            .replace("@METRICS@", &number);
+        std::fs::write(&to, held).expect("write");
+        set_mode(&to, 0o600);
+    }
+    std::fs::write(world.path("app.pem"), "no key\n").expect("the key's file");
+    set_mode(&world.path("app.pem"), 0o600);
+
+    // when
+    let refused = Command::cargo_bin("mayflyd")
+        .expect("the mayflyd binary")
+        .env_clear()
+        .env("PATH", world.path("bin"))
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
+        .arg("--config")
+        .arg(world.config())
+        .arg("--launchd")
+        .arg("--guest-launchers")
+        .arg(world.path("launchers"))
+        .timeout(BOUND)
+        .output()
+        .expect("run mayflyd");
+    drop(port);
+    let _daemon = world.start();
+    let status = world.mayfly(&["status"]);
+
+    // then: launchd starts it again after the first, which says one line that names it and its port's setting
+    let said = text(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(73), "{said}");
+    let named = |line: &&str| {
+        line.starts_with("mayflyd: ")
+            && line.contains("`[metrics] listen`")
+            && line.contains("Address already in use")
+    };
+    assert_eq!(said.lines().filter(named).count(), 1, "{said}");
+    assert!(status.status.success(), "{}", text(&status.stderr));
+}

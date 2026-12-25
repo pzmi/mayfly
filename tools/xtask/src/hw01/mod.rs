@@ -8,8 +8,8 @@
 //! It refuses to start off macOS ([`supported`]). On a Mac it makes a throwaway run directory and
 //! `TART_HOME` (both `0700`, checked as ADR 0087 checks mayfly's private home, never `~/.tart` or
 //! the caller's `TART_HOME`), pulls the images `tools/hw01/images.toml` pins by digest when a part
-//! needs them, runs the checks ([`host`], [`homes`], [`checks`]), writes a redacted JSON report after
-//! each one ([`report`], [`redact`]), and cleans up exactly what its record names ([`session`]).
+//! needs them, runs the checks ([`host`], [`homes`], [`checks`], [`service`]), writes a redacted
+//! JSON report after each one ([`report`], [`redact`]), and cleans up exactly what its record names ([`session`]).
 //! Where a run's directory is stays noted until it is gone ([`last`]), so `--cleanup` finds it.
 //!
 //! Agents never run it on real Tart: its steps are tested here on Linux against `mayfly-fake-tart`
@@ -27,6 +27,7 @@ pub mod pins;
 pub mod redact;
 pub mod registry;
 pub mod report;
+pub mod service;
 pub mod session;
 pub mod volume;
 
@@ -57,7 +58,7 @@ pub struct Options {
     pub all: bool,
     /// `--macos`: the macOS part too.
     pub macos: bool,
-    /// Run the launchd part as this existing, dedicated user.
+    /// The part `service`, which then also starts a VM as this existing, dedicated user.
     pub service_user: Option<String>,
     /// Start without asking.
     pub yes: bool,
@@ -70,7 +71,7 @@ pub struct Options {
 }
 
 impl Options {
-    fn selected(&self) -> Result<Vec<Part>, String> {
+    fn selected(&self) -> Vec<Part> {
         let user = self.service_user.as_deref();
         parts::select(&self.parts, self.all, self.macos, user)
     }
@@ -145,6 +146,8 @@ pub struct Env {
     pub pause: Duration,
     /// How long two running VMs are asked for their job's state at each period.
     pub window: Duration,
+    /// How long is looked whether something launchd ended, or left, stays so.
+    pub quiet: Duration,
     /// Set by Ctrl-C, SIGTERM or SIGHUP, or by a full disk.
     pub interrupt: Arc<AtomicBool>,
     /// `ps`, which says what still runs.
@@ -308,6 +311,7 @@ impl Env {
             out: RefCell::new(Box::new(std::io::stderr())),
             pause: Duration::from_secs(2),
             window: Duration::from_secs(30),
+            quiet: Duration::from_secs(40),
             caller_homes,
             identity: Identity {
                 hostnames,
@@ -364,10 +368,7 @@ pub fn run(options: &Options) -> i32 {
         eprintln!("xtask: hw01: {why}");
         2
     };
-    let parts = match options.selected() {
-        Ok(parts) => parts,
-        Err(why) => return refused(why),
-    };
+    let parts = options.selected();
     if parts.is_empty() && options.cleanup.is_none() {
         return match pins::load(&crate::repo::root().join("tools/hw01/images.toml")) {
             Ok(pins) => {
@@ -403,7 +404,15 @@ pub fn run(options: &Options) -> i32 {
         terminal,
         &mut answers,
         &mut *env.out.borrow_mut(),
-    );
+    )
+    .and_then(|yes| {
+        let service = ready.parts.contains(&Part::Service);
+        if !yes || !service {
+            return Ok(yes);
+        }
+        env.tell(&service::question());
+        parts::confirmed_service(terminal, &mut answers, &mut *env.out.borrow_mut())
+    });
     match answer {
         Ok(true) => {}
         Ok(false) => {
@@ -448,7 +457,7 @@ struct Ready {
 /// cannot be added to, an earlier run that was not cleaned up, too little disk. Pinned by
 /// `tests::should_refuse_a_new_part_when_an_earlier_run_was_not_cleaned_up`.
 fn prepare(env: &Env, options: &Options) -> Result<Ready, String> {
-    let parts = options.selected()?;
+    let parts = options.selected();
     if let Some(why) = &env.no_launchers
         && let Some(part) = parts.iter().find(|part| part.builds_launchers())
     {
@@ -467,7 +476,19 @@ fn prepare(env: &Env, options: &Options) -> Result<Ready, String> {
         .unwrap_or_else(|| env.repo.join("target").join("hw01-report.json"));
     let book = Book::open(path, &images)?;
     let kept = match last::load(&env.last)? {
-        None => None,
+        None => {
+            // its note is the only way to what it left, and a new run writes over it
+            if let Some(Last { run_dir, .. }) = last::noted(&env.last)?
+                && !left_outside(env, &run_dir).is_empty()
+            {
+                return Err(format!(
+                    "the folder of an earlier run, {}, is gone, but not everything it made is. \
+                     First: `cargo xtask hw01 --cleanup`, then start again",
+                    run_dir.display()
+                ));
+            }
+            None
+        }
         Some(Last {
             run_dir,
             kept: true,
@@ -486,6 +507,15 @@ fn prepare(env: &Env, options: &Options) -> Result<Ready, String> {
         }
     };
     let keep_in = options.keep_downloads.then_some(env.keep_parent.as_path());
+    if parts.contains(&Part::Service) {
+        // after the earlier run, whose service would look like the owner's
+        service::free(env)?;
+        let folder = match &kept {
+            Some(kept) => kept.folder.clone(),
+            None => session::run_dir_like(env, keep_in.is_some()),
+        };
+        service::fits(&folder, kept.is_some() || keep_in.is_some())?;
+    }
     let place = match (&kept, keep_in) {
         (Some(kept), _) => kept.folder.as_path(),
         // it may not be there yet
@@ -510,27 +540,90 @@ fn prepare(env: &Env, options: &Options) -> Result<Ready, String> {
     })
 }
 
+/// How to remove by hand what the run in `run_dir`, which is gone, left elsewhere on this Mac.
+fn left_outside(env: &Env, run_dir: &Path) -> Vec<String> {
+    let Ok(id) = session::id_of(run_dir) else {
+        return Vec::new();
+    };
+    let mut steps = service::by_hand(env, run_dir, &id);
+    steps.extend(session::outside(env, run_dir, &id));
+    steps
+}
+
+/// [`clean_up`] when the run's folder is gone, and its record with it: macOS deletes old files from
+/// the temporary directory. mayfly's service and the job that started a VM are removed, which name the
+/// run's folder; anything else that bears the run's name is said. Pinned by
+/// `tests::service::should_remove_the_service_when_the_runs_folder_is_gone` and
+/// `tests::service::should_name_what_else_a_run_left_when_its_folder_is_gone`.
+fn clean_up_outside(env: &Env, run_dir: &Path) -> i32 {
+    let id = match session::id_of(run_dir) {
+        Ok(id) => id,
+        Err(why) => {
+            env.tell(&why);
+            return 2;
+        }
+    };
+    let folder = run_dir.display();
+    let found = !service::by_hand(env, run_dir, &id).is_empty();
+    let service::Left { in_use, other } = service::remove(env, run_dir, None);
+    let mut left = [in_use, other].concat();
+    left.extend(service::unload_vm_job(env, &service::vm_label(&id)).err());
+    left.extend(session::outside(env, run_dir, &id));
+    for left in &left {
+        env.tell(left);
+    }
+    env.tell(&if !left.is_empty() {
+        format!(
+            "the folder of the run, {folder}, is gone. NOT everything it left elsewhere was removed: \
+             what is left is named above. If none of that is the run's, delete {}, and a new part starts",
+            session::quoted(&env.last)
+        )
+    } else if found {
+        format!(
+            "the folder of the run, {folder}, was gone already; the service it had installed is removed"
+        )
+    } else {
+        format!(
+            "nothing to clean up: the folder of the run, {folder}, is gone, and nothing else that \
+             bears its name was found"
+        )
+    });
+    if left.is_empty() {
+        last::forget(&env.last, run_dir);
+    }
+    i32::from(!left.is_empty())
+}
+
 /// `hw01 --cleanup [<run dir>]`: replays an earlier run's record (after a crash, a second Ctrl-C, or
 /// `--keep-downloads`), deleting exactly what it names and what its own homes still hold, then the
 /// directory; prints what it could not delete. Without a directory it is the last run's. Pinned by
 /// `tests::should_delete_what_a_crashed_run_recorded_when_cleanup_replays_it`.
 pub fn clean_up(env: &Env, run_dir: Option<&Path>) -> i32 {
-    let resumed = (|| {
-        let run_dir = match run_dir {
-            Some(run_dir) => run_dir.to_path_buf(),
-            None => match last::load(&env.last)? {
-                Some(last) => last.run_dir,
-                None => return Ok(None),
-            },
-        };
-        Session::resume(env, pins::load(&env.pins)?, &run_dir).map(Some)
-    })();
-    let mut session = match resumed {
-        Ok(Some(session)) => session,
+    let run_dir = match run_dir {
+        Some(run_dir) => Ok(Some(run_dir.to_path_buf())),
+        None => last::noted(&env.last).map(|last| last.map(|last| last.run_dir)),
+    };
+    let run_dir = match run_dir {
+        Ok(Some(run_dir)) => run_dir,
         Ok(None) => {
-            env.tell("nothing to clean up: no earlier run left a folder");
+            env.tell(&format!(
+                "nothing to clean up: {} names no earlier run. After a `cargo clean`, name the run's \
+                 folder: `cargo xtask hw01 --cleanup <folder>`",
+                env.last.display()
+            ));
             return 0;
         }
+        Err(why) => {
+            env.tell(&why);
+            return 2;
+        }
+    };
+    if (run_dir.symlink_metadata()).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return clean_up_outside(env, &run_dir);
+    }
+    let resumed = pins::load(&env.pins).and_then(|pins| Session::resume(env, pins, &run_dir));
+    let mut session = match resumed {
+        Ok(session) => session,
         Err(why) => {
             env.tell(&why);
             return 2;

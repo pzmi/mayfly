@@ -231,6 +231,13 @@ fn below(all: &[Process], pid: u32) -> Vec<Process> {
     found
 }
 
+/// The processes whose command line `ours` takes; `None` when `ps` does not answer.
+pub fn that(ps: &Path, ours: impl Fn(&str) -> bool) -> Option<Vec<Process>> {
+    let mut now = processes(ps)?;
+    now.retain(|process| ours(&process.command));
+    Some(now)
+}
+
 /// Those of `before` that still run, by number and start, as they are now: one with another command
 /// than before may have become another program. `None` when `ps` does not answer.
 pub fn alive(ps: &Path, before: &[Process]) -> Option<Vec<Process>> {

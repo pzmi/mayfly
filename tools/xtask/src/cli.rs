@@ -177,7 +177,8 @@ pub enum Command {
         /// The part `service` too.
         #[arg(long, requires = "service_user")]
         service_mode: bool,
-        /// An existing, dedicated user the part `service` runs a VM as (never created or deleted).
+        /// The part `service`, and a VM in it as this existing, dedicated user (never created or
+        /// deleted).
         #[arg(long, value_name = "USER")]
         service_user: Option<String>,
         /// Start without asking.

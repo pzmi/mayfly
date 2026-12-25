@@ -1,0 +1,17 @@
+# The image `service.toml` names. There is none: no digest, runner or launcher is this one.
+schema = 1
+provider = "tart"
+os = "linux"
+arch = "arm64"
+source = "127.0.0.1:9/mayfly/runner@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+revision = 1
+
+[runner]
+version = "2.330.0"
+sha256 = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+[launcher]
+sha256 = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+
+[capabilities]
+guest_agent = true

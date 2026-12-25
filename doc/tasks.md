@@ -5708,11 +5708,12 @@ where it is answered ("planned": no part does it yet):
 | ES-14 | that a commit calls `fcntl(F_FULLFSYNC)` | by hand (`fs_usage`) |
 | OPS-01C | a missing home; `list` in a new home makes no `vms`, `create` does; two homes; a renamed home and its file identities; a home on an unmounted volume | `homes` |
 | OPS-01C | `tart stop` and `tart exec` on a running VM of a second and of a renamed home; that `tart pull` makes no `vms` | `linux` |
-| OPS-01C | launchd's retries on the mendable exits | `service` (planned) |
+| OPS-01, OPS-01C | `mayfly service install` and `uninstall` under the real launchd; its retries on an exit that may mend, here a taken port; that a `mayflyd` that ended well stays down until `launchctl kickstart` | `service` |
+| DP-07 | that a VM goes on when the launchd job that started its shim is unloaded | `service` |
 | TART-01, DEC-01, DP-07 | the Tart command line, the run lock, the cache, `tart exec`, `install-runner` | `linux`, `macos` |
 | DP-04, DP-07 | the `VmProvider` and `ImageStore` contracts (IC-14 with `macos` too) | `contracts` |
 | SEC-02 | the `SecretProvider` contract and `security -w` | `keychain` |
-| DP-07 | a VM under a launchd daemon of a dedicated user | `service` |
+| DP-07 | a VM under a launchd daemon of a dedicated user | `service --service-user` |
 | IMG-01 | mayfly's own launcher built, put into a guest and answering for it (`guest-launchers`, `launcher-verify`), and installing the runner | `linux`, `macos` |
 | IMG-01 | the store's launcher in a base, and a base with an older one (IC-17, IC-18) | `contracts` |
 | IMG-01 | inherited descriptors, the exec's end, the config's bytes, an agent that is not up | `linux`, `macos` |

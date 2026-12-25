@@ -39,6 +39,7 @@ use super::pins::Pins;
 use super::redact::Redactor;
 use super::registry::Registry;
 use super::report::{Book, CheckResult, Section, State};
+use super::service;
 use super::volume::{self, Left, Mounted};
 
 /// A short `tart` call (`get`, `list`, `set`, `stop`, `delete`).
@@ -82,6 +83,11 @@ pub enum Entry {
         original: Vec<String>,
         added: String,
     },
+    /// mayfly's own service about to be installed for this user, and those of its folders that were
+    /// not there.
+    Service { made: Vec<String> },
+    /// A job of this user about to be loaded, which starts a VM's shim.
+    VmJob { label: String },
     /// A LaunchDaemon about to be installed.
     LaunchDaemon { label: String, plist: String },
     /// A directory outside the run directory, made with `sudo`.
@@ -376,7 +382,7 @@ pub fn is_run_id(id: &str) -> bool {
 }
 
 /// The run's id in the name of `run_dir`, when that is a name a run gives.
-fn id_of(run_dir: &Path) -> Result<String, String> {
+pub(super) fn id_of(run_dir: &Path) -> Result<String, String> {
     let name = run_dir.file_name().unwrap_or_default().to_string_lossy();
     name.strip_prefix(RUN_PREFIX)
         .and_then(|rest| rest.split_once('-'))
@@ -393,7 +399,7 @@ fn id_of(run_dir: &Path) -> Result<String, String> {
 }
 
 /// What a run puts into its directory; `security` and Finder add the names after them.
-const CONTENTS: [&str; 12] = [
+const CONTENTS: [&str; 13] = [
     "home",
     "homes",
     "ic",
@@ -403,6 +409,7 @@ const CONTENTS: [&str; 12] = [
     "logs",
     "record.jsonl",
     "registry",
+    service::FOLDER,
     "user",
     IMAGE,
     KEYCHAIN,
@@ -428,7 +435,7 @@ fn stranger_in(run_dir: &Path, id: &str) -> Result<Option<String>, String> {
 }
 
 /// `path` for a shell, whatever is in it: anyone can make a name in `/private/tmp`.
-fn quoted(path: &Path) -> String {
+pub(super) fn quoted(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
 }
 
@@ -481,6 +488,31 @@ pub fn by_hand(env: &Env, run_dir: &Path, why: &str) -> String {
             )),
         }
     }
+    steps.extend(volume_steps(env, run_dir, &id));
+    let keychain = run_dir.join(KEYCHAIN);
+    if keychain.exists() {
+        steps.push(format!(
+            "delete its keychain: `security delete-keychain '{}'`",
+            keychain.display()
+        ));
+    }
+    steps.extend(service::by_hand(env, run_dir, &id));
+    steps.extend(privileged_steps(&id));
+    steps.push(format!("delete the folder {}", quoted(run_dir)));
+    let steps: Vec<String> = (steps.iter().enumerate())
+        .map(|(n, step)| format!("\n  {}. {step}", n + 1))
+        .collect();
+    format!(
+        "the run in {} cannot be cleaned up by itself: {why}. By hand, in this order:{}\nThen a new run \
+         can start.",
+        run_dir.display(),
+        steps.concat()
+    )
+}
+
+/// How to unmount the volume of the run `id`, if its disk image is attached or that is not known.
+fn volume_steps(env: &Env, run_dir: &Path, id: &str) -> Vec<String> {
+    let mut steps = Vec::new();
     if env.hdiutil.is_some() {
         let mount = env.volumes.join(format!("{VOLUME_PREFIX}{id}"));
         let stop = "if that fails, stop here and start again after a restart of the Mac";
@@ -499,20 +531,19 @@ pub fn by_hand(env: &Env, run_dir: &Path, why: &str) -> String {
             )),
         }
     }
-    let keychain = run_dir.join(KEYCHAIN);
-    if keychain.exists() {
-        steps.push(format!(
-            "delete its keychain: `security delete-keychain '{}'`",
-            keychain.display()
-        ));
-    }
-    let (plist, label) = daemon(&id);
+    steps
+}
+
+/// How to remove what `--service-user` made as root for the run `id`, as far as it is there.
+fn privileged_steps(id: &str) -> Vec<String> {
+    let mut steps = Vec::new();
+    let (plist, label) = daemon(id);
     if Path::new(&plist).exists() {
         steps.push(format!(
-            "remove its service: `sudo launchctl bootout system/{label}; sudo rm -f {plist}`"
+            "remove its LaunchDaemon: `sudo launchctl bootout system/{label}; sudo rm -f {plist}`"
         ));
     }
-    let service = format!("{VOLUME_PREFIX}{id}-service.");
+    let folder = format!("{VOLUME_PREFIX}{id}-service.");
     let tmp = Path::new(PRIVILEGED_PREFIX).parent();
     for entry in tmp
         .and_then(|tmp| fs::read_dir(tmp).ok())
@@ -520,23 +551,56 @@ pub fn by_hand(env: &Env, run_dir: &Path, why: &str) -> String {
         .flatten()
         .flatten()
     {
-        if entry.file_name().to_string_lossy().starts_with(&service) {
+        if entry.file_name().to_string_lossy().starts_with(&folder) {
             steps.push(format!(
-                "remove its service's folder: `sudo rm -rf {}`",
+                "remove its LaunchDaemon's folder: `sudo rm -rf {}`",
                 quoted(&entry.path())
             ));
         }
     }
-    steps.push(format!("delete the folder {}", quoted(run_dir)));
-    let steps: Vec<String> = (steps.iter().enumerate())
-        .map(|(n, step)| format!("\n  {}. {step}", n + 1))
-        .collect();
-    format!(
-        "the run in {} cannot be cleaned up by itself: {why}. By hand, in this order:{}\nThen a new run \
-         can start.",
-        run_dir.display(),
-        steps.concat()
-    )
+    steps
+}
+
+/// What of the run `id`, whose folder `run_dir` is gone, is still on this Mac besides mayfly's
+/// service, and how to remove it. The folder held the record, so only what bears the run's name can be
+/// found, and nothing of it is touched here. Pinned by
+/// `hw01::tests::service::should_name_what_else_a_run_left_when_its_folder_is_gone`.
+pub fn outside(env: &Env, run_dir: &Path, id: &str) -> Vec<String> {
+    // this command may name the folder too
+    let named =
+        |command: &str| command.contains(&format!("hw01-{id}")) && !command.contains("xtask");
+    let mut steps = match child::that(&env.ps, named) {
+        Some(found) => (found.iter())
+            .map(|process| {
+                let (pid, command) = (process.pid, &process.command);
+                format!(
+                    "process {pid} bears the run's name and runs: {command}. If it is that run's, end \
+                     it: `kill {pid}`"
+                )
+            })
+            .collect(),
+        None => vec!["see whether a `tart` of it still runs: `ps` does not answer".to_owned()],
+    };
+    steps.extend(volume_steps(env, run_dir, id));
+    let keychain = run_dir.join(KEYCHAIN).display().to_string();
+    if let Some(security) = &env.security {
+        let args = ["list-keychains", "-d", "user"];
+        let call = Call::new(security, &args, &env.user_env, SHORT);
+        match child::run(&call, &AtomicBool::new(false)) {
+            Ok(done) if done.ok() && !done.out().contains(&keychain) => {}
+            Ok(done) if done.ok() => steps.push(format!(
+                "your keychain search list still names {keychain}, which is gone: `security \
+                 list-keychains -d user` prints the list, and `security list-keychains -d user -s \
+                 <the others>` sets it"
+            )),
+            _ => steps.push(format!(
+                "see whether your keychain search list still names {keychain}: `security \
+                 list-keychains -d user`"
+            )),
+        }
+    }
+    steps.extend(privileged_steps(id));
+    steps
 }
 
 /// The lock of a run, given back when dropped. Closing the file alone would not do it while a child
@@ -575,6 +639,18 @@ fn remove_run_dir(env: &Env, run_dir: &Path) {
     if kept_there.is_ok_and(|parent| run_dir.parent() == Some(&parent)) {
         let _only_when_empty = fs::remove_dir(&env.keep_parent);
     }
+}
+
+/// A folder [`Session::create`] could make, for how long its path is.
+pub fn run_dir_like(env: &Env, keep: bool) -> PathBuf {
+    let parent = if keep {
+        &env.keep_parent
+    } else {
+        &env.temp_parent
+    };
+    // `keep_parent` may not be there yet
+    let real = parent.canonicalize().unwrap_or_else(|_| parent.clone());
+    real.join(format!("{RUN_PREFIX}{}-XXXXXX", env.run_id))
 }
 
 impl<'e> Session<'e> {
@@ -1493,6 +1569,18 @@ impl<'e> Session<'e> {
             .collect())
     }
 
+    /// Unloads and deletes mayfly's own service, if this run installed it; what of it is left. Asked
+    /// again it finds nothing.
+    pub fn remove_service(&self) -> service::Left {
+        let made = self.record.iter().rev().find_map(|entry| match entry {
+            Entry::Service { made } => Some(made),
+            _ => None,
+        });
+        made.map_or_else(service::Left::default, |made| {
+            service::remove(self.env, &self.run_dir, Some(made))
+        })
+    }
+
     /// Deletes exactly what the record names, newest first; then stops and deletes what a
     /// contract suite left in the run's own homes (reported, since the record does not name it),
     /// then removes the run directory. With `keep_images` the pinned images that were pulled stay,
@@ -1505,7 +1593,16 @@ impl<'e> Session<'e> {
         self.step("cleanup");
         let mut leftovers = Vec::new();
         let entries: Vec<Entry> = self.record.iter().rev().cloned().collect();
+        let service::Left { mut in_use, other } = self.remove_service();
+        leftovers.extend(other);
         for entry in &entries {
+            if let Entry::VmJob { label } = entry {
+                if !service::is_vm_label(label) {
+                    leftovers.push(format!("job {label}: no run made it; left alone"));
+                } else if let Err(why) = service::unload_vm_job(self.env, label) {
+                    in_use.push(why);
+                }
+            }
             if let Entry::LaunchDaemon { label, plist } = entry {
                 let own = label.strip_prefix("dev.mayfly.hw01.").is_some_and(|id| {
                     is_run_id(id) && (plist, label) == (&daemon(id).0, &daemon(id).1)
@@ -1724,13 +1821,14 @@ impl<'e> Session<'e> {
                 .filter(|home| RUNNING.iter().any(|name| home.ends_with(name)))
                 .cloned(),
         );
-        let mut used = self.still_used(&homes);
-        used.extend(further.err());
-        if !used.is_empty() {
-            leftovers.extend(used);
+        in_use.extend(self.still_used(&homes));
+        in_use.extend(further.err());
+        if !in_use.is_empty() {
+            leftovers.extend(in_use);
             // a service that is still there would start its VM again
-            let service = |e: &Entry| matches!(e, Entry::LaunchDaemon { plist, .. } if Path::new(plist).exists());
-            let way_out = if entries.iter().any(service) {
+            let daemon = |e: &Entry| matches!(e, Entry::LaunchDaemon { plist, .. } if Path::new(plist).exists());
+            let again = service::starts_again(self.env, &self.run_dir);
+            let way_out = if again || entries.iter().any(daemon) {
                 String::new()
             } else {
                 format!(

@@ -88,8 +88,11 @@ fn script(path: &Path, text: &str) {
 }
 
 /// The programs a run uses besides `tart`, as scripts. `tart` is the fake, unless its `TART_HOME` is
-/// not in the run's folder or on its volume: then nothing runs, and `strays` names the call.
-fn programs(root: &Path) {
+/// not in the run's folder or on its volume: then nothing runs, and `strays` names the call. They
+/// pass a coverage run's `LLVM_PROFILE_FILE` on themselves, since what starts them may give them an
+/// environment of its own: the run, or a job of launchd. Pinned by
+/// `should_pass_the_profile_file_on_when_the_stand_in_starts_with_an_empty_environment`.
+fn programs(root: &Path, fake: &Path, profile: Option<&str>) {
     let scripts = [
         (
             "tart",
@@ -214,16 +217,20 @@ echo 'test append::tests::x ... hw01-case journal-commit-cost pass {"commits_eac
     ];
     let bin = root.join("bin");
     std::fs::create_dir(&bin).expect("bin");
+    let pass_on = profile.map_or_else(String::new, |file| {
+        format!("export LLVM_PROFILE_FILE='{file}'")
+    });
     for (name, body) in scripts {
         let text = format!(
             "#!/bin/sh
 ROOT='{}'
 FAKE='{}'
+{pass_on}
 echo \"$0 $*\" >> \"$ROOT/calls\"
 {body}
 ",
             root.display(),
-            fake_tart().display()
+            fake.display()
         );
         script(&bin.join(name), &text);
     }
@@ -264,7 +271,8 @@ impl World {
         }
         let root = dir.path().canonicalize().expect("a real path");
         std::fs::create_dir(root.join("volumes")).expect("volumes");
-        programs(&root);
+        let profile = std::env::var("LLVM_PROFILE_FILE").ok();
+        programs(&root, &fake_tart(), profile.as_deref());
         Self {
             dir,
             root,
@@ -338,6 +346,7 @@ impl World {
             out: RefCell::new(Box::new(std::io::sink())),
             pause: std::time::Duration::ZERO,
             window: std::time::Duration::ZERO,
+            quiet: std::time::Duration::ZERO,
             caller_homes: vec![self.caller_home.clone()],
             identity,
             user_env: vec![("PATH".into(), "/usr/bin:/bin".into())],
@@ -493,6 +502,31 @@ fn status(report: &Value, id: &str) -> (String, String) {
     )
 }
 
+/// Else an instrumented fake writes its profile into the working folder of whoever started it, which
+/// only the stage `coverage` sees.
+#[test]
+fn should_pass_the_profile_file_on_when_the_stand_in_starts_with_an_empty_environment() {
+    // given: `env` in the fake's place
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().canonicalize().expect("a real path");
+    programs(&root, Path::new("/usr/bin/env"), Some("/profiles/%p"));
+
+    // when
+    let done = Command::new(root.join("bin/tart"))
+        .env_clear()
+        .env("TART_HOME", root.join("tmp/mayfly-hw01-0a1b2c3d/home"))
+        .output()
+        .expect("run the stand-in");
+
+    // then
+    let said = String::from_utf8_lossy(&done.stdout);
+    assert!(
+        said.lines()
+            .any(|line| line == "LLVM_PROFILE_FILE=/profiles/%p"),
+        "{done:?}"
+    );
+}
+
 #[test]
 fn should_refuse_to_start_when_the_system_is_not_macos() {
     // given
@@ -621,6 +655,17 @@ fn should_stop_and_clean_up_when_the_disk_would_get_full() {
     }
 }
 
+/// A `ps` that shows only `command`: every crashed run of these tests has the same id, and tests that
+/// run at the same time start programs that bear it.
+fn ps(world: &World, command: &str) -> PathBuf {
+    let ps = world.root.join("bin/ps");
+    script(
+        &ps,
+        &format!("#!/bin/sh\necho '4711 1 S Thu Dec 25 10:00:00 2026 {command}'\n"),
+    );
+    ps
+}
+
 #[test]
 fn should_keep_the_folder_when_a_home_cannot_be_listed() {
     // given: a home whose VMs Tart does not say
@@ -643,7 +688,9 @@ fn should_keep_the_folder_when_a_home_cannot_be_listed() {
     let refused = super::prepare(&env, &part).is_err();
     let spare = world.root.join("spare");
     std::fs::rename(&run_dir, &spare).expect("the folder gone, as by hand");
+    let real = std::mem::replace(&mut env.ps, ps(&world, "/sbin/launchd"));
     let next = super::prepare(&env, &part).map(|_| ());
+    env.ps = real;
     std::fs::rename(&spare, &run_dir).expect("the folder back");
     env.tart = good;
     let again = super::clean_up(&env, None);
@@ -1468,7 +1515,11 @@ fn should_keep_only_the_images_for_the_next_run_when_asked_to() {
 fn should_name_each_command_first_when_it_uses_sudo() {
     // given: a sudo that notes its arguments and makes what `mktemp` would
     let world = World::new();
-    let mut env = world.env("", Identity::default(), None);
+    let identity = Identity {
+        home: Some(world.root.join("owner").display().to_string()),
+        ..Identity::default()
+    };
+    let mut env = world.env("", identity, None);
     let sudo = world.root.join("bin/sudo");
     let text = format!(
         "#!/bin/sh\necho \"$*\" >> '{}/sudo.log'\n[ \"$2\" != mktemp ]\n",
@@ -1490,11 +1541,15 @@ fn should_name_each_command_first_when_it_uses_sudo() {
     assert_eq!(ran.len(), 2, "{log}");
     assert_eq!(ran[0], "-v");
     let said = world.said.borrow();
-    assert_eq!(said.len(), 2, "{said:?}");
-    assert!(said[0].contains("password"), "{said:?}");
+    assert_eq!(said.len(), 3, "{said:?}");
+    assert!(
+        said[0].contains("`sudo launchctl bootout system/"),
+        "{said:?}"
+    );
+    assert!(said[1].contains("password"), "{said:?}");
     let command = ran[1].strip_prefix("-n ").expect("never asks by itself");
     assert_eq!(
-        said[1],
+        said[2],
         format!("sudo, to make the service's folder: {command}")
     );
     assert_eq!(status(&outcome.report, "launchd-service-mode").0, "fail");
@@ -1816,7 +1871,10 @@ fn should_say_exactly_what_to_delete_when_a_run_cannot_be_replayed() {
     // when
     let code = super::clean_up(&env, None);
     let there = home.is_dir();
+    env.ps = ps(&world, "/sbin/launchd");
     std::fs::remove_dir_all(&run_dir).expect("deleted by hand");
+    let early = super::prepare(&env, &world.only(&[Part::Homes])).map(|_| ());
+    std::fs::remove_file(world.root.join("attached")).expect("unmounted by hand");
     let after = super::prepare(&env, &world.only(&[Part::Homes])).map(|_| ());
 
     // then
@@ -1838,6 +1896,7 @@ fn should_say_exactly_what_to_delete_when_a_run_cannot_be_replayed() {
     .collect();
     assert_eq!(steps.len(), 3, "{text}");
     assert!(steps.is_sorted(), "{text}");
+    assert!(early.is_err(), "its disk image is still attached");
     assert_eq!(after, Ok(()), "that was all there was to do");
 }
 
@@ -1899,6 +1958,9 @@ fn should_touch_nothing_foreign_when_the_record_names_it() {
             label: "dev.mayfly.hw01.0a1b2c3d".to_owned(),
             plist: keychain.display().to_string(),
         },
+        Entry::VmJob {
+            label: "com.example.somebodys".to_owned(),
+        },
         Entry::Volume {
             mount: env
                 .volumes
@@ -1919,6 +1981,8 @@ fn should_touch_nothing_foreign_when_the_record_names_it() {
     // then
     assert_eq!(code, 1);
     assert!(!world.root.join("foreign.log").exists(), "nothing was run");
+    let calls = std::fs::read_to_string(world.root.join("calls")).unwrap_or_default();
+    assert!(!calls.contains("bootout"), "{calls}");
     assert!(!world.root.join("hdiutil.log").exists(), "nor asked");
     assert!(keychain.exists());
     world.assert_clean();
@@ -2652,3 +2716,5 @@ fn should_not_say_that_a_pull_makes_no_vms_when_the_image_was_kept() {
     let _cleaned = super::clean_up(&env, None);
     world.assert_clean();
 }
+
+mod service;

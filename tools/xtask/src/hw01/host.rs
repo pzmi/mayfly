@@ -26,7 +26,7 @@ const BUILD: Duration = Duration::from_secs(3600);
 const CARGO_OUTPUT: usize = 4 << 20;
 
 /// `launchctl print`'s status for a job launchd does not hold, as `mayfly service` takes it.
-const NO_SUCH_JOB: i32 = 113;
+pub(super) const NO_SUCH_JOB: i32 = 113;
 
 /// Runs every check of the part.
 pub fn checks(s: &mut Session<'_>) {
@@ -55,7 +55,7 @@ fn tart_version(s: &mut Session<'_>) {
 
 /// Runs `cargo args…`; when it fails, what it said last. Pinned by
 /// `hw01::tests::should_report_the_error_when_cargo_fails_after_many_lines`.
-fn cargo(
+pub(super) fn cargo(
     s: &Session<'_>,
     args: &[&str],
     env: Option<(&str, &Path)>,

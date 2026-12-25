@@ -471,3 +471,86 @@ fn should_name_the_installed_socket_when_the_configurations_does_not_answer() {
     assert_eq!(named.status.code(), Some(69), "{}", stderr(&named));
     assert!(!stderr(&named).contains("on record"), "{}", stderr(&named));
 }
+
+/// Every file below `folder`, by its path in it.
+fn files(folder: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(next) = folders.pop() {
+        for entry in std::fs::read_dir(&next).expect("a folder") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                let path = path.strip_prefix(folder).expect("below it");
+                found.push(path.display().to_string());
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn should_leave_only_the_files_hw01_removes_when_the_service_is_gone() {
+    // given: the service as the part `service` of `cargo xtask hw01` installs it, over the fake `tart`
+    let service = Service::new();
+    let folder = service.dir.path();
+    let templates = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/hw01");
+    for (from, to) in [
+        ("service.toml", "config.toml"),
+        ("service-image.toml", "image.toml"),
+    ] {
+        let held = std::fs::read_to_string(templates.join(from))
+            .expect("the template")
+            .replace("@SVC@", &folder.display().to_string())
+            .replace("@METRICS@", "0");
+        write(&folder.join(to), &held, 0o600);
+    }
+    write(&folder.join("app.pem"), "no key\n", 0o600);
+    std::fs::create_dir(folder.join("s")).expect("the state directory");
+    set_mode(&folder.join("s"), 0o700);
+    let profile = Path::new(env!("CARGO_BIN_EXE_mayflyd")).parent();
+    let fake = profile.expect("the profile's folder").join("tart");
+    std::fs::copy(&fake, folder.join("bin/tart")).expect("`cargo build -p mayfly-fake-tart`");
+
+    // when
+    let (code, said) = service.install(false);
+    let mut mayflyd = std::process::Command::new(env!("CARGO_BIN_EXE_mayflyd"))
+        .env_clear()
+        .env("PATH", folder.join("bin"))
+        .env("HOME", folder.join("home"))
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
+        .args(arguments(&service.plist()))
+        .arg("--guest-launchers")
+        .arg(folder.join(mayfly_composition::guest_launchers::FOLDER))
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("start mayflyd");
+    let mut ready = String::new();
+    let mut stdout = std::io::BufReader::new(mayflyd.stdout.take().expect("stdout"));
+    let read = std::io::BufRead::read_line(&mut stdout, &mut ready);
+    let _ended = mayflyd.kill().and_then(|()| mayflyd.wait());
+    let installed = files(&folder.join("home"));
+    let removed = service.uninstall();
+    let left = files(&folder.join("home"));
+
+    // then: a file more is one more for hw01's `Places` (tools/xtask/src/hw01/service.rs) and for
+    // doc/hw01.md. The log, which launchd makes, is not here
+    assert_eq!(code, 0, "{said}");
+    assert!(
+        read.is_ok() && ready.starts_with("mayflyd ready "),
+        "{ready}"
+    );
+    assert_eq!(
+        installed,
+        [
+            "Library/Application Support/mayfly/places.json",
+            "Library/Application Support/mayfly/places.lock",
+            "Library/Application Support/mayfly/service.json",
+            "Library/LaunchAgents/io.github.pzmi.mayfly.plist",
+        ]
+    );
+    assert_eq!(removed.0, 0, "{}", removed.1);
+    assert_eq!(left, installed[..2]);
+}

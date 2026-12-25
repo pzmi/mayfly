@@ -23,7 +23,7 @@ use super::session::{
     BOOT, CLONE, Entry, KEYCHAIN, PRIVILEGED_PREFIX, SHORT, Session, TRANSFER, daemon,
     is_missing_vm, json,
 };
-use super::{homes, host, jobs};
+use super::{homes, host, jobs, service};
 
 /// The Tart release this checkout supports (TART-01).
 pub(super) const TART_VERSION: &str = "2.41.1";
@@ -233,6 +233,9 @@ pub fn all(s: &mut Session<'_>, parts: &[Part], service_user: Option<&str>) {
         if s.interrupted() {
             return;
         }
+        if *part == Part::Service {
+            s.say(&service::undo(s.env, service_user.is_some()));
+        }
         s.begin(*part);
         match part {
             Part::Host => host::checks(s),
@@ -276,11 +279,14 @@ pub fn all(s: &mut Session<'_>, parts: &[Part], service_user: Option<&str>) {
                 macos_checks(s, &pulled, &launchers);
             }
             Part::Service => {
+                let launchers = shared.launchers(s);
+                service::checks(s, &launchers);
                 let pulled = shared.pulled(s);
                 let base = shared.base.take().unwrap_or_else(|| {
                     let base = s.vm("linux");
                     pulled.and_then(|p| s.clone_vm(&p.reference, &base, &[]).map(|_| base))
                 });
+                service::vm_outlives_its_job(s, &base);
                 service_mode(s, service_user, &base);
             }
         }
