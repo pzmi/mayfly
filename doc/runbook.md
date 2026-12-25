@@ -437,6 +437,20 @@ with every new pin. To remove one by hand, only when no pool uses its digest and
 does: `TART_HOME='<tart_home>' tart list --source oci`, then
 `TART_HOME='<tart_home>' tart delete '<repository>@sha256:<digest>'`, the exact reference.
 
+## An image's placement is `failed`
+
+`mayfly status` does not say why yet; the log of the data plane does, in one line for each try
+(`crates/mayfly-adapter-tart/tests/tart/images/hangs.rs`). `timed_out=true` means a time limit ran out
+in that step, `false` that it was refused.
+
+- **`image_not_pulled`**: `step` is `manifest` (the registry did not give the pinned manifest),
+  `layout` (not an image mayfly can check), `tart_pull`, `content` (what was pulled is not what the
+  manifest names) or `record` (mayfly's own list could not be written).
+- **`base_not_made`**: `step` is `check` (refused before anything was made: a name, a pin or the pulled
+  image does not fit), `look` (Tart did not answer), `clone`, `prove` (the clone's own MAC), `content`,
+  `boot`, `launcher` (`base_launcher_refused`, right before it, says more), `install_runner`, `stop`,
+  `record`, `look_again` or `fingerprint`.
+
 ## The log says `image_bases_stale`
 
 <!-- Pinned by:

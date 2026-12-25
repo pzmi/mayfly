@@ -15,13 +15,12 @@ use mayfly_testkit_shared::poll::wait_until;
 
 use super::*;
 use crate::images::real::{self, RUNNER_DIR};
-use crate::support::ready_entry;
+use crate::support::{PATIENT, ready_entry};
 
 /// The launcher's own files in a guest.
 const STATE: &str = "usr/local/var/mayfly/state";
 
-/// Long enough for a loaded machine; a passing test never waits this long.
-const LONG: Duration = Duration::from_secs(60);
+const LONG: Duration = PATIENT;
 
 /// The contract's world over guests that run the real launcher. What a case asks of the launcher or
 /// the runner it arranges in the guest's files; the rest is [`FakeTartGuests`]'s.

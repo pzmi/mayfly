@@ -184,6 +184,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | FND-04 | CI, security and supply-chain workflows | FND-02 | sonnet | ⛳ |
 | FND-05 | nextest profiles, testkit poll helper, coverage stage | FND-04 | sonnet | |
 | FND-05G | Make the test that runs all of `cargo xtask architecture` faster | FND-05 | sonnet | |
+| FND-05H | A real guest's tests wait patiently, and a failed build names its step | FND-05, IMG-01 | opus | |
 | FND-06 | Formal toolchain: Quint and Apalache pins, `formal` stages | FND-04 | sonnet | |
 | FND-07 | ADR parser: `Rejected` status and decider annotations | FND-02 | haiku | |
 | FND-07M | Pause the native macOS CI job behind a repository switch | FND-04 | sonnet | |
@@ -341,6 +342,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | IMG-04 | Variables for the runner's environment, `runner.env`, if HW-02 shows the need | IMG-01, HW-02 | sonnet | |
 | IMG-05 | A stale base is replaced by one built beside it | IMG-01, OPS-01C | opus | |
 | IMG-06 | The launcher closes descriptors the guest's agent leaks, if HW-01 finds any | IMG-01, HW-01 | opus | |
+| IMG-09 | Why an image isn't ready, in `status` | IMG-01, CP-31 | opus | |
 | OPS-03 | Release workflow: macOS binaries, checksums, provenance, SBOM | FND-04, OPS-01, CP-11 | sonnet | ⛳ |
 | OPS-04 | Runbooks and operator docs | OPS-01, VER-04 | haiku | |
 | OPS-05 | Watchdog, heartbeat metric, distinct exit codes | RT-02, RT-04 | sonnet | |
@@ -426,6 +428,14 @@ nextest's 120 s limit on a loaded machine, and over it once. The other tests of
 fixture once, or split the test, so that no part comes near the limit.
 Accept: every fixture and the repository are still checked in `check` and by the coverage run; the
 limit in `.config/nextest.toml` is unchanged; the time before and after is in the commit.
+
+#### FND-05H A real guest's tests wait patiently, and a failed build names its step
+Cites: ver §2, ADR 0087, ADR 0097. Two tests over real launchers failed on a machine at load 14 to 16,
+as the world lifted one limit of the many it uses: a call of Tart had 2 s, a start 3 s. Which of them
+ran out nothing said, since the store logged a reason for the launcher alone.
+Accept: a world of real programs has limits no passing test reaches, and the limits of production are
+unchanged; `base_not_made` and `image_not_pulled` name the step and whether a limit ran out; a test
+hangs each step and shows that `Definite` is answered only when the base was seen to be gone.
 
 #### FND-06 Formal toolchain
 Cites: ver §6, D10, D15. `formal/package.json` + lockfile pinning Quint; Apalache pinned with
@@ -5318,6 +5328,19 @@ dependency whose `close` is safe to call but sound only before the program opens
 Accept: contract tests with low, high and many leaked descriptors, none of them open in the runner; no
 second replacement; no bash; the config nowhere but in the pipe and the runner; an amendment of ADR
 0097 for the owner.
+
+#### IMG-09 Why an image isn't ready, in `status`
+Cites: plan §3.3, §5.2, §11, `doc/event-store.md` §6, FND-05H, CP-31. `mayfly status` and `doctor` say
+only `failed` of an image that could not be placed; the reason is a line in the log of the data plane,
+`image_not_pulled` or `base_not_made`. It is the first thing a new user runs into. The refusal carries
+an optional reason: the step, from a bounded set of words, and whether a limit ran out. It goes from
+the data plane through the protocol and the placement's event to the projection, and `status` and
+`doctor` show it, with the log's event to look for. A placement that is tried again (CP-31) shows the
+same reason and when the next try is. An older build ignores the field, so one commit is enough. Not a
+release blocker, but done before the text of the first release is written.
+Accept: each step's reason seen in `status --json` and in `doctor` over fake-tart, and an unknown word
+from a newer build shown as it is; goldens for the event with and without the reason; the text of the
+runbook.
 
 #### OPS-02 Image manifest
 Cites: plan §8, OPS. Manifest schema (`schema`, provider, OS, arch, digest-pinned source, runner

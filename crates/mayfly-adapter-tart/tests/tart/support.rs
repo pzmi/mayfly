@@ -55,6 +55,10 @@ pub fn sibling(name: &str) -> PathBuf {
     path
 }
 
+/// Longer than any call takes on a loaded machine: a test that passes never waits this long.
+#[cfg(target_os = "linux")]
+pub const PATIENT: Duration = Duration::from_secs(60);
+
 /// Deadlines short enough for a hang case to end quickly, long enough for the fake.
 pub fn deadlines() -> Deadlines {
     let call = Duration::from_secs(2);
@@ -163,11 +167,32 @@ impl LinkedDir {
 /// failed test or not.
 pub struct Fake {
     pub dir: LinkedDir,
+    /// The limits of the adapters over it.
+    limits: Deadlines,
     /// Ends its VMs with this process, however it ends.
     _leash: std::fs::File,
 }
 
 impl Fake {
+    /// A fake whose adapters wait [`PATIENT`] for a call: for a world whose guests run real programs,
+    /// in which no call hangs.
+    #[cfg(target_os = "linux")]
+    pub fn patient() -> Self {
+        let mut fake = Self::new();
+        fake.limits = Deadlines {
+            probe: PATIENT,
+            list: PATIENT,
+            get: PATIENT,
+            clone: PATIENT,
+            set: PATIENT,
+            start: PATIENT,
+            stop: PATIENT,
+            delete: PATIENT,
+            settle: PATIENT,
+        };
+        fake
+    }
+
     pub fn new() -> Self {
         let dir = LinkedDir::new();
         let home = dir.path().join("tart-home");
@@ -175,7 +200,11 @@ impl Fake {
         std::fs::set_permissions(&home, std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .expect("a private tart home");
         let leash = mayfly_testkit_shared::world::leash(&home).expect("the leash");
-        Self { dir, _leash: leash }
+        Self {
+            dir,
+            limits: deadlines(),
+            _leash: leash,
+        }
     }
 
     pub fn home(&self) -> PathBuf {
@@ -187,7 +216,10 @@ impl Fake {
     }
 
     pub fn config(&self) -> TartConfig {
-        config(&self.home(), &self.shims())
+        TartConfig {
+            deadlines: self.limits,
+            ..config(&self.home(), &self.shims())
+        }
     }
 
     /// The record of the bases this deployment owns.
@@ -197,7 +229,7 @@ impl Fake {
 
     /// A provider over this fake and its record.
     pub fn provider(&self) -> TartProvider {
-        provider_at(self.dir.path())
+        TartProvider::new(self.config(), self.records())
     }
 
     /// Makes `name` a base this deployment owns: a local VM recorded `Ready` with the MAC,

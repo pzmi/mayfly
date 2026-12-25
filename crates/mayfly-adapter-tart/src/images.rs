@@ -108,6 +108,45 @@ pub struct ImageDeadlines {
     pub halt: Duration,
 }
 
+/// A pull or a materialisation that failed: at which step, what that means, and whether a limit ran
+/// out there. What it means can be `Definite` all the same: a base is known not to be there once a
+/// complete listing no longer names it, whatever ended its making. So the log says both, in
+/// `image_not_pulled` and `base_not_made`. Pinned by
+/// `tests/tart/images/hangs.rs::should_say_that_no_base_is_there_only_when_that_was_seen` and
+/// `tests/tart/images/hangs.rs::should_say_that_the_pull_ran_out_of_time_when_it_hangs`.
+struct Failed {
+    step: &'static str,
+    err: VmError,
+    timed_out: bool,
+}
+
+impl Failed {
+    /// An effect of `step` failed.
+    fn at(step: &'static str) -> impl Fn(VmError) -> Self {
+        move |err| Self {
+            step,
+            err,
+            timed_out: err == VmError::Ambiguous(Ambiguity::Deadline),
+        }
+    }
+
+    /// Tart did not answer a question before anything was made.
+    fn read(err: &CallError) -> Self {
+        Self {
+            step: "look",
+            err: before_effect(err),
+            timed_out: matches!(err, CallError::TimedOut),
+        }
+    }
+}
+
+impl From<VmError> for Failed {
+    /// Refused before anything was made.
+    fn from(err: VmError) -> Self {
+        Self::at("check")(err)
+    }
+}
+
 /// The image store's configuration beside the Tart adapter's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageConfig {
@@ -427,6 +466,12 @@ impl<M: ManifestSource> TartImageStore<M> {
             .map_err(|_| VmError::Definite)
     }
 
+    /// [`Self::local_names`], and whether the listing ran out of time.
+    async fn names_read(&self) -> Result<BTreeSet<String>, Failed> {
+        let listed = self.tart.list().await.map_err(|err| Failed::read(&err))?;
+        Ok(listed.into_iter().map(|entry| entry.name).collect())
+    }
+
     /// Whether the record of a base whose VM is not listed may be dropped: the home's epoch
     /// floor file reads, and `vms` reads or is missing. The file proves the disk is there: an
     /// unmounted one leaves a bare folder, where a `vms` may have been made, and [`FloorFile`]
@@ -613,25 +658,35 @@ impl<M: ManifestSource> TartImageStore<M> {
         version: &str,
         sha256: &str,
         launcher: Option<(RunnerPlatform, &GuestLauncher)>,
-    ) -> Result<(), VmError> {
+    ) -> Result<(), Failed> {
         let name = base.as_str();
         let dir = vm_dir(self.home(), name);
         let (clone_dir, cache, layout) = (dir.clone(), self.cache_dir(digest), layout.clone());
         blocking(move || verify::check_image(&clone_dir, &layout, Some(&cache)))
             .await
-            .map_err(|_| VmError::Definite)?;
-        let run_id = self.booter.boot(ShimTarget::Base(base.clone())).await?;
+            .map_err(|_| Failed::at("content")(VmError::Definite))?;
+        let booted = self.booter.boot(ShimTarget::Base(base.clone())).await;
+        let run_id = booted.map_err(Failed::at("boot"))?;
         let within = self.images.deadlines.launcher;
         let poll = self.images.agent_poll;
         let launchable = match launcher {
             Some((platform, launcher)) => {
-                install_launcher(&self.tart, name, platform, launcher, within, poll).await
+                install_launcher(&self.tart, name, platform, launcher, within, poll)
+                    .await
+                    .map_err(|(err, timed_out)| Failed {
+                        step: "launcher",
+                        err,
+                        timed_out,
+                    })
             }
             None => Ok(()),
         };
         let launcher = launcher.map(|(_, launcher)| launcher);
         let installed = match launchable {
-            Ok(()) => self.install(name, version, sha256).await,
+            Ok(()) => self
+                .install(name, version, sha256)
+                .await
+                .map_err(Failed::at("install_runner")),
             Err(err) => Err(err),
         };
         let halted = self
@@ -639,27 +694,235 @@ impl<M: ManifestSource> TartImageStore<M> {
             .halt(name, &run_id, self.images.deadlines.halt)
             .await;
         installed?;
-        halted?;
+        halted.map_err(Failed::at("stop"))?;
         self.booter.forget_shim(name);
         self.set_state(name, |entry| {
             entry.state = BaseState::Verifying;
             entry.launcher_revision = launcher.map(GuestLauncher::revision);
             entry.launcher_sha256 = launcher.map(|l| l.sha256().to_owned());
-        })?;
+        })
+        .map_err(Failed::at("record"))?;
         let record = self.bases.read().map_err(|_| VmError::Definite)?;
         let entry = record.bases.get(name).ok_or(VmError::Definite)?;
         match self.tart.get(name).await {
             Ok(Some(info)) if !info.running && identity_holds(entry, &info, self.home(), name) => {}
-            Ok(_) => return Err(VmError::Ambiguous(Ambiguity::ProcessLost)),
-            Err(err) => return Err(after_effect(&err)),
+            Ok(_) => {
+                return Err(Failed::at("look_again")(VmError::Ambiguous(
+                    Ambiguity::ProcessLost,
+                )));
+            }
+            Err(err) => return Err(Failed::at("look_again")(after_effect(&err))),
         }
         let print = blocking(move || verify::fingerprint(&dir).ok_or(()))
             .await
-            .map_err(|_| VmError::Ambiguous(Ambiguity::ProcessLost))?;
+            .map_err(|_| Failed::at("fingerprint")(VmError::Ambiguous(Ambiguity::ProcessLost)))?;
         self.set_state(name, |entry| {
             entry.state = BaseState::Ready;
             entry.final_fingerprint = Some(print);
         })
+        .map_err(Failed::at("record"))
+    }
+
+    /// [`ImageStore::pull`], and the step it failed at.
+    async fn fetch(&self, digest: &ImageDigest) -> Result<(), Failed> {
+        let flight = self.flight(digest);
+        let _flight = flight.lock().await;
+        let record = self.bases.read().map_err(|_| VmError::Definite)?;
+        let kept = self
+            .bases
+            .manifest(digest)
+            .is_some_and(|raw| matches(&raw, digest));
+        if kept && self.image_current(&record, digest) {
+            return Ok(());
+        }
+        let raw = self
+            .manifests
+            .fetch(&self.images.repository, digest)
+            .await
+            .map_err(|_| Failed::at("manifest")(VmError::Definite))?;
+        if !matches(&raw, digest) {
+            return Err(Failed::at("manifest")(VmError::Definite));
+        }
+        let layout = verify::layout(&raw).map_err(|_| Failed::at("layout")(VmError::Definite))?;
+        let reference = self.reference(digest);
+        for _ in 0..PULL_TRIES {
+            self.tart
+                .pull(&reference, self.images.deadlines.pull)
+                .await
+                .map_err(|err| Failed::at("tart_pull")(effect_failed(&err)))?;
+            if let Some(files) = self.verify_cache(digest, &layout).await {
+                let signature = Signature {
+                    policy: self.images.signature,
+                    result: SignatureResult::NotChecked,
+                };
+                let entry = ImageEntry {
+                    source_ref: reference.clone(),
+                    files,
+                    signature,
+                };
+                return self
+                    .bases
+                    .keep_manifest(digest, &raw)
+                    .and_then(|()| {
+                        self.bases
+                            .update(|record| record.images.insert(digest.clone(), entry))
+                    })
+                    .map(drop)
+                    .map_err(|_| Failed::at("record")(VmError::Ambiguous(Ambiguity::ProcessLost)));
+            }
+            self.discard_entry(digest).await;
+        }
+        Err(Failed::at("content")(VmError::Definite))
+    }
+
+    /// [`ImageStore::materialise`], and the step it failed at.
+    async fn make(
+        &self,
+        digest: &ImageDigest,
+        base: &BaseName,
+        runner_version: &str,
+    ) -> Result<(), Failed> {
+        if base_name(digest, runner_version).as_ref() != Some(base) {
+            return Err(VmError::Definite.into());
+        }
+        let pins = self
+            .images
+            .runners
+            .get(runner_version)
+            .ok_or(VmError::Definite)?
+            .clone();
+        let name = base.as_str();
+        let _held = self.bases.hold(name).await;
+        self.settle(name).await?;
+        let record = self.bases.read().map_err(|_| VmError::Definite)?;
+        if let Some(entry) = record.bases.get(name) {
+            // The twelve digits in the name are only a name: another digest is a collision.
+            if entry.source_digest != *digest {
+                return Err(VmError::Definite.into());
+            }
+            match entry.state {
+                BaseState::Ready if entry.runner_version == runner_version => {
+                    match self.tart.get(name).await {
+                        Ok(Some(info)) => {
+                            return match ready_for_clone(entry, &info, self.home(), name) {
+                                Ok(()) => Ok(()),
+                                Err(NotCloneable::NotReady) => Err(VmError::Definite.into()),
+                                Err(NotCloneable::Changed(reason)) => {
+                                    proof::quarantine(&self.bases, name, reason);
+                                    Err(VmError::Definite.into())
+                                }
+                            };
+                        }
+                        // Gone, as a complete listing says: deleted by hand, or left in another
+                        // `TART_HOME`. Built anew below, over this entry (IC-16).
+                        Ok(None)
+                            if !self.names_read().await?.contains(name)
+                                && self.may_forget().await =>
+                        {
+                            self.booter.forget_shim(name);
+                        }
+                        Ok(None) => return Err(VmError::Definite.into()),
+                        Err(err) => return Err(Failed::read(&err)),
+                    }
+                }
+                BaseState::Reserved => {}
+                _ => return Err(VmError::Definite.into()),
+            }
+        }
+        let raw = self.bases.manifest(digest).ok_or(VmError::Definite)?;
+        let layout = verify::layout(&raw).map_err(|_| VmError::Definite)?;
+        let flight = self.flight(digest);
+        let pulled = flight.lock().await;
+        if !self.image_current(&record, digest) {
+            return Err(VmError::Definite.into());
+        }
+        let names = self.names_read().await?;
+        if names.contains(name) {
+            return Err(VmError::Definite.into());
+        }
+        let listed = self.may_prune().await.then_some(names);
+        // The image's guest selects the runner package: nothing is created without its pin.
+        let config = self.cache_dir(digest).join(verify::CONFIG_FILE);
+        let guest = blocking(move || std::fs::read(config).map_err(drop))
+            .await
+            .ok()
+            .and_then(|raw| config_guest(&raw))
+            .ok_or(VmError::Definite)?;
+        let sha256 = pins
+            .get(&RunnerPlatform::for_guest(guest))
+            .ok_or(VmError::Definite)?
+            .clone();
+        let platform = RunnerPlatform::for_guest(guest);
+        let launcher = self.images.launchers.get(&platform);
+        let launcher = launcher.map(|launcher| (platform, launcher));
+        let tart_version = self.tart.version().await.map_err(|e| Failed::read(&e))?;
+        let base_id = random_id().map_err(|_| VmError::Definite)?;
+        let signature = record
+            .images
+            .get(digest)
+            .map(|image| image.signature)
+            .ok_or(VmError::Definite)?;
+        let entry = BaseEntry {
+            base_id,
+            deployment_id: self.images.deployment_id.clone(),
+            source_ref: self.reference(digest),
+            source_digest: digest.clone(),
+            tart_version,
+            runner_version: runner_version.to_owned(),
+            runner_sha256: sha256.clone(),
+            launcher_revision: None,
+            launcher_sha256: None,
+            build_recipe_version: RECIPE_VERSION,
+            state: BaseState::Reserved,
+            quarantine: None,
+            vm_mac: None,
+            vm_file_identity: None,
+            final_fingerprint: None,
+            signature,
+            clones: BTreeMap::new(),
+            clone_disks: BTreeMap::new(),
+        };
+        self.bases
+            .update(|record| {
+                record.put_base(name, entry);
+                if let Some(listed) = &listed {
+                    record.prune_clone_disks(listed);
+                }
+            })
+            .map_err(|_| VmError::Definite)?;
+        self.set_state(name, |entry| entry.state = BaseState::Cloning)
+            .map_err(|_| VmError::Definite)?;
+        if let Err(err) = self.tart.clone(&self.reference(digest), name).await {
+            let failed = effect_failed(&err);
+            let absent = matches!(self.local_names().await, Ok(names) if !names.contains(name));
+            if failed == VmError::Definite && absent {
+                let _forgotten = self.bases.update(|record| record.forget_base(name));
+            }
+            return Err(Failed::at("clone")(failed));
+        }
+        drop(pulled);
+        if let Err(err) = self.prove(name).await {
+            // Cloned, but not proven ours: preserved and quarantined, never deleted.
+            proof::quarantine(&self.bases, name, "clone_unproven");
+            return Err(Failed::at("prove")(err));
+        }
+        match self
+            .build(base, &layout, digest, runner_version, &sha256, launcher)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(failed) => {
+                let err = if self.retire(name).await {
+                    // a complete listing no longer names it: that it is gone was seen
+                    VmError::Definite
+                } else if matches!(failed.err, VmError::Ambiguous(_)) {
+                    failed.err
+                } else {
+                    VmError::Ambiguous(Ambiguity::ProcessLost)
+                };
+                Err(Failed { err, ..failed })
+            }
+        }
     }
 
     /// Deletes `name` when its recorded identity holds (stopping it first) and drops its entry,
@@ -871,54 +1134,15 @@ impl<M: ManifestSource> ImageStore for TartImageStore<M> {
     }
 
     async fn pull(&self, digest: &ImageDigest) -> Result<(), VmError> {
-        let flight = self.flight(digest);
-        let _flight = flight.lock().await;
-        let record = self.bases.read().map_err(|_| VmError::Definite)?;
-        let kept = self
-            .bases
-            .manifest(digest)
-            .is_some_and(|raw| matches(&raw, digest));
-        if kept && self.image_current(&record, digest) {
-            return Ok(());
-        }
-        let raw = self
-            .manifests
-            .fetch(&self.images.repository, digest)
-            .await
-            .map_err(|_| VmError::Definite)?;
-        if !matches(&raw, digest) {
-            return Err(VmError::Definite);
-        }
-        let layout = verify::layout(&raw).map_err(|_| VmError::Definite)?;
-        let reference = self.reference(digest);
-        for _ in 0..PULL_TRIES {
-            self.tart
-                .pull(&reference, self.images.deadlines.pull)
-                .await
-                .map_err(|err| effect_failed(&err))?;
-            if let Some(files) = self.verify_cache(digest, &layout).await {
-                let signature = Signature {
-                    policy: self.images.signature,
-                    result: SignatureResult::NotChecked,
-                };
-                let entry = ImageEntry {
-                    source_ref: reference.clone(),
-                    files,
-                    signature,
-                };
-                return self
-                    .bases
-                    .keep_manifest(digest, &raw)
-                    .and_then(|()| {
-                        self.bases
-                            .update(|record| record.images.insert(digest.clone(), entry))
-                    })
-                    .map(drop)
-                    .map_err(|_| VmError::Ambiguous(Ambiguity::ProcessLost));
-            }
-            self.discard_entry(digest).await;
-        }
-        Err(VmError::Definite)
+        self.fetch(digest).await.map_err(|failed| {
+            tracing::warn!(
+                %digest,
+                step = failed.step,
+                timed_out = failed.timed_out,
+                "image_not_pulled"
+            );
+            failed.err
+        })
     }
 
     async fn materialise(
@@ -927,145 +1151,16 @@ impl<M: ManifestSource> ImageStore for TartImageStore<M> {
         base: &BaseName,
         runner_version: &str,
     ) -> Result<(), VmError> {
-        if base_name(digest, runner_version).as_ref() != Some(base) {
-            return Err(VmError::Definite);
-        }
-        let pins = self
-            .images
-            .runners
-            .get(runner_version)
-            .ok_or(VmError::Definite)?
-            .clone();
-        let name = base.as_str();
-        let _held = self.bases.hold(name).await;
-        self.settle(name).await?;
-        let record = self.bases.read().map_err(|_| VmError::Definite)?;
-        if let Some(entry) = record.bases.get(name) {
-            // The twelve digits in the name are only a name: another digest is a collision.
-            if entry.source_digest != *digest {
-                return Err(VmError::Definite);
-            }
-            match entry.state {
-                BaseState::Ready if entry.runner_version == runner_version => {
-                    match self.tart.get(name).await {
-                        Ok(Some(info)) => {
-                            return match ready_for_clone(entry, &info, self.home(), name) {
-                                Ok(()) => Ok(()),
-                                Err(NotCloneable::NotReady) => Err(VmError::Definite),
-                                Err(NotCloneable::Changed(reason)) => {
-                                    proof::quarantine(&self.bases, name, reason);
-                                    Err(VmError::Definite)
-                                }
-                            };
-                        }
-                        // Gone, as a complete listing says: deleted by hand, or left in another
-                        // `TART_HOME`. Built anew below, over this entry (IC-16).
-                        Ok(None)
-                            if !self.local_names().await?.contains(name)
-                                && self.may_forget().await =>
-                        {
-                            self.booter.forget_shim(name);
-                        }
-                        Ok(None) => return Err(VmError::Definite),
-                        Err(err) => return Err(before_effect(&err)),
-                    }
-                }
-                BaseState::Reserved => {}
-                _ => return Err(VmError::Definite),
-            }
-        }
-        let raw = self.bases.manifest(digest).ok_or(VmError::Definite)?;
-        let layout = verify::layout(&raw).map_err(|_| VmError::Definite)?;
-        let flight = self.flight(digest);
-        let pulled = flight.lock().await;
-        if !self.image_current(&record, digest) {
-            return Err(VmError::Definite);
-        }
-        let names = self.local_names().await?;
-        if names.contains(name) {
-            return Err(VmError::Definite);
-        }
-        let listed = self.may_prune().await.then_some(names);
-        // The image's guest selects the runner package: nothing is created without its pin.
-        let config = self.cache_dir(digest).join(verify::CONFIG_FILE);
-        let guest = blocking(move || std::fs::read(config).map_err(drop))
-            .await
-            .ok()
-            .and_then(|raw| config_guest(&raw))
-            .ok_or(VmError::Definite)?;
-        let sha256 = pins
-            .get(&RunnerPlatform::for_guest(guest))
-            .ok_or(VmError::Definite)?
-            .clone();
-        let platform = RunnerPlatform::for_guest(guest);
-        let launcher = self.images.launchers.get(&platform);
-        let launcher = launcher.map(|launcher| (platform, launcher));
-        let tart_version = self.tart.version().await.map_err(|_| VmError::Definite)?;
-        let base_id = random_id().map_err(|_| VmError::Definite)?;
-        let signature = record
-            .images
-            .get(digest)
-            .map(|image| image.signature)
-            .ok_or(VmError::Definite)?;
-        let entry = BaseEntry {
-            base_id,
-            deployment_id: self.images.deployment_id.clone(),
-            source_ref: self.reference(digest),
-            source_digest: digest.clone(),
-            tart_version,
-            runner_version: runner_version.to_owned(),
-            runner_sha256: sha256.clone(),
-            launcher_revision: None,
-            launcher_sha256: None,
-            build_recipe_version: RECIPE_VERSION,
-            state: BaseState::Reserved,
-            quarantine: None,
-            vm_mac: None,
-            vm_file_identity: None,
-            final_fingerprint: None,
-            signature,
-            clones: BTreeMap::new(),
-            clone_disks: BTreeMap::new(),
-        };
-        self.bases
-            .update(|record| {
-                record.put_base(name, entry);
-                if let Some(listed) = &listed {
-                    record.prune_clone_disks(listed);
-                }
-            })
-            .map_err(|_| VmError::Definite)?;
-        self.set_state(name, |entry| entry.state = BaseState::Cloning)
-            .map_err(|_| VmError::Definite)?;
-        if let Err(err) = self.tart.clone(&self.reference(digest), name).await {
-            let failed = effect_failed(&err);
-            let absent = matches!(self.local_names().await, Ok(names) if !names.contains(name));
-            if failed == VmError::Definite && absent {
-                let _forgotten = self.bases.update(|record| record.forget_base(name));
-            }
-            return Err(failed);
-        }
-        drop(pulled);
-        if let Err(err) = self.prove(name).await {
-            // Cloned, but not proven ours: preserved and quarantined, never deleted.
-            proof::quarantine(&self.bases, name, "clone_unproven");
-            return Err(err);
-        }
-        match self
-            .build(base, &layout, digest, runner_version, &sha256, launcher)
-            .await
-        {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                if self.retire(name).await {
-                    Err(VmError::Definite)
-                } else if matches!(err, VmError::Ambiguous(_)) {
-                    Err(err)
-                } else {
-                    Err(VmError::Ambiguous(Ambiguity::ProcessLost))
-                }
-            }
-        }
+        let made = self.make(digest, base, runner_version).await;
+        made.map_err(|failed| {
+            tracing::warn!(
+                base = base.as_str(),
+                step = failed.step,
+                timed_out = failed.timed_out,
+                "base_not_made"
+            );
+            failed.err
+        })
     }
 
     async fn evict(&self, base: &BaseName) -> Result<(), VmError> {

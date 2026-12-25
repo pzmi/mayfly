@@ -35,6 +35,7 @@ use serde_json::{Value, json};
 
 use crate::support::{Fake, LinkedDir};
 
+mod hangs;
 mod inject;
 #[cfg(target_os = "linux")]
 pub mod real;
@@ -161,7 +162,11 @@ impl ImageTartWorld {
 
     /// A world over `images`, its guests as `guests` (`guest.toml`) says.
     fn configured(images: ImageConfig, guests: &str) -> Self {
-        let fake = Fake::new();
+        Self::over(Fake::new(), images, guests)
+    }
+
+    /// [`Self::configured`] over `fake`.
+    fn over(fake: Fake, images: ImageConfig, guests: &str) -> Self {
         std::fs::write(fake.home().join("guest.toml"), guests).expect("guest.toml");
         let (store, provider) = Self::build_with(&fake, images.clone());
         Self {

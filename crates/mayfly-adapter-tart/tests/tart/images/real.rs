@@ -8,7 +8,7 @@ use std::process::Command;
 use mayfly_testkit_shared::world::{guest_programs, runner_package};
 
 use super::*;
-use crate::support::sibling;
+use crate::support::{PATIENT, sibling};
 
 /// The runner's place in a guest.
 pub const RUNNER_DIR: &str = "usr/local/var/mayfly/runner";
@@ -58,9 +58,14 @@ pub fn world() -> ImageTartWorld {
     for shipped in images.launchers.values_mut() {
         *shipped = GuestLauncher::new(revision(), &launcher);
     }
-    // several programs are run, on a machine that may be busy
-    images.deadlines.install = Duration::from_secs(60);
-    let world = ImageTartWorld::configured(images, "launcher = \"real\"\n");
+    // several real programs are run for each call, on a machine that may be busy
+    images.deadlines = ImageDeadlines {
+        pull: PATIENT,
+        launcher: PATIENT,
+        install: PATIENT,
+        halt: PATIENT,
+    };
+    let world = ImageTartWorld::over(Fake::patient(), images, "launcher = \"real\"\n");
     enter_a_session(&world.fake.home());
 
     guest_programs(&world.fake.home().join("image-root"), &package).expect("the guests' programs");

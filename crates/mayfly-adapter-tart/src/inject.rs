@@ -209,7 +209,7 @@ struct Guest<'a> {
 /// all `within` that time, the wait for the guest's agent included, which is asked every `poll`.
 ///
 /// # Errors
-/// What the failed step means for the base (`effect_failed`); the reason is logged as
+/// What the failed step means for the base (`effect_failed`), and whether time ran out; the reason is logged as
 /// `base_launcher_refused`, with the exit code and whether time ran out. The caller retires the base
 /// either way.
 pub(crate) async fn install_launcher(
@@ -219,7 +219,7 @@ pub(crate) async fn install_launcher(
     launcher: &GuestLauncher,
     within: Duration,
     poll: Duration,
-) -> Result<(), VmError> {
+) -> Result<(), (VmError, bool)> {
     let (chown, test) = match platform {
         RunnerPlatform::OsxArm64 => ("/usr/sbin/chown", "/bin/test"),
         RunnerPlatform::LinuxArm64 => ("/bin/chown", "/usr/bin/test"),
@@ -240,7 +240,7 @@ pub(crate) async fn install_launcher(
             timed_out = refused.timed_out,
             "base_launcher_refused"
         );
-        refused.err
+        (refused.err, refused.timed_out)
     })
 }
 
