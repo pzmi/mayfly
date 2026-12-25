@@ -1,0 +1,570 @@
+//! The `VmProvider` and `GuestTransport` ports over several `TART_HOME`s: the current one and
+//! those an edit of `tart_home` left VMs in (ADR 0095 decision 10, `formal/recovery.qnt`).
+//!
+//! A name is looked up in every home before an effect, and routed by what the effect does:
+//!
+//! - **On an existing VM** (`stop`, `delete`, the runner's status, diagnostics): the one home
+//!   that shows the name, with the whole proof, also while another home is unread. Two homes
+//!   showing it: refused.
+//! - **New work** (`clone_vm`, `start`, `verify`, `launch`): every home read. A clone goes to the
+//!   current home, and only when no home shows the name.
+//! - **Absence** (a name no home shows): every home read, in two passes, since the homes are
+//!   listed one after another and a VM may be moved between two of the listings. So is the
+//!   "no such VM" `tart` answers a delete with.
+//! - **The look before a stop or delete** (`reobserve`): what the homes that can be read show
+//!   of the target; that they show nothing of it follows the rule for absence.
+//!
+//! A home is unread when its id file is not the expected one (`tart` then never runs on it),
+//! when `vms` does not read, when `tart list` fails, or when it does not answer within a bound.
+//! The homes are looked at side by side, and a home that ran into its bound is not waited for
+//! again ([`OLDER_HOME_BOUND`]). With one home every call goes straight to its provider,
+//! unchecked.
+//!
+//! Pinned by `tests/tart/homes.rs`, and the provider and guest contracts run over two homes
+//! there.
+
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::io::Read;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use mayfly_data::{
+    Ambiguity, BaseName, Diagnostics, DiagnosticsLoss, GuestAnswer, GuestTransport, Inventory,
+    InventoryGap, LaunchAnswer, LaunchSecrets, Nonce, OwnershipProof, Reobserved, RunOptions,
+    RunnerStatus, SecretHandle, VmError, VmObservation, VmProvider, reobserve,
+};
+use mayfly_domain::{Millis, OwnedVmName, ProviderInstanceId};
+
+use crate::config::TartConfig;
+use crate::guest::TartGuestTransport;
+use crate::process::blocking::blocking;
+use crate::process::gate::{Gate, side_by_side};
+use crate::provider::{ProbeError, Removal, TartProvider};
+
+/// The file in a `TART_HOME` that says which folder it is.
+pub const HOME_ID_FILE: &str = "mayfly-home-id";
+
+/// More than the 32 digits and a newline the id file holds.
+const HOME_ID_LIMIT: u64 = 64;
+
+/// What a whole look at an older home may take, its file checks and its listing: a third of
+/// the 30 s that a runner status is given, so that a disk that hangs leaves the home that reads
+/// the time to answer. The current home keeps the deadlines of its own calls.
+pub const OLDER_HOME_BOUND: Duration = Duration::from_secs(10);
+
+/// How long after a look at an older home ran into its bound it is looked at again, so that a
+/// dead disk does not cost the bound at every look.
+pub const HUNG_HOME_AGAIN: Duration = Duration::from_secs(60);
+
+/// One `TART_HOME` and the provider over it.
+#[derive(Debug)]
+pub struct Home {
+    /// The id its [`HOME_ID_FILE`] must hold. `None` is accepted for the current home only (a
+    /// run that records no places): an older home without one is never used.
+    pub id: Option<String>,
+    /// The provider whose `tart_home` it is; all share one shim directory.
+    pub provider: TartProvider,
+}
+
+impl Home {
+    fn path(&self) -> &Path {
+        &self.provider.config().tart_home
+    }
+}
+
+/// The homes, the current one first.
+#[derive(Debug)]
+pub struct Homes {
+    list: Vec<Arc<Home>>,
+    /// One per home, in the homes' order.
+    gates: Vec<Gate>,
+    /// An older home's bound, and how long after it ran into it the home is asked again.
+    older: (Duration, Duration),
+}
+
+/// Whether a VM of this name is one mayfly may have made.
+fn ours(name: &str) -> bool {
+    name.starts_with("mf-")
+}
+
+/// The homes that could be read, described.
+#[derive(Debug, Default)]
+struct Readable {
+    vms: Vec<VmObservation>,
+    /// The `mf-*` names with the home of each.
+    ours: BTreeSet<(String, usize)>,
+    /// Why the first home not read was not.
+    unread: Option<InventoryGap>,
+}
+
+/// What one look for a name found.
+#[derive(Debug, Default)]
+struct Seen {
+    /// The homes that show it, by index.
+    holders: Vec<usize>,
+    /// Some home was not read, or two passes disagreed.
+    unread: bool,
+}
+
+impl Seen {
+    /// The home an effect on the existing VM goes to: the only one that shows it, or the
+    /// current one to answer for a VM that every home was read without. `None`: refuse.
+    fn existing(&self) -> Option<usize> {
+        match self.holders[..] {
+            [only] => Some(only),
+            [] if !self.unread => Some(0),
+            _ => None,
+        }
+    }
+
+    /// [`Seen::existing`] for an effect that makes something, which needs every home read.
+    fn new_work(&self) -> Option<usize> {
+        self.existing().filter(|_| !self.unread)
+    }
+}
+
+/// Whether `home`'s id file holds `id`.
+async fn holds_id(home: &Path, id: &str) -> bool {
+    let path = home.join(HOME_ID_FILE);
+    let id = id.to_owned();
+    blocking(move || {
+        if !std::fs::symlink_metadata(&path)?.is_file() {
+            return Ok(false);
+        }
+        let mut text = String::new();
+        std::fs::File::open(&path)?
+            .take(HOME_ID_LIMIT)
+            .read_to_string(&mut text)?;
+        Ok::<_, std::io::Error>(text.trim_end_matches('\n') == id)
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// What one entry gave in a pass over the homes.
+#[derive(Debug)]
+enum Looked<T> {
+    /// A folder no earlier entry is, and what was asked of it.
+    Own(T),
+    /// The folder an earlier entry is now, holding the id of both: listed through that one.
+    Repeat,
+    /// Its folder could not be read, is not the one it stands for, or did not answer.
+    Unread,
+}
+
+/// Which folder `home` is now, by a live `stat` (device numbers are reused, so none is
+/// remembered), when `tart` may run on it: it holds the id it stands for.
+async fn identify(home: Arc<Home>) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let path = home.path().to_path_buf();
+    let folder = blocking(move || std::fs::metadata(path).map(|meta| (meta.dev(), meta.ino())))
+        .await
+        .ok()?;
+    let is_the_home = match &home.id {
+        Some(id) => holds_id(home.path(), id).await,
+        // accepted for the current home only, which every run lists
+        None => true,
+    };
+    is_the_home.then_some(folder)
+}
+
+impl Homes {
+    /// The current home and the older ones; an older entry with the path of one already in the
+    /// list is dropped. Two paths that are one folder both stay, and each pass lists the folder
+    /// once: a link may be retargeted, or a disk mounted over one of them, and they are two
+    /// folders from then on. Pinned by
+    /// `tests/tart/homes.rs::should_list_a_folder_once_when_it_is_given_twice` and
+    /// `should_stop_counting_on_one_folder_when_a_link_is_retargeted`.
+    ///
+    /// Two entries with one id (a copied folder) share one record of bases, so neither's
+    /// listing may forget what it holds of clones: it is kept (`tests/tart/images.rs::
+    /// should_keep_a_gone_clones_disk_when_two_homes_have_one_id`).
+    #[must_use]
+    pub fn new(current: Home, older: Vec<Home>) -> Self {
+        Self::bounded(current, older, OLDER_HOME_BOUND, HUNG_HOME_AGAIN)
+    }
+
+    /// [`Homes::new`] with the bound of an older home and the wait after it, for tests.
+    #[must_use]
+    pub fn bounded(current: Home, older: Vec<Home>, bound: Duration, again: Duration) -> Self {
+        // an older home without an id cannot be told from any folder, so it is never listed
+        let older = older.into_iter().filter(|home| home.id.is_some());
+        let mut list = vec![current];
+        for home in older {
+            if !list.iter().any(|known| known.path() == home.path()) {
+                list.push(home);
+            }
+        }
+        for (index, home) in list.iter().enumerate() {
+            let shared = home.id.is_some()
+                && list
+                    .iter()
+                    .enumerate()
+                    .any(|(other, known)| other != index && known.id == home.id);
+            if shared {
+                home.provider.bases().keep_clone_disks();
+            }
+        }
+        let gates: Vec<Gate> = list.iter().map(|_| Gate::new()).collect();
+        if list.len() > 1 {
+            list[0].provider.bound_file_checks(gates[0].clone());
+        }
+        Self {
+            gates,
+            list: list.into_iter().map(Arc::new).collect(),
+            older: (bound, again),
+        }
+    }
+
+    /// How many homes there are.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.list.len()
+    }
+
+    /// The guest transport over the same homes, one made by `transport` for each home's
+    /// configuration.
+    pub fn guest<S: LaunchSecrets>(
+        self: &Arc<Self>,
+        transport: impl Fn(TartConfig) -> TartGuestTransport<S>,
+    ) -> HomesGuest<S> {
+        HomesGuest {
+            homes: Arc::clone(self),
+            guests: self
+                .list
+                .iter()
+                .map(|home| transport(home.provider.config().clone()))
+                .collect(),
+        }
+    }
+
+    fn current(&self) -> &Home {
+        &self.list[0]
+    }
+
+    /// Looks at every home at once and asks `question` of each that `tart` may run on: the one
+    /// helper of every pass, so that no pass reads a folder another would not. An entry whose
+    /// folder an earlier one is counts as a repeat only when it holds its own id: a path that
+    /// leads to another home now is unread, not skipped. Pinned by `tests/tart/homes.rs::
+    /// should_count_a_home_unread_when_its_path_leads_to_another_home_now`.
+    async fn each<T, F>(&self, question: impl Fn(Arc<Home>) -> F) -> Vec<Looked<T>>
+    where
+        T: Send + 'static,
+        F: Future<Output = T> + Send + 'static,
+    {
+        let visits: Vec<_> = self
+            .list
+            .iter()
+            .zip(&self.gates)
+            .enumerate()
+            .map(|(index, (home, gate))| {
+                let (home, gate) = (Arc::clone(home), gate.clone());
+                let asked = question(Arc::clone(&home));
+                let (bound, again) = self.older;
+                // of the current home only the file checks are bounded here: its calls have
+                // their deadlines
+                let files = home.provider.config().deadlines.list;
+                async move {
+                    if index == 0 {
+                        let folder = gate.ask(files, Duration::ZERO, identify(home)).await??;
+                        Some((folder, asked.await))
+                    } else {
+                        let look = async move { Some((identify(home).await?, asked.await)) };
+                        gate.ask(bound, again, look).await?
+                    }
+                }
+            })
+            .collect();
+        let mut seen = BTreeSet::new();
+        let mut looked = Vec::with_capacity(visits.len());
+        for visit in side_by_side(visits).await {
+            looked.push(match visit.flatten() {
+                Some((folder, answer)) if seen.insert(folder) => Looked::Own(answer),
+                Some(_) => Looked::Repeat,
+                None => Looked::Unread,
+            });
+        }
+        looked
+    }
+
+    /// The names each home shows.
+    async fn all_names(&self) -> Vec<Looked<Option<Vec<String>>>> {
+        self.each(|home| async move { home.provider.names().await })
+            .await
+    }
+
+    /// One pass over the homes for `name`.
+    async fn pass(&self, name: &str) -> Seen {
+        let mut seen = Seen::default();
+        for (index, looked) in self.all_names().await.into_iter().enumerate() {
+            match looked {
+                Looked::Repeat => {}
+                Looked::Own(Some(names)) => {
+                    if names.iter().any(|n| n == name) {
+                        seen.holders.push(index);
+                    }
+                }
+                Looked::Own(None) | Looked::Unread => seen.unread = true,
+            }
+        }
+        seen
+    }
+
+    /// Who shows `name`. That nobody does is believed only from two passes.
+    async fn look(&self, name: &str) -> Seen {
+        let first = self.pass(name).await;
+        if !first.holders.is_empty() {
+            return first;
+        }
+        let second = self.pass(name).await;
+        Seen {
+            unread: first.unread || second.unread || !second.holders.is_empty(),
+            holders: Vec::new(),
+        }
+    }
+
+    /// Every home it can read, described.
+    async fn readable(&self) -> Readable {
+        let looked = self
+            .each(|home| async move { home.provider.inventory().await })
+            .await;
+        let mut readable = Readable::default();
+        for (index, looked) in looked.into_iter().enumerate() {
+            match looked {
+                Looked::Repeat => {}
+                Looked::Own(Inventory::Complete { vms }) => {
+                    readable.ours.extend(
+                        vms.iter()
+                            .filter(|vm| ours(&vm.name))
+                            .map(|vm| (vm.name.clone(), index)),
+                    );
+                    readable.vms.extend(vms);
+                }
+                Looked::Own(Inventory::Incomplete { reason }) => {
+                    readable.unread.get_or_insert(reason);
+                }
+                Looked::Unread => {
+                    readable.unread.get_or_insert(InventoryGap::ListFailed);
+                }
+            }
+        }
+        readable
+    }
+
+    /// Whether a second listing of every home puts the `mf-*` names where `first` did: a VM
+    /// moved, made or removed between the listings of two homes may be in neither.
+    async fn stayed(&self, first: &BTreeSet<(String, usize)>) -> bool {
+        let mut second = BTreeSet::new();
+        for (index, looked) in self.all_names().await.into_iter().enumerate() {
+            match looked {
+                Looked::Repeat => {}
+                Looked::Own(Some(names)) => second.extend(
+                    names
+                        .into_iter()
+                        .filter(|name| ours(name))
+                        .map(|name| (name, index)),
+                ),
+                Looked::Own(None) | Looked::Unread => return false,
+            }
+        }
+        *first == second
+    }
+
+    /// Every home described, then listed a second time: incomplete when a home is unread, an
+    /// `mf-*` name is in two homes, or the second listing puts the `mf-*` names elsewhere.
+    async fn inventory_of_all(&self) -> Inventory {
+        let readable = self.readable().await;
+        if let Some(reason) = readable.unread {
+            return Inventory::Incomplete { reason };
+        }
+        let distinct: BTreeSet<&String> = readable.ours.iter().map(|(name, _)| name).collect();
+        if distinct.len() != readable.ours.len() || !self.stayed(&readable.ours).await {
+            return Inventory::Incomplete {
+                reason: InventoryGap::ListFailed,
+            };
+        }
+        Inventory::Complete { vms: readable.vms }
+    }
+
+    /// What the homes it can read show of `target`, by the rules of [`reobserve`]; that
+    /// nothing does is believed only when every home was read, twice. With a home unread
+    /// only the target's own name, shown and not provable, is `Unproven`: another VM in its
+    /// slot, or a name that does not parse, may be the unread home's to explain, and a
+    /// quarantine would outlast the disk's absence. Pinned by `tests/tart/homes.rs::
+    /// should_answer_incomplete_when_another_vm_holds_the_slot_and_a_home_is_unread`.
+    async fn reobserve(&self, target: &OwnedVmName) -> Reobserved {
+        let readable = self.readable().await;
+        let text = target.to_string();
+        let shown = readable.vms.iter().any(|vm| vm.name == text);
+        let found = reobserve(&Inventory::Complete { vms: readable.vms }, target);
+        if readable.unread.is_some() && found == Reobserved::Unproven && !shown {
+            return Reobserved::Incomplete;
+        }
+        if found != Reobserved::Absent {
+            return found;
+        }
+        if readable.unread.is_none() && self.stayed(&readable.ours).await {
+            Reobserved::Absent
+        } else {
+            Reobserved::Incomplete
+        }
+    }
+}
+
+/// The `VmProvider` over [`Homes`].
+#[derive(Debug, Clone)]
+pub struct HomesProvider {
+    homes: Arc<Homes>,
+}
+
+impl HomesProvider {
+    /// The provider over `homes`.
+    #[must_use]
+    pub const fn new(homes: Arc<Homes>) -> Self {
+        Self { homes }
+    }
+
+    /// Probes Tart's version, as [`TartProvider::probe`] does in the current home.
+    ///
+    /// # Errors
+    /// [`ProbeError`].
+    pub async fn probe(&self) -> Result<String, ProbeError> {
+        self.homes.current().provider.probe().await
+    }
+
+    /// The provider an effect on the existing VM `name` goes to.
+    async fn existing(&self, name: &str) -> Result<&TartProvider, VmError> {
+        let index = if self.homes.count() == 1 {
+            Some(0)
+        } else {
+            self.homes.look(name).await.existing()
+        };
+        index
+            .map(|i| &self.homes.list[i].provider)
+            .ok_or(VmError::Definite)
+    }
+}
+
+impl VmProvider for HomesProvider {
+    async fn inventory(&self) -> Inventory {
+        if self.homes.count() == 1 {
+            return self.homes.current().provider.inventory().await;
+        }
+        self.homes.inventory_of_all().await
+    }
+
+    async fn reobserve(&self, target: &OwnedVmName) -> Reobserved {
+        if self.homes.count() == 1 {
+            return self.homes.current().provider.reobserve(target).await;
+        }
+        self.homes.reobserve(target).await
+    }
+
+    async fn clone_vm(
+        &self,
+        base: &BaseName,
+        name: &OwnedVmName,
+    ) -> Result<ProviderInstanceId, VmError> {
+        let current = &self.homes.current().provider;
+        if self.homes.count() > 1 {
+            let seen = self.homes.look(&name.to_string()).await;
+            // a name an older home shows exists, as one the current home shows does (VP-02)
+            if seen.holders.iter().any(|&index| index != 0) {
+                return Err(VmError::Ambiguous(Ambiguity::ProcessLost));
+            }
+            if seen.unread {
+                return Err(VmError::Definite);
+            }
+        }
+        current.clone_vm(base, name).await
+    }
+
+    async fn start(&self, name: &OwnedVmName, options: &RunOptions) -> Result<(), VmError> {
+        let index = if self.homes.count() == 1 {
+            Some(0)
+        } else {
+            self.homes.look(&name.to_string()).await.new_work()
+        };
+        let index = index.ok_or(VmError::Definite)?;
+        self.homes.list[index].provider.start(name, options).await
+    }
+
+    async fn stop(&self, proof: &OwnershipProof, grace: Millis) -> Result<(), VmError> {
+        let provider = self.existing(&proof.vm_name.to_string()).await?;
+        provider.stop(proof, grace).await
+    }
+
+    async fn delete(&self, proof: &OwnershipProof) -> Result<(), VmError> {
+        let name = proof.vm_name.to_string();
+        let provider = self.existing(&name).await?;
+        if self.homes.count() == 1 {
+            return provider.delete(proof).await;
+        }
+        match provider.remove(proof).await? {
+            Removal::Done => Ok(()),
+            // one home saying "no such VM" says nothing of the others
+            Removal::NotListed { tried } => {
+                let seen = self.homes.look(&name).await;
+                provider.absent(&name, seen.holders.is_empty() && !seen.unread, tried)
+            }
+        }
+    }
+}
+
+/// The `GuestTransport` over [`Homes`], made by [`Homes::guest`].
+#[derive(Debug)]
+pub struct HomesGuest<S> {
+    homes: Arc<Homes>,
+    /// One per home, in the homes' order.
+    guests: Vec<TartGuestTransport<S>>,
+}
+
+impl<S: LaunchSecrets> HomesGuest<S> {
+    async fn seen(&self, vm: &OwnedVmName) -> Option<Seen> {
+        if self.homes.count() == 1 {
+            return None;
+        }
+        Some(self.homes.look(&vm.to_string()).await)
+    }
+}
+
+impl<S: LaunchSecrets> GuestTransport for HomesGuest<S> {
+    async fn verify(&self, vm: &OwnedVmName, nonce: Nonce) -> Result<GuestAnswer, VmError> {
+        let index = self.seen(vm).await.map_or(Some(0), |seen| seen.new_work());
+        self.guests[index.ok_or(VmError::Definite)?]
+            .verify(vm, nonce)
+            .await
+    }
+
+    async fn launch(
+        &self,
+        vm: &OwnedVmName,
+        instance_id: &ProviderInstanceId,
+        launch: SecretHandle,
+    ) -> Result<LaunchAnswer, VmError> {
+        let index = self.seen(vm).await.map_or(Some(0), |seen| seen.new_work());
+        let Some(index) = index else {
+            // the handle is discarded however a launch ends (ADR 0082)
+            self.guests[0].secrets().discard(launch);
+            return Err(VmError::Definite);
+        };
+        self.guests[index].launch(vm, instance_id, launch).await
+    }
+
+    async fn runner_status(&self, vm: &OwnedVmName) -> Result<RunnerStatus, VmError> {
+        let index = self.seen(vm).await.map_or(Some(0), |seen| seen.existing());
+        self.guests[index.ok_or(VmError::Definite)?]
+            .runner_status(vm)
+            .await
+    }
+
+    async fn export_diagnostics(&self, vm: &OwnedVmName) -> Result<Diagnostics, VmError> {
+        let index = self.seen(vm).await.map_or(Some(0), |seen| seen.existing());
+        match index {
+            Some(index) => self.guests[index].export_diagnostics(vm).await,
+            None => Ok(Diagnostics::Lost(DiagnosticsLoss::GuestUnreachable)),
+        }
+    }
+}

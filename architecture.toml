@@ -292,7 +292,8 @@ mayfly-data = { tokio = ["rt", "macros"] }
 mayfly-testkit = { tempfile = ["default"] }
 mayfly-fake-tart = { tempfile = ["default"] }
 # The Tart adapter's tests: tempdir state and fake homes, the fake's JSON log.
-mayfly-adapter-tart = { tempfile = ["default"], serde_json = ["default"] }
+# The bound on a look at a hanging Tart folder is tested on a paused clock (ver §3.2).
+mayfly-adapter-tart = { tempfile = ["default"], serde_json = ["default"], tokio = ["rt", "process", "io-util", "time", "macros", "test-util"] }
 # The host probe's tests drive its async port calls on a current-thread runtime (DP-06).
 mayfly-adapter-host = { tokio = ["rt", "macros"] }
 # The client's tests run on a paused current-thread runtime (ver §3.2).

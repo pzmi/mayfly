@@ -20,7 +20,7 @@ use std::future::Future;
 
 /// What the launcher's status file says, defined beside the watch that reads it (DP-09).
 pub use mayfly_data_domain::RunnerStatus;
-use mayfly_data_domain::{Inventory, MeasuredDisks};
+use mayfly_data_domain::{Inventory, MeasuredDisks, Reobserved, reobserve};
 use mayfly_domain::{
     Epoch, ImageDigest, Millis, ObservationId, OwnedVmName, ProviderInstanceId, Secret,
 };
@@ -78,6 +78,18 @@ pub trait VmProvider: Send + Sync {
     /// listed VM is incomplete (DP-10, ADR 0053's note of 2026-12-21; the Tart adapter's
     /// `tests/tart/calls.rs` pins both).
     fn inventory(&self) -> impl Future<Output = Inventory> + Send;
+
+    /// What the provider shows of `target`, right before a stop or delete of it (ADR 0026,
+    /// ADR 0053). By default it is [`reobserve`] over [`VmProvider::inventory`]. A provider
+    /// over several homes overrides it (ADR 0053's amendment): a target listed in a home it can
+    /// read is answered while another home is unread; [`Reobserved::Absent`] needs every home
+    /// read, and [`Reobserved::Incomplete`] is never read as absence (I25). Like the other
+    /// reads it changes nothing and may be dropped. Pinned by the provider contract's VP-18
+    /// and VP-19 (`mayfly-testkit-data/src/provider_contract.rs::reobserve_reads_the_target`,
+    /// `reobserve_never_reads_a_failure_as_absence`).
+    fn reobserve(&self, target: &OwnedVmName) -> impl Future<Output = Reobserved> + Send {
+        async move { reobserve(&self.inventory().await, target) }
+    }
 
     /// Clones `name` from the local base `base` and gives it a random MAC; returns that
     /// instance id (ADR 0026, ADR 0039). Cloning onto a name that exists never overwrites it and

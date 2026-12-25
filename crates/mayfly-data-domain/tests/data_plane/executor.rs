@@ -4,7 +4,7 @@
 
 use mayfly_data_domain::{
     DataPlane, Inventory, LinkIgnored, LinkOutcome, LinkStimulus, Misfit, Progress, Receipt,
-    Stimulus, answered_kind, proof_of,
+    Stimulus, answered_kind, proof_of, reobserve,
 };
 use mayfly_domain::{Deadline, DirectiveId, Epoch, Generation, Millis, ProviderInstanceId, Sample};
 use mayfly_protocol::{
@@ -363,6 +363,43 @@ fn should_reobserve_before_any_effect_when_a_stop_or_delete_arrives() {
             Progress::Misfit(Misfit::NotRunning),
             "no effect before the re-read"
         );
+    }
+}
+
+#[test]
+fn should_answer_the_same_when_the_target_was_looked_for_by_the_provider() {
+    // given: what a listing may show of the target
+    let listings = [
+        seen(&vm(1), instance("0a:00:00:00:00:01")),
+        seen(&vm(1), instance("0a:00:00:00:00:02")),
+        Inventory::Complete { vms: Vec::new() },
+        Inventory::Incomplete {
+            reason: InventoryGap::ListFailed,
+        },
+    ];
+    let kinds = [
+        DirectiveKind::DeleteVm { proof: proof(1) },
+        DirectiveKind::StopVm {
+            grace: Millis::new(1),
+            proof: proof(1),
+        },
+    ];
+
+    for listing in &listings {
+        for kind in &kinds {
+            let d = directive(1, EPOCH, kind.clone());
+            let (mut whole, mut looked) = (open(), open());
+            whole.receive(V1_0, &d, NOW);
+            looked.receive(V1_0, &d, NOW);
+
+            // when
+            let by_listing = whole.reobserved(EPOCH, d.directive_id, listing);
+            let found = reobserve(listing, &vm(1));
+            let by_look = looked.reobserved_target(EPOCH, d.directive_id, found);
+
+            // then
+            assert_eq!(by_look, by_listing, "{kind:?} over {listing:?}");
+        }
     }
 }
 

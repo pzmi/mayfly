@@ -375,6 +375,11 @@ impl FakeTartWorld {
         }
     }
 
+    /// The `TART_HOME` the world's provider is over, and its oracle.
+    pub fn fake(&self) -> &Fake {
+        &self.fake
+    }
+
     fn rule(&self, body: &str) {
         let id = self.next_rule.get();
         self.next_rule.set(id + 1);

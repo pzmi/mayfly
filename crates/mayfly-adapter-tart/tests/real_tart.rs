@@ -252,7 +252,7 @@ impl ProviderWorld for RealTart {
     }
 }
 
-const ON_REAL_TART: [ProviderCase; 14] = [
+const ON_REAL_TART: [ProviderCase; 15] = [
     ProviderCase::CloneGivesFreshIdentity,
     ProviderCase::CloneOntoExistingRefused,
     ProviderCase::CloneNeedsLocalBase,
@@ -267,6 +267,7 @@ const ON_REAL_TART: [ProviderCase; 14] = [
     ProviderCase::RestartReadopts,
     ProviderCase::NoSignalToRun,
     ProviderCase::CloneNeedsOwnedBase,
+    ProviderCase::ReobserveReadsTheTarget,
 ];
 
 #[test]

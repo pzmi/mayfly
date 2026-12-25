@@ -1,0 +1,728 @@
+//! The composite over two homes (`mayfly_adapter_tart::homes`): the current one and one an edit
+//! of `tart_home` left behind, each a `TART_HOME` of its own `mayfly-fake-tart`, under one shim
+//! directory.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use mayfly_adapter_tart::{
+    GuestConfig, HOME_ID_FILE, Home, Homes, HomesGuest, HomesProvider, TartGuestTransport,
+    TartProvider,
+};
+use mayfly_data::{
+    Ambiguity, BaseName, Diagnostics, DiagnosticsLoss, GuestTransport, Inventory, InventoryGap,
+    LaunchSecrets, Nonce, Reobserved, RunOptions, SecretHandle, VmError, VmProvider,
+};
+use mayfly_domain::{OwnedVmName, ProviderInstanceId, Resources};
+use mayfly_testkit_data::guest_contract::check_guest_transport_contract;
+use mayfly_testkit_data::provider_contract::{
+    ListingFault, ProviderWorld, base, check_vm_provider_contract, proof, vm,
+};
+use mayfly_testkit_data::{MemorySecrets, Op};
+
+use crate::guest::guests_in_an_older_home;
+use crate::support::{Fake, FakeTartWorld, config};
+
+const CURRENT: &str = "0000000000000000000000000000000c";
+const OLDER: &str = "0000000000000000000000000000000d";
+
+/// `fake`'s home with the shims in `shims`, its id file holding `id`.
+fn home(fake: &Fake, shims: &Fake, id: &str) -> Home {
+    std::fs::write(fake.home().join(HOME_ID_FILE), format!("{id}\n")).expect("the id file");
+    Home {
+        id: Some(id.to_owned()),
+        provider: TartProvider::new(config(&fake.home(), &shims.shims()), fake.records()),
+    }
+}
+
+/// Two homes, each with the base.
+struct Two {
+    current: Fake,
+    older: Fake,
+}
+
+impl Two {
+    fn new() -> Self {
+        let two = Self {
+            current: Fake::new(),
+            older: Fake::new(),
+        };
+        two.current.seed_base(base().as_str());
+        two.older.seed_base(base().as_str());
+        two
+    }
+
+    fn homes(&self) -> Arc<Homes> {
+        let current = home(&self.current, &self.current, CURRENT);
+        let older = home(&self.older, &self.current, OLDER);
+        Arc::new(Homes::new(current, vec![older]))
+    }
+
+    fn provider(&self) -> HomesProvider {
+        HomesProvider::new(self.homes())
+    }
+
+    fn guest(&self, secrets: &MemorySecrets) -> HomesGuest<MemorySecrets> {
+        let diagnostics = self.current.dir.path().join("diagnostics");
+        self.homes().guest(|tart| {
+            TartGuestTransport::new(
+                tart,
+                GuestConfig {
+                    deadlines: crate::guest::guest_deadlines(),
+                    claims_limit: 4096,
+                    diagnostics_limit: 4096,
+                    diagnostics_dir: diagnostics.clone(),
+                },
+                secrets.clone(),
+            )
+        })
+    }
+}
+
+/// VM `n` in `fake`'s home, stopped, as its own provider clones it; its instance id.
+fn cloned_in(fake: &Fake, n: u32) -> ProviderInstanceId {
+    runtime()
+        .block_on(fake.provider().clone_vm(&base(), &vm(n)))
+        .expect("clone")
+}
+
+fn name(n: u32) -> String {
+    vm(n).to_string()
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime")
+}
+
+/// `vms` of `fake`'s home a link to a disk that is away.
+fn disk_away(fake: &Fake) {
+    let vms = fake.home().join("vms");
+    std::fs::rename(&vms, fake.home().join("disk")).expect("the disk away");
+    std::os::unix::fs::symlink(fake.home().join("nowhere"), &vms).expect("a dangling link");
+}
+
+fn listed_names(inventory: Inventory) -> Vec<String> {
+    let Inventory::Complete { vms } = inventory else {
+        panic!("incomplete: {inventory:?}");
+    };
+    let mut names: Vec<String> = vms.into_iter().map(|vm| vm.name).collect();
+    names.sort();
+    names
+}
+
+const UNLISTED: Inventory = Inventory::Incomplete {
+    reason: InventoryGap::ListFailed,
+};
+
+fn options() -> RunOptions {
+    RunOptions {
+        resources: Resources::new(2 * 1024 * 1024 * 1024, 0),
+    }
+}
+
+#[test]
+fn should_list_the_vms_of_both_homes_when_every_home_reads() {
+    // given: a VM in each home, and the base of the same name in both
+    let two = Two::new();
+    cloned_in(&two.current, 1);
+    cloned_in(&two.older, 2);
+
+    // when
+    let inventory = runtime().block_on(two.provider().inventory());
+
+    // then
+    let mut expected = vec![base().as_str().to_owned(), base().as_str().to_owned()];
+    expected.extend([name(1), name(2)]);
+    expected.sort();
+    assert_eq!(listed_names(inventory), expected);
+}
+
+#[test]
+fn should_clone_into_the_current_home_when_no_home_shows_the_name() {
+    // given
+    let two = Two::new();
+
+    // when
+    let cloned = runtime().block_on(two.provider().clone_vm(&base(), &vm(1)));
+
+    // then
+    assert!(cloned.is_ok(), "{cloned:?}");
+    assert!(two.current.exists(&name(1)).is_some());
+    assert!(two.older.exists(&name(1)).is_none());
+}
+
+#[test]
+fn should_answer_unknown_and_clone_nothing_when_an_older_home_shows_the_name() {
+    // given
+    let two = Two::new();
+    cloned_in(&two.older, 1);
+
+    // when
+    let cloned = runtime().block_on(two.provider().clone_vm(&base(), &vm(1)));
+
+    // then
+    assert_eq!(cloned, Err(VmError::Ambiguous(Ambiguity::ProcessLost)));
+    assert!(two.current.exists(&name(1)).is_none());
+}
+
+#[test]
+fn should_act_on_no_vm_and_report_incomplete_when_two_homes_show_its_name() {
+    // given: the same name in both homes
+    let two = Two::new();
+    let id = cloned_in(&two.current, 1);
+    cloned_in(&two.older, 1);
+    let provider = two.provider();
+    let runtime = runtime();
+
+    // when
+    let inventory = runtime.block_on(provider.inventory());
+    let deleted = runtime.block_on(provider.delete(&proof(1, &id)));
+    let started = runtime.block_on(provider.start(&vm(1), &options()));
+
+    // then
+    assert_eq!(inventory, UNLISTED);
+    assert_eq!(
+        (deleted, started),
+        (Err(VmError::Definite), Err(VmError::Definite))
+    );
+    assert!(two.current.exists(&name(1)).is_some() && two.older.exists(&name(1)).is_some());
+}
+
+#[test]
+fn should_delete_in_the_older_home_when_only_it_shows_the_vm() {
+    // given
+    let two = Two::new();
+    let id = cloned_in(&two.older, 1);
+
+    // when
+    let deleted = runtime().block_on(two.provider().delete(&proof(1, &id)));
+
+    // then
+    assert_eq!(deleted, Ok(()));
+    assert!(two.older.exists(&name(1)).is_none());
+}
+
+#[test]
+fn should_stop_and_delete_the_vm_a_read_home_shows_when_the_other_is_unread() {
+    // given: a running VM in the current home, the older disk away
+    let two = Two::new();
+    let id = cloned_in(&two.current, 1);
+    let provider = two.provider();
+    let runtime = runtime();
+    runtime
+        .block_on(provider.start(&vm(1), &options()))
+        .expect("start");
+    disk_away(&two.older);
+
+    // when
+    let stopped = runtime.block_on(provider.stop(&proof(1, &id), mayfly_domain::Millis::new(0)));
+    let deleted = runtime.block_on(provider.delete(&proof(1, &id)));
+
+    // then
+    assert_eq!((stopped, deleted), (Ok(()), Ok(())));
+    assert!(two.current.exists(&name(1)).is_none());
+}
+
+#[test]
+fn should_make_nothing_and_read_no_absence_when_a_home_is_unread() {
+    // given: a stopped VM in the current home, the older disk away
+    let two = Two::new();
+    let id = cloned_in(&two.current, 1);
+    disk_away(&two.older);
+    let provider = two.provider();
+    let runtime = runtime();
+
+    // when
+    let inventory = runtime.block_on(provider.inventory());
+    let cloned = runtime.block_on(provider.clone_vm(&base(), &vm(2)));
+    let started = runtime.block_on(provider.start(&vm(1), &options()));
+    let gone = runtime.block_on(provider.delete(&proof(3, &id)));
+
+    // then
+    assert_eq!(inventory, UNLISTED);
+    assert_eq!(cloned, Err(VmError::Definite));
+    assert_eq!(started, Err(VmError::Definite));
+    assert_eq!(gone, Err(VmError::Definite), "no home shows it: not done");
+    assert!(two.current.exists(&name(2)).is_none());
+}
+
+#[test]
+fn should_run_no_tart_on_an_older_home_when_its_id_file_is_missing_or_another() {
+    for id in [None, Some(CURRENT)] {
+        // given
+        let two = Two::new();
+        let vm_id = cloned_in(&two.older, 1);
+        let provider = two.provider();
+        let file = two.older.home().join(HOME_ID_FILE);
+        match id {
+            Some(other) => std::fs::write(&file, other).expect("another id"),
+            None => std::fs::remove_file(&file).expect("no id"),
+        }
+        let before = two.older.events("invoke").len();
+        let runtime = runtime();
+
+        // when
+        let inventory = runtime.block_on(provider.inventory());
+        let deleted = runtime.block_on(provider.delete(&proof(1, &vm_id)));
+
+        // then
+        assert_eq!(inventory, UNLISTED);
+        assert_eq!(deleted, Err(VmError::Definite));
+        assert_eq!(two.older.events("invoke").len(), before);
+    }
+}
+
+/// The current home's next `list` shows nothing, as when a VM is moved into it just after.
+const MOVED_IN: &str =
+    "[[rule]]\ncommand = \"list\"\ntimes = 1\naction = \"corrupt_output\"\ncorrupt = \"no_vms\"\n";
+
+#[test]
+fn should_report_incomplete_when_the_second_listing_shows_a_vm_the_first_did_not() {
+    // given
+    let two = Two::new();
+    cloned_in(&two.current, 1);
+    two.current.faults(MOVED_IN);
+
+    // when
+    let provider = two.provider();
+    let runtime = runtime();
+    let inventory = runtime.block_on(provider.inventory());
+
+    // then: and the listing after it is whole, so it was the one corrupted answer that told
+    assert_eq!(inventory, UNLISTED);
+    let mut expected = vec![base().as_str().to_owned(), base().as_str().to_owned()];
+    expected.push(name(1));
+    expected.sort();
+    assert_eq!(
+        listed_names(runtime.block_on(provider.inventory())),
+        expected
+    );
+}
+
+#[test]
+fn should_not_report_a_vm_deleted_when_only_the_second_look_finds_it() {
+    // given
+    let two = Two::new();
+    let id = cloned_in(&two.current, 1);
+    two.current.faults(MOVED_IN);
+
+    // when
+    let deleted = runtime().block_on(two.provider().delete(&proof(1, &id)));
+
+    // then
+    assert_eq!(deleted, Err(VmError::Definite));
+    assert!(two.current.exists(&name(1)).is_some());
+}
+
+#[test]
+fn should_not_report_a_vm_deleted_when_one_of_two_homes_denies_a_vm_it_lists() {
+    // given
+    let two = Two::new();
+    let id = cloned_in(&two.older, 1);
+    two.older.faults(&format!(
+        "[[rule]]\ncommand = \"get\"\nvm = \"{0}\"\ntimes = 1\naction = \"fail_before_effect\"\nexit_code = 2\nstderr = \"the specified VM \\\"{0}\\\" does not exist\"\n",
+        name(1)
+    ));
+
+    // when
+    let deleted = runtime().block_on(two.provider().delete(&proof(1, &id)));
+
+    // then
+    assert_eq!(deleted, Err(VmError::Definite));
+    assert!(two.older.exists(&name(1)).is_some());
+}
+
+/// The current home given again, through `link` to `to`.
+fn again(two: &Two, link: &std::path::Path, to: &std::path::Path) -> Home {
+    std::os::unix::fs::symlink(to, link).expect("a link");
+    Home {
+        id: Some(CURRENT.to_owned()),
+        provider: TartProvider::new(config(link, &two.current.shims()), two.current.records()),
+    }
+}
+
+#[test]
+fn should_list_a_folder_once_when_it_is_given_twice() {
+    // given: the current home again, by its own path and through a link
+    let two = Two::new();
+    cloned_in(&two.current, 1);
+    let link = two.current.dir.path().join("again");
+    let through_link = again(&two, &link, &two.current.home());
+
+    // when
+    let provider = HomesProvider::new(Arc::new(Homes::new(
+        home(&two.current, &two.current, CURRENT),
+        vec![home(&two.current, &two.current, CURRENT), through_link],
+    )));
+    let inventory = runtime().block_on(provider.inventory());
+
+    // then
+    let mut expected = vec![base().as_str().to_owned(), name(1)];
+    expected.sort();
+    assert_eq!(listed_names(inventory), expected);
+}
+
+#[test]
+fn should_stop_counting_on_one_folder_when_a_link_is_retargeted() {
+    // given: a second path to the current home, listed with it
+    let two = Two::new();
+    cloned_in(&two.older, 2);
+    let link = two.current.dir.path().join("again");
+    let through_link = again(&two, &link, &two.current.home());
+    let provider = HomesProvider::new(Arc::new(Homes::new(
+        home(&two.current, &two.current, CURRENT),
+        vec![through_link],
+    )));
+    let runtime = runtime();
+    assert_eq!(
+        listed_names(runtime.block_on(provider.inventory())),
+        [base().as_str().to_owned()]
+    );
+    assert_eq!(
+        runtime.block_on(provider.reobserve(&vm(2))),
+        Reobserved::Absent
+    );
+
+    // when: the path leads to another folder, which has a VM
+    std::fs::remove_file(&link).expect("the link gone");
+    std::os::unix::fs::symlink(two.older.home(), &link).expect("a link");
+
+    // then
+    assert_eq!(runtime.block_on(provider.inventory()), UNLISTED);
+    assert_eq!(
+        runtime.block_on(provider.reobserve(&vm(2))),
+        Reobserved::Incomplete
+    );
+
+    // when: the path leads nowhere
+    std::fs::remove_file(&link).expect("the link gone");
+
+    // then
+    assert_eq!(runtime.block_on(provider.inventory()), UNLISTED);
+}
+
+#[test]
+fn should_discard_the_config_and_deliver_nothing_when_a_launch_cannot_be_routed() {
+    // given: a config held for a VM, the older disk away
+    let two = Two::new();
+    let id = cloned_in(&two.current, 1);
+    disk_away(&two.older);
+    let secrets = MemorySecrets::default();
+    let guest = two.guest(&secrets);
+    let handle = SecretHandle {
+        handle_id: mayfly_domain::SecretHandleId::from_u128(7),
+    };
+    let _held = secrets.put(handle, &vm(1), &id, "a config");
+    let runtime = runtime();
+
+    // when
+    let launched = runtime.block_on(guest.launch(&vm(1), &id, handle));
+    let verified = runtime.block_on(guest.verify(&vm(1), Nonce::from_u128(1)));
+
+    // then
+    assert_eq!(launched, Err(VmError::Definite));
+    assert_eq!(verified, Err(VmError::Definite));
+    assert!(secrets.take(handle, &vm(1), &id).is_none());
+}
+
+#[test]
+fn should_answer_lost_diagnostics_when_two_homes_show_the_vm() {
+    // given
+    let two = Two::new();
+    cloned_in(&two.current, 1);
+    cloned_in(&two.older, 1);
+    let guest = two.guest(&MemorySecrets::default());
+    let runtime = runtime();
+
+    // when
+    let exported = runtime.block_on(guest.export_diagnostics(&vm(1)));
+    let status = runtime.block_on(guest.runner_status(&vm(1)));
+
+    // then
+    assert_eq!(
+        exported,
+        Ok(Diagnostics::Lost(DiagnosticsLoss::GuestUnreachable))
+    );
+    assert_eq!(status, Err(VmError::Definite));
+}
+
+/// The provider contract's world over the composite: the fake world's home as the current one,
+/// alone or with an older one beside it.
+struct CompositeWorld {
+    world: FakeTartWorld,
+    older: Option<Fake>,
+    provider: HomesProvider,
+}
+
+fn composite(current: &Fake, older: Option<&Fake>) -> HomesProvider {
+    let older = older.map(|older| home(older, current, OLDER));
+    let homes = Homes::new(home(current, current, CURRENT), older.into_iter().collect());
+    HomesProvider::new(Arc::new(homes))
+}
+
+impl CompositeWorld {
+    fn new(older: Option<Fake>) -> Self {
+        let world = FakeTartWorld::new();
+        let provider = composite(world.fake(), older.as_ref());
+        Self {
+            world,
+            older,
+            provider,
+        }
+    }
+}
+
+impl ProviderWorld for CompositeWorld {
+    type Provider = HomesProvider;
+
+    fn provider(&self) -> &HomesProvider {
+        &self.provider
+    }
+
+    fn restart(&mut self) {
+        self.provider = composite(self.world.fake(), self.older.as_ref());
+    }
+
+    fn seed_base(&self, base: &BaseName) {
+        self.world.seed_base(base);
+    }
+
+    fn seed_foreign(&self, name: &str) {
+        self.world.seed_foreign(name);
+    }
+
+    fn exists(&self, name: &str) -> Option<bool> {
+        self.world
+            .exists(name)
+            .or_else(|| self.older.as_ref().and_then(|older| older.exists(name)))
+    }
+
+    fn hang_next(&self, op: Op) {
+        self.world.hang_next(op);
+    }
+
+    fn fail_next_listing(&self, fault: ListingFault) {
+        self.world.fail_next_listing(fault);
+    }
+
+    fn signals_to_runs(&self) -> Vec<String> {
+        self.world.signals_to_runs()
+    }
+
+    fn child_environments(&self) -> Vec<BTreeSet<String>> {
+        self.world.child_environments()
+    }
+}
+
+#[test]
+fn should_pass_the_provider_contract_when_the_composite_has_one_home() {
+    // given
+    let make = || CompositeWorld::new(None);
+
+    // when
+    let report = check_vm_provider_contract(&make);
+
+    // then
+    assert!(report.is_green(), "{report}");
+}
+
+#[test]
+fn should_pass_the_provider_contract_when_the_composite_has_two_homes() {
+    // given
+    let make = || CompositeWorld::new(Some(Fake::new()));
+
+    // when
+    let report = check_vm_provider_contract(&make);
+
+    // then
+    assert!(report.is_green(), "{report}");
+}
+
+#[test]
+fn should_pass_the_guest_transport_contract_when_the_vms_are_in_an_older_home() {
+    // given
+    let make = guests_in_an_older_home;
+
+    // when
+    let report = check_guest_transport_contract(&make);
+
+    // then
+    assert!(report.is_green(), "{report}");
+}
+
+#[test]
+fn should_answer_as_one_home_does_when_it_has_only_one() {
+    // given
+    let two = Two::new();
+    let one = Homes::new(home(&two.current, &two.current, CURRENT), Vec::new());
+    assert_eq!(one.count(), 1);
+    let id = cloned_in(&two.current, 1);
+    let provider = HomesProvider::new(Arc::new(one));
+    let runtime = runtime();
+
+    // when
+    let listed = runtime.block_on(provider.reobserve(&vm(1)));
+    let other = runtime.block_on(provider.reobserve(&vm(2)));
+    disk_away(&two.current);
+    let unread = runtime.block_on(provider.reobserve(&vm(1)));
+
+    // then
+    assert_eq!(
+        (listed, other, unread),
+        (
+            Reobserved::Listed {
+                instance_id: id,
+                running: false
+            },
+            Reobserved::Absent,
+            Reobserved::Incomplete
+        )
+    );
+}
+
+#[test]
+fn should_count_a_home_unread_when_its_path_leads_to_another_home_now() {
+    // given: a VM in the older home, that folder moved aside and its path a link to the
+    // current one
+    let two = Two::new();
+    let id = cloned_in(&two.older, 1);
+    let homes = two.homes();
+    let provider = HomesProvider::new(Arc::clone(&homes));
+    let aside = two.older.home().with_extension("aside");
+    std::fs::rename(two.older.home(), &aside).expect("moved aside");
+    std::os::unix::fs::symlink(two.current.home(), two.older.home()).expect("a link");
+    let runtime = runtime();
+
+    // when
+    let inventory = runtime.block_on(provider.inventory());
+    let found = runtime.block_on(provider.reobserve(&vm(1)));
+    let deleted = runtime.block_on(provider.delete(&proof(1, &id)));
+
+    // then: nothing says the VM is gone, and it is there
+    assert_eq!(inventory, UNLISTED);
+    assert_eq!(found, Reobserved::Incomplete);
+    assert_eq!(deleted, Err(VmError::Definite));
+    assert!(aside.join("vms").join(name(1)).exists());
+}
+
+/// VM `n` of another attempt in the slot of VM `1`.
+fn slot_of_the_first() -> OwnedVmName {
+    let first = name(1);
+    let (slot, _short) = first.rsplit_once('-').expect("a name with its attempt");
+    OwnedVmName::parse(&format!("{slot}-ffffffff")).expect("a name")
+}
+
+#[test]
+fn should_answer_incomplete_when_another_vm_holds_the_slot_and_a_home_is_unread() {
+    // given: another VM in the target's slot, in the current home, and the older one away
+    let two = Two::new();
+    let provider = two.provider();
+    let runtime = runtime();
+    runtime
+        .block_on(provider.clone_vm(&base(), &slot_of_the_first()))
+        .expect("clone");
+
+    // when: every home reads, then the older one does not
+    let all_read = runtime.block_on(provider.reobserve(&vm(1)));
+    disk_away(&two.older);
+    let one_away = runtime.block_on(provider.reobserve(&vm(1)));
+
+    // then: a quarantine only with the whole picture
+    assert_eq!(all_read, Reobserved::Unproven);
+    assert_eq!(one_away, Reobserved::Incomplete);
+}
+
+#[test]
+fn should_answer_for_the_current_home_and_read_the_older_one_again_when_it_hangs_for_a_while() {
+    // given: the older home's listing hangs; its own deadline is far beyond the bound of an
+    // older home, which is short here
+    let two = Two::new();
+    cloned_in(&two.current, 1);
+    two.older
+        .faults("[[rule]]\ncommand = \"list\"\naction = \"hang\"\n");
+    let mut older = home(&two.older, &two.current, OLDER);
+    let mut slow = config(&two.older.home(), &two.current.shims());
+    slow.deadlines.list = Duration::from_secs(20);
+    older.provider = TartProvider::new(slow, two.older.records());
+    let homes = Arc::new(Homes::bounded(
+        home(&two.current, &two.current, CURRENT),
+        vec![older],
+        Duration::from_secs(5),
+        Duration::ZERO,
+    ));
+    let provider = HomesProvider::new(Arc::clone(&homes));
+    let guest = homes.guest(|tart| {
+        TartGuestTransport::new(
+            tart,
+            GuestConfig {
+                deadlines: crate::guest::guest_deadlines(),
+                claims_limit: 4096,
+                diagnostics_limit: 4096,
+                diagnostics_dir: two.current.dir.path().join("diagnostics"),
+            },
+            MemorySecrets::default(),
+        )
+    });
+    let runtime = runtime();
+
+    // when: the status of a VM in the current home is asked, with less time than the hung
+    // listing takes to end
+    std::thread::scope(|scope| {
+        let status = scope.spawn(|| {
+            let _not_running = runtime.block_on(guest.runner_status(&vm(1)));
+        });
+        mayfly_testkit_shared::poll::wait_until(Duration::from_secs(15), "the status", || {
+            status.is_finished()
+        });
+    });
+    let asked = two
+        .current
+        .log()
+        .iter()
+        .any(|record| record["argv"][0] == "exec");
+    let while_hung = runtime.block_on(provider.inventory());
+
+    // then: it reached the guest, and the hung home is unread
+    assert!(asked, "{:?}", two.current.log());
+    assert_eq!(while_hung, UNLISTED);
+
+    // when: the older home answers again
+    two.older.faults("");
+    mayfly_testkit_shared::poll::wait_until(Duration::from_secs(60), "the home read", || {
+        runtime.block_on(provider.inventory()) != UNLISTED
+    });
+
+    // then
+    let read = listed_names(runtime.block_on(provider.inventory()));
+    assert!(read.contains(&name(1)), "{read:?}");
+}
+
+#[test]
+fn should_delete_in_the_older_home_when_the_current_homes_vms_hang() {
+    // given: a VM in the older home, and a check of the current home's `vms` that never
+    // returns
+    let two = Two::new();
+    let id = cloned_in(&two.older, 1);
+    let mut current = home(&two.current, &two.current, CURRENT);
+    current.provider = current
+        .provider
+        .with_vms_check(|_| Box::pin(std::future::pending()));
+    let older = home(&two.older, &two.current, OLDER);
+    let provider = HomesProvider::new(Arc::new(Homes::new(current, vec![older])));
+    let runtime = runtime();
+
+    // when: each call ends within the current home's deadline
+    let inventory = runtime.block_on(provider.inventory());
+    let absent = runtime.block_on(provider.reobserve(&vm(2)));
+    let deleted = runtime.block_on(provider.delete(&proof(1, &id)));
+
+    // then: the older home's VM is deleted, and nothing reads as absent
+    assert_eq!(inventory, UNLISTED);
+    assert_eq!(absent, Reobserved::Incomplete);
+    assert_eq!(deleted, Ok(()));
+    assert!(two.older.exists(&name(1)).is_none());
+}

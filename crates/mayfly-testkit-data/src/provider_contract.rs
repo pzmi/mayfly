@@ -28,7 +28,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use mayfly_data::{Ambiguity, VmError, VmProvider};
-use mayfly_data_domain::Inventory;
+use mayfly_data_domain::{Inventory, Reobserved};
 use mayfly_domain::{
     AttemptId, Generation, HostId, Millis, OwnedVmName, PoolName, ProviderInstanceId, Resources,
     Sample, Slot,
@@ -168,11 +168,18 @@ pub enum ProviderCase {
     /// refused `Definite` and creates nothing: a base must be service-owned, not merely local
     /// (ADR 0039, ADR 0087).
     CloneNeedsOwnedBase,
+    /// VP-18: a re-observation answers what a complete listing would of its target: listed with
+    /// its instance id and whether it runs; absent; or unproven when only another VM holds its
+    /// slot (ADR 0026, ADR 0053).
+    ReobserveReadsTheTarget,
+    /// VP-19: a re-observation whose listing fails or does not parse never reads a VM as absent
+    /// (I25).
+    ReobserveNeverReadsAFailureAsAbsence,
 }
 
 impl ProviderCase {
     /// Every case, in id order.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 19] = [
         Self::CloneGivesFreshIdentity,
         Self::CloneOntoExistingRefused,
         Self::CloneNeedsLocalBase,
@@ -190,6 +197,8 @@ impl ProviderCase {
         Self::NoSignalToRun,
         Self::ChildEnvironmentCleared,
         Self::CloneNeedsOwnedBase,
+        Self::ReobserveReadsTheTarget,
+        Self::ReobserveNeverReadsAFailureAsAbsence,
     ];
 
     /// The case's id, `VP-01` …
@@ -213,6 +222,8 @@ impl ProviderCase {
             Self::NoSignalToRun => "VP-15",
             Self::ChildEnvironmentCleared => "VP-16",
             Self::CloneNeedsOwnedBase => "VP-17",
+            Self::ReobserveReadsTheTarget => "VP-18",
+            Self::ReobserveNeverReadsAFailureAsAbsence => "VP-19",
         }
     }
 }
@@ -333,6 +344,10 @@ async fn run_case<W: ProviderWorld>(w: &mut W, case: ProviderCase) -> Check {
         ProviderCase::NoSignalToRun => no_signal_to_run(w).await,
         ProviderCase::ChildEnvironmentCleared => child_environment_cleared(w).await,
         ProviderCase::CloneNeedsOwnedBase => clone_needs_owned_base(w).await,
+        ProviderCase::ReobserveReadsTheTarget => reobserve_reads_the_target(w).await,
+        ProviderCase::ReobserveNeverReadsAFailureAsAbsence => {
+            reobserve_never_reads_a_failure_as_absence(w).await
+        }
     }
 }
 
@@ -689,6 +704,60 @@ async fn listing_failure_incomplete<W: ProviderWorld>(w: &mut W) -> Check {
         ensure(
             &format!("a {fault:?} listing: got {inventory:?}, want Incomplete"),
             matches!(inventory, Inventory::Incomplete { .. }),
+        )?;
+    }
+    reinspect(w, &vm(1).to_string()).await
+}
+
+async fn reobserve_reads_the_target<W: ProviderWorld>(w: &mut W) -> Check {
+    w.seed_base(&base());
+    let running = started(w, 1).await?;
+    let stopped = step("clone", w.provider().clone_vm(&base(), &vm(2))).await?;
+    for (name, instance_id, runs) in [(vm(1), running, true), (vm(2), stopped, false)] {
+        eq(
+            &format!("a re-observation of {name}"),
+            &w.provider().reobserve(&name).await,
+            &Reobserved::Listed {
+                instance_id,
+                running: runs,
+            },
+        )?;
+    }
+    eq(
+        "a re-observation of a VM that does not exist",
+        &w.provider().reobserve(&vm(3)).await,
+        &Reobserved::Absent,
+    )?;
+    let successor = OwnedVmName::new(
+        PoolName::sample(),
+        HostId::sample(),
+        Slot::new(2),
+        Generation::FIRST,
+        AttemptId::from_u128(9),
+    );
+    eq(
+        "a re-observation of a name whose slot another VM holds",
+        &w.provider().reobserve(&successor).await,
+        &Reobserved::Unproven,
+    )
+}
+
+async fn reobserve_never_reads_a_failure_as_absence<W: ProviderWorld>(w: &mut W) -> Check {
+    w.seed_base(&base());
+    step("clone", w.provider().clone_vm(&base(), &vm(1))).await?;
+    for fault in [ListingFault::Failed, ListingFault::Garbled] {
+        w.fail_next_listing(fault);
+        let found = w.provider().reobserve(&vm(1)).await;
+        ensure(
+            &format!("a {fault:?} listing: a listed VM read as absent"),
+            found != Reobserved::Absent,
+        )?;
+        w.fail_next_listing(fault);
+        let found = w.provider().reobserve(&vm(2)).await;
+        eq(
+            &format!("a {fault:?} listing: a re-observation of a VM that does not exist"),
+            &found,
+            &Reobserved::Incomplete,
         )?;
     }
     reinspect(w, &vm(1).to_string()).await

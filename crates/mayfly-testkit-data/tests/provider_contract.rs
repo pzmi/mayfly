@@ -5,7 +5,7 @@ use std::future::pending;
 use std::time::Duration;
 
 use mayfly_data::{VmError, VmProvider};
-use mayfly_data_domain::Inventory;
+use mayfly_data_domain::{Inventory, Reobserved};
 use mayfly_domain::{Millis, OwnedVmName, ProviderInstanceId};
 use mayfly_protocol::{BaseName, OwnershipProof, RunOptions};
 use mayfly_testkit_data::FakeVmProvider;
@@ -22,6 +22,48 @@ struct AmbiguousAsDefiniteProvider(FakeVmProvider);
 
 /// Stops and deletes by name without re-reading the instance id.
 struct MacBlindProvider(FakeVmProvider);
+
+/// Looks only for the target's own name, so another VM in its slot reads as absence.
+struct ExactNameProvider(FakeVmProvider);
+
+impl VmProvider for ExactNameProvider {
+    async fn inventory(&self) -> Inventory {
+        self.0.inventory().await
+    }
+
+    async fn reobserve(&self, target: &OwnedVmName) -> Reobserved {
+        let text = target.to_string();
+        match self.0.reobserve(target).await {
+            Reobserved::Unproven => match self.0.inventory().await {
+                Inventory::Complete { vms } if vms.iter().all(|vm| vm.name != text) => {
+                    Reobserved::Absent
+                }
+                _ => Reobserved::Unproven,
+            },
+            found => found,
+        }
+    }
+
+    async fn clone_vm(
+        &self,
+        base: &BaseName,
+        name: &OwnedVmName,
+    ) -> Result<ProviderInstanceId, VmError> {
+        self.0.clone_vm(base, name).await
+    }
+
+    async fn start(&self, name: &OwnedVmName, options: &RunOptions) -> Result<(), VmError> {
+        self.0.start(name, options).await
+    }
+
+    async fn stop(&self, proof: &OwnershipProof, grace: Millis) -> Result<(), VmError> {
+        self.0.stop(proof, grace).await
+    }
+
+    async fn delete(&self, proof: &OwnershipProof) -> Result<(), VmError> {
+        self.0.delete(proof).await
+    }
+}
 
 /// Reads a failed listing as an empty one.
 struct EmptyInventoryProvider(FakeVmProvider);
@@ -228,7 +270,25 @@ fn should_fail_the_listing_cases_when_a_provider_reads_a_failed_listing_as_empty
     let failed = report.failed_cases();
     assert!(
         failed.contains(&ProviderCase::ListingFailureIncomplete)
-            && failed.contains(&ProviderCase::HangIsAmbiguous),
+            && failed.contains(&ProviderCase::HangIsAmbiguous)
+            && failed.contains(&ProviderCase::ReobserveNeverReadsAFailureAsAbsence),
+        "{report}"
+    );
+}
+
+#[test]
+fn should_fail_the_reobservation_case_when_a_provider_looks_only_for_the_exact_name() {
+    // given
+    let make = || FakeWorld::wrapped(ExactNameProvider);
+
+    // when
+    let report = check_vm_provider_contract(&make);
+
+    // then
+    assert!(
+        report
+            .failed_cases()
+            .contains(&ProviderCase::ReobserveReadsTheTarget),
         "{report}"
     );
 }

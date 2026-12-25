@@ -42,9 +42,11 @@
 //! Pinned by the `VmProvider` contract (`tests/tart/contract.rs`, `mayfly-testkit-data`'s
 //! `provider_contract`), `tests/tart/shim.rs` and `tests/tart/calls.rs`.
 
-use std::path::Path;
-use std::sync::Arc;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use mayfly_data::{
@@ -58,6 +60,7 @@ use crate::bases::{BaseRecords, CloneDisk};
 use crate::config::TartConfig;
 use crate::parse::{self, VmInfo};
 use crate::process::blocking::blocking;
+use crate::process::gate::Gate;
 use crate::process::launch::Shims;
 use crate::process::vm_shim::{ShimArgs, ShimTarget};
 use crate::proof::{self, NotCloneable};
@@ -80,7 +83,14 @@ pub struct TartProvider {
     shims: Shims,
     runs: AtomicU64,
     bases: Arc<BaseRecords>,
+    vms_check: VmsCheck,
+    /// Set for the current home of several: what bounds its `vms` checks.
+    file_gate: OnceLock<Gate>,
 }
+
+/// How a `TART_HOME`'s `vms` is checked: whether a listing of the home says anything of its
+/// VMs.
+pub type VmsCheck = fn(PathBuf) -> Pin<Box<dyn Future<Output = bool> + Send>>;
 
 const MIB: u64 = 1024 * 1024;
 
@@ -142,7 +152,7 @@ fn gap(err: &CallError) -> InventoryGap {
 /// link too, or is not there (Tart makes it with its first VM). A link to a disk that is not
 /// mounted makes `tart list` list nothing, as would a file in its place; an empty mount point is
 /// not told apart from an empty folder.
-async fn vms_reads(home: &Path) -> bool {
+async fn vms_reads(home: PathBuf) -> bool {
     let vms = home.join("vms");
     blocking(move || match std::fs::symlink_metadata(&vms) {
         Ok(_) => std::fs::read_dir(&vms).map(drop),
@@ -180,6 +190,18 @@ impl Drop for Returned<'_> {
     }
 }
 
+/// How a delete that did not fail ended.
+pub(crate) enum Removal {
+    /// `tart delete` removed the VM.
+    Done,
+    /// `tart` answered that there is no such VM, which a listing has to bear out before it
+    /// is believed.
+    NotListed {
+        /// Whether `tart delete` ran before it.
+        tried: bool,
+    },
+}
+
 /// How a settled start ended, read from its shim.
 enum Settled {
     Running,
@@ -196,11 +218,102 @@ impl TartProvider {
             shims: Shims::default(),
             runs: AtomicU64::new(0),
             bases,
+            vms_check: |home| Box::pin(vms_reads(home)),
+            file_gate: OnceLock::new(),
         }
     }
 
-    fn config(&self) -> &TartConfig {
+    /// This provider with `check` in place of the read of `vms`: the seam for a disk that
+    /// hangs instead of failing, which no file system a test can make does.
+    #[must_use]
+    pub fn with_vms_check(mut self, check: VmsCheck) -> Self {
+        self.vms_check = check;
+        self
+    }
+
+    /// Bounds every `vms` check by the listing's deadline, one at a time through `gate`: the
+    /// current home of several, whose hung disk must not block what is done in another home.
+    /// Without it, as with one home, the check has no bound of its own. Pinned by
+    /// `tests/tart/homes.rs::should_delete_in_the_older_home_when_the_current_homes_vms_hang`.
+    pub(crate) fn bound_file_checks(&self, gate: Gate) {
+        let _set_once = self.file_gate.set(gate);
+    }
+
+    /// Whether `vms` reads; a check that does not end within its bound says it does not.
+    async fn vms_read(&self) -> bool {
+        let check = (self.vms_check)(self.config().tart_home.clone());
+        match self.file_gate.get() {
+            Some(gate) => {
+                let bound = self.config().deadlines.list;
+                gate.ask(bound, Duration::ZERO, check).await == Some(true)
+            }
+            None => check.await,
+        }
+    }
+
+    pub(crate) fn bases(&self) -> &BaseRecords {
+        &self.bases
+    }
+
+    pub(crate) fn config(&self) -> &TartConfig {
         self.tart.config()
+    }
+
+    /// The names `tart list` shows, without describing any; `None` when the listing fails or
+    /// `vms` does not read, before it or after.
+    pub(crate) async fn names(&self) -> Option<Vec<String>> {
+        if !self.vms_read().await {
+            return None;
+        }
+        let entries = self.tart.list().await.ok()?;
+        self.vms_read()
+            .await
+            .then(|| entries.into_iter().map(|entry| entry.name).collect())
+    }
+
+    /// What a delete's "no such VM" comes to: done when a listing bears it out (`listed_nowhere`),
+    /// as absence in the inventory is believed. Otherwise a refusal before anything ran, and
+    /// an unknown outcome after `tart delete` did (`tried`).
+    pub(crate) fn absent(
+        &self,
+        vm: &str,
+        listed_nowhere: bool,
+        tried: bool,
+    ) -> Result<(), VmError> {
+        match (listed_nowhere, tried) {
+            (true, _) => {
+                self.forget_shim(vm);
+                Ok(())
+            }
+            (false, false) => Err(VmError::Definite),
+            (false, true) => Err(VmError::Ambiguous(Ambiguity::ProcessLost)),
+        }
+    }
+
+    /// [`VmProvider::delete`] up to the point where `tart` says there is no such VM.
+    pub(crate) async fn remove(&self, proof: &OwnershipProof) -> Result<Removal, VmError> {
+        consistent(proof)?;
+        let vm = proof.vm_name.to_string();
+        match self.tart.get(&vm).await {
+            Ok(Some(info)) if proven(&info, proof) => {}
+            Ok(Some(_)) => return Err(VmError::Definite),
+            Ok(None) => return Ok(Removal::NotListed { tried: false }),
+            Err(err) => return Err(before_effect(&err)),
+        }
+        if let Err(err) = self.tart.delete(&vm).await {
+            if !matches!(err, CallError::Refused { .. }) {
+                return Err(effect_failed(&err));
+            }
+            // Tart refused, but it may have removed the VM before it failed: absence is what the
+            // delete asked for (ADR 0053); a VM still there was not deleted.
+            return match self.tart.get(&vm).await {
+                Ok(None) => Ok(Removal::NotListed { tried: true }),
+                Ok(Some(_)) => Err(VmError::Definite),
+                Err(err) => Err(after_effect(&err)),
+            };
+        }
+        self.forget_shim(&vm);
+        Ok(Removal::Done)
     }
 
     /// Probes Tart's version against the pinned set (plan §8.2).
@@ -444,8 +557,7 @@ impl VmProvider for TartProvider {
         let unlisted = Inventory::Incomplete {
             reason: InventoryGap::ListFailed,
         };
-        let home = self.config().tart_home.clone();
-        if !vms_reads(&home).await {
+        if !self.vms_read().await {
             return unlisted;
         }
         let entries = match self.tart.list().await {
@@ -461,7 +573,7 @@ impl VmProvider for TartProvider {
             }
         }
         // after the last `get`: one that found no VM left it out of the list
-        if !vms_reads(&home).await {
+        if !self.vms_read().await {
             return unlisted;
         }
         Inventory::Complete { vms }
@@ -591,41 +703,14 @@ impl VmProvider for TartProvider {
     }
 
     async fn delete(&self, proof: &OwnershipProof) -> Result<(), VmError> {
-        consistent(proof)?;
-        let vm = proof.vm_name.to_string();
-        match self.tart.get(&vm).await {
-            Ok(Some(info)) if proven(&info, proof) => {}
-            Ok(Some(_)) => return Err(VmError::Definite),
-            // a `vms` that does not read says nothing of the VM
-            Ok(None) if !vms_reads(&self.config().tart_home).await => {
-                return Err(VmError::Definite);
+        match self.remove(proof).await? {
+            Removal::Done => Ok(()),
+            Removal::NotListed { tried } => {
+                let vm = proof.vm_name.to_string();
+                let nowhere = self.names().await.is_some_and(|names| !names.contains(&vm));
+                self.absent(&vm, nowhere, tried)
             }
-            Ok(None) => {
-                self.forget_shim(&vm);
-                return Ok(());
-            }
-            Err(err) => return Err(before_effect(&err)),
         }
-        if let Err(err) = self.tart.delete(&vm).await {
-            if !matches!(err, CallError::Refused { .. }) {
-                return Err(effect_failed(&err));
-            }
-            // Tart refused, but it may have removed the VM before it failed: absence is what the
-            // delete asked for (ADR 0053); a VM still there was not deleted.
-            return match self.tart.get(&vm).await {
-                Ok(None) if !vms_reads(&self.config().tart_home).await => {
-                    Err(VmError::Ambiguous(Ambiguity::ProcessLost))
-                }
-                Ok(None) => {
-                    self.forget_shim(&vm);
-                    Ok(())
-                }
-                Ok(Some(_)) => Err(VmError::Definite),
-                Err(err) => Err(after_effect(&err)),
-            };
-        }
-        self.forget_shim(&vm);
-        Ok(())
     }
 }
 

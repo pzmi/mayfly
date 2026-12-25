@@ -829,7 +829,7 @@ fn vm_provider_contract(s: &mut Session<'_>, pulled: &Result<Pulled, String>) {
         call.grace = GRACE;
         match s.run_suite(&call) {
             Ok(done) => {
-                let cases = "VP-01..VP-10, VP-13..VP-15, VP-17";
+                let cases = "VP-01..VP-10, VP-13..VP-15, VP-17 and VP-18";
                 suite("vm-provider-contract", "DP-04", cases, &done)
             }
             Err(e) => CheckResult::fail("vm-provider-contract", "DP-04", vec![text(e)]),

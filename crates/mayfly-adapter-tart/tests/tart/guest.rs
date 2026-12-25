@@ -7,11 +7,15 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use mayfly_adapter_tart::guest::LAUNCHER;
 use mayfly_adapter_tart::shim::{self, RunRecord};
-use mayfly_adapter_tart::{GuestConfig, GuestDeadlines, TartGuestTransport, TartProvider};
+use mayfly_adapter_tart::{
+    GuestConfig, GuestDeadlines, HOME_ID_FILE, Home, Homes, HomesGuest, TartGuestTransport,
+    TartProvider,
+};
 use mayfly_data::{BaseName, GuestTransport, LaunchAnswer, RunOptions, SecretHandle, VmProvider};
 use mayfly_domain::{ProviderInstanceId, Resources};
 
@@ -37,22 +41,36 @@ fn guest_config(fake: &Fake) -> GuestConfig {
     guest_config_within(fake, CALL)
 }
 
+/// The world's deadlines, each call [`CALL`].
+pub fn guest_deadlines() -> GuestDeadlines {
+    deadlines_of(CALL)
+}
+
+fn deadlines_of(call: Duration) -> GuestDeadlines {
+    GuestDeadlines {
+        verify: call,
+        launch: call,
+        status: call,
+        diagnostics: call,
+    }
+}
+
 fn guest_config_within(fake: &Fake, call: Duration) -> GuestConfig {
     GuestConfig {
-        deadlines: GuestDeadlines {
-            verify: call,
-            launch: call,
-            status: call,
-            diagnostics: call,
-        },
+        deadlines: deadlines_of(call),
         claims_limit: 4096,
         diagnostics_limit: DIAGNOSTICS_LIMIT,
         diagnostics_dir: fake.dir.path().join("diagnostics"),
     }
 }
 
+/// How a world builds its transport, again at a restart: from the `TART_HOME` its VMs are in,
+/// the guest configuration and the JIT store.
+type Build<T> = Box<dyn Fn(&Fake, GuestConfig, MemorySecrets) -> T>;
+
 /// The contract's world over the fake binary.
-pub struct FakeTartGuests {
+pub struct FakeTartGuests<T = TartGuestTransport<MemorySecrets>> {
+    build: Build<T>,
     fake: Fake,
     /// The base of every VM; made at the first boot when it is not there.
     base: BaseName,
@@ -60,7 +78,7 @@ pub struct FakeTartGuests {
     call: Duration,
     provider: TartProvider,
     secrets: MemorySecrets,
-    transport: TartGuestTransport<MemorySecrets>,
+    transport: T,
     rules: RefCell<String>,
     ids: RefCell<BTreeMap<u32, ProviderInstanceId>>,
 }
@@ -73,11 +91,19 @@ impl FakeTartGuests {
 
     /// The world over the VMs of `fake`, cloned from `base`.
     fn over(fake: Fake, base: BaseName, call: Duration) -> Self {
+        let build =
+            |fake: &Fake, guest, secrets| TartGuestTransport::new(fake.config(), guest, secrets);
+        Self::built(fake, base, call, Box::new(build))
+    }
+}
+
+impl<T> FakeTartGuests<T> {
+    fn built(fake: Fake, base: BaseName, call: Duration, build: Build<T>) -> Self {
         let provider = fake.provider();
         let secrets = MemorySecrets::default();
-        let config = guest_config_within(&fake, call);
-        let transport = TartGuestTransport::new(fake.config(), config, secrets.clone());
+        let transport = build(&fake, guest_config_within(&fake, call), secrets.clone());
         Self {
+            build,
             fake,
             base,
             call,
@@ -102,8 +128,8 @@ impl FakeTartGuests {
     }
 }
 
-impl GuestWorld for FakeTartGuests {
-    type Transport = TartGuestTransport<MemorySecrets>;
+impl<T: GuestTransport> GuestWorld for FakeTartGuests<T> {
+    type Transport = T;
 
     fn transport(&self) -> &Self::Transport {
         &self.transport
@@ -111,8 +137,8 @@ impl GuestWorld for FakeTartGuests {
 
     fn restart(&mut self) {
         self.secrets = MemorySecrets::default();
-        self.transport = TartGuestTransport::new(
-            self.fake.config(),
+        self.transport = (self.build)(
+            &self.fake,
             guest_config_within(&self.fake, self.call),
             self.secrets.clone(),
         );
@@ -257,6 +283,30 @@ impl GuestWorld for FakeTartGuests {
             })
             .collect()
     }
+}
+
+/// The contract's world with its VMs in an older home, the composite's current one empty.
+pub fn guests_in_an_older_home() -> FakeTartGuests<HomesGuest<MemorySecrets>> {
+    let current = Fake::new();
+    let older = Fake::new();
+    let id = "0000000000000000000000000000000d";
+    std::fs::write(older.home().join(HOME_ID_FILE), id).expect("the id file");
+    let build = move |older: &Fake, guest: GuestConfig, secrets: MemorySecrets| {
+        let home = |tart: &Fake, id: Option<&str>| Home {
+            id: id.map(str::to_owned),
+            provider: TartProvider::new(
+                mayfly_adapter_tart::TartConfig {
+                    shims: older.shims(),
+                    ..tart.config()
+                },
+                tart.records(),
+            ),
+        };
+        let homes = Homes::new(home(&current, None), vec![home(older, Some(id))]);
+        Arc::new(homes).guest(|tart| TartGuestTransport::new(tart, guest.clone(), secrets.clone()))
+    };
+    let base = BaseName::new("mfb-guests").expect("a valid base name");
+    FakeTartGuests::built(older, base, CALL, Box::new(build))
 }
 
 fn runtime() -> tokio::runtime::Runtime {

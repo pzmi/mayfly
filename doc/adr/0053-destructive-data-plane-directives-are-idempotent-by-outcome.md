@@ -7,7 +7,8 @@ Date: 2026-11-10
 Accepted (owner, 2026-11-10). Amends ADR 0026 (an absent delete target), marked there; amended
 by 0066 (a stop of an absent target). Noted 2026-12-21 with the owner's decision 1a (DP-10): a VM
 that `tart list` showed and `tart get` finds missing is observed absent, and the listing stays
-complete.
+complete. Amendment proposed 2026-12-25 (the orchestrator's, OPS-01C): a stop and a delete are
+re-observed for their target, over every Tart folder the service keeps; see the amendment below.
 
 ## Context
 
@@ -153,3 +154,41 @@ stands: an incomplete listing is never `Done`. What changes is what counts as in
     `getFailureReadAsAbsentIsFlaggedTest`, `getFailureAfterRemovalReadAsAbsentIsFlaggedTest` and
     `vanishBesideAPresentVmIsFlaggedTest`;
   - the regression traces of the same names, replayed against the `Attempt` aggregate.
+
+## Amended 2026-12-25 (the orchestrator's, OPS-01C): the re-observation looks for the target (proposed)
+
+The orchestrator's choice with an advisor, for the owner to see; not an owner decision.
+
+- **Why.** After an edit of `tart_home`, VMs stay in the old folder and mayfly goes on managing
+  them (ADR 0095 decision 10), so the provider lists several folders. Its inventory is incomplete
+  while any of them cannot be read, and decisions 1 and 4 then answer every stop and delete
+  `Unknown`: a disk that is away would stop the cleaning up of the VMs a readable folder shows.
+- **What changes: what is looked at.** Right before a `StopVm` or `DeleteVm` the data plane asks
+  the provider for its target (`VmProvider::reobserve`), not for the whole inventory. Over one
+  folder that is the inventory read as before. Over several it reads every folder it can: a
+  target one of them shows is answered while another is unread.
+- **A folder that hangs** instead of failing is treated as unread after a bound: 10 s for a whole
+  look at a former folder, which is then not waited for again while that check still runs, nor
+  for a minute after. The configured folder keeps the deadlines of its own calls.
+- **What does not change: the proof and the rules.** The effect needs the same record, exact
+  name, generation and instance id (ADR 0026), read right before it. A name in two folders that
+  can be read is unproven and never touched. So are another VM in the target's slot and an
+  `mf-*` name that does not parse while every folder is read; with one unread they make the look
+  incomplete instead, unless the target's own name is shown and cannot be proven: the unread
+  folder may explain them, and a quarantine would outlast the disk's absence. Absence, decision 1's ground, needs every folder read, and a
+  second listing that agrees; anything less is `Unknown{listing_incomplete}` (decision 4).
+- **A delete's own "no such VM"** (before or after `tart delete`) is believed by the same rule as
+  absence in the inventory: a listing bears it out, of every folder where there are several.
+  Otherwise the delete is refused if nothing ran and `Unknown` if `tart delete` did.
+- **`CloneVm` and `StartVm`** still take the whole inventory: new work needs every folder.
+- **A limit:** a hand-made copy, in a folder that cannot be read, of a VM being deleted cannot be
+  told from it, and is deleted once that folder reads again (ADR 0087's amendment).
+- **Pinned by:** the provider contract's VP-18 and VP-19;
+  `crates/mayfly-composition/tests/tart_homes.rs`;
+  `tests/data_plane/executor.rs::should_answer_the_same_when_the_target_was_looked_for_by_the_provider`;
+  `mayfly-adapter-tart`'s
+  `tests/tart/homes.rs::should_answer_incomplete_when_another_vm_holds_the_slot_and_a_home_is_unread`
+  and `should_answer_for_the_current_home_and_read_the_older_one_again_when_it_hangs_for_a_while`,
+  its `tests/tart/calls.rs::should_not_report_a_vm_deleted_when_tart_denies_one_it_still_lists` and
+  `should_answer_unknown_when_a_refused_delete_is_followed_by_a_denial_of_a_listed_vm`, and
+  `tests/tart/homes.rs::should_not_report_a_vm_deleted_when_one_of_two_homes_denies_a_vm_it_lists`.

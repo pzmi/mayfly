@@ -1179,7 +1179,7 @@ abandonment.
 Not modelled: home ids and renames; a drained home (it is the current home alone); several old
 homes at once (OPS-01C commits 6 and 8); a move back to a home that was never abandoned; a VM
 moved between the passes and back within the second, which both miss; a current home that cannot
-be read (its test is planned in the adapter commit); the route after a recovery in the same session
+be read (`crates/mayfly-composition/tests/tart_homes.rs` covers it); the route after a recovery in the same session
 takes 12 steps from `init`, one beyond the bound (the guards do not depend on it), and so does a
 delete's "no such VM" answer after anything that takes one step more than the bare frame (an
 unmount, a copy, an abandonment, an executed delete), which the scenarios cover: the answer itself

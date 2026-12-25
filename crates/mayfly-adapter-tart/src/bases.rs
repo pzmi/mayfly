@@ -35,6 +35,7 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use mayfly_domain::ImageDigest;
@@ -370,6 +371,8 @@ pub struct BaseRecords {
     write: Mutex<()>,
     admission: Arc<AsyncMutex<()>>,
     held: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+    /// Set once another folder has this record's home id (`Homes::new`).
+    keep_clone_disks: AtomicBool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -395,7 +398,20 @@ impl BaseRecords {
             write: Mutex::new(()),
             admission: Arc::default(),
             held: Mutex::new(BTreeMap::new()),
+            keep_clone_disks: AtomicBool::new(false),
         }
+    }
+
+    /// From now on no listing may forget a clone's disk: another folder shares the record, and
+    /// one folder's listing says nothing of the other's clones.
+    pub fn keep_clone_disks(&self) {
+        self.keep_clone_disks.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether [`BaseRecords::keep_clone_disks`] was called.
+    #[must_use]
+    pub fn keeps_clone_disks(&self) -> bool {
+        self.keep_clone_disks.load(Ordering::Relaxed)
     }
 
     /// Where it is kept.

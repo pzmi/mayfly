@@ -18,7 +18,7 @@
 //!                                #   vanish_before_effect (needs vm) | unmount_before_effect
 //! exit_code = 1                  # fail_*: exit code (default 1)
 //! stderr = "boom"                # fail_*: stderr text (default "fake-tart: injected failure")
-//! corrupt = "truncate"           # corrupt_output: truncate (default) | garbage | empty
+//! corrupt = "truncate"           # corrupt_output: truncate (default) | garbage | empty | no_vms
 //! version = "9.9.9"              # command "--version" only: the version printed
 //! job_ms = 5000                  # exec only: how long the guest "runs a job" after reading stdin
 //! job_exit_code = 0              # exec only: the guest command's exit code
@@ -130,6 +130,8 @@ pub(crate) enum Corrupt {
     Garbage,
     /// Print nothing.
     Empty,
+    /// Print the empty JSON list: a `list` taken while its VMs were elsewhere.
+    NoVms,
 }
 
 /// One `[[rule]]` table.

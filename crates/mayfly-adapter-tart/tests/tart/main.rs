@@ -9,6 +9,7 @@
 mod calls;
 mod contract;
 mod guest;
+mod homes;
 mod images;
 mod runner;
 mod shim;

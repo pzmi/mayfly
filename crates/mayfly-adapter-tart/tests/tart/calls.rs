@@ -545,6 +545,61 @@ fn should_refuse_definite_and_run_no_delete_when_the_re_get_answers_a_missing_te
     assert_eq!(fake.exists(&name), Some(false));
 }
 
+/// A fault rule: `get` of `name` answers Tart's exact missing-VM text, once, after `skip` calls.
+fn denied(name: &str, skip: u32) -> String {
+    format!(
+        "[[rule]]\ncommand = \"get\"\nvm = \"{name}\"\nskip = {skip}\ntimes = 1\naction = \"fail_before_effect\"\nexit_code = 2\nstderr = \"the specified VM \\\"{name}\\\" does not exist\"\n"
+    )
+}
+
+#[test]
+fn should_not_report_a_vm_deleted_when_tart_denies_one_it_still_lists() {
+    // given
+    let fake = Fake::new();
+    fake.seed_base(base().as_str());
+    let provider = fake.provider();
+    let runtime = runtime();
+    let id = runtime
+        .block_on(provider.clone_vm(&base(), &vm(1)))
+        .expect("clone");
+    fake.faults(&denied(&vm(1).to_string(), 0));
+
+    // when
+    let deleted = runtime.block_on(provider.delete(&proof(1, &id)));
+
+    // then: the listing does not bear the denial out
+    assert_eq!(deleted, Err(mayfly_data::VmError::Definite));
+    assert_eq!(fake.exists(&vm(1).to_string()), Some(false));
+}
+
+#[test]
+fn should_answer_unknown_when_a_refused_delete_is_followed_by_a_denial_of_a_listed_vm() {
+    // given: `tart delete` is refused, and the look after it says there is no such VM
+    let fake = Fake::new();
+    fake.seed_base(base().as_str());
+    let provider = fake.provider();
+    let runtime = runtime();
+    let id = runtime
+        .block_on(provider.clone_vm(&base(), &vm(1)))
+        .expect("clone");
+    fake.faults(&format!(
+        "[[rule]]\ncommand = \"delete\"\naction = \"fail_before_effect\"\n{}",
+        denied(&vm(1).to_string(), 1)
+    ));
+
+    // when
+    let deleted = runtime.block_on(provider.delete(&proof(1, &id)));
+
+    // then
+    assert_eq!(
+        deleted,
+        Err(mayfly_data::VmError::Ambiguous(
+            mayfly_data::Ambiguity::ProcessLost
+        ))
+    );
+    assert_eq!(fake.exists(&vm(1).to_string()), Some(false));
+}
+
 #[test]
 fn should_refuse_definite_when_tart_delete_fails_and_the_vm_remains() {
     // given

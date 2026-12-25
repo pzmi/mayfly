@@ -35,8 +35,9 @@ use crate::link::{self, Link, LinkOutcome, LinkStimulus};
 pub const MAX_RUNNER_VERSION: usize = 64;
 
 /// What a re-observation found at a destructive directive's target, right before its effect
-/// (ADR 0026, ADR 0053), read by [`reobserve`] from the provider's [`Inventory`] and never
-/// built by a caller: only a complete listing with nothing in it that may be the target is
+/// (ADR 0026, ADR 0053), read by [`reobserve`] from a provider's [`Inventory`], or built by a
+/// provider over several homes under the same rules (ADR 0053's amendment), never by the
+/// executor's caller: only a complete view with nothing in it that may be the target is
 /// [`Reobserved::Absent`], so a listed VM that cannot be proven never reads as deleted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reobserved {
@@ -124,6 +125,40 @@ pub fn reobserve_name(listing: &Inventory, target: &OwnedVmName) -> Reobserved {
                 running: only.running,
             }),
         _ => Reobserved::Unproven,
+    }
+}
+
+/// What `found` means for the `StopVm` or `DeleteVm` `kind` that carries `proof`.
+fn proven_stimulus(kind: &DirectiveKind, proof: &OwnershipProof, found: Reobserved) -> Stimulus {
+    let is_delete = match kind {
+        DirectiveKind::DeleteVm { .. } => true,
+        DirectiveKind::StopVm { .. }
+        | DirectiveKind::PullImage { .. }
+        | DirectiveKind::MaterialiseImage { .. }
+        | DirectiveKind::EvictImage { .. }
+        | DirectiveKind::CloneVm { .. }
+        | DirectiveKind::StartVm { .. }
+        | DirectiveKind::VerifyGuest { .. }
+        | DirectiveKind::LaunchRunner { .. }
+        | DirectiveKind::ExportDiagnostics { .. }
+        | DirectiveKind::ReportInventory
+        | DirectiveKind::ReportCapacity
+        | DirectiveKind::ReportHostFacts => false,
+    };
+    match found {
+        Reobserved::Incomplete => Stimulus::ReObserveFailed,
+        Reobserved::Absent if is_delete => Stimulus::Satisfied(ObservationKind::VmDeleted),
+        Reobserved::Listed {
+            instance_id,
+            running: false,
+        } if !is_delete && proven(proof, &instance_id) => {
+            Stimulus::Satisfied(ObservationKind::VmStopped)
+        }
+        Reobserved::Listed { instance_id, .. } => Stimulus::ReObserved {
+            matches: proven(proof, &instance_id),
+        },
+        Reobserved::Absent => Stimulus::TargetAbsent,
+        Reobserved::Unproven => Stimulus::ReObserved { matches: false },
     }
 }
 
@@ -618,38 +653,28 @@ impl DataPlane {
                 | DirectiveKind::ReportCapacity
                 | DirectiveKind::ReportHostFacts => {}
             }
-            let Some(proof) = proof_of(kind) else {
-                return Ok(Stimulus::ReObserved { matches: false });
-            };
-            let is_delete = match kind {
-                DirectiveKind::DeleteVm { .. } => true,
-                DirectiveKind::StopVm { .. }
-                | DirectiveKind::PullImage { .. }
-                | DirectiveKind::MaterialiseImage { .. }
-                | DirectiveKind::EvictImage { .. }
-                | DirectiveKind::CloneVm { .. }
-                | DirectiveKind::StartVm { .. }
-                | DirectiveKind::VerifyGuest { .. }
-                | DirectiveKind::LaunchRunner { .. }
-                | DirectiveKind::ExportDiagnostics { .. }
-                | DirectiveKind::ReportInventory
-                | DirectiveKind::ReportCapacity
-                | DirectiveKind::ReportHostFacts => false,
-            };
-            Ok(match reobserve(listing, &proof.vm_name) {
-                Reobserved::Incomplete => Stimulus::ReObserveFailed,
-                Reobserved::Absent if is_delete => Stimulus::Satisfied(ObservationKind::VmDeleted),
-                Reobserved::Listed {
-                    instance_id,
-                    running: false,
-                } if !is_delete && proven(proof, &instance_id) => {
-                    Stimulus::Satisfied(ObservationKind::VmStopped)
-                }
-                Reobserved::Listed { instance_id, .. } => Stimulus::ReObserved {
-                    matches: proven(proof, &instance_id),
-                },
-                Reobserved::Absent => Stimulus::TargetAbsent,
-                Reobserved::Unproven => Stimulus::ReObserved { matches: false },
+            Ok(match proof_of(kind) {
+                Some(proof) => proven_stimulus(kind, proof, reobserve(listing, &proof.vm_name)),
+                None => Stimulus::ReObserved { matches: false },
+            })
+        })
+    }
+
+    /// [`DataPlane::reobserved`] for a `StopVm` or `DeleteVm` whose target the provider looked
+    /// for itself (`VmProvider::reobserve`): the same answers for the same [`Reobserved`].
+    /// Any other directive is not proven. Pinned by
+    /// `tests/data_plane/executor.rs::should_answer_the_same_when_the_target_was_looked_for_by_the_provider`.
+    pub fn reobserved_target(
+        &mut self,
+        epoch: Epoch,
+        id: DirectiveId,
+        found: Reobserved,
+    ) -> Progress {
+        self.advance(epoch, id, |entry| {
+            let kind = &entry.directive.kind;
+            Ok(match proof_of(kind) {
+                Some(proof) => proven_stimulus(kind, proof, found),
+                None => Stimulus::ReObserved { matches: false },
             })
         })
     }

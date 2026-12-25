@@ -178,6 +178,24 @@ fn should_leave_a_link_to_nowhere_for_vms_when_an_unmount_fault_fires() {
 }
 
 #[test]
+fn should_list_no_vm_once_when_a_list_is_corrupted_to_no_vms() {
+    // given
+    let fake = Fake::new();
+    fake.with_vm("a");
+    fake.faults(
+        "[[rule]]\ncommand = \"list\"\ntimes = 1\naction = \"corrupt_output\"\ncorrupt = \"no_vms\"\n",
+    );
+
+    // when
+    let first = fake.tart(&["list", "--format", "json"]);
+    let second = fake.tart(&["list", "--format", "json"]).stdout();
+
+    // then
+    assert_eq!((first.code(), first.stdout().as_str()), (Some(0), "[]\n"));
+    assert!(second.contains("\"a\""), "{second}");
+}
+
+#[test]
 fn should_record_no_vanish_when_a_vanish_fault_finds_no_vm_to_remove() {
     // given
     let fake = Fake::new();

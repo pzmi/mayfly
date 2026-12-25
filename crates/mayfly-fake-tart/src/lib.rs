@@ -408,6 +408,7 @@ fn loggable_env(env: BTreeMap<String, String>) -> BTreeMap<String, Option<String
 fn corrupt(text: &str, how: Corrupt) -> String {
     match how {
         Corrupt::Empty => String::new(),
+        Corrupt::NoVms => "[]\n".to_owned(),
         Corrupt::Garbage => "\u{fffd}\u{0}<<fake-tart: corrupt output>>\u{fffd}".to_owned(),
         Corrupt::Truncate => {
             let mut cut = text.len() / 2;

@@ -514,7 +514,7 @@ impl<M: ManifestSource> TartImageStore<M> {
     /// Pinned by
     /// `tests/tart/images.rs::should_forget_a_gone_clones_disk_only_when_the_floor_file_reads`.
     async fn may_prune(&self) -> bool {
-        self.holds_vms().await && self.marked().await
+        !self.bases.keeps_clone_disks() && self.holds_vms().await && self.marked().await
     }
 
     /// Whether `TART_HOME/vms` is a directory of its own that reads. A link to a disk that is

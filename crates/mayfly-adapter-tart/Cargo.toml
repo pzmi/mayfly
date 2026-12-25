@@ -35,4 +35,4 @@ mayfly-testkit-data = { path = "../mayfly-testkit-data" }
 mayfly-testkit-shared = { path = "../mayfly-testkit-shared" }
 serde_json = "1.0.157"
 tempfile = "3.27.0"
-tokio = { version = "1.54.1", default-features = false, features = ["rt", "process", "io-util", "time", "macros"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "process", "io-util", "time", "macros", "test-util"] }

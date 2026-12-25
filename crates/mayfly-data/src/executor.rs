@@ -56,7 +56,7 @@ use std::task::Poll;
 
 use mayfly_data_domain::{
     DataPlane, Inventory, Ledger, Link, LinkIgnored, LinkOutcome, LinkStimulus, Progress, Receipt,
-    Reply, RunnerStatus, RunnerWatch, Sizing, Stage, Stimulus,
+    Reobserved, Reply, RunnerStatus, RunnerWatch, Sizing, Stage, Stimulus, proof_of,
 };
 use mayfly_domain::{Deadline, DirectiveId, Epoch, HostId, ImageDigest, Millis, OwnedVmName};
 use mayfly_protocol::{
@@ -302,7 +302,7 @@ struct Pass {
 enum Work {
     ReObserved {
         key: Key,
-        listing: Inventory,
+        found: Found,
     },
     Effect {
         key: Key,
@@ -326,6 +326,14 @@ enum Work {
         directive: Directive,
         disk_bytes: Option<u64>,
     },
+}
+
+/// What a re-observation read.
+enum Found {
+    /// The whole listing, for a `CloneVm` or `StartVm`, by name.
+    Listing(Inventory),
+    /// The provider's look for the target of a `StopVm` or `DeleteVm`.
+    Target(Reobserved),
 }
 
 /// An admitted directive waiting to run a stage.
@@ -1248,14 +1256,26 @@ impl Core {
         run.jobs += 1;
         let clock = &ports.clock;
         match stage {
-            Stage::ReObserve => run.in_flight.push(Box::pin(async move {
-                let listing = bounded(clock, due, ports.provider.inventory())
-                    .await
-                    .unwrap_or(Inventory::Incomplete {
-                        reason: InventoryGap::Deadline,
-                    });
-                Work::ReObserved { key, listing }
-            })),
+            Stage::ReObserve => {
+                let target = proof_of(&kind).map(|proof| proof.vm_name.clone());
+                run.in_flight.push(Box::pin(async move {
+                    let found = match target {
+                        Some(vm) => Found::Target(
+                            bounded(clock, due, ports.provider.reobserve(&vm))
+                                .await
+                                .unwrap_or(Reobserved::Incomplete),
+                        ),
+                        None => Found::Listing(
+                            bounded(clock, due, ports.provider.inventory())
+                                .await
+                                .unwrap_or(Inventory::Incomplete {
+                                    reason: InventoryGap::Deadline,
+                                }),
+                        ),
+                    };
+                    Work::ReObserved { key, found }
+                }));
+            }
             Stage::Effect => {
                 let gated = changes_listing(&kind);
                 let launched = match &kind {
@@ -1300,9 +1320,12 @@ impl Core {
         D: ObservationIds,
     {
         match work {
-            Work::ReObserved { key, listing } => {
+            Work::ReObserved { key, found } => {
                 run.jobs -= 1;
-                let progress = self.plane.reobserved(key.0, key.1, &listing);
+                let progress = match found {
+                    Found::Listing(listing) => self.plane.reobserved(key.0, key.1, &listing),
+                    Found::Target(found) => self.plane.reobserved_target(key.0, key.1, found),
+                };
                 if let Progress::Execute = progress
                     && !run.closing
                     && let Some(queued) = self.continuation(ports, key)

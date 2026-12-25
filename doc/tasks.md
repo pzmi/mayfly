@@ -5163,6 +5163,11 @@ Eight commits, each safe alone:
    two passes agreeing, or incomplete), ADR 0053 a proposed amendment. A stop's and a delete's "not
    listed" answer follows the inventory's absence rule in all three places it is read, with a test
    each.
+   **Two paths, one folder** (a link, a mount): both entries stay and every listing pass compares
+   what each path is then (a live `stat`, never a recorded device number), so a path retargeted
+   later is listed again; a path that cannot be read is an unread home, never dropped. While two
+   listed homes have one id (a copied folder), neither's listing may forget what the shared base
+   record holds of clones.
    **What this does not do.** It holds in a run that has completed recovery. After a restart with a
    home unread nothing is deleted until it reads or is given up: without a complete listing
    recovery classifies nothing. `doctor` and `status` say so, with the folder and the way out
@@ -5201,12 +5206,20 @@ Eight commits, each safe alone:
    the journal, copy `images/`, `host-id` renamed in last, a `moved-to` tombstone in the old
    directory; shims stay where they are and are searched. A target holding another host's journal
    is a proven refusal.
+   **The message about a name in two homes (commit 3)** names both folders and, where they have
+   one id, says so, with the way out once commit 8 has built it.
 8. Abandonment: `install --replace --leave-vms` marks the old home (and refuses when the old
    home's id and file identity are those of the new one: a renamed folder is not abandoned;
    today's `uninstall --leave-vms` abandons nothing, it only skips the question); the next recovery records each
    attempt whose VM no remaining home lists with a new `Abandon` command
    (`AttemptLost{HomeAbandoned}`), **before** the inventory is recorded, else it reads as
    `VmVanished`. Until this lands, a home gone for good keeps admission closed, which is safe.
+   - **A copied folder has the id of its original** (the orchestrator's, 2026-12-25). Recording
+     the original as given up by id would also give up the copy, and refusing it would strand
+     someone who moved the folder by copying and then wiped the old disk. So `install --replace
+     --leave-vms` first gives the remaining copy a new id of its own, carrying its floor, history
+     and base record over durably, and only then records the old one as given up; a crash in
+     between leaves one of the two safe states. Model first, like the switch of the base record.
    - **First step, model first:** make `Lost` by abandonment legal where the models and their
      drivers say `Lost` means the VM is gone: `formal/lifecycle.qnt`'s
      `(LOST and instance != NONE) implies vanished` and `formal/quarantine.qnt`'s

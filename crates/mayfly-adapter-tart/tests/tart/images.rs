@@ -23,7 +23,7 @@ use mayfly_adapter_tart::verify::{
     UNCOMPRESSED_SIZE, UnsafeLayout, sha256_hex,
 };
 use mayfly_adapter_tart::{
-    BaseRecords, ConfigError, FetchError, GuestLauncher, ImageConfig, ImageDeadlines,
+    BaseRecords, ConfigError, FetchError, GuestLauncher, Home, Homes, ImageConfig, ImageDeadlines,
     ManifestSource, RunnerPlatform, TartConfig, TartImageStore, TartProvider,
 };
 use mayfly_data::{BaseName, GuestOs, ImageStore, VmError, VmProvider};
@@ -33,7 +33,7 @@ use mayfly_testkit_data::images::{REPOSITORY, RUNNER, RUNNER_SHA256};
 use mayfly_testkit_data::provider_contract::vm;
 use serde_json::{Value, json};
 
-use crate::support::{Fake, LinkedDir};
+use crate::support::{Fake, LinkedDir, config};
 
 mod hangs;
 mod inject;
@@ -1905,6 +1905,51 @@ fn should_keep_a_half_built_bases_record_when_it_vanishes_without_a_floor_file()
         assert!(built.is_err(), "{built:?}");
         assert_eq!(world.entry(base.as_str()).is_none(), marked, "{marked}");
     }
+}
+
+#[test]
+fn should_keep_a_gone_clones_disk_when_two_homes_have_one_id() {
+    // given: a base whose clone is no longer listed here, and a copy of the home listed too
+    let world = ImageTartWorld::new();
+    let runtime = ImageTartWorld::runtime();
+    enter_a_session(&world.fake.home());
+    let digest = world.publish(b"{\"image\":1}", GuestOs::Macos);
+    let base = base_name(&digest, RUNNER).expect("a base name");
+    runtime.block_on(async {
+        world.store.pull(&digest).await.expect("pull");
+        world
+            .store
+            .materialise(&digest, &base, RUNNER)
+            .await
+            .expect("materialise");
+        world.clone_from(&base, &vm(1)).await.expect("clone");
+    });
+    world.remove(&vm(1).to_string());
+    let records = world.fake.records();
+    let store = TartImageStore::new(
+        world.fake.config(),
+        world.images.clone(),
+        records.clone(),
+        RegistryDir {
+            home: world.fake.home(),
+        },
+    )
+    .expect("a valid image configuration");
+    let one_id = |path: PathBuf| Home {
+        id: Some("0000000000000000000000000000000c".to_owned()),
+        provider: TartProvider::new(config(&path, &world.fake.shims()), records.clone()),
+    };
+    let _homes = Homes::new(
+        one_id(world.fake.home()),
+        vec![one_id(world.fake.dir.path().join("copy"))],
+    );
+
+    // when
+    let evicted = runtime.block_on(store.evict(&base));
+
+    // then
+    assert_eq!(evicted, Ok(()));
+    assert!(world.disk_recorded(&vm(1)).is_some());
 }
 
 #[test]

@@ -44,8 +44,7 @@ use crate::paths::{Whereabouts, same_places};
 use crate::service::plist::LABEL;
 use crate::trusted_file;
 
-/// The file in a `TART_HOME` that says which one it is: 32 hex digits.
-pub const HOME_ID_FILE: &str = "mayfly-home-id";
+pub use mayfly_adapter_tart::HOME_ID_FILE;
 
 /// The history's format. A higher one is a newer build's and is refused.
 const VERSION: u32 = 1;

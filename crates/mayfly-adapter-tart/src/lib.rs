@@ -6,6 +6,9 @@
 //! - [`images`]: `TartImageStore`: pull by digest with full content verification, single
 //!   flight per digest, a base's state machine through one boot and `tart exec`, eviction by
 //!   identity and dependents, crash recovery by observation.
+//! - [`homes`]: the composite of both ports over several `TART_HOME`s, after `tart_home` was
+//!   edited: new work in the current one, an effect on a VM in the home that shows it (ADR 0095
+//!   decision 10). Not wired yet.
 //! - [`bases`]: the durable registry of the bases this deployment made, and their states.
 //! - [`proof`]: what a base proves before it is cloned from or deleted.
 //! - [`verify`]: an image's layout, its files and chunks, fingerprints, private directories.
@@ -30,6 +33,7 @@ pub mod bases;
 pub mod config;
 pub mod floor;
 pub mod guest;
+pub mod homes;
 pub mod images;
 pub mod inject;
 pub mod oci;
@@ -45,8 +49,11 @@ pub use bases::BaseRecords;
 pub use config::{Deadlines, ShimProgram, TartConfig};
 pub use floor::{FloorFile, FloorUnreadable};
 pub use guest::{GuestConfig, GuestDeadlines, TartGuestTransport};
+pub use homes::{
+    HOME_ID_FILE, HUNG_HOME_AGAIN, Home, Homes, HomesGuest, HomesProvider, OLDER_HOME_BOUND,
+};
 pub use images::{ConfigError, ImageConfig, ImageDeadlines, RunnerPlatform, TartImageStore};
 pub use inject::GuestLauncher;
 pub use oci::{FetchError, ManifestSource, RegistryManifests, RegistryProblem};
-pub use provider::{ProbeError, TartProvider};
+pub use provider::{ProbeError, TartProvider, VmsCheck};
 pub use shim::ShimReading;
