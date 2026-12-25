@@ -7,12 +7,15 @@
 //! the runner version's expiry tripping the breaker.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use mayfly_control::delivery::{
-    DeliveryConfig, DeliveryWorker, PlacementRelay, PlacementRelayConfig, compose_placement,
+    Consumer, ConsumerError, ConsumerName, Delivery, DeliveryConfig, DeliveryKey, DeliveryWorker,
+    LeaseFence, PlacementRelay, PlacementRelayConfig, compose_placement,
 };
 use mayfly_control::inbox::Inbox;
+use mayfly_control::journal::Journal;
 use mayfly_control::placement::{
     PlacementConfig, PlacementIndex, PlacementManager, WithdrawError, image_instance,
     withdraw_image,
@@ -716,6 +719,109 @@ fn unknown_materialisation(
     ));
     let _ = block_on(manager.run_pass());
     placement_instance(&HostId::sample(), &ImageDigest::sample())
+}
+
+#[test]
+fn should_hold_the_materialisation_and_send_the_pull_when_the_floor_is_not_noted() {
+    // given: a session whose floor is not noted, a pinned pool's image on no host
+    let journal = MemoryJournal::new();
+    let clock = FakeClock::at(T0);
+    let store = store(&journal, &clock);
+    let _world = world(&store);
+    let index = PlacementIndex::default();
+    let manager = PlacementManager::new(
+        &store,
+        &journal,
+        PlacementConfig::new(EPOCH),
+        mayfly_control::delivery::Kicks::new(8),
+        index.clone(),
+    );
+    let link = Link::default();
+    let unnoted = Arc::new(AtomicBool::new(true));
+    let relay: Relay<'_> = PlacementRelay::new(
+        &store,
+        link.clone(),
+        FakeClock::at(Millis::new(0)),
+        sessions(),
+        PlacementRelayConfig::default(),
+        &DeliveryConfig::default(),
+        index.clone(),
+    )
+    .holding_unnoted(Arc::clone(&unnoted));
+    let worker = worker(&journal);
+    let inbox = Inbox::new(&store, HostId::sample(), EPOCH).with_placements(index);
+
+    // when: the pull is answered, the base is asked for, and then the floor is noted
+    let _ = block_on(manager.run_pass());
+    let _ = block_on(manager.run_pass());
+    block_on(worker.catch_up(&relay)).unwrap_or_else(|e| panic!("{e:?}"));
+    let pulls = link.take();
+    let pull = pulls
+        .first()
+        .map_or(DirectiveId::from_u128(0), |d| d.directive_id);
+    let pulled = answer(
+        1,
+        pull,
+        ObservationKind::ImagePulled {
+            digest: ImageDigest::sample(),
+        },
+    );
+    block_on(inbox.record(&pulled)).unwrap_or_else(|e| panic!("{e}"));
+    let _ = block_on(manager.run_pass());
+    block_on(worker.catch_up(&relay)).unwrap_or_else(|e| panic!("{e:?}"));
+    let while_held = link.take();
+    let instance = placement_instance(&HostId::sample(), &ImageDigest::sample());
+    let held = block_on(store.load::<ImagePlacement>(&instance)).unwrap_or_else(|e| panic!("{e}"));
+    unnoted.store(false, Ordering::Release);
+    block_on(worker.expedite(&relay)).unwrap_or_else(|e| panic!("{e:?}"));
+    block_on(worker.catch_up(&relay)).unwrap_or_else(|e| panic!("{e:?}"));
+    let lifted = link.take();
+    // the same directive delivered again, as after a lost record of its send, held once more
+    let stream = mayfly_control::store::stream_of::<ImagePlacement>(&instance)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let issued = block_on(journal.read_stream(&stream, None, None))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .into_iter()
+        .rfind(|e| e.kind.event_type == "placement_directive_issued")
+        .unwrap_or_else(|| panic!("the materialisation issued"));
+    let key = DeliveryKey {
+        consumer: ConsumerName::new(Relay::NAME).unwrap_or_else(|e| panic!("{e}")),
+        event_id: issued.event_id,
+    };
+    let again = || {
+        block_on(relay.handle(Delivery {
+            event: &issued,
+            fence: LeaseFence::new(7),
+            key: &key,
+        }))
+    };
+    unnoted.store(true, Ordering::Release);
+    let resend_held = (again(), link.take());
+    unnoted.store(false, Ordering::Release);
+    let resend = (again(), link.take().len());
+
+    // then: the pull went out; the base waited unsent, with no deadline running, and then went
+    assert!(matches!(
+        pulls.as_slice(),
+        [Directive {
+            kind: DirectiveKind::PullImage { .. },
+            ..
+        }]
+    ));
+    assert_eq!(while_held, Vec::new());
+    assert_eq!(held.pending.map(|p| p.sent), Some(false));
+    assert!(matches!(
+        lifted.as_slice(),
+        [Directive {
+            kind: DirectiveKind::MaterialiseImage { .. },
+            ..
+        }]
+    ));
+    assert_eq!(
+        resend_held,
+        (Err(ConsumerError::new("floor_unnoted")), Vec::new())
+    );
+    assert_eq!(resend, (Ok(()), 1));
 }
 
 #[test]

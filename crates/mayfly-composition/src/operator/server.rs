@@ -312,6 +312,10 @@ pub struct Service<'a, J, C, R, N> {
     pub ready: &'a watch::Sender<bool>,
     /// Whether the run only cleans up: [`super::wire::RunStatus::cleanup`].
     pub cleanup: &'a watch::Sender<bool>,
+    /// Why the session's floor is not noted: [`super::wire::RunStatus::unnoted`].
+    pub unnoted: &'a watch::Sender<Option<String>>,
+    /// What a journal below the floor means here: [`super::wire::RunStatus::safe_mode_detail`].
+    pub below_floor: &'a str,
     /// The store notifier's follow channel (`crate::supervise::Notifier::follow`).
     pub follow: &'a broadcast::Sender<Committed>,
     /// Who may ask.
@@ -604,7 +608,14 @@ where
         Answer::served(&Status {
             host: self.host.as_str().to_owned(),
             version: self.version.to_owned(),
-            run: status::run(&run, *self.ready.borrow(), *self.cleanup.borrow()),
+            run: {
+                let mut status = status::run(&run, *self.ready.borrow(), *self.cleanup.borrow());
+                if status.safe_mode.as_deref() == Some("epoch_below_floor") {
+                    status.safe_mode_detail = Some(self.below_floor.to_owned());
+                }
+                status.unnoted.clone_from(&self.unnoted.borrow());
+                status
+            },
             sizing: status::sizing(self.sizing),
             unmeasured_images: self.sizing.unmeasured_images.clone(),
             pools: status::pools(&view),

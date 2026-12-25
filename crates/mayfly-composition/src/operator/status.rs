@@ -63,6 +63,8 @@ pub fn run(state: &HostRunState, ready: bool, cleanup: bool) -> RunStatus {
             }
             .to_owned()
         }),
+        safe_mode_detail: None,
+        unnoted: None,
     }
 }
 
@@ -761,6 +763,8 @@ mod tests {
                 ready: false,
                 cleanup: false,
                 safe_mode: Some("epoch_below_floor".to_owned()),
+                safe_mode_detail: None,
+                unnoted: None,
             }
         );
     }

@@ -13,7 +13,10 @@
 //!    ([`FloorFile`], fail closed: unreadable, or missing while the host holds mayfly's VMs or
 //!    bases, refuses the start, ADR 0026), the image registry's bases recovered
 //!    (`TartImageStore::recover`, ADR 0087), and the executor's ledger rebuilt from the
-//!    provider, the image store and the host probe ([`Executor::start`]).
+//!    provider, the image store and the host probe ([`Executor::start`]). The service's run starts
+//!    no lower than the highest floor its records hold for this journal and host, in any
+//!    `TART_HOME`. A session whose floor it cannot note there is entered, but makes and starts
+//!    no VM and offers no runner until the note succeeds.
 //! 4. **A run** ([`Startup::open`]): stored kinds and structure verified (§6.3), projections
 //!    prepared, `StartRun`, the data plane's hello, `MintEpoch` above the journal and the floor,
 //!    admission closed, the welcome; the data plane raises its floor (fsync) and enters.
@@ -190,7 +193,9 @@ use mayfly_control::recovery::{
 use mayfly_control::registration::JitBroker;
 use mayfly_control::saga::{AttemptSaga, SagaConfig};
 use mayfly_control::sessions::HostSessions;
-use mayfly_control::store::{AggregateStore, Clock as _, Outcome, SaveError, SaveRequest};
+use mayfly_control::store::{
+    AggregateStore, Clock as _, Outcome, SaveError, SaveRequest, stream_of,
+};
 use mayfly_control::terms::{TermsConfig, TermsPolicy};
 use mayfly_control_domain::attempt::GuestOs as DomainOs;
 use mayfly_control_domain::host::{Host, LeasePhase};
@@ -199,7 +204,8 @@ use mayfly_control_domain::operations::hostrun::{HostRun, HostRunCommand, SafeMo
 use mayfly_control_domain::pool::{ConfigurePool, Pool, PoolCommand, PoolConfig, TrustTier};
 use mayfly_control_domain::{Actor, Command, ControlAggregates};
 use mayfly_data::{
-    Config as DataConfig, Executor, HostReading, Inventory, LaunchSecrets, LaunchStore, Ports,
+    Config as DataConfig, Executor, FloorFailed, FloorStore, HostReading, Inventory, LaunchSecrets,
+    LaunchStore, Ports,
 };
 use mayfly_data_domain::Sizing;
 use mayfly_domain::{
@@ -849,38 +855,159 @@ fn floor_history(options: &Options, state_dir: &Path, home: &Path) -> (bool, Opt
     (held, before)
 }
 
-/// The service's run notes where it is, and the floor it finds there. Before its data plane
-/// makes anything, and again once a session raised the floor, so that the history of a host that
-/// ran one session knows its folder held one.
-async fn note_places(options: &Options, loaded: &Loaded, host: &HostId) -> Result<(), DaemonError> {
-    let Some(installed) = &options.installed else {
+/// The highest floor the service's history has seen for this journal and host, in any home; zero
+/// for a terminal run. The data plane starts no lower, so a `TART_HOME` whose floor file is older
+/// than the last session, or absent, does not let an earlier session's frames run again (I17).
+/// Pinned by `tests/daemon.rs::should_start_at_the_noted_floor_when_the_floor_file_is_behind_it`.
+fn noted_floor(options: &Options, state_dir: &Path, host: &HostId) -> Result<Epoch, DaemonError> {
+    let Some(user) = options.installed.as_ref().and(options.env.home.as_deref()) else {
+        return Ok(Epoch::new(0));
+    };
+    let history =
+        places::read(user, crate::trusted_file::effective_uid()).map_err(DaemonError::History)?;
+    Ok(history
+        .and_then(|history| places::highest_floor(&history, state_dir, &host.to_string()))
+        .unwrap_or(Epoch::new(0)))
+}
+
+/// What a journal below the floor means and what there is to do, for `status` and `doctor`.
+/// Pinned by
+/// `tests/daemon.rs::should_start_at_the_noted_floor_when_the_floor_file_is_behind_it`.
+fn below_floor(state_dir: &Path, tart_home: &Path) -> String {
+    format!(
+        "the journal in {} is older than a session this host has run with {}: an older copy of the state directory was probably put back. This release has no command that ends it (OPS-08)",
+        state_dir.display(),
+        tart_home.display()
+    )
+}
+
+/// The service's records of the places it used, and what this run writes in them.
+struct Records {
+    home: PathBuf,
+    installed: Whereabouts,
+    current: Whereabouts,
+    host: HostId,
+}
+
+impl Records {
+    /// `None` for a terminal run, which keeps no records.
+    fn of(options: &Options, loaded: &Loaded, host: &HostId) -> Result<Option<Self>, DaemonError> {
+        let Some(installed) = &options.installed else {
+            return Ok(None);
+        };
+        let home = options
+            .env
+            .home
+            .clone()
+            .ok_or(DaemonError::Start("HOME, where the service's records are"))?;
+        Ok(Some(Self {
+            home,
+            installed: installed.clone(),
+            current: paths::whereabouts(
+                loaded.config.state_dir.as_deref(),
+                &loaded.places,
+                &options.env,
+            ),
+            host: host.clone(),
+        }))
+    }
+
+    /// Notes where this run is, and the floor it finds there.
+    async fn note(&self) -> Result<(), HistoryError> {
+        let writing = places::lock(&self.home).await?;
+        places::record(
+            &writing,
+            &self.home,
+            crate::trusted_file::effective_uid(),
+            &self.installed,
+            &self.current,
+            &self.host,
+        )
+    }
+}
+
+/// The service's run notes where it is before its data plane makes anything there.
+async fn note_places(records: Option<&Records>) -> Result<(), DaemonError> {
+    let Some(records) = records else {
         return Ok(());
     };
-    let home = options
-        .env
-        .home
-        .as_deref()
-        .ok_or(DaemonError::Start("HOME, where the service's records are"))?;
-    let current = paths::whereabouts(
-        loaded.config.state_dir.as_deref(),
-        &loaded.places,
-        &options.env,
-    );
-    let writing = places::lock(home).await.map_err(DaemonError::History)?;
-    let recorded = places::record(
-        &writing,
-        home,
-        crate::trusted_file::effective_uid(),
-        installed,
-        &current,
-        host,
-    );
-    match recorded {
+    match records.note().await {
         Err(error) if error.may_go_on() => {
             tracing::warn!(error = %error, "places_not_recorded");
             Ok(())
         }
-        recorded => recorded.map_err(DaemonError::History),
+        noted => noted.map_err(DaemonError::History),
+    }
+}
+
+/// Between two tries to note a floor the records did not take.
+const NOTE_EVERY: Duration = Duration::from_secs(5);
+
+/// Whether this session's floor is missing from the service's records, and why. While it is, no
+/// VM is made or started: the records are what tells the floor of a home once its file is gone or
+/// the home is another. Deletes go on, as the floor file in `TART_HOME` holds the epoch.
+#[derive(Debug, Clone)]
+struct Unnoted {
+    /// What the sink reads.
+    held: Arc<AtomicBool>,
+    /// What `status` says.
+    why: watch::Sender<Option<String>>,
+}
+
+impl Unnoted {
+    fn new() -> Self {
+        Self {
+            held: Arc::default(),
+            why: watch::channel(None).0,
+        }
+    }
+
+    fn held(&self) -> bool {
+        self.held.load(Ordering::Acquire)
+    }
+
+    fn hold(&self, error: &HistoryError) {
+        self.held.store(true, Ordering::Release);
+        // a refusal names its own way out, less the restart a refused start asks for
+        let way_out = match error {
+            HistoryError::Io(..) => format!("{error}. Free disk space, or mend what it names"),
+            HistoryError::Refused { why, way_out } => format!("{why}. {way_out}"),
+        };
+        self.why.send_replace(Some(format!(
+            "the session's epoch floor is not in the service's records, so no VM is made or started and no image base is built; finished VMs are still deleted: {way_out}. mayflyd tries again by itself"
+        )));
+    }
+
+    fn lift(&self) {
+        self.held.store(false, Ordering::Release);
+        self.why.send_replace(None);
+    }
+}
+
+/// The epoch floor of this process's data plane: the file in `TART_HOME` and then, in the
+/// service's run, the records. A floor the records do not take is held over ([`Unnoted`]) and
+/// noted again until they do. Pinned by
+/// `tests/daemon.rs::should_make_no_vm_until_the_floor_is_noted_when_the_records_cannot_be_written`.
+struct NotedFloor {
+    file: FloorFile,
+    records: Option<Records>,
+    unnoted: Unnoted,
+}
+
+impl FloorStore for NotedFloor {
+    async fn raise(&self, epoch: Epoch) -> Result<(), FloorFailed> {
+        self.file.raise(epoch).await?;
+        let Some(records) = &self.records else {
+            return Ok(());
+        };
+        match records.note().await {
+            Ok(()) => self.unnoted.lift(),
+            Err(error) => {
+                tracing::warn!(error = %error, "floor_not_noted");
+                self.unnoted.hold(&error);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1038,6 +1165,7 @@ pub(crate) async fn data_plane(
             Epoch::new(0)
         }
     };
+    let floor_epoch = floor_epoch.max(noted_floor(options, state_dir, host)?);
     let manifests = RegistryManifests::with_realm_hosts(images.realm_hosts.clone())
         .map_err(|_| DaemonError::Start("the registry client's TLS setup"))?;
     let store = TartImageStore::new(
@@ -1321,6 +1449,10 @@ struct Daemon<'a> {
     readied: watch::Sender<bool>,
     /// `true` while the run only cleans up: `status`'s `run.cleanup`.
     cleanup: watch::Sender<bool>,
+    /// This session's floor, when the service's records do not hold it yet.
+    unnoted: Unnoted,
+    /// What `status` says of a journal below the floor, naming this host's folders.
+    below_floor: String,
     /// The GitHub client, the scale-set directory, the reaper's desk and the listeners' leases,
     /// kept across runs (RT-07).
     github: GithubSide,
@@ -1330,6 +1462,8 @@ struct Daemon<'a> {
     unsaved: UnsavedObservations,
     /// A test's backoff for the directive relay.
     relay_backoff: RelayBackoff,
+    /// A test's backoff for the placement relay.
+    placement_backoff: RelayBackoff,
     /// A test's slow first placement pass.
     late_first_pass: bool,
     /// The minted JIT configs held for their launch, which each run's control-plane link end
@@ -1355,6 +1489,8 @@ struct Session<'r, 's, D, O> {
     version: ProtocolVersion,
     directives: D,
     observations: O,
+    /// The service's records, when this process's data plane notes its floor in them.
+    records: Option<&'r Records>,
 }
 
 /// How a run ended.
@@ -1371,7 +1507,7 @@ enum DataSide<'e> {
     /// This process's own, over the in-process link.
     Here {
         exec: Box<Exec>,
-        floor: FloorFile,
+        floor: Box<NotedFloor>,
         cut: &'e SessionCut,
     },
     /// A process of its own, which connects to the link socket, and the wait between two runs.
@@ -1511,9 +1647,7 @@ async fn run_control_plane(
     let journal_path = state_dir.join("journal.db");
     let host = host_id(state_dir, &journal_path).map_err(DaemonError::Identity)?;
     // the service's run notes where it is before its data plane makes anything there
-    note_places(&options, &loaded, &host).await?;
-    // held for the run's note after its ready line
-    let noted = host.clone();
+    note_places(Records::of(&options, &loaded, &host)?.as_ref()).await?;
     let secrets = UriSecretProvider::from_process(
         std::slice::from_ref(&config.github.private_key),
         mayfly_adapter_secrets::DEFAULT_DEADLINE,
@@ -1522,6 +1656,7 @@ async fn run_control_plane(
         .map_err(|_| DaemonError::Start("the GitHub client"))?;
     let journal = SqliteJournal::open(&journal_path, SqliteOptions::new(SystemClock.now()))
         .map_err(DaemonError::Journal)?;
+    let unnoted = Unnoted::new();
     let (mut data, facts) = match link_listener {
         Some(listener) => (
             DataSide::Joining(listener, Pace::new()),
@@ -1536,7 +1671,11 @@ async fn run_control_plane(
             };
             let here = DataSide::Here {
                 exec: Box::new(exec),
-                floor,
+                floor: Box::new(NotedFloor {
+                    file: floor,
+                    records: Records::of(&options, &loaded, &host)?,
+                    unnoted: unnoted.clone(),
+                }),
                 cut: &seams.cut,
             };
             (here, facts)
@@ -1576,10 +1715,13 @@ async fn run_control_plane(
         sizing,
         readied: watch::channel(false).0,
         cleanup: watch::channel(false).0,
+        unnoted,
+        below_floor: below_floor(state_dir, &loaded.places.tart_home),
         github: GithubSide::new(github),
         job_end: seams.job_end,
         unsaved: seams.unsaved.clone(),
         relay_backoff: seams.relay_backoff.clone(),
+        placement_backoff: seams.placement_backoff.clone(),
         late_first_pass: seams.late_first_pass,
         broker: Arc::new(JitBroker::new()),
         inventories,
@@ -1593,6 +1735,8 @@ async fn run_control_plane(
         sizing: &daemon.sizing,
         ready: &daemon.readied,
         cleanup: &daemon.cleanup,
+        unnoted: &daemon.unnoted.why,
+        below_floor: &daemon.below_floor,
         follow: &daemon.notifier.follow,
         operators: Operators::this_user(),
         reaper: &daemon.github.reaper,
@@ -1636,24 +1780,6 @@ async fn run_control_plane(
             () = done.cancelled() => {}
         }
     };
-    // once the ready line is out the floor is raised: noted again, for a missing one to be told
-    // from a folder never used
-    let renote = async {
-        let (mut readied, mut done) = (daemon.readied.subscribe(), stop_serving.signal());
-        tokio::select! {
-            () = done.cancelled() => return,
-            seen = readied.wait_for(|ready| *ready) => if seen.is_err() {
-                return;
-            },
-        }
-        // a `service` command may hold the records' lock: an ending run does not wait for it
-        tokio::select! {
-            () = done.cancelled() => {}
-            noted = note_places(&options, &loaded, &noted) => if let Err(error) = noted {
-                tracing::warn!(error = %error, "places_not_recorded");
-            },
-        }
-    };
     let runs = async {
         let ended = daemon
             .runs(&mut data, shutdown, &stops.graceful, ready)
@@ -1661,7 +1787,7 @@ async fn run_control_plane(
         stop_serving.cancel();
         ended
     };
-    let ((), (), (), (), (), ended) = tokio::join!(serving, metrics, forward, expire, renote, runs);
+    let ((), (), (), (), ended) = tokio::join!(serving, metrics, forward, expire, runs);
     ended
 }
 
@@ -1875,6 +2001,7 @@ impl Daemon<'_> {
                 version: opened.accepted_version,
                 directives,
                 observations,
+                records: None,
             },
             shutdown,
             graceful,
@@ -1892,7 +2019,7 @@ impl Daemon<'_> {
     async fn run_here(
         &self,
         exec: &mut Exec,
-        floor: &FloorFile,
+        floor: &NotedFloor,
         shutdown: &Shutdown,
         graceful: &Shutdown,
         ready: &(dyn Fn(&Ready) + Sync),
@@ -1944,6 +2071,7 @@ impl Daemon<'_> {
                 version: opened.accepted_version,
                 directives: cp_directives,
                 observations: cp_observations,
+                records: floor.records.as_ref(),
             },
             shutdown,
             graceful,
@@ -2158,6 +2286,7 @@ impl Daemon<'_> {
             version,
             directives,
             mut observations,
+            records,
         } = session;
         let workers_with = |delivery: DeliveryConfig| -> Result<Worker, DaemonError> {
             Ok(DeliveryWorker::new(
@@ -2169,16 +2298,17 @@ impl Daemon<'_> {
             ))
         };
         let workers = || workers_with(self.delivery);
-        let relaying = self
-            .relay_backoff
-            .get()
-            .map_or(self.delivery, |after| DeliveryConfig {
+        let backed_off = |backoff: &RelayBackoff| {
+            backoff.get().map_or(self.delivery, |after| DeliveryConfig {
                 backoff_base: after,
                 backoff_cap: after,
                 ..self.delivery
-            });
+            })
+        };
+        let relaying = backed_off(&self.relay_backoff);
+        let placing = backed_off(&self.placement_backoff);
         let (saga_worker, relay_worker, placement_worker) =
-            (workers()?, workers_with(relaying)?, workers()?);
+            (workers()?, workers_with(relaying)?, workers_with(placing)?);
         let (breaker_worker, quarantine_worker) = (workers()?, workers()?);
         let breaker = BreakerPolicy::new(&self.store, epoch);
         let quarantine = QuarantinePolicy::new(&self.store, epoch);
@@ -2191,7 +2321,8 @@ impl Daemon<'_> {
             PlacementRelayConfig::default(),
             &self.delivery,
             index.clone(),
-        );
+        )
+        .holding_unnoted(Arc::clone(&self.unnoted.held));
         let manager = PlacementManager::new(
             &self.store,
             &self.journal,
@@ -2215,7 +2346,8 @@ impl Daemon<'_> {
                 SinkConfig::default(),
                 &self.delivery,
             )
-            .holding_starts(Arc::clone(&starts_held)),
+            .holding_starts(Arc::clone(&starts_held))
+            .holding_unnoted(Arc::clone(&self.unnoted.held)),
         );
         let reconciler = Reconciler::new(
             &self.store,
@@ -2240,6 +2372,7 @@ impl Daemon<'_> {
         };
         let attention = Attention::new(&self.store, epoch, &self.inventories, asks, hold);
         reconciler.set_safe_mode(mode == Mode::Safe);
+        reconciler.set_closed(self.unnoted.held());
         manager.set_safe_mode(mode == Mode::Safe);
         terms.set_safe_mode(mode == Mode::Safe);
         let run = Shutdown::new();
@@ -2462,6 +2595,7 @@ impl Daemon<'_> {
                 recovered: recovered.clone(),
                 cleaning: cleaning.clone(),
                 placed: placed.clone(),
+                unnoted: self.unnoted.why.subscribe(),
             };
             host_side(
                 cancel,
@@ -2601,6 +2735,38 @@ impl Daemon<'_> {
                     },
                 )
                 .await;
+            }
+        };
+
+        // a floor the records did not take is noted again until they do; then the closing and the
+        // sink's hold are lifted, and the consume loop below sends what was held
+        let renote = {
+            let mut cancel = run.signal();
+            let reconciler = &reconciler;
+            let host = &self.host;
+            async move {
+                let Some(records) = records else { return };
+                while self.unnoted.held() {
+                    tokio::select! {
+                        () = cancel.cancelled() => return,
+                        () = tokio::time::sleep(NOTE_EVERY) => {}
+                    }
+                    // the lock may be another's for some seconds: a run that ends does not wait
+                    let noted = tokio::select! {
+                        () = cancel.cancelled() => return,
+                        noted = records.note() => noted,
+                    };
+                    match noted {
+                        Ok(()) => {
+                            reconciler.set_closed(false);
+                            self.unnoted.lift();
+                            if let Ok(stream) = stream_of::<Host>(&host.to_string()) {
+                                self.notifier.reconciler.kick(&stream);
+                            }
+                        }
+                        Err(error) => self.unnoted.hold(&error),
+                    }
+                }
             }
         };
 
@@ -2758,7 +2924,7 @@ impl Daemon<'_> {
             }
         };
 
-        let ((), ended, (), (), (), (), (), (), (), (), (), ()) = tokio::join!(
+        let ((), ended, (), (), (), (), (), (), (), (), (), (), ()) = tokio::join!(
             forward,
             observe,
             consume,
@@ -2767,6 +2933,7 @@ impl Daemon<'_> {
             timeouts,
             reconcile,
             place,
+            renote,
             apply_terms,
             terminal,
             unknown,

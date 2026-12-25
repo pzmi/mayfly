@@ -367,6 +367,30 @@ files you move away in step 3 are only a record.**
    start refused for the history of places" above: it says to run the newer mayfly again, and then
    this way is closed.
 
+## `status` says no VM is made, or safe mode `epoch_below_floor`
+
+<!-- Pinned by crates/mayfly-composition/tests/daemon.rs:
+     should_make_no_vm_until_the_floor_is_noted_when_the_records_cannot_be_written,
+     should_reserve_nothing_until_the_floor_is_noted_when_the_records_cannot_be_written,
+     should_build_no_base_until_the_floor_is_noted_when_the_records_cannot_be_written and
+     should_start_at_the_noted_floor_when_the_floor_file_is_behind_it. -->
+
+**`the session's epoch floor is not in the service's records`** (`mayfly status`, and `doctor`'s
+`floor_record`). The service could not write `~/Library/Application Support/mayfly/places.json`.
+It runs, but reserves, makes and starts no VM and builds no image base (that boots one); images
+are still pulled and evicted, and finished VMs are still deleted. The line names the
+file and the cause: free disk space, or mend the file's or folder's owner and mode. `mayflyd`
+tries again every few seconds and goes on by itself. A wrong owner or mode that is already there
+when `mayflyd` starts can refuse the start instead: see **A start refused for the history of
+places** above. When the disk itself is full, the epoch floor
+in the Tart folder or the journal may not be writable either; then `mayflyd` enters no session and
+deletes nothing until there is room.
+
+**Safe mode `epoch_below_floor`.** The journal in the state directory is older than a session this
+host has run with its Tart folder: an older copy of the state directory was probably put back.
+Nothing is created or destroyed. **No command in this release ends it** (planned, OPS-08). Putting
+the newer journal back does not end it either once a run in safe mode has raised the floor.
+
 ## `mayfly doctor`'s checks of the host
 
 <!-- Pinned by crates/mayfly-composition/tests/host_checks.rs (each verdict) and

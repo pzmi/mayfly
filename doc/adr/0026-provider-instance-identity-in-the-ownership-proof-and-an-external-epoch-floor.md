@@ -86,3 +86,7 @@ start-up refusal holds, as before. Pinned by
 and `crates/mayfly-composition/tests/daemon.rs::roles::should_ask_for_no_session_until_the_floor_is_back_when_it_went_away_mid_run`.
 No model covers a floor file that goes missing: `formal/link.qnt` takes the floor as durable,
 which this keeps true.
+
+## Proposed amendment 2026-12-25 (the orchestrator's, OPS-01C): a second source of the floor
+
+Not accepted. It extends decision 2 and is written in ADR 0095, under the same date.

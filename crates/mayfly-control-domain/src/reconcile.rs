@@ -399,6 +399,13 @@ pub struct PassInputs {
     pub settings: Settings,
     /// The control plane is in safe mode (I29).
     pub safe_mode: bool,
+    /// The process has closed admission for a reason of its own, which no stream holds
+    /// (OPS-01C: the floor is not in the service's records). Nothing is reserved, started, granted
+    /// or activated, and every scale set is told 0, its wire mode left as it is: a VM already
+    /// prepared cannot launch either, so a job sent for it would wait as long as the closing
+    /// lasts. Pinned by
+    /// `tests/reconcile.rs::should_offer_no_runner_and_activate_nothing_when_the_process_closed_admission`.
+    pub closed: bool,
     /// The hosts.
     pub hosts: Vec<HostView>,
     /// The pools.
@@ -651,6 +658,7 @@ pub fn plan_pass(inputs: &PassInputs) -> Pass {
     hosts.dedup_by(|a, b| a.host_id == b.host_id);
     for host in &mut hosts {
         host.leases.sort_by_key(|a| a.attempt_id);
+        host.admission_open &= !inputs.closed;
     }
     let mut pools: Vec<&PoolView> = inputs.pools.iter().collect();
     pools.sort_by(|a, b| a.pool.cmp(&b.pool));
@@ -701,7 +709,7 @@ pub fn plan_pass(inputs: &PassInputs) -> Pass {
                 })
                 .collect(),
         };
-        let (report, decisions) = capacity::plan(&plan_inputs);
+        let (mut report, decisions) = capacity::plan(&plan_inputs);
         for decision in decisions {
             match decision {
                 PlanDecision::Reserve {
@@ -724,7 +732,11 @@ pub fn plan_pass(inputs: &PassInputs) -> Pass {
                 PlanDecision::Hold { .. } => {}
             }
         }
-        for line in &report.pools {
+        for line in &mut report.pools {
+            if inputs.closed {
+                line.deliverable = 0;
+                line.reported_max = 0;
+            }
             let sum = sums.entry(line.pool.clone()).or_default();
             sum.0 = sum.0.saturating_add(line.deliverable);
             sum.1 = sum.1.saturating_add(line.reported_max);
@@ -764,7 +776,13 @@ pub fn plan_pass(inputs: &PassInputs) -> Pass {
     } else {
         let (releases, completions) = cleanup(&hosts, &pools, now, inputs.settings, &mut memory);
         let starts = starts(&hosts, &pool_of, &releases, &memory, now);
-        let activations = activations(&hosts, &pool_of, &needs);
+        // a lease already granted is not activated either: that would register a runner whose
+        // launch is then held
+        let activations = if inputs.closed {
+            Vec::new()
+        } else {
+            activations(&hosts, &pool_of, &needs)
+        };
         let granted: BTreeSet<AttemptId> = activations
             .iter()
             .filter_map(|c| match c {

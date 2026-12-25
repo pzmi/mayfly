@@ -163,6 +163,7 @@ impl<P: Rules> PaceDriver<P> {
             now: self.now,
             settings: Settings::default(),
             safe_mode: false,
+            closed: false,
             hosts: vec![host],
             pools: names.iter().map(view).collect(),
             memory: self.memory.clone(),

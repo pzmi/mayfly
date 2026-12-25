@@ -63,7 +63,8 @@ pub struct Check {
 
 /// Every check, in a fixed order: `config`, `image_manifests`, `folders`, `tart`, the host's
 /// ([`host_checks::checks`]), then `daemon`, `ready`, `safe_mode`, `breakers`, `desync`,
-/// `metrics`, `reaper`, `github_trust`.
+/// `metrics`, `reaper`, `github_trust`; `floor_record` follows `safe_mode` while the floor is
+/// not noted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
     /// The checks.
@@ -195,12 +196,22 @@ pub fn run(
     });
     checks.push(match &status.run.safe_mode {
         None => check("safe_mode", Verdict::Ok, "not in safe mode"),
-        Some(reason) => check(
-            "safe_mode",
-            Verdict::Fail,
-            format!("in safe mode ({reason}): nothing is created or destroyed"),
-        ),
+        Some(reason) => {
+            let more = status
+                .run
+                .safe_mode_detail
+                .as_ref()
+                .map_or_else(String::new, |detail| format!("; {detail}"));
+            check(
+                "safe_mode",
+                Verdict::Fail,
+                format!("in safe mode ({reason}): nothing is created or destroyed{more}"),
+            )
+        }
     });
+    if let Some(why) = &status.run.unnoted {
+        checks.push(check("floor_record", Verdict::Fail, why.clone()));
+    }
     checks.push(listing_check(&status.hosts));
     checks.extend(drain_check(&status.hosts));
     let tripped: Vec<&str> = status

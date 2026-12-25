@@ -2,8 +2,9 @@
 //! `places.json`, beside the install record, and a random id in each `TART_HOME`.
 //!
 //! The record of an install holds where the service was installed; this holds where its daemon
-//! has been. Nothing reads it yet: the commits that let a moved `TART_HOME` or state directory
-//! start will. `service uninstall` leaves it, as it leaves the state it speaks of.
+//! has been. The daemon reads the epoch floors from it ([`highest_floor`]); the folders it names
+//! are not read yet: the commits that let a moved `TART_HOME` or state directory start will.
+//! `service uninstall` leaves it, as it leaves the state it speaks of.
 //!
 //! **One entry** is what one host did in one state directory and `TART_HOME`. Another host id at
 //! the same places (the state directory removed and installed again) is a new entry, and the old
@@ -19,8 +20,9 @@
 //! same path, is taken over: it is assigned at mount.
 //!
 //! **Epoch floor.** Each entry keeps the highest floor it has seen in its home, so that a home
-//! which is not there cannot lower it. It is read when the places are recorded, so a floor
-//! raised during a run is taken at the next start; nothing is judged against it yet.
+//! which is not there cannot lower it. It is read when the places are recorded, and the daemon
+//! records them again once a session raised its floor; it starts no lower than the highest one
+//! for its journal and host ([`highest_floor`]).
 //!
 //! **Writers** take the lock `places.lock` beside the file, never the `service` commands' own,
 //! and replace the file whole. Fields a newer build added to the history, an entry or a home's
@@ -130,8 +132,8 @@ pub enum HistoryError {
 
 impl HistoryError {
     /// Whether a start may go on although the history was not written: the disk is full, which
-    /// someone has to see to while the daemon runs, and nothing yet acts on the history. Pinned
-    /// by `tests::should_let_a_start_go_on_when_only_the_disk_is_full`.
+    /// someone has to see to while the daemon runs; a session whose floor the history then does
+    /// not take makes no VM. Pinned by `tests::should_let_a_start_go_on_when_only_the_disk_is_full`.
     #[must_use]
     pub fn may_go_on(&self) -> bool {
         matches!(self, Self::Io(_, error) if matches!(
@@ -462,6 +464,18 @@ fn see_floor(used: &mut Used) {
     used.floor = used.floor.max(seen);
 }
 
+/// The highest floor `history` has seen for the journal in `state_dir` on `host`, in any home.
+/// Pinned by `tests::should_give_the_highest_floor_of_the_journal_and_host_when_several_homes_hold_one`.
+#[must_use]
+pub fn highest_floor(history: &History, state_dir: &Path, host: &str) -> Option<Epoch> {
+    history
+        .places
+        .iter()
+        .filter(|used| used.state_dir == state_dir && of_host(used, host))
+        .filter_map(|used| used.floor)
+        .max()
+}
+
 /// Whether `used` is `host`'s: its own, or one seeded before any daemon ran there.
 fn of_host(used: &Used, host: &str) -> bool {
     used.host_id.as_deref().is_none_or(|own| own == host)
@@ -605,6 +619,89 @@ mod tests {
 
         // then
         assert_eq!(judged, [true, false]);
+    }
+
+    #[test]
+    fn should_give_the_highest_floor_of_the_journal_and_host_when_several_homes_hold_one() {
+        // given: floors of this journal in two homes, and of another journal and another host
+        let used = |state: &str, host: Option<&str>, floor: u64| Used {
+            state_dir: PathBuf::from(state),
+            tart_home: PathBuf::from("/t"),
+            socket: PathBuf::from("/s"),
+            host_id: host.map(str::to_owned),
+            home: None,
+            floor: Some(Epoch::new(floor)),
+            more: Map::new(),
+        };
+        let history = History {
+            v: VERSION,
+            places: vec![
+                used("/a", Some("h"), 3),
+                used("/a", None, 5),
+                used("/a", Some("other"), 9),
+                used("/b", Some("h"), 8),
+            ],
+            ..History::default()
+        };
+
+        // when
+        let floors = ["/a", "/c"].map(|state| highest_floor(&history, Path::new(state), "h"));
+
+        // then
+        assert_eq!(floors, [Some(Epoch::new(5)), None]);
+    }
+
+    /// The keys an older build reads. A new one is read by it as `more` and dropped by none,
+    /// but a changed meaning would be: this is the reminder to ask.
+    #[test]
+    fn should_write_only_the_keys_of_the_first_format_when_a_floor_is_noted() {
+        // given
+        let world = World::new();
+        let at = world.at("tart");
+        std::fs::write(
+            at.tart_home.join("mayfly-epoch-floor.json"),
+            r#"{"v":1,"epoch":4}"#,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let writing = ok(Writing::take(world.0.path())).unwrap_or_else(|| panic!("the lock"));
+
+        // when
+        ok(record(
+            &writing,
+            world.0.path(),
+            uid(),
+            &at,
+            &at,
+            &HostId::new("h1").unwrap_or_else(|e| panic!("{e}")),
+        ));
+
+        // then
+        let text = ok(std::fs::read_to_string(history_path(world.0.path())));
+        let written: Value = ok(serde_json::from_str(&text));
+        let keys = |value: &Value| {
+            value
+                .as_object()
+                .map(|map| map.keys().cloned().collect::<Vec<_>>())
+        };
+        assert_eq!(
+            keys(&written),
+            Some(vec!["places".to_owned(), "v".to_owned()])
+        );
+        assert_eq!(
+            keys(&written["places"][0]),
+            Some(
+                [
+                    "floor",
+                    "home",
+                    "host_id",
+                    "socket",
+                    "state_dir",
+                    "tart_home"
+                ]
+                .map(str::to_owned)
+                .to_vec()
+            )
+        );
     }
 
     struct World(tempfile::TempDir);

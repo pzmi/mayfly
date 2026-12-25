@@ -16,6 +16,8 @@ carried out is the choice of the orchestrator and its advisor, not put to the ow
 builds it case by case: the refusal described under decision 10 stands for each case until the
 commit that makes that case safe lands.** Built: an edit that changes only the operator socket.
 
+Proposed amendment 2026-12-25 (the orchestrator's, OPS-01C), at the end: not accepted.
+
 Amends ADR 0031 decision 1 ("No flag changes the daemon's semantics between the two"):
 `--launchd` changes what one end of the process reports. Decision 10's `--installed-*`
 arguments also change what the daemon does because of a flag (today, given them, it refuses a
@@ -129,10 +131,10 @@ process group. A VM's `tart run` runs under its shim in the shim's own session (
     the highest epoch floor seen in that home. Each `TART_HOME` gets a random id in
     `mayfly-home-id`, kept there with the folder's file identity (`service::places`). A host
     makes no id for a folder it recorded that lost its own; a host new to the places, as after
-    the state directory was removed, does, and neither takes the other's entry or floor. Nothing
-    reads the history yet, and `uninstall` leaves it. A history that cannot be read or written is
-    retried, except that a full disk is warned about and the start goes on, since nothing yet
-    depends on the write; one of another owner, writable by others, unreadable as a history or of
+    the state directory was removed, does, and neither takes the other's entry or floor. `uninstall` leaves it. The floor noted there
+    is also read and held to: see the proposed amendment of 2026-12-25 below. A history that
+    cannot be read or written at the start is retried, except that a full disk is warned about
+    and the start goes on; one of another owner, writable by others, unreadable as a history or of
     a newer format is a proven refusal that says what ends it. So the record of decision 8 is no
     longer the only file of the service there.
 
@@ -186,3 +188,25 @@ process group. A VM's `tart run` runs under its shim in the shim's own session (
 - A marker file watched by `PathState`: `launchd.plist(5)` advises against it as race-prone.
 - A state directory under `/Library` for the service: needs `sudo`, and a run from a terminal
   would have its own state and lock beside the service's on one Mac.
+
+## Proposed amendment 2026-12-25 (the orchestrator's, OPS-01C), not accepted
+
+It extends ADR 0026 decision 2, which keeps the external epoch floor in `TART_HOME` alone. A full
+disk at the start still only warns, but no longer because nothing depends on the write. Built:
+
+- **A second source of the floor, in the service's run.** Its data plane starts at the highest
+  floor the history of places holds for this journal and host, in any home, so a journal behind
+  that floor is safe mode (`epoch_below_floor`) even where the file in `TART_HOME` is lower or
+  gone. A limitation: a terminal run and `--role data` note nothing there and start from no floor
+  of the history. Pinned by
+  `crates/mayfly-composition/tests/daemon.rs::should_start_at_the_noted_floor_when_the_floor_file_is_behind_it`.
+- **The note is tried before a session is entered.** A note that fails does not stop the run: the
+  session is entered all the same, as the floor file in `TART_HOME` holds its epoch, and the note
+  is retried.
+- **A hold until the floor is noted.** No VM is reserved, cloned, started, granted or launched,
+  every scale set is told 0 and no image base is built; pulls, evictions and deletes go on. Pinned
+  by
+  `crates/mayfly-composition/tests/daemon.rs::should_make_no_vm_until_the_floor_is_noted_when_the_records_cannot_be_written`,
+  `crates/mayfly-composition/tests/daemon.rs::should_build_no_base_until_the_floor_is_noted_when_the_records_cannot_be_written`
+  and, for what a scale set is told,
+  `crates/mayfly-control/tests/store/reconciler.rs::should_advertise_no_prepared_vm_when_the_closing_is_not_yet_lifted`.

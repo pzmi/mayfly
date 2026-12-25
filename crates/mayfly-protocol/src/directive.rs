@@ -200,6 +200,29 @@ impl DirectiveTag {
         }
     }
 
+    /// Whether this kind makes or runs a VM, so the control plane holds it while the session's
+    /// epoch floor is not in the service's records (ADR 0095). A materialisation boots the base
+    /// it builds. A pull, an eviction, a stop and a delete make nothing and go on. Pinned by
+    /// `tests::should_name_every_kind_held_or_going_on_when_the_floor_is_not_noted`.
+    #[must_use]
+    pub const fn held_while_floor_unnoted(self) -> bool {
+        match self {
+            Self::MaterialiseImage
+            | Self::CloneVm
+            | Self::StartVm
+            | Self::VerifyGuest
+            | Self::LaunchRunner => true,
+            Self::PullImage
+            | Self::EvictImage
+            | Self::ExportDiagnostics
+            | Self::StopVm
+            | Self::DeleteVm
+            | Self::ReportInventory
+            | Self::ReportCapacity
+            | Self::ReportHostFacts => false,
+        }
+    }
+
     /// Whether the data plane checks this kind against its resource ledger first and refuses it
     /// when it does not fit (I33, ADR 0024). Pinned by
     /// `should_check_the_ledger_for_create_start_pull_and_materialise_when_asked`.
@@ -548,6 +571,34 @@ mod tests {
 
         // then
         assert_eq!(tags, DirectiveTag::ALL);
+    }
+
+    #[test]
+    fn should_name_every_kind_held_or_going_on_when_the_floor_is_not_noted() {
+        for tag in DirectiveTag::ALL {
+            // given: each kind named here, so a new one does not compile until it is
+            let held = match tag {
+                DirectiveTag::PullImage => false,
+                DirectiveTag::MaterialiseImage => true,
+                DirectiveTag::EvictImage => false,
+                DirectiveTag::CloneVm => true,
+                DirectiveTag::StartVm => true,
+                DirectiveTag::VerifyGuest => true,
+                DirectiveTag::LaunchRunner => true,
+                DirectiveTag::ExportDiagnostics => false,
+                DirectiveTag::StopVm => false,
+                DirectiveTag::DeleteVm => false,
+                DirectiveTag::ReportInventory => false,
+                DirectiveTag::ReportCapacity => false,
+                DirectiveTag::ReportHostFacts => false,
+            };
+
+            // when
+            let answered = tag.held_while_floor_unnoted();
+
+            // then
+            assert_eq!(answered, held, "{tag:?}");
+        }
     }
 
     #[test]

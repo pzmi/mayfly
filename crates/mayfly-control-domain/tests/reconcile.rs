@@ -117,6 +117,7 @@ fn inputs(hosts: Vec<HostView>, pools: Vec<PoolView>) -> PassInputs {
             busy_retry: Millis::new(5 * MINUTE),
         },
         safe_mode: false,
+        closed: false,
         hosts,
         pools,
         memory: PassMemory::default(),
@@ -1748,6 +1749,46 @@ fn should_retire_a_granted_attempt_rather_than_activate_it_when_its_scope_drains
         assert!(activated(&pass.commands).is_empty(), "{:?}", pass.commands);
         assert_eq!(retired(&pass.commands), vec![(1, RetireReason::Drain)]);
     }
+}
+
+#[test]
+fn should_offer_no_runner_and_activate_nothing_when_the_process_closed_admission() {
+    // given: a prepared VM, a lease granted but not yet activated, an unstarted reservation and
+    // two trusted jobs, the scale set told of the runners there are
+    let mut h = host("h1", &[("lin", 10)]);
+    h.leases = vec![
+        prepared(1, "lin", 1),
+        lease(2, "lin", RunnerStage::Granted),
+        lease(3, "lin", RunnerStage::NotStarted),
+    ];
+    let mut jobs = trusted(2, 2);
+    jobs.min_prepared = 2;
+    let told = |pool: &PoolView, capacity: Capacity| {
+        let mut pool = pool.clone();
+        pool.scale_set = pool.scale_set.map(|s| ScaleSetView { capacity, ..s });
+        pool
+    };
+    let open = plan_pass(&inputs(vec![h.clone()], vec![jobs.clone()]));
+    let before = capacity_of(&open.commands, "lin").unwrap_or(Capacity::NONE);
+
+    // when: the same fleet under the closing, then once its input is applied
+    let mut state = inputs(vec![h], vec![told(&jobs, before)]);
+    state.closed = true;
+    let closed = plan_pass(&state);
+    let applied = capacity_of(&closed.commands, "lin").unwrap_or(before);
+    state.pools = vec![told(&jobs, applied)];
+    let again = plan_pass(&state);
+
+    // then: open, both are activated; closed, the scale set is told 0 in its own mode, once,
+    // and nothing is reserved, started, activated or retired
+    assert_eq!(activated(&open.commands), vec![2, 1]);
+    assert!(before.reported_max > 0, "{before:?}");
+    assert_eq!(
+        (applied.deliverable, applied.reported_max, applied.mode),
+        (0, 0, WireMode::Open)
+    );
+    assert_eq!(closed.commands.len(), 1, "{:?}", closed.commands);
+    assert!(again.commands.is_empty(), "{:?}", again.commands);
 }
 
 #[test]

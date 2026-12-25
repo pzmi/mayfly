@@ -265,6 +265,19 @@ pub struct RunStatus {
     /// Why the host is in safe mode (`epoch_below_floor`, `unknown_event_kind`,
     /// `verification_failed`, `crash_loop`), or `null` when it is not.
     pub safe_mode: Option<String>,
+    /// What a safe mode means and what there is to do, where `mayflyd` can say more than the
+    /// name: today only for `epoch_below_floor`. Also absent from an older `mayflyd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safe_mode_detail: Option<String>,
+    /// Why no VM is made or started and no image base is built for want of a record: the
+    /// session's epoch floor is not in the service's records, naming the file and what to do.
+    /// Finished VMs are still deleted, and something else may hold as well. Absent while the
+    /// floor is noted, in a run that keeps no records (not the installed service, or a joined
+    /// role) and from an older `mayflyd`.
+    /// Pinned by
+    /// `tests/daemon.rs::should_make_no_vm_until_the_floor_is_noted_when_the_records_cannot_be_written`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unnoted: Option<String>,
 }
 
 /// One sizing value of a [`Status`], exactly as the start-up report had it.

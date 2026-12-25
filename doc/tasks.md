@@ -270,6 +270,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | CP-30 | A host that keeps refusing a pool is tried ever less often, model first | CP-18, CP-20 | opus | |
 | CP-31 | A failed image placement is requested again, model first; before the first tag | CP-26, OPS-01C (commit 4) | opus | |
 | CP-32 | The reconciler measures time with a clock that is never set back | CP-30 | opus | |
+| CP-33 | A scale set is not told of prepared VMs that cannot be granted, model first; before HW-03 | CP-09 | opus | |
 | DP-08 | Image listing on the link: resolve `Unknown` placements after a restart | CP-07, VER-09 | opus | |
 | DP-09 | Observe a runner's exit: `RunnerExited` from the guest's runner status | DP-05, LNK-02, RT-07 | opus | |
 | DP-10 | A VM gone between `tart list` and `tart get` is observed absent; the listing stays complete, model first | DP-04, TART-01, DEC-07 | opus | |
@@ -2978,6 +2979,29 @@ Accept: a pass is due one interval after the last whatever the wall clock does, 
 window and a start grace last as long as they say when it is set back or forward within them, each with
 a test on a fake clock.
 
+#### CP-33 A scale set is not told of prepared VMs that cannot be granted
+Open; from OPS-01C's review, before HW-03. Cites: ADR 0029; dm §5.3, OD15; I07; CP-09. With
+admission closed, a pool's `reported_max` and `deliverable` are its live, unquarantined leases
+(`reportedMaxOf` in `formal/scheduling.qnt`, `capacity::plan`), prepared VMs among them. A closed
+host gate (low disk, for one) or a paused pool grants none of them, so GitHub is told of runners
+that will not be launched: a job assigned for one waits as long as the gate or the pause lasts. A
+process's own closing (the floor not noted) already tells 0 and is not part of this.
+The orchestrator's reading of OD15, not a new decision of the owner's: a prepared VM is not a live
+runner. OD15 says a pause reports "live runners of the pool (no new offers)", and a VM with no
+launched runner can take no job, so counting only activating, listening and busy attempts carries
+out what was decided.
+**Problem** (read in the code, not reproduced): after recovery, a listener's first poll of a run
+can carry the capacity journaled by the run before, under a drain, safe mode and the process's own
+closing, as the listener and the reconciler start side by side. After a process restart that is very
+unlikely; after a lost session in the same process it is a real race.
+Model first: `reportedMaxOf` and its invariants, then the planner.
+Accept: under each closed gate and under a pause, a pool with a prepared VM and nothing running
+tells GitHub of no runner it will not grant, with a model scenario and a planner test each. No
+listener polls in a run before that run's first reconciler pass has completed, with a test that
+holds the pass back; a failed pass does not hold the listener for good, which waits for the next
+one that succeeds. (On GHES, lost acquisitions are also asked again while the mode is `Open`; GHES
+is a non-goal.)
+
 #### CP-17 A launch nobody answers does not hold its slot for good
 Open; found in CP-06's review; before HW-03. Cites: ADR 0025; plan §6, §10; `attempt/decide.rs`, `evolve.rs`;
 CP-06's rule 5. An attempt whose launch was sent and never answered keeps its slot after its VM has
@@ -5643,9 +5667,18 @@ journal record, exact `OwnedVmName` and generation; foreign or unprovable VMs an
 reported and left) and its runner registrations; Homebrew's caveat points to it. Both are
 destructive operations on a real host: run only by the owner or on the owner's explicit request,
 never by an agent (CLAUDE.md); agents test them on the fakes.
+Wanted before a first release. Two states have no way out today and each needs one that is safe:
+- **Safe mode with a journal older than what the host has run** (`epoch_below_floor`): the floor
+  file or the places history holds a later epoch than the journal, as when an older copy of the
+  state directory was put back. No command ends it, and putting the newer journal back does not
+  either once a safe run has raised the floor.
+- **`journal.db` and `tart/` deleted by hand, `host-id` and `places.json` left:** the new journal is
+  below the floor the history holds, so the daemon is in safe mode. Starting over must be possible
+  without taking an empty folder as proof that the old VMs are gone.
 Accept: on the fake provider and fake-github, a purge removes only owned VMs, bases and
 registrations and leaves a foreign VM and a base it did not create; `--dry-run` changes nothing;
-a restore of an older backup quarantines later VMs and deletes none; (owner) on the real Mac.
+a restore of an older backup quarantines later VMs and deletes none; each of the two states above
+has a documented command that ends it and deletes nothing without proof; (owner) on the real Mac.
 
 #### OPS-09 Service install for the split roles
 Open. Cites: ADR 0031, ADR 0094. `mayfly service install` writes one LaunchAgent for `--role all`. Two

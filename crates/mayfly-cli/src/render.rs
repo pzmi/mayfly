@@ -104,6 +104,12 @@ fn status(s: &Status, out: &mut dyn Write) {
             let _ = writeln!(out);
         }
     }
+    for line in [&s.run.safe_mode_detail, &s.run.unnoted]
+        .into_iter()
+        .flatten()
+    {
+        let _ = writeln!(out, "{line}");
+    }
     for pool in &s.pools {
         pool_lines(pool, out);
     }

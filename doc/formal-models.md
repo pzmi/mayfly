@@ -1107,6 +1107,32 @@ may be deleted (`copyMovedByHandIsDeletedAsTheManagedVmTest`). Scenarios: `oldHo
 `reissuedDeleteSparesTheCopyInASetBackHomeTest`, `safeModeWithoutRollbackAdoptsAfterAbandonmentTest`, `unreadableSetBackHomeKeepsAdmissionClosedTest`,
 `rollbackIsRememberedAcrossRestartsTest`.
 
+**The floor of each home (OPS-01C).** `floor` is the current home's floor file and what the places
+history keeps of it; `oldFloor` is the old home's own file. A start reads the highest of what it
+can (`external`), so a home that cannot be read does not lower the floor. Before the first effect
+in the old home the data plane raises its file (`raiseOldFloor`), and a home whose file is above
+the session's epoch ends the session, so the next one mints above it (`homeAheadEndsSession`).
+`restoreWithHistory` restores the journal and the history from one older backup while the old home
+cannot be read. Scenarios: `homeBackWithAHigherFloorEndsTheSessionTest`,
+`historyKeepsTheFloorOfAnUnlistedHomeTest`, `oldHomeVmIsDeletedThereTest`, and the negative
+control `effectInAHomeNotRaisedViolatesTest`. The daemon starts no lower than the history's floor
+(`crates/mayfly-composition/tests/daemon.rs::should_start_at_the_noted_floor_when_the_floor_file_is_behind_it`);
+the old home's half is planned (OPS-01C, the commit that acts in two homes).
+
+**A floor the history does not hold (OPS-01C).** A session whose floor could not be noted is
+entered all the same (`welcomeUnnoted`, `daemon.noted`), as its floor file holds the epoch, and
+makes no VM until the retried note succeeds (`noteFloor`); deletes go on. The model's only making
+is `CLONE_VM`; that a base is not built either, as that boots a VM, is not modelled
+(`should_hold_the_materialisation_and_send_the_pull_when_the_floor_is_not_noted`,
+`tests/store/placement.rs`). This hold and the
+cleaning one are apart: neither lifts the other. Scenarios:
+`unnotedFloorHoldsClonesAndNotDeletesTest`, `noCloneWhileTheFloorIsUnnotedTest`,
+`noteDoesNotLiftTheCleaningHoldTest`, `completionDoesNotLiftTheUnnotedHoldTest`, and the negative
+control `cloneWhileTheFloorIsUnnotedViolatesTest`; each hold, taken out of a copy of the model, was
+seen to fail its two. Not modelled: what GitHub is told of the host's capacity meanwhile. The run
+tells every scale set 0, its wire mode unchanged, prepared VMs not counted
+(`should_advertise_no_prepared_vm_when_the_closing_is_not_yet_lifted`, `tests/store/reconciler.rs`).
+
 Each was seen to fail on a copy of the model broken for it (not committed): a listing that skips an
 unreadable home and calls itself complete, a data plane that routes without looking at the homes, a
 recovery that ignores the abandonment; `abandon` allowed for a listed quarantined VM, for any
@@ -1120,9 +1146,7 @@ Not modelled: home ids and renames; a drained home (it is the current home alone
 homes at once (OPS-01C commits 6 and 8); a move back to a home that was never abandoned; homes
 listed one after another rather than at one instant (commit 5); the inbox recording the inventory as a step apart from `Abandon`, so that order is pinned by
 the store's test (planned, OPS-01C); attempts reserved after an abandonment, which it does not bind;
-the floor file of each home and the highest floor the places history keeps (`floor` here is one
-value that never falls, which is what that rule must give; OPS-01C commit 5 pins it); and the
-history file itself. In `image_store` `homeMoved` always lands in a home without the image or the
+and the history file itself (beyond whether this session's floor is noted in it). In `image_store` `homeMoved` always lands in a home without the image or the
 base, so a move back to a home that has them is not covered.
 
 | Id | Invariant | Pinned by |
@@ -1145,6 +1169,8 @@ base, so a move back to a home that has them is not covered.
 | `noAbsenceWhileAHomeIsUnlisted` | I25 over two homes: no VM is retried, confirmed deleted, lost or given up from a listing taken while a remaining home could not be read | `formal-verify`; the Rust side is planned (OPS-01C) |
 | `actOnlyInTheListingHome` | a clone or delete runs only with every remaining home read and the name in at most one of them | the same |
 | `abandonedIsLostNeverDeleted` | only a pending abandonment gives a record up, and only one whose VM no remaining home lists; it ends lost by it, never deleted, vanished or retried; no directive deletes a VM only in the abandoned home | the same |
+| `noEffectInAHomeBelowItsFloor` | I17 over two homes: nothing is deleted in the old home before its floor file holds the session's epoch | `formal-verify` (not yet run on this invariant); the Rust side is planned (OPS-01C) |
+| `noCloneWhileTheFloorIsUnnoted` | no clone goes out in a session whose floor the places history does not hold | `formal-verify` (not yet run on this invariant); the Rust side is planned (OPS-01C) |
 | `givenUpNeverDeleted` | on the world: a VM an abandonment gave up exists until the environment removes it; a copy left in the abandoned home until the environment removes it or moves it into a listed home (the limit) | the same |
 | `noCloneBeforeComplete` | no clone goes out before the run's recovery completed, the cleanup included (the sink holds starts, guest verifications and launches too) | `formal-verify`; `crates/mayfly-control/tests/store/link_sink.rs::should_hold_starts_and_launches_and_send_the_rest_when_starts_are_held` |
 | `admissionNeedsImageListing` | admission never opens on an inventory without the image listing | `formal-verify`; `crates/mayfly-control/tests/store/placement/restart/lost.rs::should_complete_without_a_second_classification_when_the_images_are_listed_later` |

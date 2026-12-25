@@ -297,6 +297,7 @@ struct Timing {
     last_pass: Option<Millis>,
     memory: PassMemory,
     safe_mode: bool,
+    closed: bool,
     stopping: Option<HostId>,
 }
 
@@ -356,6 +357,15 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier, P: ProjectionStore>
     /// Enters or leaves safe mode: a pass then plans `ApplyCapacity{SafeMode}` only (I29).
     pub fn set_safe_mode(&self, safe_mode: bool) {
         self.lock().safe_mode = safe_mode;
+    }
+
+    /// Closes admission for a reason of this process's own, writing nothing
+    /// ([`PassInputs::closed`]): a pass reserves, starts, grants and activates nothing, and every
+    /// scale set is told 0 without a change of its mode. It lifts no other closing. Pinned by
+    /// `tests/store/reconciler.rs::should_reserve_and_advertise_nothing_when_admission_is_held_closed`
+    /// and `should_advertise_no_prepared_vm_when_the_closing_is_not_yet_lifted` beside it.
+    pub fn set_closed(&self, closed: bool) {
+        self.lock().closed = closed;
     }
 
     /// Whether the last pass held `host` after a refusal, until a newer capacity report (CP-03F).
@@ -423,15 +433,16 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier, P: ProjectionStore>
         let view = queries::fleet(self.projections)
             .await
             .map_err(ReconcileError::Query)?;
-        let (memory, safe_mode, stopping) = {
+        let (memory, safe_mode, closed, stopping) = {
             let timing = self.lock();
             (
                 timing.memory.clone(),
                 timing.safe_mode,
+                timing.closed,
                 timing.stopping.clone(),
             )
         };
-        let inputs = inputs_of(
+        let mut inputs = inputs_of(
             &view,
             &self.config.policies,
             now,
@@ -439,6 +450,7 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier, P: ProjectionStore>
             safe_mode,
             memory,
         );
+        inputs.closed = closed;
         let pass = match &stopping {
             Some(host) => stopping_pass(self.config.plan, &inputs, host),
             None => (self.config.plan)(&inputs),
@@ -1234,6 +1246,7 @@ pub fn inputs_of(
         now,
         settings,
         safe_mode,
+        closed: false,
         hosts,
         pools,
         memory,

@@ -45,8 +45,8 @@ use mayfly_control_domain::attempt::{
 use mayfly_control_domain::{Actor, Command};
 use mayfly_domain::{Deadline, DirectiveId, ImageDigest, Millis, PoolName, ProviderInstanceId};
 use mayfly_protocol::{
-    AttemptRef, BaseName, Directive, DirectiveKind, DirectiveSink as Link, LinkError, Mode, Nonce,
-    OwnershipProof, RunOptions, SecretHandle,
+    AttemptRef, BaseName, Directive, DirectiveKind, DirectiveSink as Link, DirectiveTag, LinkError,
+    Mode, Nonce, OwnershipProof, RunOptions, SecretHandle,
 };
 
 use super::relay::{DirectiveSink, RelayedDirective, SinkError};
@@ -107,7 +107,7 @@ pub struct SinkStats {
     /// Not sent because the attempt's cleanup is held (CP-04C).
     pub held_cleanup: u64,
     /// Clones, starts, guest verifications and launches not sent because recovery has not
-    /// completed (OPS-01C).
+    /// completed, or the session's floor is not noted in the service's records (OPS-01C).
     pub held_start: u64,
 }
 
@@ -124,6 +124,8 @@ pub struct LinkSink<'s, J, C, R, N, L, T, D> {
     stats: std::sync::Mutex<SinkStats>,
     /// While set, nothing that makes or starts a VM is sent ([`LinkSink::holding_starts`]).
     hold_starts: Option<Arc<AtomicBool>>,
+    /// The same hold for its other reason ([`LinkSink::holding_unnoted`]).
+    hold_unnoted: Option<Arc<AtomicBool>>,
 }
 
 impl<J, C, R, N, L, T, D> std::fmt::Debug for LinkSink<'_, J, C, R, N, L, T, D> {
@@ -147,6 +149,19 @@ pub const fn send_deadline(wanted: Millis, delivery: &DeliveryConfig) -> Millis 
         ceiling
     };
     Millis::new(if bounded == 0 { 1 } else { bounded })
+}
+
+/// The kind `decided` is sent as.
+const fn sent_as(decided: &Decided) -> DirectiveTag {
+    match decided {
+        Decided::CloneVm => DirectiveTag::CloneVm,
+        Decided::StartVm => DirectiveTag::StartVm,
+        Decided::VerifyGuest => DirectiveTag::VerifyGuest,
+        Decided::LaunchRunner { .. } => DirectiveTag::LaunchRunner,
+        Decided::ExportDiagnostics => DirectiveTag::ExportDiagnostics,
+        Decided::StopVm { .. } => DirectiveTag::StopVm,
+        Decided::DeleteVm { .. } => DirectiveTag::DeleteVm,
+    }
 }
 
 fn proof(p: &DecidedProof) -> OwnershipProof {
@@ -240,6 +255,7 @@ where
             send_deadline: send_deadline(config.send, delivery),
             stats: std::sync::Mutex::new(SinkStats::default()),
             hold_starts: None,
+            hold_unnoted: None,
         }
     }
 
@@ -249,6 +265,16 @@ where
     #[must_use]
     pub fn holding_starts(mut self, hold: Arc<AtomicBool>) -> Self {
         self.hold_starts = Some(hold);
+        self
+    }
+
+    /// Holds what [`LinkSink::holding_starts`] holds, while `hold` reads `true`: the session's
+    /// floor is not yet noted in the service's records. The two holds are apart, and neither
+    /// lifts the other. Pinned by
+    /// `tests/store/link_sink.rs::should_hold_a_clone_until_both_holds_are_lifted_when_either_goes_first`.
+    #[must_use]
+    pub fn holding_unnoted(mut self, hold: Arc<AtomicBool>) -> Self {
+        self.hold_unnoted = Some(hold);
         self
     }
 
@@ -320,19 +346,21 @@ where
             self.count(|s| s.held_cleanup += 1);
             return Err(SinkError::new("cleanup_held"));
         }
-        if matches!(
-            directive.kind,
-            Decided::CloneVm
-                | Decided::StartVm
-                | Decided::VerifyGuest
-                | Decided::LaunchRunner { .. }
-        ) && self
-            .hold_starts
-            .as_ref()
-            .is_some_and(|hold| hold.load(Ordering::Acquire))
-        {
-            self.count(|s| s.held_start += 1);
-            return Err(SinkError::new("recovery_incomplete"));
+        // one list for both holds: an attempt has no directive that makes or runs a VM outside it
+        if sent_as(&directive.kind).held_while_floor_unnoted() {
+            let holds = |hold: &Option<Arc<AtomicBool>>| {
+                hold.as_ref()
+                    .is_some_and(|hold| hold.load(Ordering::Acquire))
+            };
+            let why = if holds(&self.hold_starts) {
+                Some("recovery_incomplete")
+            } else {
+                holds(&self.hold_unnoted).then_some("floor_unnoted")
+            };
+            if let Some(why) = why {
+                self.count(|s| s.held_start += 1);
+                return Err(SinkError::new(why));
+            }
         }
         let session = self
             .sessions

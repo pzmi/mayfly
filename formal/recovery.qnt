@@ -212,6 +212,8 @@ module recovery {
     invUnlisted: bool,
     // the stray name was classified in this run
     strayDone: bool,
+    // the places history holds this session's floor
+    noted: bool,
   }
 
   type Dp = { session: int, safe: bool }
@@ -276,6 +278,10 @@ module recovery {
     cloneBeforeComplete: bool,
     // admission opened on an inventory without an image listing
     admittedWithoutImages: bool,
+    // an effect in a home whose floor file did not hold the session's epoch
+    effectBelowFloor: bool,
+    // something that makes a VM was issued before the history held the session's floor
+    cloneUnnoted: bool,
     // a record was classified twice in one run, or outside the run's one classification
     reclassified: bool,
     // the heads the plan was drawn from, advanced by its own writes only: what a bound plan
@@ -286,6 +292,9 @@ module recovery {
   var j: Journal
   var backup: Journal
   var floor: int
+  /// The floor file of the old home (the current home's is `floor`, which the places history
+  /// keeps as well).
+  var oldFloor: int
   var world: int -> Vm
   var net: Set[Frame]
   var daemon: Run
@@ -519,7 +528,7 @@ module recovery {
     j' = j2,
     daemon' = daemon2,
     backup' = backup,
-    floor' = floor,
+    floor' = floor, oldFloor' = oldFloor,
     world' = world,
     net' = net,
     dp' = dp,
@@ -530,6 +539,13 @@ module recovery {
     left' = left,
     g' = ghostAfter(ghost, kind, j, j2),
   }
+
+  /// The old home can be read and is still mayfly's to act in.
+  val oldReadable = not(old.unlisted) and not(old.abandoned)
+
+  /// The external floor a start reads: the history's and the current home's (`floor`), and the
+  /// old home's own when it can be read.
+  val external = if (oldReadable) max2(floor, oldFloor) else floor
 
   /// The plan's bindings hold: journal heads, epoch and a fresh complete inventory (I31).
   val bound = and {
@@ -573,6 +589,7 @@ module recovery {
       j' = journal,
       backup' = journal,
       floor' = fl,
+      oldFloor' = 1,
       world' = Map(BASE -> { exists: true, instance: 1, running: false, shim: false, old: false,
                              twin: false },
                    1 -> w1, 2 -> w2, STRAY -> stray),
@@ -581,7 +598,7 @@ module recovery {
       left' = Set(),
       net' = frames,
       daemon' = { phase: DOWN, epoch: NONE, safe: false, invOk: false, invImages: true, inv: EMPTY_INV,
-               invUnlisted: false, strayDone: false },
+               invUnlisted: false, strayDone: false, noted: true },
       dp' = { session: fl, safe: false },
       plan' = { phase: "none", heads: STREAMS.mapBy(_ => 0), ep: 0, inv: EMPTY_INV,
                 actions: ATTEMPTS.mapBy(_ => KEEP), intent: Set(), wrote: ATTEMPTS.mapBy(_ => UNWRITTEN),
@@ -597,7 +614,7 @@ module recovery {
         absenceFromIncomplete: false, admittedOnIncomplete: false, planUnbound: false,
         outcomeWithoutIntent: false, ackWithoutRecord: false, stopExitUnsettled: false,
         absenceWhileUnlisted: false, actedOutsideListingHome: false, abandonedMisrecorded: false,
-        cloneBeforeComplete: false, admittedWithoutImages: false, reclassified: false,
+        cloneBeforeComplete: false, admittedWithoutImages: false, reclassified: false, effectBelowFloor: false, cloneUnnoted: false,
         ownHeads: STREAMS.mapBy(_ => 0),
       },
     }
@@ -655,11 +672,11 @@ module recovery {
     daemon.phase == DOWN,
     j' = j,
     backup' = j,
-    floor' = floor,
+    floor' = floor, oldFloor' = oldFloor,
     world' = world,
     net' = net,
     daemon' = { ...daemon, phase: OPENED, safe: false, invOk: false, invImages: true, inv: EMPTY_INV,
-                invUnlisted: false, strayDone: false },
+                invUnlisted: false, strayDone: false, noted: true },
     dp' = dp,
     plan' = plan,
     gh' = gh,
@@ -672,18 +689,18 @@ module recovery {
   /// Verify the epoch floor, the stored kinds, the structure and the safe-mode marker. A
   /// journal below the floor was rolled back (I17): safe mode, recorded before anything else.
   action verify = {
-    val safe = j.epoch < floor or not(j.verifies) or j.safe
+    val safe = j.epoch < external or not(j.verifies) or j.safe
     all {
       daemon.phase == OPENED,
-      commit("pipeline", { ...j, safe: safe, rolledBack: j.rolledBack or j.epoch < floor },
+      commit("pipeline", { ...j, safe: safe, rolledBack: j.rolledBack or j.epoch < external },
         { ...daemon, phase: VERIFIED, safe: safe },
-        { ...g, trustedBelowFloor: g.trustedBelowFloor or (not(safe) and j.epoch < floor) }),
+        { ...g, trustedBelowFloor: g.trustedBelowFloor or (not(safe) and j.epoch < external) }),
     }
   }
 
   /// `StartRun` and `MintEpoch` above both the journal and the floor.
   action mint = {
-    val e = max2(j.epoch, floor) + 1
+    val e = max2(j.epoch, external) + 1
     all {
       daemon.phase == VERIFIED,
       commit("pipeline", { ...j, epoch: e, heads: bump(j.heads, HOSTRUN) },
@@ -693,15 +710,23 @@ module recovery {
 
   /// The handshake: the data plane raises and fsyncs the floor, then enters the session
   /// strictly above it, in the mode the control plane sends (`Welcome{epoch, mode}`).
-  action welcome = all {
+  /// The floor noted in the places history as well, the session's ordinary entry.
+  action welcome = welcomeNoting(true)
+
+  /// The history could not be written (a full disk, a mode): the session is entered all the
+  /// same, as its floor file holds the epoch, and makes no VM until the note succeeds.
+  action welcomeUnnoted = welcomeNoting(false)
+
+  action welcomeNoting(noted: bool): bool = all {
     daemon.phase == MINTED,
     daemon.epoch > floor,
     j' = j,
     backup' = backup,
     floor' = daemon.epoch,
+    oldFloor' = oldFloor,
     world' = world,
     net' = net,
-    daemon' = { ...daemon, phase: WELCOMED },
+    daemon' = { ...daemon, phase: WELCOMED, noted: noted },
     dp' = { session: daemon.epoch, safe: daemon.safe },
     plan' = plan,
     gh' = gh,
@@ -768,7 +793,7 @@ module recovery {
     val j2 = { ...j, recs: j.recs.set(a, r2), heads: if (r2 == r) j.heads else bump(j.heads, a) }
     all {
       j' = j2,
-      daemon' = daemon, backup' = backup, floor' = floor, world' = world, net' = net, dp' = dp,
+      daemon' = daemon, backup' = backup, floor' = floor, oldFloor' = oldFloor, world' = world, net' = net, dp' = dp,
       plan' = plan, gh' = gh,
       old' = old,
       spared' = if (d == ABANDON and world.get(a).exists) spared.union(Set(a)) else spared,
@@ -841,7 +866,7 @@ module recovery {
     j' = { ...j, safe: true },
     daemon' = { ...daemon, safe: true },
     dp' = { ...dp, safe: true },
-    backup' = backup, floor' = floor, world' = world, net' = net, plan' = plan, gh' = gh,
+    backup' = backup, floor' = floor, oldFloor' = oldFloor, world' = world, net' = net, plan' = plan, gh' = gh,
     old' = old, spared' = spared, left' = left,
     g' = ghostAfter(g, "fault", j, j),
   }
@@ -860,7 +885,7 @@ module recovery {
   /// The completion without its guards: the controls take it as it is.
   action completeAt = all {
     // every record was seen, so an abandonment is recorded, with the recovery that did it
-    j' = { ...j, abandonRecorded: old.abandoned }, backup' = backup, floor' = floor,
+    j' = { ...j, abandonRecorded: old.abandoned }, backup' = backup, floor' = floor, oldFloor' = oldFloor,
     world' = world, net' = net,
     daemon' = { ...daemon, phase: OPERATING },
     dp' = dp, plan' = plan, gh' = gh,
@@ -888,6 +913,17 @@ module recovery {
   /// Recovery has completed in this run.
   val completed = Set(OPERATING, STOPPING).contains(daemon.phase)
 
+  /// The retried note succeeds. It lifts its own hold only: the cleaning one, safe mode's and
+  /// the old home's floor stand.
+  action noteFloor = all {
+    Set(WELCOMED, INVENTORIED, CLEANING, OPERATING, STOPPING).contains(daemon.phase),
+    not(daemon.noted),
+    daemon' = { ...daemon, noted: true },
+    j' = j, backup' = backup, floor' = floor, oldFloor' = oldFloor, world' = world, net' = net,
+    dp' = dp, plan' = plan, gh' = gh, old' = old, spared' = spared, left' = left,
+    g' = ghostAfter(g, "env", j, j),
+  }
+
   /// `IssueNext`: `DirectiveIssued`, sent under the current session; its reply is lost. While
   /// the run cleans up, a clone waits for the completion (the adapter holds the start, the
   /// guest's verification and the runner's launch too; this model has none of those), and safe
@@ -897,6 +933,7 @@ module recovery {
     all {
       not(daemon.safe),
       completed or (daemon.phase == CLEANING and d == DELETE_VM),
+      daemon.noted or d == DELETE_VM,
       issueAt(a),
     }
   }
@@ -912,7 +949,7 @@ module recovery {
                                          phase: if (d == DELETE_VM) DELETING else r.phase }),
              heads: bump(j.heads, a) },
       backup' = backup,
-      floor' = floor,
+      floor' = floor, oldFloor' = oldFloor,
       world' = world,
       net' = net.union(Set(frame)),
       daemon' = daemon,
@@ -926,6 +963,7 @@ module recovery {
              deleteWithoutProof: g.deleteWithoutProof
                or (d == DELETE_VM and (r.instance == NONE)),
              cloneBeforeComplete: g.cloneBeforeComplete or (d == CLONE_VM and not(completed)),
+             cloneUnnoted: g.cloneUnnoted or (d == CLONE_VM and not(daemon.noted)),
              effectInSafe: g.effectInSafe or daemon.safe,
              destructiveInSafe: g.destructiveInSafe or daemon.safe,
              epochUsedAboveFloor: g.epochUsedAboveFloor or daemon.epoch > floor,
@@ -945,14 +983,21 @@ module recovery {
   /// with one home unread, or the name in two, nothing is done; a clone goes to the current home,
   /// only when no remaining home lists the name. A delete removes the listing home's copy: one in
   /// an abandoned home stays.
-  action dpExecuteWith(f: Frame, keep: bool, fresh: int): bool = {
+  action dpExecuteWith(f: Frame, keep: bool, fresh: int): bool =
+    dpExecuteChecking(f, keep, fresh, true)
+
+  /// `dpExecuteWith` with the old home's floor checked or not: its control leaves it out.
+  action dpExecuteChecking(f: Frame, keep: bool, fresh: int, checked: bool): bool = {
     val vm = world.get(f.name)
     val current = f.epoch == dp.session
     val routed = not(homeUnlisted(old)) and not(duplicated(old, vm))
     val runs = current and not(dp.safe) and routed
     // never on a VM found in an abandoned home, listed again or not
     val found = inCurrentHome(vm) or (listedIn(old, vm) and not(old.abandoned))
-    val deletes = runs and f.kind == DELETE_VM and f.name != BASE and found
+    // a home is acted in only once its floor file holds the session's epoch
+    val inOld = not(inCurrentHome(vm))
+    val floored = not(inOld) or oldFloor == dp.session or not(checked)
+    val deletes = runs and f.kind == DELETE_VM and f.name != BASE and found and floored
       and vm.instance == f.proof
     val clones = runs and f.kind == CLONE_VM and not(listedIn(old, vm))
     // a delete reaches one home: a copy in an abandoned one stays
@@ -969,7 +1014,7 @@ module recovery {
       net.contains(f),
       j' = j,
       backup' = backup,
-      floor' = floor,
+      floor' = floor, oldFloor' = oldFloor,
       world' = world2,
       net' = if (keep) net else net.exclude(Set(f)),
       daemon' = daemon,
@@ -990,6 +1035,9 @@ module recovery {
           and (f.epoch != dp.session
                or f.epoch < recEpoch)),
         effectInSafe: g.effectInSafe or ((deletes or clones) and dp.safe),
+        effectBelowFloor: g.effectBelowFloor
+          or (deletes and inOld and oldFloor != dp.session)
+          or ((deletes or clones) and not(inOld and deletes) and floor < dp.session),
         deletedUnrecorded: g.deletedUnrecorded or (deletes and not(ATTEMPTS.contains(f.name))),
         baseTargeted: g.baseTargeted or f.name == BASE,
         deleteWithoutProof: g.deleteWithoutProof or (deletes and vm.instance != f.proof),
@@ -1002,6 +1050,47 @@ module recovery {
     nondet keep = Set(true, false).oneOf()
     nondet fresh = INSTANCES.oneOf()
     all { net != Set(), dpExecuteWith(f, keep, fresh) }
+  }
+
+  /// Before the first effect in the old home, the data plane raises its floor file (fsync); a
+  /// write that fails holds effects in that home only, which is this action not taken.
+  action raiseOldFloor = all {
+    Set(CLEANING, OPERATING, STOPPING).contains(daemon.phase),
+    oldReadable,
+    oldFloor < dp.session,
+    oldFloor' = dp.session,
+    j' = j, backup' = backup, floor' = floor, world' = world, net' = net, daemon' = daemon,
+    dp' = dp, plan' = plan, gh' = gh, old' = old, spared' = spared, left' = left,
+    g' = ghostAfter(g, "env", j, j),
+  }
+
+  /// A home whose floor file is above the session's epoch is one a later session acted in: the
+  /// link is dropped, and the next run mints above it.
+  action homeAheadEndsSession = all {
+    Set(WELCOMED, INVENTORIED, CLEANING, OPERATING, STOPPING).contains(daemon.phase),
+    oldReadable,
+    oldFloor > dp.session,
+    j' = j, backup' = backup, floor' = floor, oldFloor' = oldFloor, world' = world, net' = net,
+    daemon' = { phase: DOWN, epoch: NONE, safe: false, invOk: false, invImages: true,
+                inv: EMPTY_INV, invUnlisted: false, strayDone: false, noted: true },
+    dp' = dp, plan' = plan, gh' = gh, old' = old, spared' = spared, left' = left,
+    g' = ghostAfter(g, "fault", j, j),
+  }
+
+  /// The journal and the places history are restored from one older backup while the old home
+  /// cannot be read: nothing left says how far the sessions went, until that home is back.
+  action restoreWithHistory = all {
+    daemon.phase == DOWN,
+    old.unlisted,
+    not(old.abandoned),
+    1 < floor,
+    // an older backup than the last start's: the epoch of the first session
+    j' = { ...backup, epoch: 1 }, backup' = backup, floor' = 1, oldFloor' = oldFloor, world' = world,
+    // the host came back from a backup: no session and no frame of the lost ones is left
+    net' = Set(), daemon' = daemon, dp' = { session: 0, safe: false }, plan' = plan, gh' = gh,
+    old' = old,
+    spared' = spared, left' = left,
+    g' = { ...ghostAfter(g, "fault", j, backup), lastSession: 1 },
   }
 
   /// The observer applies a complete inventory to an Unknown outcome (I10): the only way out.
@@ -1052,7 +1141,7 @@ module recovery {
     listening,
     not(gh.acked.contains(m)),
     not(gh.pending.contains(m)),
-    j' = j, backup' = backup, floor' = floor, world' = world, net' = net, daemon' = daemon, dp' = dp,
+    j' = j, backup' = backup, floor' = floor, oldFloor' = oldFloor, world' = world, net' = net, daemon' = daemon, dp' = dp,
     plan' = plan,
     gh' = { ...gh, pending: gh.pending.union(Set(m)) }, old' = old,
     spared' = spared,
@@ -1073,7 +1162,7 @@ module recovery {
     listening,
     gh.pending.contains(m),
     j.msgs.contains(m),
-    j' = j, backup' = backup, floor' = floor, world' = world, net' = net, daemon' = daemon, dp' = dp,
+    j' = j, backup' = backup, floor' = floor, oldFloor' = oldFloor, world' = world, net' = net, daemon' = daemon, dp' = dp,
     plan' = plan,
     gh' = { ...gh, pending: gh.pending.exclude(Set(m)), acked: gh.acked.union(Set(m)) }, old' = old,
     spared' = spared,
@@ -1096,7 +1185,7 @@ module recovery {
     daemon.phase == INVENTORIED,
     daemon.invOk,
     Set("none", "refused").contains(plan.phase),
-    j' = j, backup' = backup, floor' = floor, world' = world, net' = net, daemon' = daemon, dp' = dp,
+    j' = j, backup' = backup, floor' = floor, oldFloor' = oldFloor, world' = world, net' = net, daemon' = daemon, dp' = dp,
     plan' = {
       phase: "proposed", heads: j.heads, ep: daemon.epoch, inv: daemon.inv,
       actions: ATTEMPTS.mapBy(a => abandoning(old, abandonPending(old, j), j.rolledBack,
@@ -1115,7 +1204,7 @@ module recovery {
   /// `--apply <plan-id>` by an operator.
   action approvePlan = all {
     plan.phase == "proposed",
-    j' = j, backup' = backup, floor' = floor, world' = world, net' = net, daemon' = daemon, dp' = dp,
+    j' = j, backup' = backup, floor' = floor, oldFloor' = oldFloor, world' = world, net' = net, daemon' = daemon, dp' = dp,
     plan' = { ...plan, phase: "approved" },
     gh' = gh, old' = old, spared' = spared, left' = left,
     g' = ghostAfter(g, "plan", j, j),
@@ -1130,7 +1219,7 @@ module recovery {
     plan.phase == "approved",
     not(plan.intent.contains(a)),
     bound,
-    j' = j, backup' = backup, floor' = floor, world' = world, net' = net, daemon' = daemon, dp' = dp,
+    j' = j, backup' = backup, floor' = floor, oldFloor' = oldFloor, world' = world, net' = net, daemon' = daemon, dp' = dp,
     plan' = { ...plan, intent: plan.intent.union(Set(a)) },
     gh' = gh, old' = old, spared' = spared, left' = left,
     g' = { ...ghostAfter(g, "plan", j, j), planUnbound: g.planUnbound or not(ownBound) },
@@ -1151,7 +1240,7 @@ module recovery {
       plan.wrote.get(a) == UNWRITTEN,
       j.heads == plan.heads,
       daemon.epoch == plan.ep,
-      j' = j2, backup' = backup, floor' = floor, world' = world, net' = net, daemon' = daemon, dp' = dp,
+      j' = j2, backup' = backup, floor' = floor, oldFloor' = oldFloor, world' = world, net' = net, daemon' = daemon, dp' = dp,
       plan' = { ...plan, wrote: plan.wrote.set(a, j.heads.get(a)) },
       gh' = gh,
       old' = old,
@@ -1182,7 +1271,7 @@ module recovery {
       plan.phase == "approved",
       before != UNWRITTEN,
       not(plan.done.contains(a)),
-      j' = j, backup' = backup, floor' = floor, world' = world, net' = net, daemon' = daemon, dp' = dp,
+      j' = j, backup' = backup, floor' = floor, oldFloor' = oldFloor, world' = world, net' = net, daemon' = daemon, dp' = dp,
       plan' = { ...plan, done: plan.done.union(Set(a)),
                 heads: if (plan.heads.get(a) == before) plan.heads.set(a, before + 1) else plan.heads,
                 phase: if (plan.heads.get(a) == before) plan.phase else "refused" },
@@ -1199,7 +1288,7 @@ module recovery {
     plan.phase == "approved",
     plan.wrote.get(a) != UNWRITTEN,
     not(plan.done.contains(a)),
-    j' = j, backup' = backup, floor' = floor, world' = world, net' = net, daemon' = daemon, dp' = dp,
+    j' = j, backup' = backup, floor' = floor, oldFloor' = oldFloor, world' = world, net' = net, daemon' = daemon, dp' = dp,
     plan' = { ...plan, done: plan.done.union(Set(a)), heads: j.heads },
     gh' = gh, old' = old, spared' = spared, left' = left,
     g' = ghostAfter(g, "plan", j, j),
@@ -1209,7 +1298,7 @@ module recovery {
   action refusePlan = all {
     plan.phase == "approved",
     not(bound),
-    j' = j, backup' = backup, floor' = floor, world' = world, net' = net, daemon' = daemon, dp' = dp,
+    j' = j, backup' = backup, floor' = floor, oldFloor' = oldFloor, world' = world, net' = net, daemon' = daemon, dp' = dp,
     plan' = { ...plan, phase: "refused" },
     gh' = gh, old' = old, spared' = spared, left' = left,
     g' = ghostAfter(g, "plan", j, j),
@@ -1222,7 +1311,7 @@ module recovery {
     bound,
     j.verifies,
     j' = { ...j, safe: false, rolledBack: false },
-    backup' = backup, floor' = floor, world' = world, net' = net,
+    backup' = backup, floor' = floor, oldFloor' = oldFloor, world' = world, net' = net,
     daemon' = { ...daemon, phase: DOWN },
     dp' = dp,
     plan' = { ...plan, phase: "completed" },
@@ -1236,7 +1325,7 @@ module recovery {
     daemon.safe,
     daemon.phase == INVENTORIED,
     j' = { ...j, heads: bump(j.heads, a) },
-    backup' = backup, floor' = floor, world' = world, net' = net, daemon' = daemon, dp' = dp,
+    backup' = backup, floor' = floor, oldFloor' = oldFloor, world' = world, net' = net, daemon' = daemon, dp' = dp,
     plan' = plan, gh' = gh, old' = old, spared' = spared, left' = left,
     g' = ghostAfter(g, "env", j, j),
   }
@@ -1350,7 +1439,7 @@ module recovery {
   action jobEndsWith(a: int): bool = all {
     Set(LISTENING, BUSY).contains(j.recs.get(a).phase),
     not(gh.jobsOver.contains(a)),
-    j' = j, backup' = backup, floor' = floor, world' = world, net' = net, daemon' = daemon, dp' = dp,
+    j' = j, backup' = backup, floor' = floor, oldFloor' = oldFloor, world' = world, net' = net, daemon' = daemon, dp' = dp,
     plan' = plan,
     gh' = { ...gh, jobsOver: gh.jobsOver.union(Set(a)) }, old' = old,
     spared' = spared,
@@ -1391,9 +1480,9 @@ module recovery {
   action gracefulExit = all {
     daemon.phase == STOPPING,
     ATTEMPTS.forall(a => settled(j.recs.get(a))),
-    j' = j, backup' = backup, floor' = floor, world' = world, net' = net,
+    j' = j, backup' = backup, floor' = floor, oldFloor' = oldFloor, world' = world, net' = net,
     daemon' = { phase: DOWN, epoch: NONE, safe: false, invOk: false, invImages: true, inv: EMPTY_INV,
-                invUnlisted: false, strayDone: false },
+                invUnlisted: false, strayDone: false, noted: true },
     dp' = dp, plan' = plan, gh' = gh, old' = old, spared' = spared, left' = left,
     g' = { ...ghostAfter(g, "env", j, j),
            stopExitUnsettled: g.stopExitUnsettled
@@ -1453,9 +1542,9 @@ module recovery {
     daemon.phase == STOPPING,
     ATTEMPTS.forall(a => settled(j.recs.get(a))
                       or Set(RETIRING, DELETING).contains(j.recs.get(a).phase)),
-    j' = j, backup' = backup, floor' = floor, world' = world, net' = net,
+    j' = j, backup' = backup, floor' = floor, oldFloor' = oldFloor, world' = world, net' = net,
     daemon' = { phase: DOWN, epoch: NONE, safe: false, invOk: false, invImages: true, inv: EMPTY_INV,
-                invUnlisted: false, strayDone: false },
+                invUnlisted: false, strayDone: false, noted: true },
     dp' = dp, plan' = plan, gh' = gh, old' = old, spared' = spared, left' = left,
     g' = { ...ghostAfter(g, "env", j, j),
            stopExitUnsettled: g.stopExitUnsettled
@@ -1471,9 +1560,9 @@ module recovery {
   /// either way, VMs are left as they are and the journal is kept for the next start.
   action crash = all {
     daemon.phase != DOWN,
-    j' = j, backup' = backup, floor' = floor, world' = world, net' = net,
+    j' = j, backup' = backup, floor' = floor, oldFloor' = oldFloor, world' = world, net' = net,
     daemon' = { phase: DOWN, epoch: NONE, safe: false, invOk: false, invImages: true, inv: EMPTY_INV,
-             invUnlisted: false, strayDone: false },
+             invUnlisted: false, strayDone: false, noted: true },
     dp' = dp, plan' = plan, gh' = gh, old' = old, spared' = spared, left' = left,
     g' = ghostAfter(g, "fault", j, j),
   }
@@ -1481,7 +1570,7 @@ module recovery {
   /// `mayfly restore <backup>` while the daemon is down: a deeper rollback (ADR 0043).
   action restore = all {
     daemon.phase == DOWN,
-    j' = backup, backup' = backup, floor' = floor, world' = world, net' = net, daemon' = daemon,
+    j' = backup, backup' = backup, floor' = floor, oldFloor' = oldFloor, world' = world, net' = net, daemon' = daemon,
     dp' = dp, plan' = plan, gh' = gh, old' = old, spared' = spared, left' = left,
     g' = ghostAfter(g, "fault", j, backup),
   }
@@ -1498,7 +1587,7 @@ module recovery {
     all {
       n != BASE,
       vm.exists,
-      j' = j, backup' = backup, floor' = floor, world' = world.set(n, vm2), net' = net,
+      j' = j, backup' = backup, floor' = floor, oldFloor' = oldFloor, world' = world.set(n, vm2), net' = net,
       daemon' = daemon, dp' = dp, plan' = plan, gh' = gh, old' = old,
       // the environment removed that VM: nothing of it is left to spare
       spared' = if (Set("vanish", "replace").contains(change)) spared.exclude(Set(n)) else spared,
@@ -1517,7 +1606,7 @@ module recovery {
   /// The old home cannot be read (an unmounted disk, a removed folder), or can again.
   action homeUnlistedWith(unlisted: bool): bool = all {
     old.unlisted != unlisted,
-    j' = j, backup' = backup, floor' = floor, world' = world, net' = net, daemon' = daemon,
+    j' = j, backup' = backup, floor' = floor, oldFloor' = oldFloor, world' = world, net' = net, daemon' = daemon,
     dp' = dp, plan' = plan, gh' = gh,
     old' = { ...old, unlisted: unlisted },
     spared' = spared,
@@ -1532,7 +1621,7 @@ module recovery {
     // removing the copy of a VM of the current home removes the old home's, the one spared
     spared' = if (world.get(n).twin and not(world.get(n).old)) spared.exclude(Set(n)) else spared,
     left' = if (world.get(n).twin and not(world.get(n).old)) left.exclude(Set(n)) else left,
-    j' = j, backup' = backup, floor' = floor,
+    j' = j, backup' = backup, floor' = floor, oldFloor' = oldFloor,
     world' = world.set(n, { ...world.get(n), twin: not(world.get(n).twin) }),
     net' = net, daemon' = daemon, dp' = dp, plan' = plan, gh' = gh, old' = old,
     g' = ghostAfter(g, "fault", j, j),
@@ -1543,7 +1632,7 @@ module recovery {
   action setBack = all {
     old.abandoned,
     not(old.back),
-    j' = j, backup' = backup, floor' = floor, world' = world, net' = net, daemon' = daemon,
+    j' = j, backup' = backup, floor' = floor, oldFloor' = oldFloor, world' = world, net' = net, daemon' = daemon,
     dp' = dp, plan' = plan, gh' = gh,
     old' = { ...old, back: true },
     spared' = spared, left' = left,
@@ -1556,7 +1645,7 @@ module recovery {
     old.abandoned,
     not(old.back),
     inOldHome(world.get(n)) and not(inCurrentHome(world.get(n))),
-    j' = j, backup' = backup, floor' = floor,
+    j' = j, backup' = backup, floor' = floor, oldFloor' = oldFloor,
     world' = world.set(n, { ...world.get(n), old: false }),
     net' = net, daemon' = daemon, dp' = dp, plan' = plan, gh' = gh, old' = old,
     spared' = spared, left' = left.exclude(Set(n)),
@@ -1568,7 +1657,7 @@ module recovery {
   action abandonHome = all {
     daemon.phase == DOWN,
     not(old.abandoned),
-    j' = j, backup' = backup, floor' = floor, world' = world, net' = net, daemon' = daemon,
+    j' = j, backup' = backup, floor' = floor, oldFloor' = oldFloor, world' = world, net' = net, daemon' = daemon,
     dp' = dp, plan' = plan, gh' = gh,
     old' = { ...old, abandoned: true },
     spared' = spared,
@@ -1584,7 +1673,7 @@ module recovery {
   // ---- the relations ------------------------------------------------------------------------
 
   action pipeline = any {
-    start, verify, mint, welcome, inventory, classifyRecord, classifyStray, beginCleanup,
+    start, verify, mint, welcome, welcomeUnnoted, inventory, classifyRecord, classifyStray, beginCleanup,
     complete,
   }
 
@@ -1597,6 +1686,10 @@ module recovery {
     github,
     planStep,
     safeModeWhileCleaning,
+    raiseOldFloor,
+    noteFloor,
+    homeAheadEndsSession,
+    restoreWithHistory,
     crash,
     restore,
     worldChange,
@@ -1614,6 +1707,10 @@ module recovery {
     dpExecute,
     observe,
     safeModeWhileCleaning,
+    raiseOldFloor,
+    noteFloor,
+    homeAheadEndsSession,
+    restoreWithHistory,
     crash,
     restore,
     worldChange,
@@ -1629,6 +1726,10 @@ module recovery {
     planStep,
     github,
     safeModeWhileCleaning,
+    raiseOldFloor,
+    noteFloor,
+    homeAheadEndsSession,
+    restoreWithHistory,
     crash,
     restore,
     worldChange,
@@ -1754,6 +1855,14 @@ module recovery {
   /// classifiedOncePerRun: a run classifies each record once, and none once it cleans up.
   val classifiedOncePerRun = not(g.reclassified)
 
+  /// noEffectInAHomeBelowItsFloor: a home is acted in only with its floor raised to the
+  /// session's epoch.
+  val noEffectInAHomeBelowItsFloor = not(g.effectBelowFloor)
+
+  /// noCloneWhileTheFloorIsUnnoted: no VM is made in a session whose floor the history does not
+  /// hold. Deletes with their proof go on.
+  val noCloneWhileTheFloorIsUnnoted = not(g.cloneUnnoted)
+
   val allInvariants = and {
     i04UnrecognisedNeverDeleted,
     i05BaseNeverDeletable,
@@ -1778,6 +1887,8 @@ module recovery {
     noCloneBeforeComplete,
     admissionNeedsImageListing,
     classifiedOncePerRun,
+    noEffectInAHomeBelowItsFloor,
+    noCloneWhileTheFloorIsUnnoted,
   }
 
   // ---- scenarios (`quint test`) -------------------------------------------------------------
@@ -1858,6 +1969,58 @@ module recovery {
   run cloneWhileCleaningUpViolatesTest =
     classifiedWithoutImages(recWith(CLONING, 2)).then(beginCleanup).then(issueAt(2))
       .expect(not(noCloneBeforeComplete))
+
+  // The note fails: the finished VM is still deleted and the retried clone waits until the note
+  // succeeds.
+  run unnotedFloorHoldsClonesAndNotDeletesTest = {
+    val delete = { epoch: 2, name: 1, kind: DELETE_VM, proof: 1 }
+    initWith(recWith(DELETING, 1), recWith(CLONING, 2), stopped(1), R_ABSENT, R_ABSENT, 1, true, Set())
+      .then(start).then(verify).then(mint).then(welcomeUnnoted).then(inventoryWith(true))
+      .then(finish("absent", "absent"))
+      .then(issueNextWith(1))
+      .then(dpExecuteWith(delete, false, 1))
+      .expect(not(world.get(1).exists) and daemon.phase == OPERATING and allInvariants)
+      .then(noteFloor)
+      .then(issueNextWith(2))
+      .expect(allInvariants)
+  }
+
+  run noCloneWhileTheFloorIsUnnotedTest =
+    initWith(recWith(CLONING, 2), recWith(DELETED, 2), R_ABSENT, R_ABSENT, R_ABSENT, 1, true, Set())
+      .then(start).then(verify).then(mint).then(welcomeUnnoted).then(inventoryWith(true))
+      .then(finish("absent", "absent"))
+      .then(issueNextWith(1).fail())
+
+  // Two holds, and neither lifts the other's: the note succeeds while the images are unlisted,
+  // and recovery completes while the note has not succeeded.
+  run noteDoesNotLiftTheCleaningHoldTest =
+    initWith(recWith(CLONING, 2), recWith(DELETED, 2), R_ABSENT, R_ABSENT, R_ABSENT, 1, true, Set())
+      .then(start).then(verify).then(mint).then(welcomeUnnoted)
+      .then(inventoryListing(true, false))
+      .then(classifyWith(1, "absent")).then(classifyWith(2, "absent"))
+      .then(classifyStrayWith("unreachable"))
+      .then(beginCleanup)
+      .then(noteFloor)
+      .then(issueNextWith(1).fail())
+
+  run completionDoesNotLiftTheUnnotedHoldTest =
+    initWith(recWith(CLONING, 2), recWith(DELETED, 2), R_ABSENT, R_ABSENT, R_ABSENT, 1, true, Set())
+      .then(start).then(verify).then(mint).then(welcomeUnnoted)
+      .then(inventoryListing(true, false))
+      .then(classifyWith(1, "absent")).then(classifyWith(2, "absent"))
+      .then(classifyStrayWith("unreachable"))
+      .then(beginCleanup)
+      .then(inventoryWith(true))
+      .then(complete)
+      .then(issueNextWith(1).fail())
+
+  // Negative control: a clone sent while the floor is unnoted.
+  run cloneWhileTheFloorIsUnnotedViolatesTest =
+    initWith(recWith(CLONING, 2), recWith(DELETED, 2), R_ABSENT, R_ABSENT, R_ABSENT, 1, true, Set())
+      .then(start).then(verify).then(mint).then(welcomeUnnoted).then(inventoryWith(true))
+      .then(finish("absent", "absent"))
+      .then(issueAt(1))
+      .expect(not(noCloneWhileTheFloorIsUnnoted))
 
   // Negative control: a completion on an inventory without the image listing.
   run completionWithoutTheImageListingViolatesTest =
@@ -2474,11 +2637,56 @@ module recovery {
   }
 
   // A VM of the old home is deleted there, by its proof, once its retirement continues.
+  // Negative control: a delete in the old home before its floor is raised.
+  run effectInAHomeNotRaisedViolatesTest = {
+    initWith(recWith(DELETING, 1), recWith(DELETED, 2), inOld(stopped(1)), R_ABSENT, R_ABSENT, 1,
+             true, Set())
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .then(issueNextWith(1))
+      .then(dpExecuteChecking({ epoch: 2, name: 1, kind: DELETE_VM, proof: 1 }, false, 1, false))
+      .expect(not(noEffectInAHomeBelowItsFloor))
+  }
+
+  // The journal and the history restored from a backup while the old home is unmounted: the
+  // session minted from them is below what that home saw, and its return ends the session, the
+  // next one above both.
+  run homeBackWithAHigherFloorEndsTheSessionTest = {
+    initWith(recWith(DELETED, 1), recWith(DELETED, 2), R_ABSENT, R_ABSENT, R_ABSENT, 1, true, Set())
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .then(raiseOldFloor).then(crash)
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .then(raiseOldFloor).then(crash)
+      .then(homeUnlistedWith(true)).then(restoreWithHistory)
+      .expect(floor == 1 and oldFloor == 3 and allInvariants)
+      .then(start).then(verify).then(mint).then(welcome)
+      .expect(dp.session == 2 and not(daemon.safe))
+      .then(homeUnlistedWith(false))
+      .then(homeAheadEndsSession)
+      .expect(daemon.phase == DOWN and allInvariants)
+      .then(start).then(verify)
+      .expect(daemon.safe)
+  }
+
+  // A home that cannot be read does not lower the floor: the history holds it.
+  run historyKeepsTheFloorOfAnUnlistedHomeTest = {
+    initWith(recWith(DELETED, 1), recWith(DELETED, 2), R_ABSENT, R_ABSENT, R_ABSENT, 1, true, Set())
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .then(raiseOldFloor).then(crash)
+      .then(homeUnlistedWith(true)).then(restore)
+      .then(start).then(verify)
+      .expect(daemon.safe and allInvariants)
+  }
+
   run oldHomeVmIsDeletedThereTest = {
     initWith(recWith(DELETING, 1), recWith(DELETED, 2), inOld(stopped(1)), R_ABSENT, R_ABSENT, 1,
              true, Set())
       .then(startTo(true)).then(finish("offline", "unreachable"))
       .then(issueNextWith(1))
+      // not before the old home's floor holds the session's epoch
+      .then(dpExecuteWith({ epoch: 2, name: 1, kind: DELETE_VM, proof: 1 }, true, 1))
+      .expect(world.get(1).exists and allInvariants)
+      .then(raiseOldFloor)
+      .expect(oldFloor == 2)
       .then(dpExecuteWith({ epoch: 2, name: 1, kind: DELETE_VM, proof: 1 }, false, 1))
       .expect(not(world.get(1).exists) and allInvariants)
   }

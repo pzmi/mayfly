@@ -99,6 +99,8 @@ fn status() -> Status {
             ready: false,
             cleanup: false,
             safe_mode: Some("epoch_below_floor".to_owned()),
+            safe_mode_detail: None,
+            unnoted: None,
         },
         sizing: vec![
             SizingValue {
@@ -512,6 +514,51 @@ fn should_report_each_check_when_doctor_meets_a_daemon_in_trouble() {
     );
     // an unloadable configuration and no HOME: nowhere to look for the socket
     assert_eq!(homeless.0, USAGE);
+    drop(canned.requests());
+}
+
+#[test]
+fn should_print_what_holds_and_what_to_do_when_the_daemon_says_more_of_it() {
+    // given: a safe mode with its meaning, and a floor the records did not take
+    let mut held = status();
+    held.run.safe_mode_detail = Some("an older copy was put back".to_owned());
+    held.run.unnoted = Some("free disk space".to_owned());
+    let canned = Canned::new(vec![
+        vec![served!(held)],
+        vec![served!(held)],
+        vec![failed("unknown_command")],
+        vec![failed("unknown_command")],
+    ]);
+    let target = canned.target();
+    let (mut checked, mut err) = (Vec::new(), Vec::new());
+
+    // when
+    let (_, printed, _) = run(&target, &Request::Status, false);
+    let code = doctor_on(
+        &mut no_mac_host(&PlatformEnv::default()),
+        &target,
+        false,
+        &PlatformEnv::default(),
+        None,
+        &mut checked,
+        &mut err,
+    );
+
+    // then
+    assert!(
+        printed.contains("an older copy was put back") && printed.contains("free disk space"),
+        "{printed}"
+    );
+    let checked = String::from_utf8_lossy(&checked);
+    assert_eq!(code, REFUSED);
+    assert!(
+        checked.contains(
+            "FAIL safe_mode: in safe mode (epoch_below_floor): nothing is created or destroyed; \
+             an older copy was put back\n\
+             FAIL floor_record: free disk space\n"
+        ),
+        "{checked}"
+    );
     drop(canned.requests());
 }
 

@@ -1113,6 +1113,22 @@ fn in_process_installed(
     script: impl std::future::Future<Output = ()> + Send,
     ready: tokio::sync::mpsc::UnboundedSender<Ready>,
 ) -> Result<(), DaemonError> {
+    let stops = Stops {
+        force: shutdown.clone(),
+        graceful: Shutdown::new(),
+    };
+    in_process_stops(world, installed, seams, stops, script, ready)
+}
+
+/// [`in_process_installed`] with the test's own graceful stop too.
+fn in_process_stops(
+    world: &World,
+    installed: Option<Whereabouts>,
+    seams: &Seams,
+    stops: Stops,
+    script: impl std::future::Future<Output = ()> + Send,
+    ready: tokio::sync::mpsc::UnboundedSender<Ready>,
+) -> Result<(), DaemonError> {
     let options = Options {
         config: world.config(),
         tart: world.path("bin").join("tart"),
@@ -1129,10 +1145,6 @@ fn in_process_installed(
     // the run owns the report, so its sender is dropped when the daemon stops: a script
     // waiting for a ready line then sees the channel close at once (`next_ready` is `None`)
     // and the test reports the daemon's error instead of waiting out its bound
-    let stops = Stops {
-        force: shutdown.clone(),
-        graceful: Shutdown::new(),
-    };
     let daemon = move || {
         let run = async move { run_with(options, stops, &report, seams).await };
         tokio::runtime::Builder::new_multi_thread()
@@ -1270,6 +1282,15 @@ fn installed_at(world: &World, tart_home: PathBuf) -> Whereabouts {
     }
 }
 
+/// Stops the daemon when dropped.
+struct StopOnDrop<'a>(&'a Shutdown);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 /// Runs the service's daemon until its ready line, and until the history has seen a floor in
 /// its `TART_HOME`.
 fn served_until_noted(world: &World, installed: Whereabouts) {
@@ -1375,6 +1396,102 @@ fn should_not_name_an_older_folder_when_this_one_held_a_floor() {
     // then
     assert!(why.contains("This folder held a floor"), "{why}");
     assert!(!why.contains("until now"), "{why}");
+}
+
+#[test]
+fn should_start_at_the_noted_floor_when_the_floor_file_is_behind_it() {
+    // given: the service ran one session, and its records hold a later floor than the file does,
+    // as after the file was restored from a backup
+    let world = World::new(true);
+    served_until_noted(&world, installed_at(&world, world.tart_home()));
+    let path = places::history_path(&world.path("home"));
+    let text = std::fs::read_to_string(&path).expect("the history");
+    let mut history: Value = serde_json::from_str(&text).expect("the history reads");
+    for used in history["places"].as_array_mut().expect("the places") {
+        used["floor"] = serde_json::json!(7);
+    }
+    std::fs::write(&path, history.to_string()).expect("the later floor");
+    let shutdown = Shutdown::new();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // when
+    let (ran, seen) = std::thread::scope(|scope| {
+        let watching = scope.spawn(|| {
+            let _stop = StopOnDrop(&shutdown);
+            let mut first = None;
+            mayfly_testkit_shared::poll::wait_until(BOUND, "the daemon's ready report", || {
+                first = rx.try_recv().ok();
+                first.is_some()
+            });
+            (first, world.status()["run"]["safe_mode_detail"].clone())
+        });
+        let ran = in_process_installed(
+            &world,
+            Some(installed_at(&world, world.tart_home())),
+            &Seams::default(),
+            &shutdown,
+            async {},
+            tx,
+        );
+        (ran, watching.join())
+    });
+
+    // then: the journal is behind the floor, so the run changes nothing (I17), and says why
+    assert!(ran.is_ok(), "{ran:?}");
+    let (first, detail) = seen.expect("the watcher");
+    let first = first.expect("a ready report");
+    assert_eq!(
+        (first.epoch, first.mode),
+        (Epoch::new(8), mayfly_protocol::Mode::Safe)
+    );
+    let detail = detail.as_str().unwrap_or_default();
+    for said in [
+        world.state().display().to_string(),
+        world.tart_home().display().to_string(),
+        "was probably put back".to_owned(),
+        "no command that ends it".to_owned(),
+    ] {
+        assert!(detail.contains(&said), "{said}: {detail}");
+    }
+}
+
+#[test]
+fn should_start_as_before_when_the_records_of_an_earlier_build_hold_no_floor() {
+    // given: a journal of one session, and records as a build that never saw its floor left them
+    let world = World::new(true);
+    served_until_noted(&world, installed_at(&world, world.tart_home()));
+    let path = places::history_path(&world.path("home"));
+    let text = std::fs::read_to_string(&path).expect("the history");
+    let mut history: Value = serde_json::from_str(&text).expect("the history reads");
+    for used in history["places"].as_array_mut().expect("the places") {
+        used.as_object_mut().expect("an entry").remove("floor");
+    }
+    std::fs::write(&path, history.to_string()).expect("the earlier records");
+    let shutdown = Shutdown::new();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut first = None;
+
+    // when
+    let script = async {
+        first = next_ready(&mut rx).await;
+        shutdown.cancel();
+    };
+    let ran = in_process_installed(
+        &world,
+        Some(installed_at(&world, world.tart_home())),
+        &Seams::default(),
+        &shutdown,
+        script,
+        tx,
+    );
+
+    // then
+    assert!(ran.is_ok(), "{ran:?}");
+    let first = first.expect("a ready report");
+    assert_eq!(
+        (first.epoch, first.mode),
+        (Epoch::new(2), mayfly_protocol::Mode::Normal)
+    );
 }
 
 #[test]
@@ -3965,15 +4082,6 @@ mod placement {
         assert_eq!(prepared(&journal, &host), Some(attempt), "{events:?}");
     }
 
-    /// Stops the daemon when dropped.
-    struct StopOnDrop<'a>(&'a Shutdown);
-
-    impl Drop for StopOnDrop<'_> {
-        fn drop(&mut self) {
-            self.0.cancel();
-        }
-    }
-
     /// A backoff only an `expedite` ends within a test.
     const YEARS: Millis = Millis::new(315_000_000_000);
 
@@ -3981,10 +4089,15 @@ mod placement {
     /// than any lease (30 s), so only a refusal does that, and a draw of the full jitter over
     /// years is all but never below it.
     fn wait_until_the_relay_was_refused(world: &World, clones: impl Fn() -> usize, before: usize) {
+        wait_until_refused(world, "directive_relay", clones, before);
+    }
+
+    /// The same for the consumer `name`.
+    fn wait_until_refused(world: &World, name: &str, clones: impl Fn() -> usize, before: usize) {
         use mayfly_control::delivery::{ConsumerName, DeliveryLedger as _};
         let ledger = open_journal(world)
             .ledger(mayfly_composition::clocks::AnchoredStoreClock::now_anchored());
-        let relay = ConsumerName::new("directive_relay").expect("the relay's name");
+        let relay = ConsumerName::new(name).expect("the relay's name");
         mayfly_testkit_shared::poll::wait_until(
             BOUND,
             "the retried clone sent, or refused",
@@ -4250,6 +4363,392 @@ mod placement {
         assert_eq!(sent.ok(), Some(1));
         // the run that pulled the base completed a recovery, this one the second
         assert_the_retry_followed_recovery(&world, attempt, 2);
+    }
+
+    /// OPS-01C: a session whose floor the service's records do not take is entered and makes no
+    /// VM; once they take it, what was held goes out without waiting for its backoff.
+    #[test]
+    fn should_make_no_vm_until_the_floor_is_noted_when_the_records_cannot_be_written() {
+        // given: a mayflyd killed with its attempt's clone held before it made the VM; the
+        // service's records of these places, which can no longer be written
+        let (image, registry) = registry();
+        let world = serving(&registry, &image, true);
+        let _reaped = Reaped(&world);
+        let faults = world.tart_home().join("faults.toml");
+        let hang = CLONE_HANGS_AFTER_EFFECT.replace("hang_after_effect", "hang");
+        std::fs::write(&faults, &hang).expect("the faults");
+        let (first, host) = pinned_run(&world);
+        let (_, held) = held_attempt(&world, &host);
+        first.kill();
+        drop(held);
+        let clones = || world.commands().iter().filter(|c| *c == "clone").count();
+        let before_this_process = clones();
+        let installed = installed_at(&world, world.tart_home());
+        let user = world.path("home");
+        {
+            let writing = block_on(places::lock(&user)).expect("the lock");
+            places::record(
+                &writing,
+                &user,
+                effective_uid(),
+                &installed,
+                &installed,
+                &host,
+            )
+            .expect("the records");
+        }
+        let staged = places::history_path(&user).with_extension("mayfly-new");
+        std::fs::create_dir(&staged).expect("a folder where the new records go");
+        let seams = Seams::default();
+        seams.relay_backoff.set(YEARS);
+        let shutdown = Shutdown::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        // when: the run retries the clone, and the records take the floor later
+        let watch = || {
+            let _stop = StopOnDrop(&shutdown);
+            mayfly_testkit_shared::poll::wait_until(BOUND, "the daemon's ready report", || {
+                rx.try_recv().is_ok()
+            });
+            wait_until_the_relay_was_refused(&world, clones, before_this_process);
+            let waiting = clones() - before_this_process;
+            let said = world.status()["run"]["unnoted"].clone();
+            std::fs::remove_dir(&staged).expect("the folder gone");
+            mayfly_testkit_shared::poll::wait_until(BOUND, "the retried clone", || {
+                clones() > before_this_process
+            });
+            let after = world.status()["run"]["unnoted"].clone();
+            (waiting, said, after)
+        };
+        let (ran, seen) = std::thread::scope(|scope| {
+            let watching = scope.spawn(watch);
+            let ran = in_process_installed(
+                &world,
+                Some(installed.clone()),
+                &seams,
+                &shutdown,
+                async {},
+                tx,
+            );
+            (ran, watching.join())
+        });
+
+        // then
+        assert!(ran.is_ok(), "{ran:?}");
+        let (waiting, said, after) = seen.expect("the watcher");
+        assert_eq!(waiting, 0);
+        let said = said.as_str().unwrap_or_default();
+        assert!(said.contains("places.mayfly-new"), "{said}");
+        assert!(said.contains("no image base is built"), "{said}");
+        assert_eq!(after, Value::Null);
+    }
+
+    /// The pool's base materialised by a run now gone, then deleted, and records of the
+    /// installed places that can no longer be written: the next run asks for the base again.
+    /// Returns those places and what stands in the records' way.
+    fn base_gone_and_records_unwritable(world: &World) -> (Whereabouts, PathBuf) {
+        let config = std::fs::read_to_string(world.config()).expect("the config");
+        std::fs::write(
+            world.config(),
+            config.replace("min_prepared = 1", "min_prepared = 0"),
+        )
+        .expect("nothing prepared ahead");
+        let (first, host) = pinned_run(world);
+        mayfly_testkit_shared::poll::wait_until(BOUND, "the base materialised", || {
+            world.pool_on(host.as_str())["placement"] == "materialised"
+        });
+        assert_eq!(first.terminate(), Some(0));
+        let listed = world.tart(&["list", "--source", "local", "--quiet"]);
+        let base = String::from_utf8_lossy(&listed.stdout)
+            .lines()
+            .find(|name| name.starts_with("mfb-"))
+            .expect("the base")
+            .to_owned();
+        assert!(world.tart(&["delete", &base]).status.success());
+        let installed = installed_at(world, world.tart_home());
+        let user = world.path("home");
+        {
+            let writing = block_on(places::lock(&user)).expect("the lock");
+            places::record(
+                &writing,
+                &user,
+                effective_uid(),
+                &installed,
+                &installed,
+                &host,
+            )
+            .expect("the records");
+        }
+        let staged = places::history_path(&user).with_extension("mayfly-new");
+        std::fs::create_dir(&staged).expect("a folder where the new records go");
+        (installed, staged)
+    }
+
+    /// OPS-01C: building a base clones and boots a VM, so it too waits for the floor to be noted,
+    /// and goes without waiting for its backoff once it is.
+    #[test]
+    fn should_build_no_base_until_the_floor_is_noted_when_the_records_cannot_be_written() {
+        // given: the pool's base materialised and then gone, and records of these places that can
+        // no longer be written
+        let (image, registry) = registry();
+        let world = serving(&registry, &image, true);
+        let _reaped = Reaped(&world);
+        let (installed, staged) = base_gone_and_records_unwritable(&world);
+        let clones = || world.commands().iter().filter(|c| *c == "clone").count();
+        let before = clones();
+        let seams = Seams::default();
+        seams.placement_backoff.set(YEARS);
+        let shutdown = Shutdown::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        // when: the run asks for the base again, and the records take the floor later
+        let watch = || {
+            let _stop = StopOnDrop(&shutdown);
+            mayfly_testkit_shared::poll::wait_until(BOUND, "the daemon's ready report", || {
+                rx.try_recv().is_ok()
+            });
+            wait_until_refused(&world, "placement_relay", clones, before);
+            let waiting = clones() - before;
+            std::fs::remove_dir(&staged).expect("the folder gone");
+            mayfly_testkit_shared::poll::wait_until(BOUND, "the base built", || clones() > before);
+            waiting
+        };
+        let (ran, seen) = std::thread::scope(|scope| {
+            let watching = scope.spawn(watch);
+            let ran = in_process_installed(
+                &world,
+                Some(installed.clone()),
+                &seams,
+                &shutdown,
+                async {},
+                tx,
+            );
+            (ran, watching.join())
+        });
+
+        // then
+        assert!(ran.is_ok(), "{ran:?}");
+        assert_eq!(seen.expect("the watcher"), 0);
+    }
+
+    /// OPS-01C: the process before may have been stopped while it held the base back, and this
+    /// one notes the floor at once: it still sends what was held without waiting.
+    #[test]
+    fn should_build_the_held_base_at_once_when_the_process_that_held_it_is_gone() {
+        // given: a run that asked for the base, held it for want of a noted floor, and stopped
+        let (image, registry) = registry();
+        let world = serving(&registry, &image, true);
+        let _reaped = Reaped(&world);
+        let (installed, staged) = base_gone_and_records_unwritable(&world);
+        let clones = || world.commands().iter().filter(|c| *c == "clone").count();
+        let before = clones();
+        let seams = Seams::default();
+        seams.placement_backoff.set(YEARS);
+        let shutdown = Shutdown::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ran, held) = std::thread::scope(|scope| {
+            let watching = scope.spawn(|| {
+                let _stop = StopOnDrop(&shutdown);
+                wait_until_refused(&world, "placement_relay", clones, before);
+                clones() - before
+            });
+            let ran = in_process_installed(
+                &world,
+                Some(installed.clone()),
+                &seams,
+                &shutdown,
+                async {},
+                tx,
+            );
+            (ran, watching.join())
+        });
+        assert!(ran.is_ok(), "{ran:?}");
+        assert_eq!(held.ok(), Some(0));
+
+        // when: the next run's records can be written from its start
+        std::fs::remove_dir(&staged).expect("the folder gone");
+        let shutdown = Shutdown::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ran, built) = std::thread::scope(|scope| {
+            let watching = scope.spawn(|| {
+                let _stop = StopOnDrop(&shutdown);
+                mayfly_testkit_shared::poll::wait_until(BOUND, "the base built", || {
+                    clones() > before
+                });
+                clones() - before
+            });
+            let ran = in_process_installed(
+                &world,
+                Some(installed.clone()),
+                &Seams::default(),
+                &shutdown,
+                async {},
+                tx,
+            );
+            (ran, watching.join())
+        });
+
+        // then
+        assert!(ran.is_ok(), "{ran:?}");
+        assert!(built.is_ok());
+    }
+
+    /// OPS-01C: nor is a VM reserved, or capacity advertised, while the floor is not noted:
+    /// admission is closed by the run itself, and nothing about it is journaled.
+    #[test]
+    fn should_reserve_nothing_until_the_floor_is_noted_when_the_records_cannot_be_written() {
+        // given: the pool's base materialised and no attempt, then one to be prepared ahead, and
+        // records that can no longer be written
+        let (image, registry) = registry();
+        let world = serving(&registry, &image, true);
+        let _reaped = Reaped(&world);
+        let config = std::fs::read_to_string(world.config()).expect("the config");
+        std::fs::write(
+            world.config(),
+            config.replace("min_prepared = 1", "min_prepared = 0"),
+        )
+        .expect("nothing prepared ahead");
+        let (first, host) = pinned_run(&world);
+        mayfly_testkit_shared::poll::wait_until(BOUND, "the base materialised", || {
+            world.pool_on(host.as_str())["placement"] == "materialised"
+        });
+        assert_eq!(first.terminate(), Some(0));
+        std::fs::write(world.config(), &config).expect("one prepared ahead");
+        let installed = installed_at(&world, world.tart_home());
+        let user = world.path("home");
+        {
+            let writing = block_on(places::lock(&user)).expect("the lock");
+            places::record(
+                &writing,
+                &user,
+                effective_uid(),
+                &installed,
+                &installed,
+                &host,
+            )
+            .expect("the records");
+        }
+        let staged = places::history_path(&user).with_extension("mayfly-new");
+        std::fs::create_dir(&staged).expect("a folder where the new records go");
+        let shutdown = Shutdown::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        // when: the run is ready, and the records take the floor later
+        let watch = || {
+            let _stop = StopOnDrop(&shutdown);
+            mayfly_testkit_shared::poll::wait_until(BOUND, "the daemon's ready report", || {
+                rx.try_recv().is_ok()
+            });
+            let held = world.pool_on(host.as_str())["leases"].clone();
+            std::fs::remove_dir(&staged).expect("the folder gone");
+            mayfly_testkit_shared::poll::wait_until(BOUND, "the reservation", || {
+                !reserved_attempts(&open_journal(&world), &host).is_empty()
+            });
+            held
+        };
+        let (ran, seen) = std::thread::scope(|scope| {
+            let watching = scope.spawn(watch);
+            let ran = in_process_installed(
+                &world,
+                Some(installed.clone()),
+                &Seams::default(),
+                &shutdown,
+                async {},
+                tx,
+            );
+            (ran, watching.join())
+        });
+
+        // then
+        assert!(ran.is_ok(), "{ran:?}");
+        assert_eq!(seen.expect("the watcher"), 0);
+    }
+
+    /// OPS-01C: the pass that releases a finished VM's lease would reserve its successor, and
+    /// reserves none while the floor is not noted. The run is stopped without the closing ever
+    /// lifted, so every reservation in the journal is one it made under it.
+    #[test]
+    fn should_reserve_no_successor_when_a_vm_is_deleted_while_the_floor_is_not_noted() {
+        // given: one VM prepared ahead and stopped since its mayflyd ended, and records that can
+        // no longer be written
+        let (image, registry) = registry();
+        let world = serving(&registry, &image, true);
+        let _reaped = Reaped(&world);
+        let (first, host) = pinned_run(&world);
+        let mut prepared = None;
+        mayfly_testkit_shared::poll::wait_until(BOUND, "a VM prepared ahead", || {
+            let journal = open_journal(&world);
+            prepared = reserved_attempts(&journal, &host)
+                .into_iter()
+                .find_map(|attempt| {
+                    let events = attempt_events(&journal, attempt);
+                    let vm = events.iter().find_map(|e| match e {
+                        AttemptEvent::AttemptStarted(s) => Some(s.vm_name.to_string()),
+                        _ => None,
+                    })?;
+                    events
+                        .iter()
+                        .any(|e| matches!(e, AttemptEvent::AttemptPrepared(_)))
+                        .then_some((attempt, vm))
+                });
+            prepared.is_some()
+        });
+        let (attempt, vm) = prepared.expect("the prepared VM");
+        assert_eq!(first.terminate(), Some(0));
+        assert!(world.tart(&["stop", &vm]).status.success());
+        let installed = installed_at(&world, world.tart_home());
+        let user = world.path("home");
+        {
+            let writing = block_on(places::lock(&user)).expect("the lock");
+            places::record(
+                &writing,
+                &user,
+                effective_uid(),
+                &installed,
+                &installed,
+                &host,
+            )
+            .expect("the records");
+        }
+        let staged = places::history_path(&user).with_extension("mayfly-new");
+        std::fs::create_dir(&staged).expect("a folder where the new records go");
+        let stops = Stops {
+            force: Shutdown::new(),
+            graceful: Shutdown::new(),
+        };
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+
+        // when: the run deletes the VM and releases its lease, then stops gracefully
+        let watch = || {
+            let stop = StopOnDrop(&stops.force);
+            mayfly_testkit_shared::poll::wait_until(BOUND, "the lease released", || {
+                released(&open_journal(&world), &host, attempt)
+            });
+            stops.graceful.cancel();
+            // the report's sender is dropped as the daemon ends: until then nothing forces it
+            mayfly_testkit_shared::poll::wait_until(BOUND, "the run ended", || rx.is_closed());
+            drop(stop);
+        };
+        let (ran, watched) = std::thread::scope(|scope| {
+            let watching = scope.spawn(watch);
+            let ran = in_process_stops(
+                &world,
+                Some(installed.clone()),
+                &Seams::default(),
+                stops.clone(),
+                async {},
+                tx,
+            );
+            (ran, watching.join())
+        });
+
+        // then
+        assert_eq!(
+            reserved_attempts(&open_journal(&world), &host),
+            vec![attempt]
+        );
+        assert!(ran.is_ok(), "{ran:?}");
+        assert!(watched.is_ok(), "the watcher failed");
     }
 
     /// DP-08, decision B (2026-12-21): a pull the killed run sent is Unknown at the restart and

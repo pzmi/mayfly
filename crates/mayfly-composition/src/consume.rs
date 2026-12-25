@@ -103,6 +103,9 @@ pub struct Gates {
     pub cleaning: watch::Receiver<bool>,
     /// The base names a held clone needs are known.
     pub placed: watch::Receiver<bool>,
+    /// Why the session's floor is not noted, while it is not: the relays refuse what makes or
+    /// runs a VM until it is.
+    pub unnoted: watch::Receiver<Option<String>>,
 }
 
 /// The saga, the directive relay and the placement relay, one consumer at a time, until
@@ -140,6 +143,7 @@ pub async fn host_side<J, L, R, T, S, D, P, F>(
         mut recovered,
         mut cleaning,
         mut placed,
+        unnoted: mut noted,
     } = gates;
     let turns = async move {
         let cleans = tokio::select! {
@@ -189,9 +193,17 @@ pub async fn host_side<J, L, R, T, S, D, P, F>(
         // before, was released with a backoff of up to a minute. Pinned by
         // `tests/daemon.rs::should_hold_a_retried_clone_when_a_later_run_only_cleans_up`,
         // `should_send_a_held_clone_at_once_when_mayflyd_restarted_before_the_images_were_listed`
-        // and `should_send_a_held_clone_at_once_when_the_process_that_held_it_is_gone`
+        // and `should_send_a_held_clone_at_once_when_the_process_that_held_it_is_gone`.
+        // A materialisation held for an unnoted floor is backed off the same way.
+        //
+        // read before the turns below: a floor noted after it still wakes the loop, which
+        // sends what those turns were refused
+        let mut unnoted = noted.borrow().is_some();
         if relay.worker.expedite(relay.consumer).await.is_err() {
             tracing::warn!(consumer = D::NAME, "consumer_backoff_kept");
+        }
+        if placement.worker.expedite(placement.consumer).await.is_err() {
+            tracing::warn!(consumer = P::NAME, "consumer_backoff_kept");
         }
         let catch_up = || async {
             let saga_ok = saga.worker.catch_up(saga.consumer).await.is_ok();
@@ -236,6 +248,18 @@ pub async fn host_side<J, L, R, T, S, D, P, F>(
                 wake = sagas.woken() => sagas.turn(wake).await,
                 wake = relays.woken() => relays.turn(wake).await,
                 wake = placements.woken() => placements.turn(wake).await,
+                Ok(_) = noted.wait_for(Option::is_none), if unnoted => {
+                    unnoted = false;
+                    // as after recovery: what was held is not left to its backoff
+                    if relay.worker.expedite(relay.consumer).await.is_err() {
+                        tracing::warn!(consumer = D::NAME, "consumer_backoff_kept");
+                    }
+                    if placement.worker.expedite(placement.consumer).await.is_err() {
+                        tracing::warn!(consumer = P::NAME, "consumer_backoff_kept");
+                    }
+                    relays.turn(Wake::Due).await;
+                    placements.turn(Wake::Due).await;
+                }
             }
         }
     };
@@ -903,6 +927,7 @@ mod tests {
                     recovered,
                     cleaning,
                     placed,
+                    unnoted: watch::channel(None).1,
                 },
                 || {
                     cleaned_up.fetch_add(1, Ordering::SeqCst);

@@ -906,6 +906,38 @@ fn should_keep_the_session_and_send_the_mode_wire_max_when_paused_draining_or_in
 }
 
 #[test]
+fn should_keep_the_session_and_record_an_assigned_job_to_its_end_when_zero_is_advertised_in_open_mode()
+ {
+    // given: a job assigned to the set, its runner there
+    let w = bench(Flow::Direct);
+    let l = w.listener();
+    let session = w.live(&l);
+    w.capacity(1, 2, 2, WireMode::Open);
+    let job = w.api.queue_jobs(1, LABEL, 42).remove(0);
+    polled(tick(&l));
+    let runner = w.api.add_runner(w.set(), "someone-elses-runner");
+
+    // when: the capacity falls to 0 without a change of mode, and the job runs and ends
+    w.capacity(2, 0, 0, WireMode::Open);
+    w.api
+        .start_job(&job, runner)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let started = polled(tick(&l));
+    let sent = w.api.max_capacity(w.set());
+    w.api
+        .complete_job(runner, mayfly_control::github::JobResult::Succeeded)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let completed = polled(tick(&l));
+
+    // then: both messages are recorded in the same session
+    assert_eq!(sent, 0);
+    assert_eq!(started.recorded, accepted());
+    assert_eq!(completed.recorded, accepted());
+    assert_eq!(w.state().session, Some(session));
+    assert_eq!(w.state().phase, Phase::Active);
+}
+
+#[test]
 fn should_leave_a_refused_message_unacked_and_record_it_in_the_next_session_when_the_session_was_lost()
  {
     // given: the session's loss committed between the listener's load and its record

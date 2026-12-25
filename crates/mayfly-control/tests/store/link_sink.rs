@@ -236,6 +236,42 @@ fn should_hold_starts_and_launches_and_send_the_rest_when_starts_are_held() {
 }
 
 #[test]
+fn should_hold_a_clone_until_both_holds_are_lifted_when_either_goes_first() {
+    // given: a clone pending on each of two attempts, held for both reasons
+    let h = harness();
+    driven(&h, 1, path::cloning(1));
+    driven(&h, 2, path::cloning(2));
+    let lifted = |n: u128, first_recovery: bool| {
+        let link = Link::default();
+        let recovery = Arc::new(AtomicBool::new(true));
+        let unnoted = Arc::new(AtomicBool::new(true));
+        let sink = sink(&h, &link, &h.sessions)
+            .holding_starts(Arc::clone(&recovery))
+            .holding_unnoted(Arc::clone(&unnoted));
+        let clone = relayed(&h, n)
+            .pop()
+            .unwrap_or_else(|| panic!("attempt {n}"));
+        let (first, second) = if first_recovery {
+            (recovery, unnoted)
+        } else {
+            (unnoted, recovery)
+        };
+
+        // when: one hold lifted, then the other
+        first.store(false, Ordering::Release);
+        let still = block_on(sink.send(clone.clone()));
+        second.store(false, Ordering::Release);
+        let sent = block_on(sink.send(clone));
+        (still, sent, link.sent().len())
+    };
+
+    // then
+    let held = |why: &'static str| Err(SinkError::new(why));
+    assert_eq!(lifted(1, true), (held("floor_unnoted"), Ok(()), 1));
+    assert_eq!(lifted(2, false), (held("recovery_incomplete"), Ok(()), 1));
+}
+
+#[test]
 fn should_send_a_held_clone_without_waiting_when_the_hold_is_lifted_and_the_relay_expedited() {
     // given: the relay over the ledger, a clone pending and held, refused until it backed off
     // for longer than its base

@@ -339,6 +339,98 @@ fn pause_unapplied(world: &mut World<'_>, pool: &PoolName) {
 }
 
 #[test]
+fn should_reserve_and_advertise_nothing_when_admission_is_held_closed() {
+    // given: a trusted job and a host with room, admission held closed by this process
+    let journal = MemoryJournal::new();
+    let clock = FakeClock::at(T0);
+    let store = store(&journal, &clock);
+    let mut world = fleet(&store, 0);
+    world.trusted_jobs(&lin(), 1);
+    let reconciler = Reconciler::new(
+        &store,
+        &journal,
+        ReconcilerConfig::new(EPOCH),
+        Kicks::new(8),
+    );
+    let pass = || block_on(reconciler.run_pass()).unwrap_or_else(|e| panic!("{e}"));
+    let advertised = |commands: &[PassCommand]| {
+        commands.iter().find_map(|c| match c {
+            PassCommand::ApplyCapacity { pool, capacity } if *pool == lin() => {
+                Some(capacity.reported_max)
+            }
+            _ => None,
+        })
+    };
+    reconciler.set_closed(true);
+
+    // when: a pass while held, and one once lifted
+    let held = pass().accepted;
+    reconciler.set_closed(false);
+    let lifted = pass().accepted;
+
+    // then: the scale set's input says nothing more than it did, nothing
+    assert_eq!(reserved(&held), Vec::<String>::new(), "{held:?}");
+    assert_eq!(advertised(&held).unwrap_or(0), 0, "{held:?}");
+    assert_eq!(reserved(&lifted), vec!["h1/lin"]);
+    assert!(advertised(&lifted).is_some_and(|max| max > 0), "{lifted:?}");
+}
+
+#[test]
+fn should_advertise_no_prepared_vm_when_the_closing_is_not_yet_lifted() {
+    // given: one trusted job and its VM prepared, the scale set already told of it
+    let journal = MemoryJournal::new();
+    let clock = FakeClock::at(T0);
+    let store = store(&journal, &clock);
+    let mut world = fleet(&store, 0);
+    world.trusted_jobs(&lin(), 1);
+    let reconciler = Reconciler::new(
+        &store,
+        &journal,
+        ReconcilerConfig::new(EPOCH),
+        Kicks::new(8),
+    );
+    let pass = || block_on(reconciler.run_pass()).unwrap_or_else(|e| panic!("{e}"));
+    pass();
+    prepare_all(&mut world);
+    let told = |world: &World<'_>| {
+        let capacity = world.scale_set(&lin()).capacity;
+        (capacity.deliverable, capacity.reported_max, capacity.mode)
+    };
+    let before = told(&world);
+    let applies = |report: &PassReport| {
+        report
+            .accepted
+            .iter()
+            .any(|c| matches!(c, PassCommand::ApplyCapacity { .. }))
+    };
+    let activates = |report: &PassReport| {
+        report
+            .accepted
+            .iter()
+            .any(|c| matches!(c, PassCommand::Activate { .. }))
+    };
+    reconciler.set_closed(true);
+
+    // when: two passes while held, and one once lifted
+    let held = pass();
+    let zero = told(&world);
+    let again = pass();
+    reconciler.set_closed(false);
+    let lifted = pass();
+
+    // then
+    assert!(before.1 > 0, "{before:?}");
+    assert_eq!(zero, (0, 0, WireMode::Open), "{held:?}");
+    assert!(
+        !activates(&held) && !activates(&again),
+        "{held:?} {again:?}"
+    );
+    assert!(!applies(&again), "{again:?}");
+    assert_eq!(told(&world), before);
+    assert!(activates(&lifted), "{lifted:?}");
+}
+
+#[test]
 fn should_reserve_no_second_vm_when_a_racing_pass_reserved_on_the_same_host() {
     // given: one trusted job; a pass reads the fleet, then the other pool moves, so another pass
     // plans the same reservation under another id (the same revisions would be answered by its

@@ -23,6 +23,9 @@
 //! `mfb-<digest12>-r<major>-<minor>-<patch>` (`image::base_name`), validated as a
 //! [`BaseName`], which no OCI reference can be.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use mayfly_control_domain::image::{RunnerVersion, base_name};
 use mayfly_control_domain::placement::{
     ImagePlacement, PendingOutcome, PlacementCommand, PlacementDirective, PlacementDirectiveIssued,
@@ -109,6 +112,7 @@ pub struct PlacementRelay<'s, J, C, R, N, L, T> {
     timeouts: PlacementTimeouts,
     send_deadline: Millis,
     index: PlacementIndex,
+    hold_unnoted: Option<Arc<AtomicBool>>,
 }
 
 impl<J, C, R, N, L, T> std::fmt::Debug for PlacementRelay<'_, J, C, R, N, L, T> {
@@ -148,7 +152,18 @@ where
             timeouts: config.timeouts,
             send_deadline: send_deadline(config.send, delivery),
             index,
+            hold_unnoted: None,
         }
+    }
+
+    /// While `hold` is set, a materialisation is refused unsent (`floor_unnoted`): it builds
+    /// and boots a VM, and the session's floor is not in the service's records. A pull and an
+    /// eviction go on. Unsent, it has no deadline running. Pinned by
+    /// `tests/store/placement.rs::should_hold_the_materialisation_and_send_the_pull_when_the_floor_is_not_noted`.
+    #[must_use]
+    pub fn holding_unnoted(mut self, hold: Arc<AtomicBool>) -> Self {
+        self.hold_unnoted = Some(hold);
+        self
     }
 }
 
@@ -202,6 +217,12 @@ where
         let kind = compose_placement(digest, pending.directive)?;
         if session.mode == Mode::Safe && kind.held_in_safe_mode() {
             return Err(ConsumerError::new("held_in_safe_mode"));
+        }
+        let unnoted = self.hold_unnoted.as_ref();
+        if kind.tag().held_while_floor_unnoted()
+            && unnoted.is_some_and(|hold| hold.load(Ordering::Acquire))
+        {
+            return Err(ConsumerError::new("floor_unnoted"));
         }
         let now = self.store.clock().now();
         let deadline = if pending.sent {

@@ -359,12 +359,14 @@ pub struct Seams {
     pub unsaved: UnsavedObservations,
     /// The directive relay's backoff, instead of the default.
     pub relay_backoff: RelayBackoff,
+    /// The placement relay's backoff, instead of the default.
+    pub placement_backoff: RelayBackoff,
     /// The first placement pass of a run starts only after the run's other loops have had many
     /// turns, as a slow one would: what has to wait for it is seen to wait.
     pub late_first_pass: bool,
 }
 
-/// A backoff a test gives the directive relay, both its base and its cap, of the runs that
+/// A backoff a test gives a relay, both its base and its cap, of the runs that
 /// start once it is set. A test that sets years sees what only an `expedite` sends
 /// (`tests/daemon.rs`).
 #[derive(Debug, Clone, Default)]
