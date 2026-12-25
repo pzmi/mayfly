@@ -345,7 +345,8 @@ fn listing_check(hosts: &[HostStatus]) -> Check {
         let (what, look) = if failing.listing == "vms" {
             (
                 "VM",
-                "that `tart list` answers for mayflyd's user with [provider] tart_home as TART_HOME",
+                "that `tart list` answers for mayflyd's user with [provider] tart_home as TART_HOME, \
+                 that `vms` in that folder, if there, is a folder that reads",
             )
         } else {
             (

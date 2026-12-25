@@ -42,6 +42,7 @@
 //! Pinned by the `VmProvider` contract (`tests/tart/contract.rs`, `mayfly-testkit-data`'s
 //! `provider_contract`), `tests/tart/shim.rs` and `tests/tart/calls.rs`.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -56,6 +57,7 @@ use tokio::time::Instant;
 use crate::bases::{BaseRecords, CloneDisk};
 use crate::config::TartConfig;
 use crate::parse::{self, VmInfo};
+use crate::process::blocking::blocking;
 use crate::process::launch::Shims;
 use crate::process::vm_shim::{ShimArgs, ShimTarget};
 use crate::proof::{self, NotCloneable};
@@ -134,6 +136,21 @@ fn gap(err: &CallError) -> InventoryGap {
             InventoryGap::ListFailed
         }
     }
+}
+
+/// Whether a listing of `home` says anything of its VMs: `vms` is a folder that reads, through a
+/// link too, or is not there (Tart makes it with its first VM). A link to a disk that is not
+/// mounted makes `tart list` list nothing, as would a file in its place; an empty mount point is
+/// not told apart from an empty folder.
+async fn vms_reads(home: &Path) -> bool {
+    let vms = home.join("vms");
+    blocking(move || match std::fs::symlink_metadata(&vms) {
+        Ok(_) => std::fs::read_dir(&vms).map(drop),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    })
+    .await
+    .is_ok()
 }
 
 fn proven(info: &VmInfo, proof: &OwnershipProof) -> bool {
@@ -418,8 +435,19 @@ fn classify_exit(exit: &ExitRecord, dir: &std::path::Path) -> VmError {
 }
 
 impl VmProvider for TartProvider {
+    /// `Incomplete` when `vms` is there and is no folder that reads, before the listing or after
+    /// the last VM was described: what Tart left out is then not absent. Pinned by
+    /// `tests/tart/calls.rs::should_report_incomplete_when_vms_does_not_read` and
+    /// `should_report_incomplete_when_vms_goes_while_the_vms_are_described`.
     async fn inventory(&self) -> Inventory {
         self.shims.reap();
+        let unlisted = Inventory::Incomplete {
+            reason: InventoryGap::ListFailed,
+        };
+        let home = self.config().tart_home.clone();
+        if !vms_reads(&home).await {
+            return unlisted;
+        }
         let entries = match self.tart.list().await {
             Ok(entries) => entries,
             Err(err) => return Inventory::Incomplete { reason: gap(&err) },
@@ -431,6 +459,10 @@ impl VmProvider for TartProvider {
                 Ok(None) => {}
                 Err(reason) => return Inventory::Incomplete { reason },
             }
+        }
+        // after the last `get`: one that found no VM left it out of the list
+        if !vms_reads(&home).await {
+            return unlisted;
         }
         Inventory::Complete { vms }
     }
@@ -564,6 +596,10 @@ impl VmProvider for TartProvider {
         match self.tart.get(&vm).await {
             Ok(Some(info)) if proven(&info, proof) => {}
             Ok(Some(_)) => return Err(VmError::Definite),
+            // a `vms` that does not read says nothing of the VM
+            Ok(None) if !vms_reads(&self.config().tart_home).await => {
+                return Err(VmError::Definite);
+            }
             Ok(None) => {
                 self.forget_shim(&vm);
                 return Ok(());
@@ -577,6 +613,9 @@ impl VmProvider for TartProvider {
             // Tart refused, but it may have removed the VM before it failed: absence is what the
             // delete asked for (ADR 0053); a VM still there was not deleted.
             return match self.tart.get(&vm).await {
+                Ok(None) if !vms_reads(&self.config().tart_home).await => {
+                    Err(VmError::Ambiguous(Ambiguity::ProcessLost))
+                }
                 Ok(None) => {
                     self.forget_shim(&vm);
                     Ok(())

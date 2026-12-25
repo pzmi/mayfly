@@ -305,6 +305,86 @@ fn should_report_incomplete_when_the_get_of_a_listed_vm_fails_any_other_way() {
 }
 
 #[test]
+fn should_report_incomplete_when_vms_does_not_read() {
+    // given: a VM, then `vms` as a link to a disk that is away, a file, and the folder again
+    // behind a link
+    let fake = Fake::new();
+    assert!(fake.tart(&["create", "foreign-a"]).status.success());
+    let provider = fake.provider();
+    let runtime = runtime();
+    let vms = fake.home().join("vms");
+    let away = fake.home().join("disk");
+    std::fs::rename(&vms, &away).expect("the disk away");
+    let listed = || runtime.block_on(provider.inventory());
+    let unlisted = Inventory::Incomplete {
+        reason: InventoryGap::ListFailed,
+    };
+
+    // when
+    let missing = listed();
+    std::os::unix::fs::symlink(fake.home().join("nowhere"), &vms).expect("a dangling link");
+    let dangling = listed();
+    std::fs::remove_file(&vms).expect("the link");
+    std::fs::write(&vms, "").expect("a file");
+    let file = listed();
+    std::fs::remove_file(&vms).expect("the file");
+    std::os::unix::fs::symlink(&away, &vms).expect("a link that reads");
+    let linked = listed();
+
+    // then
+    assert_eq!(missing, Inventory::Complete { vms: Vec::new() });
+    assert_eq!(dangling, unlisted);
+    assert_eq!(file, unlisted);
+    let Inventory::Complete { vms } = linked else {
+        panic!("{linked:?}");
+    };
+    assert_eq!(vms.len(), 1);
+}
+
+#[test]
+fn should_report_incomplete_when_vms_goes_while_the_vms_are_described() {
+    // given: `vms` turns into a link to nowhere as a listed VM is described
+    let fake = Fake::new();
+    assert!(fake.tart(&["create", "foreign-a"]).status.success());
+    fake.faults(
+        "[[rule]]\ncommand = \"get\"\nvm = \"foreign-a\"\naction = \"unmount_before_effect\"\n",
+    );
+    let provider = fake.provider();
+
+    // when
+    let inventory = runtime().block_on(provider.inventory());
+
+    // then
+    assert_eq!(
+        inventory,
+        Inventory::Incomplete {
+            reason: InventoryGap::ListFailed
+        }
+    );
+}
+
+#[test]
+fn should_not_report_a_vm_deleted_when_vms_does_not_read() {
+    // given: a clone, then `vms` a link to a disk that is away
+    let fake = Fake::new();
+    fake.seed_base(base().as_str());
+    let provider = fake.provider();
+    let runtime = runtime();
+    let id = runtime
+        .block_on(provider.clone_vm(&base(), &vm(1)))
+        .expect("clone");
+    let vms = fake.home().join("vms");
+    std::fs::rename(&vms, fake.home().join("disk")).expect("the disk away");
+    std::os::unix::fs::symlink(fake.home().join("nowhere"), &vms).expect("a dangling link");
+
+    // when
+    let deleted = runtime.block_on(provider.delete(&proof(1, &id)));
+
+    // then
+    assert_eq!(deleted, Err(VmError::Definite));
+}
+
+#[test]
 fn should_accept_the_pinned_version_and_refuse_another_when_probing() {
     // given
     let fake = Fake::new();

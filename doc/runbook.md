@@ -457,7 +457,13 @@ tart_home` (an unmounted disk, permissions); the base registry file not reading;
 does not finish within 30 s. A data plane of its own process older than protocol 1.5 sends no
 listing at all: recovery does not wait for it, and it never records a base as lost, so upgrade it.
 A refresh's previous base,
-kept beside a lost one, is forgotten with it. If `tart list` still shows two `mfb-<digest>-r*` of
+kept beside a lost one, is forgotten with it. The VM listing fails the same way while `vms` in
+`[provider] tart_home` is there and does not lead to a folder that reads, as a link to a disk that is
+away or a file does not (`crates/mayfly-adapter-tart/tests/tart/calls.rs`,
+`should_report_incomplete_when_vms_does_not_read`): connect the disk or remove what is in the way.
+A link at `vms` is refused at the next start, and by `doctor`: set `tart_home` to a real folder on
+that disk instead. A `vms` that is gone altogether, or an unmounted mount point left as an empty
+folder, reads as no VM: every VM of it then counts as gone. If `tart list` still shows two `mfb-<digest>-r*` of
 one digest, delete by hand the one that is not in use: the one mayfly has just built again is in
 use; the other is the previous one (the older runner version, unless a rollback made the older
 one current).

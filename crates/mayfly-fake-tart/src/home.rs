@@ -273,6 +273,20 @@ impl Home {
         }
     }
 
+    /// Moves the VM directory aside and leaves a link to nowhere in its place; whether it did
+    /// (not when the link is there already). See `faults` (`unmount_before_effect`).
+    pub fn unmount_vms(&self) -> Result<bool, Fail> {
+        let vms = self.dir.join(VMS);
+        if fs::symlink_metadata(&vms).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Ok(false);
+        }
+        fs::rename(&vms, self.dir.join("vms-unmounted"))
+            .map_err(|e| io("cannot move the VM directory", &e))?;
+        std::os::unix::fs::symlink(self.dir.join("nowhere"), &vms)
+            .map_err(|e| io("cannot link the VM directory", &e))?;
+        Ok(true)
+    }
+
     /// Takes the VM's run lock (Tart's `PIDLock` on `vms/<name>/config.json`): a POSIX record
     /// lock, held by this process until the returned file is closed or the process ends.
     pub fn take_run_lock(&self, name: &str) -> Result<File, Fail> {

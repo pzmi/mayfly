@@ -351,7 +351,9 @@ the VM's `config.json` while it runs), `ip`, `list --format json`, `stop`, `dele
 named by `TART_HOME`. Each invocation reads an optional
 **fault file** in that directory: rules matched by command and VM name with an occurrence
 selector, each one of `delay_ms`, `hang`, `fail_before_effect`, `fail_after_effect`,
-`crash_after_effect` (exit by signal after the state change), or `exit_code`. It records each
+`crash_after_effect` (exit by signal after the state change), `vanish_before_effect` (the named
+VM goes first), `unmount_before_effect` (the VM directory becomes a link to nowhere first), or
+`exit_code`. It records each
 invocation (argv, environment variable names, with values only for `TART_HOME` and the fake's own
 `MAYFLY_FAKE_*` controls, and the stdin length and digest, never stdin itself) so secret-handling
 tests can prove the JIT config never appeared in argv, in the variable names the child received,

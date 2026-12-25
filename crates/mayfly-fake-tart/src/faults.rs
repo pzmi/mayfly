@@ -15,7 +15,7 @@
 //! delay_ms = 250                 # optional: sleep this long before anything else happens
 //! action = "hang"                # none | hang | hang_after_effect | fail_before_effect |
 //!                                #   fail_after_effect | crash_after_effect | corrupt_output |
-//!                                #   vanish_before_effect (needs vm)
+//!                                #   vanish_before_effect (needs vm) | unmount_before_effect
 //! exit_code = 1                  # fail_*: exit code (default 1)
 //! stderr = "boom"                # fail_*: stderr text (default "fake-tart: injected failure")
 //! corrupt = "truncate"           # corrupt_output: truncate (default) | garbage | empty
@@ -45,6 +45,13 @@
 //! answers exit 2 "does not exist", as real Tart does when the VM goes between the two calls
 //! (DP-10). Its `fault` record (phase `before_effect`) is in the invocation log before the
 //! command's own records, followed by a `vm_vanished` effect record only when it removed a VM.
+//!
+//! An `unmount_before_effect` fault takes the VM directory away before the command runs, as the
+//! disk behind a linked `vms` leaving would: `vms` moves to `vms-unmounted` and a link to nowhere
+//! takes its place, then the command runs as usual, so a `get` answers that the VM does not
+//! exist. The log gets the `fault` record, then a `vms_unmounted` effect record; a later firing
+//! finds the link and does nothing more. A test gets the change at an exact point of a sequence of
+//! calls, with no second thread and no timing.
 //!
 //! A `hang` fault writes `fake-tart: hang fault '<id>' is active` to stderr once its `fault` record
 //! is in the invocation log, so a test can wait for "the hang has landed" by reading one line
@@ -91,6 +98,8 @@ pub(crate) enum Action {
     CorruptOutput,
     /// Remove the rule's `vm` before the command runs, then run it.
     VanishBeforeEffect,
+    /// Turn `vms` into a link to nowhere before the command runs, then run it.
+    UnmountBeforeEffect,
 }
 
 impl Action {
@@ -105,6 +114,7 @@ impl Action {
             Self::CrashAfterEffect => "crash_after_effect",
             Self::CorruptOutput => "corrupt_output",
             Self::VanishBeforeEffect => "vanish_before_effect",
+            Self::UnmountBeforeEffect => "unmount_before_effect",
         }
     }
 }

@@ -150,6 +150,34 @@ fn should_answer_does_not_exist_for_a_listed_vm_when_a_vanish_fault_removes_it_b
 }
 
 #[test]
+fn should_leave_a_link_to_nowhere_for_vms_when_an_unmount_fault_fires() {
+    // given
+    let fake = Fake::new();
+    fake.with_vm("a");
+    fake.faults("[[rule]]\ncommand = \"get\"\nvm = \"a\"\naction = \"unmount_before_effect\"\n");
+    let vms = fake.home().join("vms");
+
+    // when: it fires twice
+    let got = fake.tart(&["get", "a", "--format", "json"]).code();
+    let again = fake.tart(&["get", "a", "--format", "json"]).code();
+
+    // then
+    assert_eq!((got, again), (Some(2), Some(2)));
+    assert!(std::fs::symlink_metadata(&vms).is_ok_and(|m| m.file_type().is_symlink()));
+    assert!(!vms.exists(), "the link leads nowhere");
+    assert!(
+        fake.home().join("vms-unmounted").is_dir(),
+        "the VMs are kept"
+    );
+    let unmounted = fake
+        .events("effect")
+        .iter()
+        .filter(|e| e["kind"] == json!("vms_unmounted"))
+        .count();
+    assert_eq!(unmounted, 1);
+}
+
+#[test]
 fn should_record_no_vanish_when_a_vanish_fault_finds_no_vm_to_remove() {
     // given
     let fake = Fake::new();

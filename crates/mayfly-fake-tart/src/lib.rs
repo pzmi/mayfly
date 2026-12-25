@@ -290,6 +290,16 @@ fn drive(
                     })?;
                 }
             }
+            Action::UnmountBeforeEffect => {
+                fault(r, rule_id.clone(), "before_effect")?;
+                let _lock = home.lock()?;
+                if home.unmount_vms()? {
+                    record(Event::Effect {
+                        kind: "vms_unmounted".to_owned(),
+                        vm: String::new(),
+                    })?;
+                }
+            }
             _ => {}
         }
     }
