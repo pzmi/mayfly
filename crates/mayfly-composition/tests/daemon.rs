@@ -6204,7 +6204,7 @@ mod placement {
         let job = github.fake.queue_job(pool_job(run_id));
         let mut runner = None;
         let mut launched = None;
-        mayfly_testkit_shared::poll::wait_until(left(started), "a runner took the job", || {
+        until(world, host, started, "a runner took the job", || {
             let journal = open_journal(world);
             for attempt in reserved_attempts(&journal, host) {
                 let events = attempt_events(&journal, attempt);
@@ -6233,6 +6233,30 @@ mod placement {
         (launched.expect("launched"), job)
     }
 
+    /// `poll::wait_until` for the tests with two Tart folders: a timeout prints what `status`
+    /// says and every attempt's events, so that a failure names its cause.
+    fn until(
+        world: &World,
+        host: &HostId,
+        started: std::time::Instant,
+        reason: &str,
+        condition: impl FnMut() -> bool,
+    ) {
+        if let Err(timed_out) =
+            mayfly_testkit_shared::poll::try_wait_until(left(started), reason, condition)
+        {
+            let journal = open_journal(world);
+            let attempts: Vec<_> = reserved_attempts(&journal, host)
+                .into_iter()
+                .map(|attempt| (attempt, attempt_events(&journal, attempt)))
+                .collect();
+            panic!(
+                "{timed_out}; status: {}; the attempts: {attempts:?}",
+                world.try_status()
+            );
+        }
+    }
+
     /// Completes `job` once its runner exited, and waits until its VM is deleted and released.
     fn finished(
         world: &World,
@@ -6242,34 +6266,20 @@ mod placement {
         job: i64,
         started: std::time::Instant,
     ) {
-        let exited = mayfly_testkit_shared::poll::try_wait_until(
-            left(started),
-            "the runner's exit recorded",
-            || exits(&open_journal(world), run.attempt) == 1,
-        );
-        if let Err(timed_out) = exited {
-            panic!(
-                "{timed_out}; job {job}; status: {}; the attempt: {:?}",
-                world.try_status(),
-                attempt_events(&open_journal(world), run.attempt)
-            );
-        }
+        until(world, host, started, "the runner's exit recorded", || {
+            exits(&open_journal(world), run.attempt) == 1
+        });
         github
             .fake
             .complete_job(u64::try_from(job).expect("a job id"), "succeeded")
             .expect("the job completes");
-        let waited = mayfly_testkit_shared::poll::try_wait_until(
-            left(started),
+        until(
+            world,
+            host,
+            started,
             "the finished attempt's VM deleted and its slot released",
             || released(&open_journal(world), host, run.attempt),
         );
-        if let Err(timed_out) = waited {
-            panic!(
-                "{timed_out}; status: {}; the attempt: {:?}",
-                world.try_status(),
-                attempt_events(&open_journal(world), run.attempt)
-            );
-        }
     }
 
     /// What `status` says of the Tart folders.
@@ -6425,7 +6435,7 @@ mod placement {
         // when
         let daemon = start_installed(world, new);
         let mut said = Vec::new();
-        mayfly_testkit_shared::poll::wait_until(left(started), "status says so", || {
+        until(world, host, started, "status says so", || {
             said = folder_messages(world);
             !said.is_empty()
         });
@@ -6446,12 +6456,12 @@ mod placement {
             .fake
             .complete_job(u64::try_from(*old_job).expect("a job id"), "succeeded")
             .expect("the job completes");
-        mayfly_testkit_shared::poll::wait_until(left(started), "the old slot released", || {
+        until(world, host, started, "the old slot released", || {
             released(&open_journal(world), host, old_run.attempt)
         });
 
         // then: nothing is left to say, and the job's VM is gone
-        mayfly_testkit_shared::poll::wait_until(left(started), "nothing to say", || {
+        until(world, host, started, "nothing to say", || {
             folder_messages(world).is_empty()
         });
         let kept = world.names_in(former);
@@ -6465,7 +6475,11 @@ mod placement {
         let started = std::time::Instant::now();
         let moved = moved_while_a_job_ran(started);
         let Moved {
-            world, former, new, ..
+            world,
+            host,
+            former,
+            new,
+            ..
         } = &moved;
         let _reaped = Reaped(world);
         let _stopped = StoppedIn(world, new.clone());
@@ -6474,7 +6488,7 @@ mod placement {
         // when: mayflyd is run by hand, by the service's user
         let daemon = world.launch_as(&[], &world.log(), true);
         let mut said = Vec::new();
-        mayfly_testkit_shared::poll::wait_until(left(started), "status says so", || {
+        until(world, host, started, "status says so", || {
             said = folder_messages(world);
             !said.is_empty()
         });
