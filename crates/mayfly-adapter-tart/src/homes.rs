@@ -109,6 +109,8 @@ pub struct Homes {
     ahead: watch::Sender<u64>,
     /// What the last listing of every home found wrong.
     report: Mutex<HomesReport>,
+    /// The home each `mf-*` VM was last listed in.
+    seen: Mutex<BTreeMap<String, usize>>,
 }
 
 /// An older home's floor file and the floor already raised into it, so that a session writes it
@@ -299,6 +301,12 @@ enum Looked<T> {
     Unread(Unread),
 }
 
+/// Whether the folder at `tart_home` holds `id` in its [`HOME_ID_FILE`] now; an id file that
+/// does not read counts as not.
+pub async fn holds_home_id(tart_home: &std::path::Path, id: &str) -> bool {
+    matches!(holds_id(tart_home, id).await, Ok(true))
+}
+
 /// Which folder `home` is now, by a live `stat` (device numbers are reused, so none is
 /// remembered), when `tart` may run on it: it holds the id it stands for. Only the current home
 /// may stand for none.
@@ -387,6 +395,7 @@ impl Homes {
             floor: AtomicU64::new(0),
             ahead: watch::channel(0).0,
             report: Mutex::default(),
+            seen: Mutex::default(),
         }
     }
 
@@ -428,6 +437,28 @@ impl Homes {
     #[must_use]
     pub fn ahead(&self) -> watch::Receiver<u64> {
         self.ahead.subscribe()
+    }
+
+    /// The folder each `mf-*` VM was last listed in, by name; empty with one home only. A VM
+    /// of a home the last listing did not read keeps the folder it had. Pinned by
+    /// `tests/tart/homes.rs::should_say_which_home_each_vm_is_in_when_one_is_later_unread`.
+    #[must_use]
+    pub fn folders(&self) -> BTreeMap<String, PathBuf> {
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(name, &index)| (name.clone(), self.list[index].path().to_path_buf()))
+            .collect()
+    }
+
+    /// Notes where this listing saw each VM.
+    fn note_seen(&self, readable: &Readable) {
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let unread: BTreeSet<usize> = readable.skipped.iter().map(|(index, _)| *index).collect();
+        seen.retain(|_, index| unread.contains(index));
+        // the current home's listing has its bases and foreign VMs too
+        seen.extend(readable.ours.iter().filter(|(name, _)| ours(name)).cloned());
     }
 
     /// What the last listing found wrong.
@@ -735,6 +766,7 @@ impl Homes {
     /// `mf-*` name is in two homes, or the second listing puts the `mf-*` names elsewhere.
     async fn inventory_of_all(&self) -> Inventory {
         let readable = self.readable().await;
+        self.note_seen(&readable);
         let report = self.problems(&readable);
         *self.report.lock().unwrap_or_else(PoisonError::into_inner) = report;
         if let Some(reason) = readable.unread {

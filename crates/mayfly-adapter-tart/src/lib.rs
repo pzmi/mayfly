@@ -51,7 +51,7 @@ pub use floor::{FloorFile, FloorUnreadable};
 pub use guest::{GuestConfig, GuestDeadlines, TartGuestTransport};
 pub use homes::{
     HOME_ID_FILE, HUNG_HOME_AGAIN, Home, Homes, HomesGuest, HomesProvider, HomesReport,
-    OLDER_HOME_BOUND, Unread,
+    OLDER_HOME_BOUND, Unread, holds_home_id,
 };
 pub use images::{ConfigError, ImageConfig, ImageDeadlines, RunnerPlatform, TartImageStore};
 pub use inject::GuestLauncher;

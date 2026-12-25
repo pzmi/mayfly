@@ -113,6 +113,14 @@ fn status(s: &Status, out: &mut dyn Write) {
     for pool in &s.pools {
         pool_lines(pool, out);
     }
+    for folder in &s.vm_folders {
+        let _ = writeln!(
+            out,
+            "Tart folder {}: {}",
+            folder.folder,
+            folder.vms.join(" ")
+        );
+    }
     for problem in &s.tart_folders {
         let _ = writeln!(out, "Tart folders: {}", problem.message);
     }
@@ -254,6 +262,9 @@ fn vms(list: &VmList, out: &mut dyn Write) {
             "{} {} {} {} {}",
             vm.attempt, vm.pool, vm.host, vm.vm, vm.phase
         );
+        if let Some(folder) = &vm.tart_folder {
+            let _ = write!(out, " in {folder}");
+        }
         if let Some(pending) = &vm.pending {
             let unknown = if vm.pending_unknown {
                 " (outcome unknown)"

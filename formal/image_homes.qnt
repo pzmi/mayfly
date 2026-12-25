@@ -17,6 +17,9 @@
  * another home that are in a working file naming none: nothing tells them apart, and the listing of
  * the next home forgets them, as it did before this field.
  *
+ * A run settles a half-built base of a former home on that home's set-aside records, by that
+ * home's listing.
+ *
  * A record stands for a base's whole entry, named by the home it was made in. What a listing then
  * forgets, and the base itself, are `image_store.qnt`'s.
  */
@@ -127,6 +130,19 @@ module image_homes {
     side' = side, here' = here, phase' = phase,
   }
 
+  /// A base half built in a former home is settled there: its own folder's listing shows it,
+  /// it is deleted and its record, set aside, forgets it (OPS-01C).
+  action settleAside(h: str): bool = all {
+    phase == RUNNING, h != here,
+    side.get(h).recs != Set(),
+    nondet gone = side.get(h).recs.oneOf()
+    all {
+      side' = side.set(h, { ...side.get(h), recs: side.get(h).recs.exclude(Set(gone)) }),
+      truth' = truth.set(h, truth.get(h).exclude(Set(gone))),
+    },
+    main' = main, here' = here, phase' = phase, made' = made,
+  }
+
   /// The process ends, at any step.
   action end = all {
     phase != STOPPED,
@@ -161,6 +177,7 @@ module image_homes {
     nondet h = HOMES.oneOf()
     any {
       move(h), startHome, startAdopting, save, switch, dropAside, record, end, idlessRun, olderRun,
+      settleAside(h),
     }
   }
 
@@ -256,5 +273,23 @@ module image_homes {
   run adoptingWithoutTheAsideIsFlaggedTest = {
     init.then(start).then(record).then(end).then(move("b")).then(idlessRun).then(move("a"))
       .then(adoptIgnoringAside).then(dropAside).expect(not(runsOnItsOwnRecords))
+  }
+
+  run aHalfBuiltBaseOfAFormerHomeIsSettledThereTest = {
+    init.then(start).then(record).then(end).then(move("b")).then(toOther)
+      .then(settleAside("a")).expect(side.get("a").recs == Set() and allInvariants)
+  }
+
+  /// Settled against the listing of the folder in use, which does not have it: the record goes
+  /// and the base stays in its own folder, unrecorded.
+  action settleAgainstTheCurrentFolder(h: str): bool = all {
+    phase == RUNNING, h != here,
+    side' = side.set(h, { ...side.get(h), recs: Set() }),
+    main' = main, here' = here, phase' = phase, truth' = truth, made' = made,
+  }
+
+  run settlingAgainstTheCurrentFolderIsFlaggedTest = {
+    init.then(start).then(record).then(end).then(move("b")).then(toOther)
+      .then(settleAgainstTheCurrentFolder("a")).expect(not(nothingLost))
   }
 }

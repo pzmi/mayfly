@@ -35,6 +35,7 @@ pub mod daemon;
 pub mod data_role;
 pub mod details;
 pub mod exit_code;
+mod former_bases;
 pub mod github;
 pub mod guest_launchers;
 pub mod identity;

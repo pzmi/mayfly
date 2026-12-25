@@ -28,7 +28,7 @@
 //! `should_refuse_a_request_when_it_does_not_arrive_in_time`.
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::future::Future;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
@@ -546,6 +546,12 @@ where
         let _ = send(&mut write, &answer).await;
     }
 
+    /// The folder each VM was last seen in, when this process looks at more than one.
+    fn vm_folders(&self) -> BTreeMap<String, PathBuf> {
+        self.folders
+            .map_or_else(BTreeMap::new, TartFolders::vm_folders)
+    }
+
     /// The answer to a request other than `events`, decided under the peer's uid.
     async fn answer(&self, request: Request, peer: u32) -> Answer {
         match request {
@@ -557,9 +563,14 @@ where
                 Err(e) => Answer::failed("query_failed", e.to_string()),
             },
             Request::VmList => match queries::fleet(self.store.journal()).await {
-                Ok(view) => Answer::served(&VmList {
-                    vms: status::vms(&view),
-                }),
+                Ok(view) => {
+                    let mut vms = status::vms(&view);
+                    let seen = self.vm_folders();
+                    for vm in &mut vms {
+                        vm.tart_folder = seen.get(&vm.vm).map(|f| f.display().to_string());
+                    }
+                    Answer::served(&VmList { vms })
+                }
                 Err(e) => Answer::failed("query_failed", e.to_string()),
             },
             Request::Events { .. } => Answer::failed("bad_request", "events streams"),
@@ -613,6 +624,7 @@ where
             .map_or_else(Vec::new, |folders| folders.problems(*self.ready.borrow()));
         Answer::served(&Status {
             tart_folders,
+            vm_folders: status::by_folder(&self.vm_folders()),
             host: self.host.as_str().to_owned(),
             version: self.version.to_owned(),
             run: {

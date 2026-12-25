@@ -183,6 +183,7 @@ fn status() -> Status {
             }],
         },
         tart_folders: Vec::new(),
+        vm_folders: Vec::new(),
         metrics: Some("127.0.0.1:9464".to_owned()),
     }
 }
@@ -218,6 +219,7 @@ fn should_print_each_answer_for_a_person_when_the_daemon_serves_it() {
         job: None,
         desync: Some("stop_vm".to_owned()),
         note: Some("vanished".to_owned()),
+        tart_folder: None,
     };
     let canned = Canned::new(vec![
         vec![served!(status())],

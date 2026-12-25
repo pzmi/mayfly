@@ -1463,6 +1463,29 @@ fn should_keep_each_homes_bases_when_the_tart_home_is_changed_and_changed_back()
 }
 
 #[test]
+fn should_settle_a_former_folders_base_when_the_tart_home_changed_while_it_was_retired() {
+    // given: a base being retired recorded in the first folder, which no longer lists it, then
+    // the service installed for another
+    let world = World::new(true);
+    served_until_noted(&world, installed_at(&world, world.tart_home()));
+    let old = home_id_of(&world.tart_home());
+    record_a_base(&world, &world.tart_home(), "retiring");
+    let new = world.state().join("tart-new");
+    point_at(&world, &new);
+    let floor = "mayfly-epoch-floor.json";
+    std::fs::copy(world.tart_home().join(floor), new.join(floor)).expect("the floor copied");
+
+    // when
+    served_until_noted(&world, installed_at(&world, new));
+
+    // then: its record, set aside, is settled
+    let aside = world.state().join(format!("images/bases.{old}.json"));
+    let record: Value =
+        serde_json::from_str(&std::fs::read_to_string(aside).expect("a registry")).expect("reads");
+    assert_eq!(record["bases"], serde_json::json!({}));
+}
+
+#[test]
 fn should_start_in_an_empty_folder_when_another_folders_record_has_bases() {
     // given: a base being evicted recorded in the first home, then a session in a second that has
     // the floor, where recovery forgot it before homes kept their own records, then the service

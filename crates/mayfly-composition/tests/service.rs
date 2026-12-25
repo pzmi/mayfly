@@ -533,6 +533,38 @@ fn should_refuse_to_move_the_tart_home_when_a_base_is_being_built() {
 }
 
 #[test]
+fn should_move_the_tart_home_when_the_base_being_built_is_another_folders() {
+    // given: the record in use names a folder that is not the installed one
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let new = installed_then_moved(&mut world, &mut launchd);
+    let old = world.state().join("tart");
+    ok(std::fs::create_dir(&old));
+    set_mode(&old, 0o700);
+    write(&old.join("mayfly-home-id"), &"a".repeat(32), 0o600);
+    record_a_base(&world, "customizing");
+    let record = world.state().join("images").join("bases.json");
+    let registry = ok(std::fs::read_to_string(&record));
+    let of_other = format!(r#"{{"v":1,"home":"{}","#, "b".repeat(32));
+    write(
+        &record,
+        &registry.replacen(r#"{"v":1,"#, &of_other, 1),
+        0o600,
+    );
+    write(
+        &new.join("mayfly-epoch-floor.json"),
+        r#"{"v":1,"epoch":1}"#,
+        0o600,
+    );
+
+    // when
+    let done = world.install(&mut launchd);
+
+    // then
+    assert!(done.is_ok(), "{done:?}");
+}
+
+#[test]
 fn should_install_for_a_renamed_tart_home_when_the_service_was_uninstalled_first() {
     // given: installed, one base and its floor, then uninstalled while the daemon could say it
     // has no VM, and the folder renamed

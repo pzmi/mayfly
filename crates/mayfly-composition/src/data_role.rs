@@ -182,7 +182,10 @@ async fn sessions(
     let records = Records::of(&options, &loaded, &host)?;
     note_places(&records).await?;
     let DataPlaneParts {
-        mut exec, floor, ..
+        mut exec,
+        floor,
+        settling: _settling,
+        ..
     } = data_plane(&loaded, &options, launchers, &host).await?;
     let stored = floor.stored().map_err(DaemonError::Floor)?;
     if stored.is_some_and(|floor| floor.next().is_none()) {

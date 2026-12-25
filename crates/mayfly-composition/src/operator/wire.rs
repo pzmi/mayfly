@@ -240,6 +240,19 @@ pub struct Status {
     /// client ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tart_folders: Vec<TartFolderProblem>,
+    /// The VMs in each Tart folder, when the service uses more than one. Absent otherwise, and
+    /// from a daemon older than this field; an older client ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vm_folders: Vec<FolderVms>,
+}
+
+/// The VMs one Tart folder held at the last listing, in [`Status::vm_folders`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderVms {
+    /// The folder.
+    pub folder: String,
+    /// The VMs' names, in order.
+    pub vms: Vec<String>,
 }
 
 /// The run of a [`Status`].
@@ -531,6 +544,11 @@ pub struct Vm {
     /// The desync in plain words, what a launch of unknown outcome waits for, or how often the guest
     /// left mayfly's check unanswered and that its VM was given up for it (CP-17).
     pub note: Option<String>,
+    /// The Tart folder the VM was last seen in, when the service uses more than one. Absent
+    /// otherwise, under `--role control`, and from a daemon older than this field; an older
+    /// client ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tart_folder: Option<String>,
 }
 
 /// `quarantine list`: every case that waits for an operator, and every kept VM still in

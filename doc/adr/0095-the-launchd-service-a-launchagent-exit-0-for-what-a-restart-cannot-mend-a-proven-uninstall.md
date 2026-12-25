@@ -239,6 +239,17 @@ disk at the start still only warns, but no longer because nothing depends on the
   `should_keep_a_terminal_runs_folder_listed_when_the_service_goes_back_from_it` and
   `should_end_before_making_anything_when_a_terminal_run_cannot_note_its_home`. A run without
   `HOME` is refused, as it has nowhere to note to.
+- **A former home's half-built bases are settled there.** At start, and every minute until it
+  succeeds, each former home's set-aside record goes through the start-up recovery's table, by
+  that home's listing, while the folder holds the id the record is named for: a base being made or
+  retired is stopped, deleted and forgotten when its identity holds. A `Ready` base is kept for a
+  move back, a quarantined one is left to the operator. The start waits at most 10 s for the first
+  try. Modelled by `formal/image_homes.qnt`'s `settleAside`; pinned by
+  `tests/tart/images.rs::should_delete_a_half_built_base_when_its_record_is_set_aside`.
+- **`vm list` and `status` say which folder a VM is in**, when more than one is used: optional
+  fields (`tart_folder`, `vm_folders`) that an older client ignores. Under `--role control` they
+  are absent. Pinned by
+  `tests/tart/homes.rs::should_say_which_home_each_vm_is_in_when_one_is_later_unread`.
 - **A forgotten home is listed as unread.** A base record set aside for a home that is neither in
   use nor listed by the history (or the record in use, while it still names one), with a base in it or none, keeps the inventory incomplete and admission closed. Pinned by
   `crates/mayfly-composition/tests/daemon.rs::should_start_no_job_when_a_record_is_of_a_folder_the_history_forgot`.

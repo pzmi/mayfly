@@ -226,6 +226,7 @@ use crate::consume::{Consuming, Durable, Gates, HostSide, host_side};
 use crate::data_role::Pace;
 use crate::details::{ConfigDetails, Placements};
 use crate::exit_code;
+use crate::former_bases::{self, FormerBases};
 use crate::github::{GithubRun, GithubSide, JobEndPace, RunInputs};
 use crate::guest_launchers::{self, LaunchersError};
 use crate::identity::{IdentityError, host_id, random_bytes};
@@ -244,6 +245,7 @@ use crate::supervise::{
     UnsavedObservations,
 };
 use crate::trusted_file;
+use tokio::task::JoinSet;
 
 /// How often every consumer catches up and the reconciler passes without a kick: the
 /// level-triggered floor under the kicks (a lost kick costs at most this).
@@ -1263,24 +1265,25 @@ pub(crate) async fn data_plane(
     let manifests = RegistryManifests::with_realm_hosts(images.realm_hosts.clone())
         .map_err(|_| DaemonError::Start("the registry client's TLS setup"))?;
     // the homes first: a home whose id two folders share may not forget a clone's disk
-    let (homes, unknown, forgotten) = tart_homes(options, state_dir, &tart, &bases, host)?;
+    let (homes, unknown, forgotten, former) = tart_homes(options, state_dir, &tart, &bases, host)?;
     let floor_epoch = floor_epoch.max(homes.older_floor().await);
+    let image_config = ImageConfig {
+        repository: images.repository.clone(),
+        runners: RunnerPlatform::pin_table(&images.runners),
+        launchers,
+        agent_poll: Duration::from_secs(1),
+        deployment_id: host.to_string(),
+        signature: SignaturePolicy::DigestOnly,
+        deadlines: ImageDeadlines {
+            pull: Duration::from_secs(3600),
+            launcher: Duration::from_secs(600),
+            install: Duration::from_secs(900),
+            halt: Duration::from_secs(120),
+        },
+    };
     let store = TartImageStore::new(
         tart.clone(),
-        ImageConfig {
-            repository: images.repository.clone(),
-            runners: RunnerPlatform::pin_table(&images.runners),
-            launchers,
-            agent_poll: Duration::from_secs(1),
-            deployment_id: host.to_string(),
-            signature: SignaturePolicy::DigestOnly,
-            deadlines: ImageDeadlines {
-                pull: Duration::from_secs(3600),
-                launcher: Duration::from_secs(600),
-                install: Duration::from_secs(900),
-                halt: Duration::from_secs(120),
-            },
-        },
+        image_config.clone(),
         Arc::clone(&bases),
         manifests,
     )
@@ -1288,6 +1291,24 @@ pub(crate) async fn data_plane(
     if store.recover().await.is_err() {
         tracing::warn!("image_bases_not_recovered");
     }
+    let mut former_stores = Vec::new();
+    for (config, id, records) in former {
+        let folder = config.tart_home.clone();
+        let (image_config, hosts) = (image_config.clone(), images.realm_hosts.clone());
+        let held = Arc::clone(&records);
+        let open: former_bases::OpenStore = Box::new(move || {
+            let manifests = RegistryManifests::with_realm_hosts(hosts.clone()).ok()?;
+            let held = Arc::clone(&held);
+            TartImageStore::new(config.clone(), image_config.clone(), held, manifests).ok()
+        });
+        former_stores.push(FormerBases {
+            folder,
+            id,
+            records,
+            open,
+        });
+    }
+    let settling = former_bases::settle(former_stores).await;
     let probe = OsProbe::new(probe_config(config, &tart.tart_home), view);
     let boot_id = probe
         .boot_id()
@@ -1339,6 +1360,7 @@ pub(crate) async fn data_plane(
         exec,
         floor,
         boot_id,
+        settling,
         folders: TartFolders {
             homes,
             unknown,
@@ -1353,6 +1375,8 @@ pub(crate) struct DataPlaneParts {
     pub(crate) floor: HomesFloor,
     pub(crate) boot_id: String,
     pub(crate) folders: TartFolders,
+    /// The tasks settling former folders' bases; dropping it ends them.
+    pub(crate) settling: JoinSet<()>,
 }
 
 /// The Tart folders of this run, for `status`.
@@ -1365,6 +1389,11 @@ pub struct TartFolders {
 }
 
 impl TartFolders {
+    /// The folder each VM was last seen in; empty when this run uses one folder only.
+    pub(crate) fn vm_folders(&self) -> BTreeMap<String, PathBuf> {
+        self.homes.folders()
+    }
+
     /// What is wrong with them; `started` says that the run finished starting.
     pub(crate) fn problems(&self, started: bool) -> Vec<crate::operator::wire::TartFolderProblem> {
         crate::tart_folders::problems(
@@ -1427,7 +1456,15 @@ impl FloorStore for HomesFloor {
 }
 
 /// [`Homes`], the folders known by name alone, and the forgotten records with their home ids.
-type KnownHomes = (Arc<Homes>, Vec<PathBuf>, Vec<(PathBuf, String)>);
+type KnownHomes = (
+    Arc<Homes>,
+    Vec<PathBuf>,
+    Vec<(PathBuf, String)>,
+    Vec<FormerHome>,
+);
+
+/// A former folder with a record of its own set aside: its configuration, id and record.
+type FormerHome = (TartConfig, String, Arc<BaseRecords>);
 
 /// The `TART_HOME` in use and the others the service's records have for this journal and host,
 /// where VMs mayfly made may still be (ADR 0095 decision 10). All share the shim directory. A run
@@ -1482,19 +1519,55 @@ fn tart_homes(
         .filter(|(id, _)| !listed(id))
         .map(|(id, record)| (record, id))
         .collect();
+    // a folder whose id another entry has is a copy: whose base would be deleted is not known
+    let ids: Vec<&String> = used.older.iter().map(|(_, id)| id).collect();
+    // one record per id, whoever reads it: two would each write under its own lock
+    let asides: BTreeMap<&String, Arc<BaseRecords>> = used
+        .older
+        .iter()
+        .filter(|(_, id)| used.current.as_ref() != Some(id))
+        .filter_map(|(_, id)| Some((id, Arc::new(bases.of_home(id)?))))
+        .collect();
+    let former: Vec<FormerHome> = used
+        .older
+        .iter()
+        .filter(|(_, id)| {
+            used.current.as_ref() != Some(id)
+                && ids.iter().filter(|other| **other == id).count() == 1
+        })
+        .filter_map(|(tart_home, id)| {
+            let config = TartConfig {
+                tart_home: tart_home.clone(),
+                ..tart.clone()
+            };
+            Some((config, id.clone(), Arc::clone(asides.get(id)?)))
+        })
+        .collect();
+    let older_records: Vec<Arc<BaseRecords>> = used
+        .older
+        .iter()
+        .map(|(_, id)| {
+            // a copy of the folder in use shares its record
+            if used.current.as_ref() == Some(id) {
+                return Arc::clone(bases);
+            }
+            asides.get(id).map_or_else(
+                // an id no file is named for has no record set aside
+                || {
+                    Arc::new(BaseRecords::open(
+                        state_dir.join("images").join("bases.none.json"),
+                    ))
+                },
+                Arc::clone,
+            )
+        })
+        .collect();
+    drop(asides);
     let older = used
         .older
         .into_iter()
-        .map(|(tart_home, id)| {
-            // a copy of the folder in use shares its record
-            let records = if used.current.as_ref() == Some(&id) {
-                Arc::clone(bases)
-            } else {
-                Arc::new(bases.of_home(&id).unwrap_or_else(|| {
-                    // an id no file is named for has no record set aside
-                    BaseRecords::open(state_dir.join("images").join("bases.none.json"))
-                }))
-            };
+        .zip(older_records)
+        .map(|((tart_home, id), records)| {
             let config = TartConfig {
                 tart_home,
                 ..tart.clone()
@@ -1525,6 +1598,7 @@ fn tart_homes(
         Arc::new(Homes::new(current, older)),
         used.unknown,
         forgotten,
+        former,
     ))
 }
 
@@ -1963,6 +2037,7 @@ async fn run_control_plane(
         .map_err(DaemonError::Journal)?;
     let unnoted = Unnoted::new();
     let mut folders = None;
+    let mut _settling = None;
     let (mut data, facts) = match link_listener {
         Some(listener) => (
             DataSide::Joining(listener, Pace::new()),
@@ -1974,8 +2049,10 @@ async fn run_control_plane(
                 floor,
                 boot_id,
                 folders: of_run,
+                settling: tasks,
             } = data_plane(&loaded, &options, launchers, &host).await?;
             folders = Some(of_run);
+            _settling = Some(tasks);
             let facts = StartFacts {
                 reading: exec.ledger().probe.clone(),
                 unmeasured: exec.ledger().unmeasured_listed(),

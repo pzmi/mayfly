@@ -915,6 +915,31 @@ fn should_report_the_floor_when_an_older_home_is_ahead_of_the_session() {
 }
 
 #[test]
+fn should_say_which_home_each_vm_is_in_when_one_is_later_unread() {
+    // given: a VM in each home, listed
+    let two = Two::new();
+    cloned_in(&two.current, 1);
+    cloned_in(&two.older, 2);
+    let homes = two.homes();
+    let provider = HomesProvider::new(Arc::clone(&homes));
+    let runtime = runtime();
+    let mut listed = listed_names(runtime.block_on(provider.inventory()));
+    listed.retain(|name| name.starts_with("mf-"));
+    let before = homes.folders();
+
+    // when: the older home's disk is away
+    disk_away(&two.older);
+    let after_away = runtime.block_on(provider.inventory());
+
+    // then: the VM there is still said to be there
+    assert_eq!(listed, [name(1), name(2)]);
+    assert_eq!(after_away, UNLISTED);
+    let expected = [(name(1), two.current.home()), (name(2), two.older.home())];
+    assert_eq!(before, expected.clone().into());
+    assert_eq!(homes.folders(), expected.into());
+}
+
+#[test]
 fn should_report_incomplete_when_an_older_homes_floor_cannot_be_raised() {
     // given: the older home holds a floor above this session's, as after a later session
     let two = Two::new();

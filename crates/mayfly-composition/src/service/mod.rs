@@ -1076,9 +1076,11 @@ fn swap(
 /// Refuses to leave a base being built: its VM is in no attempt, so no answer about VMs counts
 /// it, and the daemon installed next would forget its record and leave it running. Only while the
 /// old folder is there; a renamed one takes its build with it. A registry that does not read is
-/// the start's to judge. Pinned by
-/// `tests/service.rs::should_refuse_to_move_the_tart_home_when_a_base_is_being_built`.
-fn none_being_built(new: &Whereabouts, old: Option<&Record>) -> Result<(), ServiceError> {
+/// the start's to judge. Only the record in use when it is the installed folder's, so that the
+/// folder named is the one the base is in. Pinned by
+/// `tests/service.rs::should_refuse_to_move_the_tart_home_when_a_base_is_being_built` and
+/// `should_move_the_tart_home_when_the_base_being_built_is_another_folders`.
+fn none_being_built(new: &Whereabouts, old: Option<&Record>, uid: u32) -> Result<(), ServiceError> {
     let Some(before) = old.and_then(|record| record.daemons.last()) else {
         return Ok(());
     };
@@ -1086,7 +1088,14 @@ fn none_being_built(new: &Whereabouts, old: Option<&Record>) -> Result<(), Servi
         return Ok(());
     }
     let bases = BaseRecords::open(new.state_dir.join("images").join("bases.json"));
-    let building = bases.read().ok().and_then(|record| {
+    // a record that names another folder than the installed one is that folder's: a run by
+    // hand switched it
+    let of_installed = |id: &String| places::home_id(&before.tart_home, uid).as_ref() == Some(id);
+    let record = bases
+        .read()
+        .ok()
+        .filter(|record| record.home.as_ref().is_none_or(of_installed));
+    let building = record.and_then(|record| {
         record.bases.into_iter().find(|(_, entry)| {
             matches!(
                 entry.state,
@@ -1283,7 +1292,7 @@ pub fn install(
     }
     let history = places::read(home, request.uid).ok().flatten();
     has_floor(&new, old.as_ref(), history.as_ref())?;
-    none_being_built(&new, old.as_ref())?;
+    none_being_built(&new, old.as_ref(), request.uid)?;
     if let Some(temp) = clear_staged(&plist, old.as_ref())? {
         return Err(ServiceError::Foreign(temp));
     }

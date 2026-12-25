@@ -476,6 +476,18 @@ impl BaseRecords {
         Ok(read_at(&self.path)?.unwrap_or_default())
     }
 
+    /// Whether a base of the record is half made or half deleted. A record that does not read
+    /// counts as one.
+    #[must_use]
+    pub fn has_unsettled(&self) -> bool {
+        self.read().map_or(true, |record| {
+            record
+                .bases
+                .values()
+                .any(|entry| !matches!(entry.state, BaseState::Ready | BaseState::Quarantined))
+        })
+    }
+
     /// The records set aside for other homes that hold a base, each with its home id and file,
     /// in the order of the ids; one that does not read counts as holding one. Pinned by
     /// `tests::should_list_the_records_set_aside_when_they_hold_bases`.

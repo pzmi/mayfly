@@ -64,7 +64,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use mayfly_data::{
-    Ambiguity, BaseName, GuestOs, ImageListing, ImageStore, MeasuredDisks, StaleReason, VmError,
+    Ambiguity, BaseName, GuestOs, ImageListing, ImageStore, MeasuredDisks, Shim, StaleReason,
+    VmError,
 };
 use mayfly_domain::ImageDigest;
 use serde::Deserialize;
@@ -84,6 +85,7 @@ use crate::process::runner::Stdin;
 use crate::process::vm_shim::ShimTarget;
 use crate::proof::{self, NotCloneable, identity_holds, ready_for_clone, vm_dir};
 use crate::provider::{TartProvider, after_effect, before_effect, effect_failed};
+
 use crate::tart::{CallError, TartCli};
 use crate::verify::{self, FileStamp, Layout, UnsafeLayout};
 
@@ -888,6 +890,16 @@ impl<M: ManifestSource> TartImageStore<M> {
         if names.contains(name) {
             return Err(VmError::Definite.into());
         }
+        // A VM of this name run from a former Tart folder holds the one shim directory the name
+        // has: nothing could be booted under it. Nothing has begun, but no answer says so
+        // without failing the placement for good (CP-26). Unknown therefore: the next listing,
+        // which names no former folder's base, reads it as not applied and it is issued again.
+        // Pinned by `tests/tart/images.rs::should_make_nothing_yet_when_another_folders_vm_holds_the_bases_shim`.
+        if self.booter.shim(name).shim == Shim::Alive {
+            return Err(Failed::at("shim_held")(VmError::Ambiguous(
+                Ambiguity::ProcessLost,
+            )));
+        }
         let listed = self.may_prune().await.then_some(names);
         // The image's guest selects the runner package: nothing is created without its pin.
         let config = self.cache_dir(digest).join(verify::CONFIG_FILE);
@@ -1080,6 +1092,25 @@ impl<M: ManifestSource> TartImageStore<M> {
     /// # Errors
     /// [`VmError`]: the first base that could not be settled; the others are still tried.
     pub async fn recover(&self) -> Result<(), VmError> {
+        let settled = self.settle_bases().await;
+        self.warn_of_stale_bases();
+        settled
+    }
+
+    /// Whether a base of the registry is half made or half deleted. A registry that does not
+    /// read counts as one.
+    #[must_use]
+    pub fn has_unsettled(&self) -> bool {
+        self.bases.has_unsettled()
+    }
+
+    /// [`TartImageStore::recover`] without its look for stale bases, which says nothing of the
+    /// bases of a former Tart folder: those are not cloned from. Pinned by
+    /// `tests/tart/images.rs::should_delete_a_half_built_base_when_its_record_is_set_aside`.
+    ///
+    /// # Errors
+    /// [`VmError`]: the first base that could not be settled; the others are still tried.
+    pub async fn settle_bases(&self) -> Result<(), VmError> {
         let names: Vec<String> = self
             .bases
             .read()
@@ -1095,7 +1126,6 @@ impl<M: ManifestSource> TartImageStore<M> {
                 first = settled;
             }
         }
-        self.warn_of_stale_bases();
         first
     }
 }

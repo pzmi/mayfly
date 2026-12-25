@@ -114,10 +114,7 @@ the check and the unload.
 ## Moving the Tart folder (`tart_home`)
 
 Edit `tart_home` and start `mayflyd` again: a service with
-`launchctl kickstart -k gui/$(id -u)/io.github.pzmi.mayfly`, which needs no drain. **Before the
-edit, wait until `TART_HOME='<old>' tart list` shows no `mfb-*` VM running:** a base being built
-in the old folder is looked after by nothing once `mayflyd` has left it, and its VM goes on
-holding memory and one of the Mac's VM places. It starts in the
+`launchctl kickstart -k gui/$(id -u)/io.github.pzmi.mayfly`, which needs no drain. It starts in the
 new folder, which needs no floor file, and pulls and builds the base there. **Keep the old folder and leave its disk connected.**
 The service goes on looking in every folder it has used, finishes and deletes the VMs left there,
 and a VM already prepared there may still take a job before it is deleted. A `mayflyd` run by
@@ -126,11 +123,18 @@ read it takes no new job; `mayfly status` and the `tart_folders` row of `mayfly 
 folder and what to do. An old folder that held no VM when it went away cannot be given up in this
 version either.
 
+A base that was being built when the folder changed is deleted there: `mayflyd` stops its VM and
+deletes it as it starts, and tries again every minute while the folder cannot be read. A finished
+base is kept, for a move back. `mayfly status` and `mayfly vm list` say which folder each VM is in.
+
 <!-- Pinned by crates/mayfly-composition/tests/daemon.rs
      should_delete_the_finished_vm_of_the_former_folder_when_the_tart_home_changed,
      should_say_the_former_folder_is_away_and_go_on_when_it_is_back,
-     should_keep_the_former_folder_listed_when_mayflyd_is_run_from_a_terminal and
-     should_keep_each_homes_bases_when_the_tart_home_is_changed_and_changed_back. No test runs a
+     should_keep_the_former_folder_listed_when_mayflyd_is_run_from_a_terminal,
+     should_keep_each_homes_bases_when_the_tart_home_is_changed_and_changed_back and
+     should_settle_a_former_folders_base_when_the_tart_home_changed_while_it_was_retired;
+     crates/mayfly-adapter-tart/tests/tart/images.rs
+     should_delete_a_half_built_base_when_its_record_is_set_aside. No test runs a
      move under launchd, and no test clones from a base after a move back. -->
 
 **Draining first**, which `service install --replace` still asks for while the old folder is
@@ -140,7 +144,7 @@ VMs managed):
 - `mayfly host drain`, then wait until `mayfly vm list` is empty. Resolve quarantined VMs with
   `mayfly quarantine resolve <attempt> --delete|--release`, not `--keep`: a kept one stays listed.
 - `TART_HOME='<old>' tart list` shows nothing running. A base still being built is not in
-  `mayfly vm list`: wait for it.
+  `mayfly vm list`: `--replace` refuses while one of the installed folder is, so wait for it.
 
 A record of the bases is kept for each folder that a service has run in (the file `mayfly-home-id`
 in it): the one in use in `<state_dir>/images/bases.json`, the others beside it in
@@ -501,7 +505,8 @@ in that step, `false` that it was refused.
 - **`base_not_made`**: `step` is `check` (refused before anything was made: a name, a pin or the pulled
   image does not fit), `look` (Tart did not answer), `clone`, `prove` (the clone's own MAC), `content`,
   `boot`, `launcher` (`base_launcher_refused`, right before it, says more), `install_runner`, `stop`,
-  `record`, `look_again` or `fingerprint`. With `cleanup_step` the half-made base could not be shown to
+  `record`, `look_again`, `fingerprint` or `shim_held` (a VM of the base's name still runs from a
+  former Tart folder; mayfly makes the base once it has settled that one). With `cleanup_step` the half-made base could not be shown to
   be gone either, so it may still be there (with `check`, one that an earlier try left), and mayfly
   keeps its record. In this release only a restart of `mayflyd` removes it: until then the build counts
   as unanswered, nothing asks for that base again, and no pool gets the image on that host. A restart

@@ -26,7 +26,7 @@ use mayfly_adapter_tart::{
     BaseRecords, ConfigError, FetchError, GuestLauncher, Home, Homes, ImageConfig, ImageDeadlines,
     ManifestSource, RunnerPlatform, TartConfig, TartImageStore, TartProvider,
 };
-use mayfly_data::{BaseName, GuestOs, ImageStore, VmError, VmProvider};
+use mayfly_data::{Ambiguity, BaseName, GuestOs, ImageStore, VmError, VmProvider};
 use mayfly_domain::{ImageDigest, OwnedVmName};
 use mayfly_testkit_data::image_contract::{ImageCase, ImageWorld, check_case};
 use mayfly_testkit_data::images::{REPOSITORY, RUNNER, RUNNER_SHA256};
@@ -968,6 +968,101 @@ fn should_delete_and_rebuild_when_a_crash_left_a_proven_base_customizing_or_veri
 }
 
 #[test]
+fn should_delete_a_half_built_base_when_its_record_is_set_aside() {
+    // given: a base left half built in a folder that is not the one in use any more
+    let world = ImageTartWorld::new();
+    enter_a_session(&world.fake.home());
+    let runtime = ImageTartWorld::runtime();
+    let base = world.ready_base(&runtime, b"former-half-built");
+    let ready = world.ready_base(&runtime, b"former-ready");
+    world.crashed_at(base.as_str(), |entry| entry.state = BaseState::Customizing);
+    let records = world.fake.records();
+    let (former, now) = ("a".repeat(32), "b".repeat(32));
+    for id in [&former, &now] {
+        records
+            .use_home(Some(id), &world.fake.home())
+            .expect("switched");
+    }
+    let aside = Arc::new(records.of_home(&former).expect("its record"));
+    let (store, _provider) = ImageTartWorld::build_over(
+        &world.fake.config(),
+        Arc::clone(&aside),
+        &world.fake,
+        world.images.clone(),
+    );
+    let unsettled = store.has_unsettled();
+
+    // when
+    let settled = runtime.block_on(store.settle_bases());
+
+    // then: the half-built one is gone, the Ready one kept
+    assert_eq!((unsettled, settled), (true, Ok(())));
+    let kept = aside.read().expect("a readable record").bases;
+    assert_eq!(kept.keys().collect::<Vec<_>>(), [ready.as_str()]);
+    assert_eq!(
+        (
+            world.exists(base.as_str()),
+            world.exists(ready.as_str()).is_some()
+        ),
+        (None, true)
+    );
+    assert!(!store.has_unsettled());
+}
+
+#[test]
+fn should_leave_a_base_alone_when_another_state_folder_made_the_one_of_that_name() {
+    // given: a half-built base of a folder left behind, deleted by hand there, and one of the
+    // same name since built in that folder by a mayfly with another state folder
+    let world = ImageTartWorld::new();
+    enter_a_session(&world.fake.home());
+    let runtime = ImageTartWorld::runtime();
+    let base = world.ready_base(&runtime, b"two-mayflys");
+    let digest = world.entry(base.as_str()).expect("an entry").source_digest;
+    world.crashed_at(base.as_str(), |entry| entry.state = BaseState::Customizing);
+    let records = world.fake.records();
+    let (former, now) = ("a".repeat(32), "b".repeat(32));
+    for id in [&former, &now] {
+        records
+            .use_home(Some(id), &world.fake.home())
+            .expect("switched");
+    }
+    world.remove(base.as_str());
+    let other_state = tempfile::tempdir().expect("another state folder");
+    let theirs = Arc::new(BaseRecords::open(other_state.path().join("bases.json")));
+    let (other, _provider) = ImageTartWorld::build_over(
+        &world.fake.config(),
+        Arc::clone(&theirs),
+        &world.fake,
+        world.images.clone(),
+    );
+    runtime.block_on(async {
+        other.pull(&digest).await.expect("their pull");
+        other
+            .materialise(&digest, &base, RUNNER)
+            .await
+            .expect("their base");
+    });
+    let their_entry = theirs.read().expect("their record").bases;
+    let aside = Arc::new(records.of_home(&former).expect("its record"));
+    let (store, _provider) = ImageTartWorld::build_over(
+        &world.fake.config(),
+        Arc::clone(&aside),
+        &world.fake,
+        world.images.clone(),
+    );
+
+    // when
+    let settled = runtime.block_on(store.settle_bases());
+
+    // then: theirs is there and recorded as it was; the stale record is left to the operator
+    assert_eq!(settled, Ok(()));
+    assert!(world.exists(base.as_str()).is_some(), "their base");
+    assert_eq!(theirs.read().expect("their record").bases, their_entry);
+    let stale = aside.read().expect("the record").bases;
+    assert_eq!(stale[base.as_str()].state, BaseState::Quarantined);
+}
+
+#[test]
 fn should_settle_a_retiring_base_when_it_is_observed_gone_or_still_proven() {
     // given
     let world = ImageTartWorld::new();
@@ -994,6 +1089,35 @@ fn should_settle_a_retiring_base_when_it_is_observed_gone_or_still_proven() {
         None,
         "a proven retiring base is deleted"
     );
+}
+
+#[test]
+fn should_make_nothing_yet_when_another_folders_vm_holds_the_bases_shim() {
+    // given: a pulled image, and the shim directory of its base's name locked, as while a VM of
+    // that name runs from another `TART_HOME`
+    let world = ImageTartWorld::new();
+    let digest = world.publish(b"held", GuestOs::Macos);
+    let base = base_name(&digest, RUNNER).expect("a base name");
+    let runtime = ImageTartWorld::runtime();
+    runtime
+        .block_on(world.store.pull(&digest))
+        .expect("the pull");
+    let dir = world.fake.shims().join(base.as_str());
+    std::fs::create_dir_all(&dir).expect("the shim directory");
+    let lock = std::fs::File::create(dir.join("shim.lock")).expect("the lock file");
+    lock.try_lock().expect("locked");
+    let make = || runtime.block_on(world.store.materialise(&digest, &base, RUNNER));
+
+    // when
+    let held = make();
+    let left = (world.exists(base.as_str()), world.entry(base.as_str()));
+    drop(lock);
+    let made = make();
+
+    // then
+    assert_eq!(held, Err(VmError::Ambiguous(Ambiguity::ProcessLost)));
+    assert_eq!(left, (None, None), "nothing was made");
+    assert_eq!(made, Ok(()));
 }
 
 #[test]

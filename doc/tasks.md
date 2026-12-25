@@ -2900,6 +2900,8 @@ stays wanted when the host has no disk; no pull is sent while the report lacks r
 newer report has it; an image refused for itself fails; a pass over its own result still plans nothing
 new.
 
+Commit 3 also turns 6b's `Unknown` for a held shim folder (`base_not_made`, step `shim_held`) into `busy`.
+
 #### CP-31 A failed image placement is requested again
 Open; after CP-26 and OPS-01C commit 4; before the first tag (release blocker). Cites: P17; ADR 0025
 (the 2026-12-21 amendment), 0087. Decided by the orchestrator with an advisor (2026-12-24). Today any
@@ -5460,7 +5462,10 @@ Eight commits, each safe alone:
    Commit 6b also: a base being built (`mfb-*` running) in a former folder is looked after, or
    the edit is refused while one runs; bases there that are not `Ready` are settled or retired;
    "drained" covers bases; `none_being_built` names the folder of the record it reads; and `vm
-   list` and `status` say which folder a VM is in.
+   list` and `status` say which folder a VM is in. Done: former folders'
+   bases are settled there, `none_being_built` reads only the installed folder's record, and both
+   views say the folder. Open: "drained" still covers no base, and `install --replace` still asks
+   for a drain.
    **A replacement needs no drain (the owner's answer: the next restart starts in the new places,
    and the VMs of the old folder are managed until they are done).** As built in 6a a restart does
    that, and `install --replace` with another `tart_home` still refuses while the old daemon has

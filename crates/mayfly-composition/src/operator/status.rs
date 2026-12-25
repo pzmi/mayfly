@@ -4,6 +4,7 @@
 //! is pinned without a daemon.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use mayfly_control::projection::views::{AttemptRow, PendingEffectRow, QuarantineCaseRow, Removal};
 use mayfly_control::queries::FleetView;
@@ -17,8 +18,8 @@ use mayfly_control_domain::pool::Pool;
 use mayfly_domain::{AttemptId, Millis};
 
 use super::wire::{
-    AttemptStatus, Desync, HostStatus, OpenCase, PoolOnHost, PoolStatus, ProviderLimited,
-    QuarantinedVm, RunStatus, SilentGuest, SizingValue, Tripped, Vm, desync_note,
+    AttemptStatus, Desync, FolderVms, HostStatus, OpenCase, PoolOnHost, PoolStatus,
+    ProviderLimited, QuarantinedVm, RunStatus, SilentGuest, SizingValue, Tripped, Vm, desync_note,
 };
 use crate::sizing::SizingReport;
 
@@ -445,8 +446,25 @@ pub fn vms(view: &FleetView) -> Vec<Vm> {
                         .or_else(|| silence_note(row))
                 }),
                 desync,
+                tart_folder: None,
             }
         })
+        .collect()
+}
+
+/// [`Status::vm_folders`]: the VMs of `seen` (each VM's folder by its name), by folder.
+#[must_use]
+pub fn by_folder(seen: &BTreeMap<String, PathBuf>) -> Vec<FolderVms> {
+    let mut folders: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (vm, folder) in seen {
+        folders
+            .entry(folder.display().to_string())
+            .or_default()
+            .push(vm.clone());
+    }
+    folders
+        .into_iter()
+        .map(|(folder, vms)| FolderVms { folder, vms })
         .collect()
 }
 
