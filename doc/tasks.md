@@ -195,6 +195,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | ARCH-05 | `ARCH-secret-serialize` keyed by path, not by a type's simple name | ARCH-04 | opus | |
 | ARCH-06 | Every test named in a comment or a document exists | ARCH-05 | opus | |
 | ARCH-07 | What the review of ARCH-06 and VER-12 left open | ARCH-06, VER-12 | opus | |
+| ARCH-08 | A test's child with a cleared environment keeps `LLVM_PROFILE_FILE` | IMG-01 | opus | |
 | KER-01 | Shared kernel: ids, VM names, generations, epochs, fences, ownership proof | FND-02 | sonnet | |
 | DDD-01 | Event storming and domain model: contexts, language, aggregates | KER-01 | opus | ⛳ |
 | DEC-01 | Record the owner's decisions as ADRs and apply them to the documents | DDD-01 | opus | |
@@ -563,6 +564,30 @@ that a test shows today.
   marks a process as the run's. Tell the two apart, and only name such a process.
 Accept: a negative fixture or test for each that fails before the change; the list of file-only
 claims fails when it grows and when a line of it is stale; no new false alarm on the repository.
+
+#### ARCH-08 A test's child with a cleared environment keeps `LLVM_PROFILE_FILE`
+Cites: fnd §3.3, §7, ver §2, ADR 0058. Under `coverage` every program of the workspace is instrumented
+and writes its profile where `LLVM_PROFILE_FILE` says. A test that starts one with `env_clear()` and does
+not pass the variable on makes it write into the crate's folder, and `coverage` fails for it at the end
+of a landing, after more than an hour. It happened to one landing, and a second was stopped just before
+(2026-12-25). Some twenty files repeat the same line today.
+- One helper in `mayfly-testkit-shared` gives a `Command` with an empty environment but for that
+  variable, for `std` and for Tokio. The tests and kits that may use the kit do.
+- An architecture rule, `ARCH-test-child-profile`: in test code and test kits `env_clear` is called only
+  in that helper, on whatever it is called and however it is imported. Production code stays with
+  `ARCH-child-environment`.
+- Crates that cannot use the shared kit keep a helper of their own, one per crate, named in the rule:
+  `tools/xtask` and the fakes, which import no production crate (D11). A test that wants the variable
+  gone names an exception with its reason, as the fake Tart's `/dev/null` for a guest's program.
+- **What the rule cannot see:** a program that a script starts, or one started by a program that clears
+  the environment itself, such as the child of a child. There the helper of the script passes the
+  variable on, with a test of its own, as
+  `hw01::tests::should_pass_the_profile_file_on_when_the_stand_in_starts_with_an_empty_environment` has.
+  Such a commit runs its crate's tests under `cargo llvm-cov` once before it is handed over. Make that a
+  command of `xtask` for one crate, if it is cheap.
+Accept: a negative fixture for a chained call, one through a variable and one on Tokio's `Command`, each
+refused with the helper's name; the positive fixture with the helper; no `env_clear` left in tests
+outside the helpers and the named exceptions, and an exception that is not used any more fails.
 
 #### ARCH-04 Architecture rules behind the event shape tracer; KER-03G leftovers
 Cites: ADR 0018 (amended 2026-11-09, ARCH-04), fnd §3.3. The tracer passes, by design, what serde
