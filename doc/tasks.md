@@ -5436,7 +5436,7 @@ Eight commits, each safe alone:
    home in use only. `status` (`tart_folders`) and `doctor` name a home that did not answer, is
    not there, is not the one used or cannot be read, a name in two homes, and two homes with one
    id. A VM prepared in a former home may still take a job there. **Commit 3 lands together with
-   commits 6 to 8** (the orchestrator's, 2026-12-25): alone, a former home deleted for good keeps
+   commits 6 and 8** (the orchestrator's, 2026-12-25; commit 7 lands alone, later): alone, a former home deleted for good keeps
    admission closed and the runbook's move of a gone folder no longer works; nobody writes a home
    id by hand. Commit 8 writes the runbook's final text, with the command.
    **What this does not do.** It holds in a run that has completed recovery. After a restart with a
@@ -5512,10 +5512,65 @@ Eight commits, each safe alone:
    missing `vms` still lists as no VM after one was seen (a removed `vms` has its base built
    again, as tested). The gap that stays: a `vms` folder that vanishes some other way counts as
    empty.
-7. Lift it for a `state_dir` change by adopting the state: both old locks, `VACUUM INTO` a copy of
-   the journal, copy `images/`, `host-id` renamed in last, a `moved-to` tombstone in the old
-   directory; shims stay where they are and are searched. A target holding another host's journal
-   is a proven refusal.
+7. Lift it for a `state_dir` change by adopting the state. **It comes after commit 8 and lands
+   alone** (the orchestrator's, 2026-12-25): commits 3 to 6 and 8 land with today's refusals for a
+   changed `state_dir`. Model first, `formal/adoption.qnt` (on its own branch until then). Its
+   first form failed its review: a run of its own `step` actions leaves an old journal live,
+   after which the newest one is emptied. **The rule to model (the orchestrator's, from that
+   review):**
+   - A folder is live when it has `host-id` and no pending note; its liveness is read from itself,
+     never from how the other one looks. Order: the pending note in the target; `moved-to` in the
+     source as an intention (no force while the source has `host-id`); copy and verify all; **the
+     one switch**, an atomic rename in the source, `host-id` to `host-id.moved`, folder synced; the
+     target's `host-id`, then the note removed; the source marked complete. The target serves for
+     the first time only after that mark is durable: a source that is away then makes the target
+     refuse until it reads once. So "not complete" proves the target never served.
+   - **Copies and restored folders:** `places.json` is the witness: per host id the current
+     `state_dir`, its folder id (device and inode) and a move counter. A folder with `host-id` that
+     is not the recorded one refuses and names the recorded one. Without a history there is no
+     protection: a documented limit.
+   - **Nothing is ever wiped.** A target's old contents are set aside under a name. A target with a
+     journal and no readable `host-id` (unless its note shows an unfinished copy), or with a
+     journal ahead of the source's, is refused. Clearing is modelled as separate steps with a
+     crash between each; before a note is overwritten its older source is marked complete, and if
+     that source is away, refuse.
+   - **Actions the model lacked:** a folder emptied for good; a folder copied; a folder going away
+     during an adoption; a target that is an empty mount point at the start (compare its device
+     with the parent's and the last known one, and refuse when in doubt); the first start ever,
+     which counts as a fresh install only if the history knows no other `state_dir` for this user,
+     and else refuses.
+   - **A target lost for good after it served:** refuse, a documented limitation. No command
+     releases it; one would be a new exception, the owner's to decide.
+   - An older build started in the old folder refuses once `host-id` is renamed away
+     (`MissingWithJournal`, whose message says to restore the file): the tombstone and the runbook
+     warn against doing so, and a new build honours the tombstone when a `host-id` reappears.
+   - Controls take one clause of the rule off at a time, with one for ignoring the complete mark,
+     one for the clearing order and one for wiping a foreign target. Longer simulations or
+     Apalache before the Rust.
+   **For the Rust (same review).** The source is found from `--installed-state-dir` and
+   `places.json`, never guessed: several candidates, or one that does not read, is a refusal.
+   Source and target are compared by device and inode before anything is written; one nested in
+   the other is refused; note and tombstone hold absolute paths and folder ids. `mayflyd.lock` and
+   `mayflyd-data.lock` of both folders are held from before the first read until after the
+   complete mark, taken without waiting, retried for a bounded time (the old daemon may be shutting
+   down), and no clearing deletes or replaces them; a test pins that only one process adopts. The
+   journal: `VACUUM INTO` a temporary name, sync, integrity check, head compared with the
+   source's, rename, folder synced, no `-wal`, `-shm` or `-journal` left, a newer schema refused
+   (`backup.rs` has most of it, the free-space check included). `images/`: `bases.json`, every
+   other base record, the manifests and `epoch-floor.json`, synced before the switch, the mark not
+   below the source's. **`places.json` is keyed by `state_dir`** (`highest_floor`, `held`,
+   `homes`, `renamed`): its entries are carried over before the switch, else old VMs are no longer
+   managed and an old epoch could be accepted. The shim adapter has one folder: reads, listing and
+   removal search the old ones too, new VMs go to the new one, the list recorded durably in the
+   target, and the runbook and tombstone say the old folder stays while its VMs run. Adoption runs
+   before the host id is made and before the journal is opened; `--role data` never adopts and
+   waits or refuses while a note is pending. Note, tombstone, switch, `host-id` and mark are each
+   synced with their folder, 0700 and 0600, same owner, tested as a non-root user. A full disk or
+   I/O error before the switch leaves the source live and says so. Decide for `diagnostics/`, the
+   pre-migration backups and the socket paths whether each is copied, left or made again. Tests: a
+   crash after every step, started again with the old and with the new configuration; an older
+   build's refusal in the old folder; both locks held by another process; the review's cases as
+   scenarios.
    **The message about a name in two homes (commit 3)** names both folders and, where they have
    one id, says so, with the way out once commit 8 has built it.
 8. Abandonment: `install --replace --leave-vms` marks the old home (and refuses when the old

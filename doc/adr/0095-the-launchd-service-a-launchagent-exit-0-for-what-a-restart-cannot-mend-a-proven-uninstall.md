@@ -108,7 +108,8 @@ process group. A VM's `tart run` runs under its shim in the shim's own session (
     cannot be read; acts on a VM only in the one home that lists its name; rebuilds image bases in
     the new home; adopts the journal and host id into a new, empty `state_dir`; and still refuses a
     `state_dir` that holds another host's journal. A VM already prepared in an old `TART_HOME` may
-    still take a job there before it is deleted (OPS-01C, `doc/tasks.md`).
+    still take a job there before it is deleted (OPS-01C, `doc/tasks.md`). Not built yet: the adoption
+    into a new `state_dir`. A changed `state_dir` keeps its refusals until then.
     **The exception to "nobody declares an outcome" is the owner's (2026-12-24).** The option they
     chose, an explicit command, says that mayfly forgets the old folder and records its VMs as
     lost, never as deleted, that memory may be over-committed if any still run, and that this is a
