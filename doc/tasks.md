@@ -1185,9 +1185,9 @@ product crate inside the new ones.
 Cites: `doc/event-store.md` §1.1, §7; ADR 0035. The orchestrator's card (2026-12-25), planned. Only once
 SQLite and PostgreSQL pass the same contracts and the store lab has run on both: an interface that one
 engine alone has shaped would change again. The guide to its guarantees and limits, which errors a
-caller may retry, a policy for versions, and an example that is not mayfly. PostgreSQL has to work
-behind a connection pooler that hands each transaction to another session: no session settings, session
-locks or named statements are relied on, pinned by a run of the contracts through such a pooler. No
+caller may retry, a policy for versions, and an example that is not mayfly. The PostgreSQL adapter works
+with any connection setup, direct or pooled: it relies on no session settings, session locks or named
+statements. The contracts pin it by giving every transaction another session; no pooler is needed. No
 server and no second storage layout.
 Accept: **the owner decides** whether it is published, its name, its repository and its licence.
 mayfly builds against the published version with every gate green, or the card is closed with the reason.
