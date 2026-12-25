@@ -28,6 +28,9 @@ use crate::support::{Fake, FakeTartWorld, config, hurried};
 const CURRENT: &str = "0000000000000000000000000000000c";
 const OLDER: &str = "0000000000000000000000000000000d";
 
+/// What a stop or delete answers when a home it needs was not read.
+const UNSEEN: VmError = VmError::Ambiguous(Ambiguity::ListingIncomplete);
+
 /// `fake`'s home with the shims in `shims`, its id file holding `id`.
 fn home(fake: &Fake, shims: &Fake, id: &str) -> Home {
     std::fs::write(fake.home().join(HOME_ID_FILE), format!("{id}\n")).expect("the id file");
@@ -262,7 +265,7 @@ fn should_make_nothing_and_read_no_absence_when_a_home_is_unread() {
     assert_eq!(inventory, UNLISTED);
     assert_eq!(cloned, Err(VmError::Definite));
     assert_eq!(started, Err(VmError::Definite));
-    assert_eq!(gone, Err(VmError::Definite), "no home shows it: not done");
+    assert_eq!(gone, Err(UNSEEN), "no home shows it: not known to be done");
     assert!(two.current.exists(&name(2)).is_none());
 }
 
@@ -287,7 +290,7 @@ fn should_run_no_tart_on_an_older_home_when_its_id_file_is_missing_or_another() 
 
         // then
         assert_eq!(inventory, UNLISTED);
-        assert_eq!(deleted, Err(VmError::Definite));
+        assert_eq!(deleted, Err(UNSEEN));
         assert_eq!(two.older.events("invoke").len(), before);
     }
 }
@@ -330,7 +333,7 @@ fn should_not_report_a_vm_deleted_when_only_the_second_look_finds_it() {
     let deleted = runtime().block_on(two.provider().delete(&proof(1, &id)));
 
     // then
-    assert_eq!(deleted, Err(VmError::Definite));
+    assert_eq!(deleted, Err(UNSEEN));
     assert!(two.current.exists(&name(1)).is_some());
 }
 
@@ -677,7 +680,7 @@ fn should_count_a_home_unread_when_its_path_leads_to_another_home_now() {
     // then: nothing says the VM is gone, and it is there
     assert_eq!(inventory, UNLISTED);
     assert_eq!(found, Reobserved::Incomplete);
-    assert_eq!(deleted, Err(VmError::Definite));
+    assert_eq!(deleted, Err(UNSEEN));
     assert!(aside.join("vms").join(name(1)).exists());
 }
 
@@ -706,6 +709,56 @@ fn should_answer_incomplete_when_another_vm_holds_the_slot_and_a_home_is_unread(
     // then: a quarantine only with the whole picture
     assert_eq!(all_read, Reobserved::Unproven);
     assert_eq!(one_away, Reobserved::Incomplete);
+}
+
+#[test]
+fn should_answer_incomplete_when_the_targets_get_fails_beside_another_vm_of_its_slot() {
+    // given: the target in the current home, its `get` failing, beside another VM of its slot there
+    let two = Two::new();
+    cloned_in(&two.current, 1);
+    runtime()
+        .block_on(
+            two.current
+                .provider()
+                .clone_vm(&base(), &slot_of_the_first()),
+        )
+        .expect("clone");
+    two.current.faults(&format!(
+        "[[rule]]\ncommand = \"get\"\nvm = \"{}\"\naction = \"fail_before_effect\"\n",
+        name(1)
+    ));
+
+    // when
+    let found = runtime().block_on(two.provider().reobserve(&vm(1)));
+
+    // then: not unproven, which would quarantine
+    assert_eq!(found, Reobserved::Incomplete);
+}
+
+#[test]
+fn should_answer_incomplete_when_a_former_homes_get_fails_beside_the_current_homes_vm_of_its_slot()
+{
+    // given: the target in the older home, its `get` failing, and another VM of its slot in the
+    // current one
+    let two = Two::new();
+    cloned_in(&two.older, 1);
+    runtime()
+        .block_on(
+            two.current
+                .provider()
+                .clone_vm(&base(), &slot_of_the_first()),
+        )
+        .expect("clone");
+    two.older.faults(&format!(
+        "[[rule]]\ncommand = \"get\"\nvm = \"{}\"\naction = \"fail_before_effect\"\n",
+        name(1)
+    ));
+
+    // when
+    let found = runtime().block_on(two.provider().reobserve(&vm(1)));
+
+    // then: not unproven, which would quarantine
+    assert_eq!(found, Reobserved::Incomplete);
 }
 
 #[test]
@@ -842,7 +895,7 @@ fn should_report_incomplete_when_an_older_homes_floor_cannot_be_raised() {
     // then: nothing is read as absent, nothing is done there, and the folder is named
     assert_eq!(inventory, UNLISTED);
     assert_eq!(target, Reobserved::Incomplete);
-    assert_eq!(deleted, Err(VmError::Definite));
+    assert_eq!(deleted, Err(UNSEEN));
     assert!(two.older.exists(&name(1)).is_some());
     assert_eq!(homes.report().unread, [(two.older.home(), Unread::Floor)]);
 }
@@ -905,3 +958,49 @@ fn should_report_each_folder_that_is_wrong_when_the_homes_are_listed() {
     );
     assert_eq!(away.unread, [(two.older.home(), Unread::Listing)]);
 }
+
+#[test]
+fn should_answer_for_a_target_when_another_vm_of_a_home_cannot_be_described() {
+    // given: two VMs in the older home, one of another slot whose `get` never ends, its own
+    // deadline far beyond the bound the older homes' descriptions share
+    let two = Two::new();
+    let id = cloned_in(&two.older, 1);
+    cloned_in(&two.older, 2);
+    two.older.faults(&format!(
+        "[[rule]]\ncommand = \"get\"\nvm = \"{}\"\naction = \"hang\"\n",
+        name(2)
+    ));
+    let mut older = home(&two.older, &two.current, OLDER);
+    let mut slow = config(&two.older.home(), &two.current.shims());
+    slow.deadlines.get = Duration::from_secs(30);
+    older.provider = TartProvider::new(slow, two.older.records());
+    let homes = Arc::new(Homes::bounded(
+        home(&two.current, &two.current, CURRENT),
+        vec![older],
+        Duration::from_secs(5),
+        Duration::from_secs(60),
+    ));
+    let provider = HomesProvider::new(Arc::clone(&homes));
+    let runtime = runtime();
+
+    // when
+    let inventory = runtime.block_on(provider.inventory());
+    let report = homes.report();
+    let target = runtime.block_on(provider.reobserve(&vm(1)));
+    let deleted = runtime.block_on(provider.delete(&proof(1, &id)));
+
+    // then: the listing is incomplete and says why, the home is not taken for hung, and the
+    // other VM is deleted
+    assert_eq!(inventory, UNLISTED_LATE);
+    assert!(
+        matches!(report.unread[..], [(ref home, Unread::Slow(_))] if *home == two.older.home()),
+        "{report:?}"
+    );
+    assert!(matches!(target, Reobserved::Listed { .. }), "{target:?}");
+    assert_eq!(deleted, Ok(()));
+}
+
+/// What a listing is when the VMs of a home were not all described in time.
+const UNLISTED_LATE: Inventory = Inventory::Incomplete {
+    reason: InventoryGap::Deadline,
+};

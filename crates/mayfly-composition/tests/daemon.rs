@@ -6483,6 +6483,13 @@ mod placement {
         let folder = former.display().to_string();
         assert!(said[0].contains(&folder), "{said:?}");
         assert_eq!(daemon.terminate(), Some(0));
+        let events = attempt_events(&open_journal(world), moved.old_run.attempt);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AttemptEvent::VmVanished(_) | AttemptEvent::VmDeleted(_))),
+            "{events:?}"
+        );
     }
 
     #[test]

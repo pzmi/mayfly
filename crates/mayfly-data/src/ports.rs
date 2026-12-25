@@ -39,6 +39,10 @@ pub enum Ambiguity {
     ProcessLost,
     /// The host slept while it ran.
     HostSlept,
+    /// The provider could not see where the target is (a home of several was not read), so
+    /// nothing was done. Not a refusal: a refusal spends a retry at once, and says the target was
+    /// looked at.
+    ListingIncomplete,
 }
 
 impl Ambiguity {
@@ -49,6 +53,7 @@ impl Ambiguity {
             Self::Deadline => UnknownReason::Deadline,
             Self::ProcessLost => UnknownReason::ProcessLost,
             Self::HostSlept => UnknownReason::HostSlept,
+            Self::ListingIncomplete => UnknownReason::ListingIncomplete,
         }
     }
 }
@@ -401,6 +406,7 @@ mod tests {
             Ambiguity::Deadline,
             Ambiguity::ProcessLost,
             Ambiguity::HostSlept,
+            Ambiguity::ListingIncomplete,
         ];
 
         // when
@@ -412,7 +418,8 @@ mod tests {
             [
                 UnknownReason::Deadline,
                 UnknownReason::ProcessLost,
-                UnknownReason::HostSlept
+                UnknownReason::HostSlept,
+                UnknownReason::ListingIncomplete,
             ]
         );
     }

@@ -67,7 +67,7 @@ executing x ambiguous_deadline -> unknown deadline
 executing x ambiguous_process_lost -> unknown process_lost
 executing x ambiguous_host_slept -> unknown host_slept
 executing x ambiguous_stale_epoch -> misfit not_an_effect_outcome
-executing x ambiguous_listing_incomplete -> misfit not_an_effect_outcome
+executing x ambiguous_listing_incomplete -> unknown listing_incomplete
 executing x expired -> refused deadline_expired
 done x admit_reobserve -> misfit settled
 done x admit_effect -> misfit settled

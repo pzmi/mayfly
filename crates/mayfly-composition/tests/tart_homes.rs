@@ -7,17 +7,22 @@
 //! puts it (`cargo build -p mayfly-fake-tart` at least).
 
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mayfly_adapter_tart::{
     BaseRecords, Deadlines, HOME_ID_FILE, Home, Homes, HomesProvider, ShimProgram, TartConfig,
-    TartProvider,
+    TartProvider, VmsCheck,
 };
-use mayfly_data::{Config, Executor, ImageListing, Ports, VmError, VmProvider};
-use mayfly_data_domain::{HostProbe, Reobserved, Sizing};
+use mayfly_data::{
+    BaseName, Config, Executor, ImageListing, Ports, RunOptions, VmError, VmProvider,
+};
+use mayfly_data_domain::{HostProbe, Inventory, Reobserved, Sizing};
 use mayfly_domain::{
     AttemptId, Deadline, DirectiveId, Epoch, Generation, HostId, Millis, OwnedVmName, PoolName,
     ProviderInstanceId, Resources, Sample, Slot,
@@ -87,6 +92,12 @@ impl TwoHomes {
     }
 
     fn provider(&self) -> HomesProvider {
+        self.provider_with(None, Duration::from_secs(10))
+    }
+
+    /// The composite with `check` in place of the older home's `vms` check, and `bound` for a
+    /// look at it, asked again at once after it ran into it.
+    fn provider_with(&self, check: Option<VmsCheck>, bound: Duration) -> HomesProvider {
         let call = Duration::from_secs(5);
         let entry = |index: usize, id: &str| Home {
             id: Some(id.repeat(32)),
@@ -122,7 +133,16 @@ impl TwoHomes {
                 )),
             ),
         };
-        HomesProvider::new(Arc::new(Homes::new(entry(0, "c"), vec![entry(1, "d")])))
+        let mut older = entry(1, "d");
+        if let Some(check) = check {
+            older.provider = older.provider.with_vms_check(check);
+        }
+        HomesProvider::new(Arc::new(Homes::bounded(
+            entry(0, "c"),
+            vec![older],
+            bound,
+            Duration::ZERO,
+        )))
     }
 
     /// Makes the VM in home `index`, as `tart` alone would.
@@ -167,7 +187,10 @@ fn executor_config() -> Config {
 
 /// An executor over `provider`, entered into a session and fed `kinds` one at a time: what each
 /// was answered.
-async fn executed(provider: HomesProvider, kinds: Vec<DirectiveKind>) -> Vec<ObservationKind> {
+async fn executed<P: VmProvider + 'static>(
+    provider: P,
+    kinds: Vec<DirectiveKind>,
+) -> Vec<ObservationKind> {
     let floor = MemoryFloor::new(Epoch::new(0));
     let ports = Ports {
         provider,
@@ -348,4 +371,137 @@ fn should_answer_deleted_for_a_vm_no_home_shows_when_every_home_reads() {
 
     // then
     assert_eq!(answers, [ObservationKind::VmDeleted]);
+}
+
+/// Lets the hung check of [`hung_vms`] end.
+static ANSWERS_AGAIN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+
+/// A `vms` check of a disk that hangs until [`ANSWERS_AGAIN`] has permits.
+fn hung_vms(_: PathBuf) -> Pin<Box<dyn Future<Output = bool> + Send>> {
+    Box::pin(async {
+        let _answered = ANSWERS_AGAIN.acquire().await;
+        true
+    })
+}
+
+#[test]
+fn should_answer_unknown_and_delete_later_when_a_former_home_hangs_during_cleanup() {
+    // given: a VM in the older home, listed, and then a check of that home that does not answer
+    let homes = TwoHomes::new();
+    homes.create(1);
+    let runtime = runtime();
+    let Reobserved::Listed { instance_id, .. } =
+        runtime.block_on(homes.provider().reobserve(&vm()))
+    else {
+        panic!("the VM in the older home is listed");
+    };
+    let hung = homes.provider_with(Some(hung_vms), Duration::from_secs(5));
+
+    // when: the delete comes while the home does not answer, and again once it does
+    let while_hung = runtime.block_on(executed(hung.clone(), vec![delete(&instance_id)]));
+    let left = homes.home(1).join("vms").join(vm().to_string()).exists();
+    ANSWERS_AGAIN.add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+    // the check that hung still has its listing to make: until it has ended the home is not
+    // looked at again
+    let mut once_back = Vec::new();
+    mayfly_testkit_shared::poll::wait_until(
+        Duration::from_secs(30),
+        "the hung check's end",
+        || {
+            once_back = runtime.block_on(executed(hung.clone(), vec![delete(&instance_id)]));
+            once_back == [ObservationKind::VmDeleted]
+        },
+    );
+
+    // then: nothing is refused, so no retry is spent on it at once, and it is deleted
+    assert_eq!(
+        while_hung,
+        [ObservationKind::OutcomeUnknown {
+            reason: UnknownReason::ListingIncomplete
+        }]
+    );
+    assert!(left);
+    assert!(!homes.home(1).join("vms").join(vm().to_string()).exists());
+}
+
+/// The composite, whose older home loses its id file right after the next look before an effect.
+struct LostAfterTheLook {
+    inner: HomesProvider,
+    id_file: PathBuf,
+    aside: PathBuf,
+    armed: AtomicBool,
+}
+
+impl VmProvider for LostAfterTheLook {
+    async fn inventory(&self) -> Inventory {
+        self.inner.inventory().await
+    }
+
+    async fn reobserve(&self, target: &OwnedVmName) -> Reobserved {
+        let found = self.inner.reobserve(target).await;
+        if self.armed.swap(false, Ordering::SeqCst) {
+            // or the delete would answer unknown from the look, and never reach its effect
+            assert!(matches!(found, Reobserved::Listed { .. }), "{found:?}");
+            std::fs::rename(&self.id_file, &self.aside).expect("the id file goes away");
+        }
+        found
+    }
+
+    async fn clone_vm(
+        &self,
+        base: &BaseName,
+        name: &OwnedVmName,
+    ) -> Result<ProviderInstanceId, VmError> {
+        self.inner.clone_vm(base, name).await
+    }
+
+    async fn start(&self, name: &OwnedVmName, options: &RunOptions) -> Result<(), VmError> {
+        self.inner.start(name, options).await
+    }
+
+    async fn stop(&self, proof: &OwnershipProof, grace: Millis) -> Result<(), VmError> {
+        self.inner.stop(proof, grace).await
+    }
+
+    async fn delete(&self, proof: &OwnershipProof) -> Result<(), VmError> {
+        self.inner.delete(proof).await
+    }
+}
+
+#[test]
+fn should_answer_unknown_and_delete_later_when_a_former_home_is_lost_after_the_look() {
+    // given: a VM in the older home, whose id file goes away between the executor's look before
+    // the delete and the delete itself
+    let homes = TwoHomes::new();
+    homes.create(1);
+    let runtime = runtime();
+    let Reobserved::Listed { instance_id, .. } =
+        runtime.block_on(homes.provider().reobserve(&vm()))
+    else {
+        panic!("the VM in the older home is listed");
+    };
+    let id_file = homes.home(1).join(HOME_ID_FILE);
+    let aside = homes.home(1).join("aside");
+    let losing = LostAfterTheLook {
+        inner: homes.provider(),
+        id_file: id_file.clone(),
+        aside: aside.clone(),
+        armed: AtomicBool::new(true),
+    };
+
+    // when: the delete, and again once the file is back
+    let lost = runtime.block_on(executed(losing, vec![delete(&instance_id)]));
+    let left = homes.home(1).join("vms").join(vm().to_string()).exists();
+    std::fs::rename(&aside, &id_file).expect("the id file is back");
+    let once_back = runtime.block_on(executed(homes.provider(), vec![delete(&instance_id)]));
+
+    // then: the effect answered unknown, not a refusal, and the VM is deleted once it can be
+    assert_eq!(
+        lost,
+        [ObservationKind::OutcomeUnknown {
+            reason: UnknownReason::ListingIncomplete
+        }]
+    );
+    assert!(left);
+    assert_eq!(once_back, [ObservationKind::VmDeleted]);
 }

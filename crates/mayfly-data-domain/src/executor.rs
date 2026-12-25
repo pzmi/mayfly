@@ -271,8 +271,7 @@ pub enum Misfit {
     /// An `Applied` or `Satisfied` whose observation is a refusal, an unknown outcome, a fact
     /// that answers nothing or an answer to another kind.
     NotAnApplication,
-    /// An effect cannot end `Unknown{stale_epoch}` or `Unknown{listing_incomplete}`: only
-    /// fencing and a failed re-observation answer those.
+    /// An effect cannot end `Unknown{stale_epoch}`: only fencing answers that.
     NotAnEffectOutcome,
 }
 
@@ -328,12 +327,13 @@ pub fn step(phase: &Phase, stimulus: Stimulus) -> Result<Phase, Misfit> {
             }
             Stimulus::Expired => Ok(Phase::Refused(RefusalReason::DeadlineExpired)),
             Stimulus::Ambiguous(reason) => match reason {
-                UnknownReason::Deadline | UnknownReason::ProcessLost | UnknownReason::HostSlept => {
-                    Ok(Phase::Unknown(reason))
-                }
-                UnknownReason::StaleEpoch | UnknownReason::ListingIncomplete => {
-                    Err(Misfit::NotAnEffectOutcome)
-                }
+                // `ListingIncomplete`: a stop or delete whose target's home was not read once
+                // the effect stage began (`tests/tart_homes.rs` of the composition)
+                UnknownReason::Deadline
+                | UnknownReason::ProcessLost
+                | UnknownReason::HostSlept
+                | UnknownReason::ListingIncomplete => Ok(Phase::Unknown(reason)),
+                UnknownReason::StaleEpoch => Err(Misfit::NotAnEffectOutcome),
             },
             Stimulus::Admit(_) | Stimulus::Deny(_) => Err(Misfit::NotReceived),
             Stimulus::ReObserved { .. }

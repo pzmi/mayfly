@@ -240,7 +240,7 @@ impl TartProvider {
     }
 
     /// Whether `vms` reads; a check that does not end within its bound says it does not.
-    async fn vms_read(&self) -> bool {
+    pub(crate) async fn vms_read(&self) -> bool {
         let check = (self.vms_check)(self.config().tart_home.clone());
         match self.file_gate.get() {
             Some(gate) => {
@@ -381,7 +381,10 @@ impl TartProvider {
     /// recorded when this same incarnation was cloned ([`crate::bases::Record::clone_disk`]);
     /// with none recorded it stays unknown (ADR 0052, TART-01). Pinned by
     /// `tests/tart/calls.rs::should_count_the_disk_recorded_at_clone_time_when_tart_prints_none`.
-    async fn describe(&self, name: String) -> Result<Option<VmObservation>, InventoryGap> {
+    pub(crate) async fn describe(
+        &self,
+        name: String,
+    ) -> Result<Option<VmObservation>, InventoryGap> {
         match self.tart.get(&name).await {
             Ok(Some(info)) => Ok(Some(VmObservation {
                 instance_id: ProviderInstanceId::new(&info.instance_text()).ok(),

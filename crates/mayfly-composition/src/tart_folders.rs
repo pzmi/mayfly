@@ -68,6 +68,17 @@ fn unread(folder: &Path, why: Unread, started: bool) -> TartFolderProblem {
             },
             "mayfly looks again by itself; if this stays, check the disk it is on.",
         ),
+        Unread::Slow(within) => (
+            {
+                hung = format!(
+                    "its VMs could not all be described within {} s",
+                    within.as_secs()
+                );
+                hung.as_str()
+            },
+            "mayfly looks again by itself; if this stays, check what keeps this Mac or that disk \
+             busy.",
+        ),
         Unread::Listing => (
             "the folder cannot be read: its `vms` folder does not open, or `tart list` fails",
             "Check that the disk is connected and that `TART_HOME=<folder> tart list` works for \

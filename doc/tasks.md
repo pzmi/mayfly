@@ -5445,6 +5445,9 @@ Eight commits, each safe alone:
    **A limit:** if a VM is deleted while another of the service's folders cannot be read, a
    hand-made copy of it there is deleted too once that folder reads again, by the retried delete or
    at the next start.
+   **A limit:** a delete's try is counted when it is sent, so two effects that find their home
+   unread within one cleanup still quarantine the attempt. CP-35, which gives a try back for an
+   effect that never began, is the full fix.
 6. Lift the refusal for a `TART_HOME` change: old homes listed until a complete listing shows no
    `mf-*` VM there (drained); an unreadable one keeps the inventory incomplete and admission
    closed; warnings, `doctor` and uninstall rules (a drained place needs no answer, an undrained

@@ -99,6 +99,8 @@ impl Gate {
             None => {
                 let mut hung = self.hung.subscribe();
                 tokio::select! {
+                    // a free check is taken even when the wait is over too
+                    biased;
                     permit = running.acquire_owned() => permit.map_err(|_| NoAnswer::Home)?,
                     // the check this one waits behind hung
                     _ = hung.wait_for(Option::is_some) => return Err(NoAnswer::Home),

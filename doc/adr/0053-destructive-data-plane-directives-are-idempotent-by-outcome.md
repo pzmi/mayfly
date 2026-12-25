@@ -170,6 +170,20 @@ The orchestrator's choice with an advisor, for the owner to see; not an owner de
 - **A folder that hangs** instead of failing is treated as unread after a bound: 10 s for a whole
   look at a former folder, which is then not waited for again while that check still runs, nor
   for a minute after. The configured folder keeps the deadlines of its own calls.
+- **A stop or delete that cannot see its target's home** (not read, hung, or its floor file
+  cannot be raised) once the effect has begun is `Unknown{listing_incomplete}` too, not a
+  refusal: a refusal is retried at once within a budget of two, so one hung look would have
+  quarantined the attempt. The next complete listing settles it, and a second send follows from
+  that. A name in two folders stays a refusal. The 10 s bound above covers a former folder's file
+  checks and `tart list`; the `tart get` of each of its VMs follows under a bound of 15 s that the
+  former folders share, and running out of it makes that listing incomplete without marking the
+  folder as hung. A look before a stop or delete describes only the VMs that bear on its target.
+  Pinned by `crates/mayfly-composition/tests/tart_homes.rs`
+  `should_answer_unknown_and_delete_later_when_a_former_home_hangs_during_cleanup` (the look
+  before the effect) and `should_answer_unknown_and_delete_later_when_a_former_home_is_lost_after_the_look`
+  (the effect itself), and
+  `mayfly-adapter-tart`'s `tests/tart/homes.rs`
+  `should_answer_for_a_target_when_another_vm_of_a_home_cannot_be_described`.
 - **What does not change: the proof and the rules.** The effect needs the same record, exact
   name, generation and instance id (ADR 0026), read right before it. A name in two folders that
   can be read is unproven and never touched. So are another VM in the target's slot and an

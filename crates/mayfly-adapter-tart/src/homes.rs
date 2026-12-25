@@ -5,7 +5,8 @@
 //!
 //! - **On an existing VM** (`stop`, `delete`, the runner's status, diagnostics): the one home
 //!   that shows the name, with the whole proof, also while another home is unread. Two homes
-//!   showing it: refused.
+//!   showing it: refused. A stop or delete that no read home shows the name for, with a home
+//!   unread, is not a refusal: nothing is known of it (`Unknown{listing_incomplete}`).
 //! - **New work** (`clone_vm`, `start`, `verify`, `launch`): every home read. A clone goes to the
 //!   current home, and only when no home shows the name.
 //! - **Absence** (a name no home shows): every home read, in two passes, since the homes are
@@ -18,8 +19,11 @@
 //! when its floor file cannot be raised to the session's floor, when `vms` does not read, when
 //! `tart list` fails, or when it does not answer within a bound.
 //! The homes are looked at side by side, and a home that ran into its bound is not waited for
-//! again ([`OLDER_HOME_BOUND`]). With one home every call goes straight to its provider,
-//! unchecked.
+//! again ([`OLDER_HOME_BOUND`]). That bound covers what a disk that hangs stalls: the file
+//! checks and `tart list`. The `tart get` of each VM in an older home comes after it, under each
+//! call's own deadline and a bound they share ([`Homes::described`]): running out of it makes
+//! that listing incomplete and does not mark the home, so a look for a name goes on. With one
+//! home every call goes straight to its provider, unchecked.
 //!
 //! Pinned by `tests/tart/homes.rs`, and the provider and guest contracts run over two homes
 //! there.
@@ -32,13 +36,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use tokio::time::{Instant, timeout_at};
+
 use mayfly_data::FloorStore as _;
 use mayfly_data::{
     Ambiguity, BaseName, Diagnostics, DiagnosticsLoss, GuestAnswer, GuestTransport, Inventory,
     InventoryGap, LaunchAnswer, LaunchSecrets, Nonce, OwnershipProof, Reobserved, RunOptions,
     RunnerStatus, SecretHandle, VmError, VmObservation, VmProvider, reobserve,
 };
-use mayfly_domain::{Epoch, Millis, OwnedVmName, ProviderInstanceId};
+use mayfly_domain::{
+    Epoch, Millis, OwnedVmName, ProviderInstanceId, VmNameClass, classify_vm_name,
+};
 
 use crate::config::TartConfig;
 use crate::floor::FloorFile;
@@ -57,6 +65,9 @@ const HOME_ID_LIMIT: u64 = 64;
 /// the 30 s that a runner status is given, so that a disk that hangs leaves the home that reads
 /// the time to answer. The current home keeps the deadlines of its own calls.
 pub const OLDER_HOME_BOUND: Duration = Duration::from_secs(10);
+
+/// How many of an older home's VMs are described at once.
+const DESCRIBED_AT_ONCE: usize = 4;
 
 /// How long after a look at an older home ran into its bound it is looked at again, so that a
 /// dead disk does not cost the bound at every look.
@@ -89,6 +100,8 @@ pub struct Homes {
     older: (Duration, Duration),
     /// The session's epoch floor, for the older homes' floor files; 0 before one is raised.
     floor: AtomicU64,
+    /// What describing the VMs of the older homes may take in one listing or look.
+    describe_bound: Duration,
     /// Each home's floor file, in the homes' order; the current home's is not used here.
     floors: Vec<Arc<OlderFloor>>,
     /// What the last listing of every home found wrong.
@@ -147,6 +160,8 @@ pub enum Unread {
     Listing,
     /// It did not answer within this long: a disk that hangs.
     NoAnswer(Duration),
+    /// Its VMs were not all described within this long: many VMs, or a busy host.
+    Slow(Duration),
     /// mayfly's turn to look at it did not come within this long.
     Busy(Duration),
 }
@@ -165,6 +180,12 @@ fn ours(name: &str) -> bool {
     name.starts_with("mf-")
 }
 
+/// What one home gave for a listing: the current one describes its VMs itself.
+enum Listing {
+    Described(Inventory),
+    Named(Option<Vec<String>>),
+}
+
 /// The homes that could be read, described.
 #[derive(Debug, Default)]
 struct Readable {
@@ -179,6 +200,26 @@ struct Readable {
     own: Vec<usize>,
 }
 
+impl Readable {
+    fn take(&mut self, index: usize, mut vms: Vec<VmObservation>) {
+        self.own.push(index);
+        if index > 0 {
+            vms.retain(|vm| ours(&vm.name));
+        }
+        self.ours.extend(
+            vms.iter()
+                .filter(|vm| ours(&vm.name))
+                .map(|vm| (vm.name.clone(), index)),
+        );
+        self.vms.extend(vms);
+    }
+
+    fn skip(&mut self, index: usize, reason: InventoryGap, why: Unread) {
+        self.unread.get_or_insert(reason);
+        self.skipped.push((index, why));
+    }
+}
+
 /// What one look for a name found.
 #[derive(Debug, Default)]
 struct Seen {
@@ -188,15 +229,28 @@ struct Seen {
     unread: bool,
 }
 
+/// What a stop or delete answers when it cannot tell where its target is.
+const UNSEEN: VmError = VmError::Ambiguous(Ambiguity::ListingIncomplete);
+
 impl Seen {
     /// The home an effect on the existing VM goes to: the only one that shows it, or the
-    /// current one to answer for a VM that every home was read without. `None`: refuse.
+    /// current one to answer for a VM that every home was read without. `None`: do nothing.
     fn existing(&self) -> Option<usize> {
         match self.holders[..] {
             [only] => Some(only),
             [] if !self.unread => Some(0),
             _ => None,
         }
+    }
+
+    /// [`Seen::existing`] for a stop or delete, telling a name two homes show, which is
+    /// refused, from one a home not read may hold.
+    fn target(&self) -> Result<usize, VmError> {
+        self.existing().ok_or(if self.holders.is_empty() {
+            UNSEEN
+        } else {
+            VmError::Definite
+        })
     }
 
     /// [`Seen::existing`] for an effect that makes something, which needs every home read.
@@ -318,6 +372,9 @@ impl Homes {
             gates,
             list: list.into_iter().map(Arc::new).collect(),
             older: (bound, again),
+            // half as long again as a look: with the two looks of a listing it stays about
+            // within the 30 s a listing is given
+            describe_bound: bound + bound / 2,
             floor: AtomicU64::new(0),
             report: Mutex::default(),
         }
@@ -474,44 +531,126 @@ impl Homes {
         }
     }
 
+    /// The VMs `names` of older home `index`, described a few at a time, all by `until`.
+    /// Outside the home's gate: a `get` that is slow says nothing of the disk.
+    async fn described(
+        home: Arc<Home>,
+        gate: Gate,
+        names: Vec<String>,
+        until: Instant,
+        (bound, again): (Duration, Duration),
+    ) -> Result<Vec<VmObservation>, (InventoryGap, Unread)> {
+        let total = until.saturating_duration_since(Instant::now());
+        let calls = async {
+            let mut vms = Vec::with_capacity(names.len());
+            for few in names.chunks(DESCRIBED_AT_ONCE) {
+                let gets = few
+                    .iter()
+                    .map(|name| {
+                        let (home, name) = (Arc::clone(&home), name.clone());
+                        async move { home.provider.describe(name).await }
+                    })
+                    .collect();
+                for got in side_by_side(gets).await {
+                    match got.unwrap_or(Err(InventoryGap::ListFailed)) {
+                        Ok(vm) => vms.extend(vm),
+                        Err(reason) => return Err((reason, Unread::Listing)),
+                    }
+                }
+            }
+            Ok(vms)
+        };
+        let vms = timeout_at(until, calls)
+            .await
+            .map_err(|_| (InventoryGap::Deadline, Unread::Slow(total)))??;
+        // after the last `get`: one that found no VM left it out of the list
+        let read = async move { home.provider.vms_read().await };
+        match gate.ask(bound, again, read).await {
+            Ok(true) => Ok(vms),
+            Ok(false) => Err((InventoryGap::ListFailed, Unread::Listing)),
+            Err(why) => Err((InventoryGap::ListFailed, Unread::from_gate(why, bound))),
+        }
+    }
+
+    /// [`Homes::described`] of each older home in `wanted`, side by side.
+    async fn describe_older(
+        &self,
+        wanted: Vec<(usize, Vec<String>)>,
+    ) -> Vec<(usize, Result<Vec<VmObservation>, (InventoryGap, Unread)>)> {
+        let until = Instant::now() + self.describe_bound;
+        let homes: Vec<usize> = wanted.iter().map(|(index, _)| *index).collect();
+        let calls = wanted
+            .into_iter()
+            .map(|(index, names)| {
+                Self::described(
+                    Arc::clone(&self.list[index]),
+                    self.gates[index].clone(),
+                    names,
+                    until,
+                    self.older,
+                )
+            })
+            .collect();
+        let failed = || Err((InventoryGap::ListFailed, Unread::Unreadable));
+        homes
+            .into_iter()
+            .zip(side_by_side(calls).await)
+            .map(|(index, described)| (index, described.unwrap_or_else(failed)))
+            .collect()
+    }
+
     /// Every home it can read, described.
     async fn readable(&self) -> Readable {
+        let current = Arc::clone(&self.list[0]);
         let looked = self
-            .each(|home| async move { home.provider.inventory().await })
+            .each(move |home| {
+                let is_current = Arc::ptr_eq(&home, &current);
+                async move {
+                    if is_current {
+                        Listing::Described(home.provider.inventory().await)
+                    } else {
+                        Listing::Named(home.provider.names().await)
+                    }
+                }
+            })
             .await;
         let mut readable = Readable::default();
+        let mut older = Vec::new();
         for (index, looked) in looked.into_iter().enumerate() {
             match looked {
                 Looked::Repeat => {}
-                Looked::Own(Inventory::Complete { mut vms }) => {
-                    readable.own.push(index);
-                    // of an older home only what mayfly may have made: its bases and other VMs
-                    // are not this deployment's any more, and a base listed there would read as
-                    // one the current home still has
-                    if index > 0 {
-                        vms.retain(|vm| ours(&vm.name));
-                    }
-                    readable.ours.extend(
-                        vms.iter()
-                            .filter(|vm| ours(&vm.name))
-                            .map(|vm| (vm.name.clone(), index)),
-                    );
-                    readable.vms.extend(vms);
+                Looked::Own(Listing::Described(Inventory::Complete { vms })) => {
+                    readable.take(index, vms);
                 }
-                Looked::Own(Inventory::Incomplete { reason }) => {
+                Looked::Own(Listing::Described(Inventory::Incomplete { reason })) => {
                     readable.own.push(index);
-                    readable.unread.get_or_insert(reason);
                     // the current home's `vms` checks are bounded inside its listing
                     let why = if self.gates[index].hangs() {
                         Unread::NoAnswer(self.list[index].provider.config().deadlines.list)
                     } else {
                         Unread::Listing
                     };
-                    readable.skipped.push((index, why));
+                    readable.skip(index, reason, why);
                 }
-                Looked::Unread(why) => {
-                    readable.unread.get_or_insert(InventoryGap::ListFailed);
-                    readable.skipped.push((index, why));
+                // of an older home only what mayfly may have made: its bases and other VMs
+                // are not this deployment's any more, and a base listed there would read as
+                // one the current home still has
+                Looked::Own(Listing::Named(Some(names))) => {
+                    older.push((index, names.into_iter().filter(|n| ours(n)).collect()));
+                }
+                Looked::Own(Listing::Named(None)) => {
+                    readable.own.push(index);
+                    readable.skip(index, InventoryGap::ListFailed, Unread::Listing);
+                }
+                Looked::Unread(why) => readable.skip(index, InventoryGap::ListFailed, why),
+            }
+        }
+        for (index, described) in self.describe_older(older).await {
+            match described {
+                Ok(vms) => readable.take(index, vms),
+                Err((reason, why)) => {
+                    readable.own.push(index);
+                    readable.skip(index, reason, why);
                 }
             }
         }
@@ -582,23 +721,67 @@ impl Homes {
     }
 
     /// What the homes it can read show of `target`, by the rules of [`reobserve`]; that
-    /// nothing does is believed only when every home was read, twice. With a home unread
+    /// nothing does is believed only when every home was read, twice, the second time for the
+    /// target's name alone (`formal/recovery.qnt`'s two passes are of one VM). Only the VMs
+    /// that bear on the target are described: its name, the others of its slot and `mf-*`
+    /// names that do not parse, so a large home costs a look nothing. With a home unread
     /// only the target's own name, shown and not provable, is `Unproven`: another VM in its
     /// slot, or a name that does not parse, may be the unread home's to explain, and a
     /// quarantine would outlast the disk's absence. Pinned by `tests/tart/homes.rs::
-    /// should_answer_incomplete_when_another_vm_holds_the_slot_and_a_home_is_unread`.
+    /// should_answer_incomplete_when_another_vm_holds_the_slot_and_a_home_is_unread` and
+    /// `should_answer_for_a_target_when_another_vm_of_a_home_cannot_be_described`.
     async fn reobserve(&self, target: &OwnedVmName) -> Reobserved {
-        let readable = self.readable().await;
         let text = target.to_string();
-        let shown = readable.vms.iter().any(|vm| vm.name == text);
-        let found = reobserve(&Inventory::Complete { vms: readable.vms }, target);
-        if readable.unread.is_some() && found == Reobserved::Unproven && !shown {
+        let bears = |name: &str| match classify_vm_name(name) {
+            VmNameClass::WellFormed(other) => {
+                other.host() == target.host() && other.slot() == target.slot()
+            }
+            VmNameClass::MalformedManaged => true,
+            VmNameClass::Foreign => false,
+        };
+        let mut unread = false;
+        let mut wanted = Vec::new();
+        for (index, looked) in self.all_names().await.into_iter().enumerate() {
+            match looked {
+                Looked::Repeat => {}
+                Looked::Own(Some(names)) => wanted.push((
+                    index,
+                    names
+                        .into_iter()
+                        .filter(|name| *name == text || bears(name))
+                        .collect::<Vec<_>>(),
+                )),
+                Looked::Own(None) | Looked::Unread(_) => unread = true,
+            }
+        }
+        let mut vms = Vec::new();
+        // the current home describes as it does alone: no bound of the older homes on it
+        if let Some(at) = wanted.iter().position(|(index, _)| *index == 0) {
+            for name in wanted.remove(at).1 {
+                match self.current().provider.describe(name).await {
+                    Ok(vm) => vms.extend(vm),
+                    Err(_) => unread = true,
+                }
+            }
+        }
+        wanted.retain(|(_, names)| !names.is_empty());
+        for (_, described) in self.describe_older(wanted).await {
+            match described {
+                Ok(found) => vms.extend(found),
+                Err(_) => unread = true,
+            }
+        }
+        // described, not only listed: a target whose `get` failed proves nothing of the others
+        let shown = vms.iter().any(|vm| vm.name.as_str() == text);
+        let found = reobserve(&Inventory::Complete { vms }, target);
+        if unread && found == Reobserved::Unproven && !shown {
             return Reobserved::Incomplete;
         }
         if found != Reobserved::Absent {
             return found;
         }
-        if readable.unread.is_none() && self.stayed(&readable.ours).await {
+        let again = self.pass(&text).await;
+        if !unread && !again.unread && again.holders.is_empty() {
             Reobserved::Absent
         } else {
             Reobserved::Incomplete
@@ -630,13 +813,13 @@ impl HomesProvider {
     /// The provider an effect on the existing VM `name` goes to.
     async fn existing(&self, name: &str) -> Result<&TartProvider, VmError> {
         let index = if self.homes.count() == 1 {
-            Some(0)
+            0
         } else {
-            self.homes.look(name).await.existing()
+            self.homes.look(name).await.target()?
         };
-        let index = index.ok_or(VmError::Definite)?;
+        // the floor rose since the look
         if !self.homes.ready(index) {
-            return Err(VmError::Definite);
+            return Err(UNSEEN);
         }
         Ok(&self.homes.list[index].provider)
     }
@@ -705,6 +888,9 @@ impl VmProvider for HomesProvider {
             // one home saying "no such VM" says nothing of the others
             Removal::NotListed { tried } => {
                 let seen = self.homes.look(&name).await;
+                if seen.holders.is_empty() && seen.unread && !tried {
+                    return Err(UNSEEN);
+                }
                 provider.absent(&name, seen.holders.is_empty() && !seen.unread, tried)
             }
         }
