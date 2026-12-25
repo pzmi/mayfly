@@ -234,6 +234,8 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | ES-13 | Release a consumer's claims when a run ends in order | LNK-01 | sonnet | |
 | ES-14 | The SQLite journal reaches the disk on macOS (`fullfsync`); before the first tag | ES-02 | sonnet | |
 | ES-15 | The copy before a migration is whole, checked and never trusted blindly | ES-02 | opus | |
+| ES-16 | The journal in crates of its own that know nothing of runners or VMs; after the first release | ES-08, OPS-08 | opus | |
+| ES-17 | The store as a library of its own, published | ES-09, ES-10, ES-16 | opus | ⛳ |
 | CP-01 | Commands and queries (CQRS rule live), operator use cases | ES-04, KER-05 | sonnet | |
 | CP-02 | Attempt saga and directive relay as durable consumers | ES-05, KER-04, KER-02 | opus | |
 | CP-03 | Reconciler: desired vs reported capacity, admission, retirement | CP-02, KER-07 | opus | |
@@ -1158,6 +1160,32 @@ Accept: a partial copy present at start is replaced and kept; a full disk refuse
 leaves nothing behind; the runbook says where the copy is, when it can go and how to go back.
 Left open: after going back, `epoch_below_floor` holds the host in safe mode, and no command ends
 that yet (`recover --apply` of plan §11 is not built); OPS-08 needs it.
+
+#### ES-16 The journal in crates of its own
+Cites: `doc/event-store.md` §1.1, §3, §4; plan §4. The orchestrator's card (2026-12-25), planned and
+not started; not before the first release. The store is storage-neutral, but its port and values live in
+`mayfly-control` and the SQLite adapter depends on that crate, so the store cannot be used, tested or
+read without the rest of the control plane. Move the journal's values, the unit of work, its checks,
+results and errors into a pure crate, and the journal, delivery and projection contracts into a crate
+beside it; `mayfly-control` re-exports what it uses. Event kinds, epochs, projection specs and consumers
+stay with their owners and are passed in. Nothing else changes: no schema, no file format, no invariant,
+no error order. An ADR for the crates and their names; `architecture.toml` keeps product crates out of
+them. ES-09 is best built after this, so that the PostgreSQL adapter is written against the neutral
+crate; the port stays internal until both adapters pass.
+Accept: the contracts, the conformance traces and the store's tests pass unchanged; a journal written by
+the build before opens, grows, and opens again with that build; an architecture fixture refuses a
+product crate inside the new ones.
+
+#### ES-17 ⛳ The store as a library of its own
+Cites: `doc/event-store.md` §1.1, §7; ADR 0035. The orchestrator's card (2026-12-25), planned. Only once
+SQLite and PostgreSQL pass the same contracts and the store lab has run on both: an interface that one
+engine alone has shaped would change again. The guide to its guarantees and limits, which errors a
+caller may retry, a policy for versions, and an example that is not mayfly. PostgreSQL has to work
+behind a connection pooler that hands each transaction to another session: no session settings, session
+locks or named statements are relied on, pinned by a run of the contracts through such a pooler. No
+server and no second storage layout.
+Accept: **the owner decides** whether it is published, its name, its repository and its licence.
+mayfly builds against the published version with every gate green, or the card is closed with the reason.
 
 ### Phase 3 — the two planes and the walking skeleton
 
