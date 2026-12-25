@@ -361,7 +361,8 @@ fn arguments(plist: &Path) -> Vec<String> {
 
 #[test]
 fn should_start_nothing_when_the_configuration_has_left_the_installed_places() {
-    // given: installed, then one place at a time moved: `state_dir` or `tart_home` edited
+    // given: installed, then `state_dir` edited; another `tart_home` alone starts (OPS-01C),
+    // which the daemon's tests cover
     let service = Service::new();
     service.install(false);
     let config = service.dir.path().join("config.toml");
@@ -371,11 +372,6 @@ fn should_start_nothing_when_the_configuration_has_left_the_installed_places() {
     let another_state = text.replace(
         &format!("state_dir = \"{}\"", old.display()),
         &format!("state_dir = \"{}\"", new.display()),
-    );
-    let another_home = service.dir.path().join("tart2");
-    let another_tart_home = format!(
-        "{text}\n[provider]\ntart_home = \"{}\"\n",
-        another_home.display()
     );
     let installed = arguments(&service.plist());
     let restart = |edited: &str, args: &[String]| {
@@ -389,24 +385,19 @@ fn should_start_nothing_when_the_configuration_has_left_the_installed_places() {
     };
 
     // when
-    let restarted = [
-        restart(&another_tart_home, &installed),
-        restart(&another_state, &installed),
-    ];
+    let restarted = restart(&another_state, &installed);
     let removed = service.uninstall_with(false);
 
     // then: a proven refusal that names the way out, with nothing made in the new place
-    for restarted in &restarted {
-        let said = stderr(restarted);
-        assert_eq!(restarted.status.code(), Some(0), "{said}");
-        assert!(
-            said.contains("the service was installed for state_dir "),
-            "{said}"
-        );
-        assert!(said.contains("service install --replace"), "{said}");
-        assert!(said.contains("(exit 78 without --launchd)"), "{said}");
-    }
-    assert!(!new.exists() && !another_home.exists());
+    let said = stderr(&restarted);
+    assert_eq!(restarted.status.code(), Some(0), "{said}");
+    assert!(
+        said.contains("the service was installed for state_dir "),
+        "{said}"
+    );
+    assert!(said.contains("service install --replace"), "{said}");
+    assert!(said.contains("(exit 78 without --launchd)"), "{said}");
+    assert!(!new.exists());
     assert!(!old.join("mayfly.lock").exists());
     // and uninstall, with nothing answering in the old place, changes nothing and says where
     assert_eq!(removed.0, 1, "{}", removed.1);

@@ -480,6 +480,19 @@ pub fn highest_floor(history: &History, state_dir: &Path, host: &str) -> Option<
         .max()
 }
 
+/// Whether `history` has seen a floor in the folder at `tart_home` for the journal in
+/// `state_dir`: on `host`, or with no host known on any. Pinned by
+/// `tests::should_say_a_folder_held_a_floor_when_it_is_of_its_journal_and_host`.
+#[must_use]
+pub fn held(history: &History, state_dir: &Path, tart_home: &Path, host: Option<&str>) -> bool {
+    history.places.iter().any(|used| {
+        used.state_dir == state_dir
+            && used.tart_home == tart_home
+            && used.floor.is_some()
+            && host.is_none_or(|host| of_host(used, host))
+    })
+}
+
 /// The `TART_HOME`s a journal and host have used, as they bear on the one in use now.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Homes {
@@ -612,8 +625,9 @@ fn enter(history: &mut History, at: &Whereabouts, home: Option<HomeId>, host: &s
 }
 
 /// Records that the daemon of the service is about to use `current`, on host `host`, and gives
-/// its `TART_HOME` an id if this host records none for that path. With no history yet, the
-/// `installed` places are recorded first. The caller holds the state directory's lock and the
+/// its `TART_HOME` an id if this host records none for that path. The `installed` places are
+/// recorded first when no entry names them
+/// (`tests::should_record_the_installed_folder_when_another_run_made_the_history_first`). The caller holds the state directory's lock and the
 /// history's ([`lock`]), and has made both folders. Pinned by the tests of this module and
 /// `tests/daemon.rs::should_serve_the_configured_socket_when_only_the_socket_differs_from_the_installed_one`.
 ///
@@ -636,7 +650,14 @@ pub fn record(
     });
     let unchanged = history.clone();
     let host = host.to_string();
-    if first && !same_places(installed, current) {
+    // the installed places are recorded too, whenever no entry names them: a run from a
+    // terminal may have made the history before the service first ran
+    let named = history.places.iter().any(|used| {
+        used.state_dir == installed.state_dir
+            && used.tart_home == installed.tart_home
+            && of_host(used, &host)
+    });
+    if !same_places(installed, current) && !named {
         // not used by this run: its home is read, never written
         let seen = found(&installed.tart_home, uid)?;
         let mut used = enter(&mut history, installed, seen, &host);
@@ -680,6 +701,45 @@ mod tests {
     }
 
     #[test]
+    fn should_record_the_installed_folder_when_another_run_made_the_history_first() {
+        // given: a run from a terminal made the history; the installed folder holds a floor of
+        // a session it does not name
+        let dir = ok(mayfly_testkit_shared::world::private_tempdir());
+        let places_of = |tart_home: &str| Whereabouts {
+            state_dir: dir.path().join("state"),
+            tart_home: dir.path().join(tart_home),
+            socket: dir.path().join("socket"),
+        };
+        for folder in ["user", "terminal", "installed", "edited"] {
+            ok(std::fs::create_dir(dir.path().join(folder)));
+        }
+        let user = dir.path().join("user");
+        let host = ok(HostId::new("h1"));
+        let terminal = places_of("terminal");
+        let (installed, edited) = (places_of("installed"), places_of("edited"));
+        let writing = ok(runtime().block_on(lock(&user)));
+        ok(record(&writing, &user, uid(), &terminal, &terminal, &host));
+        ok(std::fs::write(
+            installed.tart_home.join("mayfly-epoch-floor.json"),
+            r#"{"v":1,"epoch":4}"#,
+        ));
+
+        // when: the service's first run, with `tart_home` edited since the install
+        ok(record(&writing, &user, uid(), &installed, &edited, &host));
+
+        // then
+        let history = ok(read(&user, uid())).unwrap_or_default();
+        let named: Vec<_> = history.places.iter().map(|used| &used.tart_home).collect();
+        assert!(named.contains(&&installed.tart_home), "{named:?}");
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        ok(tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build())
+    }
+
+    #[test]
     fn should_call_a_folder_mounted_when_its_parent_is_on_another_device() {
         // given
         let (volume, root) = (7, 1);
@@ -719,6 +779,38 @@ mod tests {
 
         // then
         assert_eq!(floors, [Some(Epoch::new(5)), None]);
+    }
+
+    #[test]
+    fn should_say_a_folder_held_a_floor_when_it_is_of_its_journal_and_host() {
+        // given: one entry with a floor, of the journal in /a on host h
+        let used = Used {
+            state_dir: PathBuf::from("/a"),
+            tart_home: PathBuf::from("/t"),
+            socket: PathBuf::from("/s"),
+            host_id: Some("h".to_owned()),
+            home: None,
+            floor: Some(Epoch::new(3)),
+            more: Map::new(),
+        };
+        let history = History {
+            v: VERSION,
+            places: vec![used],
+            ..History::default()
+        };
+
+        // when
+        let asked = [
+            ("/a", "/t", Some("h")),
+            ("/a", "/t", None),
+            ("/a", "/t", Some("other")),
+            ("/b", "/t", Some("h")),
+            ("/a", "/u", Some("h")),
+        ]
+        .map(|(state, home, host)| held(&history, Path::new(state), Path::new(home), host));
+
+        // then
+        assert_eq!(asked, [true, true, false, false, false]);
     }
 
     #[test]

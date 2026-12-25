@@ -553,6 +553,7 @@ max_running = {max_running}
         let mut command = cleared(assert_cmd::cargo::cargo_bin("mayflyd"));
         command
             .env("PATH", self.path("bin"))
+            .env("HOME", self.path("home"))
             .arg("--config")
             .arg(self.config())
             .arg("--guest-launchers")

@@ -44,7 +44,7 @@ pub struct Plist {
     /// Where the job's stderr, the daemon's log, goes.
     pub log: PathBuf,
     /// The places the service is installed for: `mayflyd` starts nothing when its
-    /// configuration gives others.
+    /// configuration gives another state directory.
     pub installed: Whereabouts,
 }
 

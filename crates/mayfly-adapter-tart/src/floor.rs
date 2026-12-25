@@ -47,6 +47,9 @@ use crate::process::blocking::blocking;
 /// The file's name under `TART_HOME`.
 pub const FLOOR_FILE_NAME: &str = "mayfly-epoch-floor.json";
 
+/// The name of the mark under the state directory's `images/`: the same format as the home's.
+const MARK_FILE_NAME: &str = "epoch-floor.json";
+
 /// The file's format version.
 const VERSION: u32 = 1;
 
@@ -191,6 +194,19 @@ impl FloorFile {
             seen: std::sync::Mutex::new(None),
             unread: AtomicBool::new(false),
             unwritten: AtomicBool::new(false),
+        }
+    }
+
+    /// The mark of the journal in `state_dir`: the highest floor any of its runs has entered,
+    /// whatever its Tart folder or kind, kept beside the base records. A start takes it where
+    /// it is higher than the home's file, so a number is not minted again after the journal is
+    /// restored and the folder left (ADR 0095's proposed amendment; `formal/recovery.qnt`'s
+    /// `mark`).
+    #[must_use]
+    pub fn in_state(state_dir: &Path) -> Self {
+        Self {
+            path: state_dir.join("images").join(MARK_FILE_NAME),
+            ..Self::in_home(state_dir)
         }
     }
 

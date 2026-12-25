@@ -369,6 +369,8 @@ fn write_record(path: &Path, record: &Record) -> Result<(), Unreadable> {
 pub struct BaseRecords {
     path: PathBuf,
     write: Mutex<()>,
+    /// The switch still to be made ([`BaseRecords::switch_to`]).
+    switch: Mutex<Option<(Option<String>, PathBuf)>>,
     admission: Arc<AsyncMutex<()>>,
     held: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     /// Set once another folder has this record's home id (`Homes::new`).
@@ -396,6 +398,7 @@ impl BaseRecords {
         Self {
             path,
             write: Mutex::new(()),
+            switch: Mutex::new(None),
             admission: Arc::default(),
             held: Mutex::new(BTreeMap::new()),
             keep_clone_disks: AtomicBool::new(false),
@@ -440,9 +443,84 @@ impl BaseRecords {
     /// The record as it is on disk; empty when there is none.
     ///
     /// # Errors
-    /// [`Unreadable`]: it cannot be read, is too large, does not parse or is of another version.
+    /// [`Unreadable`]: it cannot be read, is too large, does not parse or is of another version,
+    /// or a switch asked for ([`BaseRecords::switch_to`]) still cannot be made.
     pub fn read(&self) -> Result<Record, Unreadable> {
+        self.settle()?;
+        self.load()
+    }
+
+    /// Makes the working record that of the `TART_HOME` at `tart_home` ([`BaseRecords::use_home`]),
+    /// and holds the record until that is done: while it cannot be, every read and update is
+    /// [`Unreadable`], as for a record that does not read, and each tries again. So no listing
+    /// of this folder can forget the bases of another. Pinned by
+    /// `tests::should_hold_the_record_when_the_switch_cannot_be_made`.
+    ///
+    /// # Errors
+    /// [`Unreadable`]: it could not be made now.
+    pub fn switch_to(&self, home: Option<&str>, tart_home: &Path) -> Result<(), Unreadable> {
+        *lock(&self.switch) = Some((home.map(str::to_owned), tart_home.to_path_buf()));
+        self.settle()
+    }
+
+    fn settle(&self) -> Result<(), Unreadable> {
+        let mut switch = lock(&self.switch);
+        if let Some((home, tart_home)) = switch.as_ref() {
+            self.use_home(home.as_deref(), tart_home)?;
+            *switch = None;
+        }
+        Ok(())
+    }
+
+    fn load(&self) -> Result<Record, Unreadable> {
         Ok(read_at(&self.path)?.unwrap_or_default())
+    }
+
+    /// The records set aside for other homes that hold a base, each with its home id and file,
+    /// in the order of the ids; one that does not read counts as holding one. Pinned by
+    /// `tests::should_list_the_records_set_aside_when_they_hold_bases`.
+    ///
+    /// # Errors
+    /// [`Unreadable`]: their directory cannot be listed.
+    pub fn others(&self) -> Result<Vec<(String, PathBuf)>, Unreadable> {
+        let mut others = self.set_aside_ids()?;
+        others.retain(|(_, path)| {
+            read_at(path).map_or(true, |record| record.is_some_and(|r| !r.bases.is_empty()))
+        });
+        Ok(others)
+    }
+
+    /// Every record set aside, with or without a base, each with its home id and file, in the
+    /// order of the ids: a folder a run used is known by its id even when its record is empty.
+    /// Pinned by `tests::should_list_the_records_set_aside_when_they_hold_bases`.
+    ///
+    /// # Errors
+    /// [`Unreadable`]: their directory cannot be listed.
+    pub fn set_aside_ids(&self) -> Result<Vec<(String, PathBuf)>, Unreadable> {
+        let Some(stem) = self.path.file_stem().and_then(|s| s.to_str()) else {
+            return Err(Unreadable);
+        };
+        let entries = match fs::read_dir(self.dir()) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(_) => return Err(Unreadable),
+        };
+        let mut others = Vec::new();
+        for entry in entries {
+            let path = entry.map_err(|_| Unreadable)?.path();
+            let id = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix(stem)?.strip_prefix('.'))
+                .and_then(|name| name.strip_suffix(".json"))
+                .filter(|id| home_id(id))
+                .map(str::to_owned);
+            if let Some(id) = id {
+                others.push((id, path));
+            }
+        }
+        others.sort();
+        Ok(others)
     }
 
     /// The records of the home `id` set aside, as a registry of their own: what a provider
@@ -480,7 +558,7 @@ impl BaseRecords {
     /// is no id.
     pub fn use_home(&self, home: Option<&str>, tart_home: &Path) -> Result<(), Unreadable> {
         let _writer = lock(&self.write);
-        let mut record = self.read()?;
+        let mut record = self.load()?;
         let other = record
             .home
             .clone()
@@ -527,8 +605,9 @@ impl BaseRecords {
     /// # Errors
     /// [`Unreadable`]: it could not be read or written; nothing was changed on disk.
     pub fn update<T>(&self, change: impl FnOnce(&mut Record) -> T) -> Result<T, Unreadable> {
+        self.settle()?;
         let _writer = lock(&self.write);
-        let mut record = self.read()?;
+        let mut record = self.load()?;
         let out = change(&mut record);
         write_record(&self.path, &record)?;
         Ok(out)
@@ -683,6 +762,54 @@ mod tests {
         records
             .update(|r| r.put_base(name, entry()))
             .expect("write");
+    }
+
+    #[test]
+    fn should_list_the_records_set_aside_when_they_hold_bases() {
+        // given: home A's record aside with a base, B's in use, one aside without a base
+        let dir = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
+        let records = BaseRecords::open(dir.path().join("bases.json"));
+        records.use_home(Some(A), nowhere()).expect("A");
+        add(&records, "mfb-a");
+        records.use_home(Some(B), nowhere()).expect("B");
+        add(&records, "mfb-b");
+        let empty = "0000000000000000000000000000000e";
+        let aside = records.aside(empty).expect("a path");
+        write_record(&aside, &Record::default()).expect("no base");
+
+        // when
+        let others = records.others().expect("listed");
+        let ids = records.set_aside_ids().expect("listed");
+
+        // then: both with a base and without are known by id, one holds evidence
+        let a = records.aside(A).expect("a path");
+        assert_eq!(others, [(A.to_owned(), a.clone())]);
+        assert_eq!(ids, [(A.to_owned(), a), (empty.to_owned(), aside)]);
+    }
+
+    #[test]
+    fn should_hold_the_record_when_the_switch_cannot_be_made() {
+        // given: home A's record in use, and home B's aside damaged
+        let dir = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
+        let records = BaseRecords::open(dir.path().join("bases.json"));
+        records.use_home(Some(A), nowhere()).expect("A");
+        add(&records, "mfb-a");
+        let aside = records.aside(B).expect("a path");
+        std::fs::write(&aside, "no registry").expect("damaged");
+
+        // when
+        let switched = records.switch_to(Some(B), nowhere());
+        let read = records.read().map(|_| ());
+        let updated = records.update(|_| ());
+        std::fs::remove_file(&aside).expect("mended");
+        let mended = names(&records);
+
+        // then: nothing was read or written as B's until it could be
+        assert_eq!(switched, Err(Unreadable));
+        assert_eq!(read, Err(Unreadable));
+        assert_eq!(updated, Err(Unreadable));
+        assert!(mended.is_empty(), "{mended:?}");
+        assert!(records.aside(A).expect("a path").exists());
     }
 
     #[test]

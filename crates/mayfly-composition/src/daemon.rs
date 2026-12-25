@@ -316,9 +316,10 @@ pub struct Options {
     /// binary; a test passes its own).
     pub env: PlatformEnv,
     /// The places `service install` wrote into the plist, when this run is the service's: a
-    /// configuration that resolves to another state directory or `TART_HOME` starts nothing
-    /// ([`DaemonError::Moved`]); another socket alone is served. Pinned by
-    /// `tests/daemon.rs::should_serve_the_configured_socket_when_only_the_socket_differs_from_the_installed_one`.
+    /// configuration that resolves to another state directory starts nothing
+    /// ([`DaemonError::Moved`]); another socket or `TART_HOME` is served. Pinned by
+    /// `tests/daemon.rs::should_serve_the_configured_socket_when_only_the_socket_differs_from_the_installed_one`
+    /// and `should_delete_the_finished_vm_of_the_former_folder_when_the_tart_home_changed`.
     pub installed: Option<Whereabouts>,
 }
 
@@ -410,8 +411,6 @@ pub enum DaemonError {
     Images(mayfly_adapter_tart::ConfigError),
     /// Something the daemon needs at start could not be had, by name.
     Start(&'static str),
-    /// The base registry, in this folder, could not be made that of the `TART_HOME` in use.
-    BaseRegistry(PathBuf),
     /// A run's start-up failed.
     Startup(StartupError),
     /// The data plane did not enter the session the control plane opened.
@@ -426,25 +425,27 @@ pub enum DaemonError {
     Metrics(std::io::Error),
 }
 
-/// What to do about a missing floor. A folder that ever held one is never traded for another:
-/// the daemon would start on the old one and take this one's VMs as gone.
+/// What to do about a missing floor. No message names a command this build does not have.
 fn floor_advice(held: bool, before: Option<&Path>) -> String {
-    const MOVING: &str = "follow \"Moving the Tart folder\" in \
+    const MOVING: &str = "see \"Moving the Tart folder\" in \
         https://github.com/pzmi/mayfly/blob/main/doc/runbook.md";
     if held {
-        "This folder held a floor: mount its disk, or restore the file from a backup; do not \
-         change `[provider] tart_home`."
+        "This folder held a floor: mount its disk, or restore the file from a backup. If it was \
+         wiped for good, name another, empty folder in `[provider] tart_home`: mayfly starts \
+         there, but starts no new job while the wiped one is listed, and this version has no \
+         command to give it up."
             .to_owned()
     } else if let Some(before) = before {
         format!(
-            "`[provider] tart_home` was {} until now: put it back and {MOVING}.",
+            "`[provider] tart_home` was {}: put it back, start mayfly once, then name an \
+             empty folder ({MOVING}).",
             before.display()
         )
     } else {
         format!(
             "If this folder has been used before, mount its disk or restore the file from a \
-             backup, and do not change `[provider] tart_home`. Only if you have just edited it: \
-             put the old value back and {MOVING}."
+             backup. If you have just edited `[provider] tart_home`: put the old value back, \
+             start mayfly once, then edit it again ({MOVING})."
         )
     }
 }
@@ -470,7 +471,6 @@ impl DaemonError {
             | Self::Launchers(_)
             | Self::Images(_)
             | Self::Start(_)
-            | Self::BaseRegistry(_)
             | Self::Startup(_)
             | Self::Session(_)
             | Self::SessionLost => exit_code::FAILED,
@@ -508,7 +508,6 @@ impl DaemonError {
             },
             Self::FloorMissing { .. }
             | Self::Start(_)
-            | Self::BaseRegistry(_)
             | Self::Startup(_)
             | Self::Session(_)
             | Self::SessionLost
@@ -554,7 +553,7 @@ impl std::fmt::Display for DaemonError {
                 before,
             } => write!(
                 f,
-                "the epoch floor {} is missing but this host holds mayfly's {evidence}. {} A floor that \
+                "the epoch floor {} is missing, though this host shows mayfly's earlier work ({evidence}). {} A floor that \
                  is lost must be restored from a backup: beside a journal restored from one, a \
                  lower epoch could be minted that a VM already saw (ADR 0026)",
                 path.display(),
@@ -568,11 +567,6 @@ impl std::fmt::Display for DaemonError {
             ),
             Self::Images(e) => write!(f, "the image store refused to start: {e:?}"),
             Self::Start(what) => write!(f, "cannot start: {what}"),
-            Self::BaseRegistry(dir) => write!(
-                f,
-                "cannot start: the record of the images in {} could not be made that of this Tart folder. Check that bases.json and each bases.<id>.json there can be read and written and that the disk is not full; move aside one that does not parse; mayfly then knows nothing of the bases it recorded, and neither uses nor rebuilds them until you delete their mfb-* VMs by hand",
-                dir.display()
-            ),
             Self::Startup(e) => write!(f, "start-up failed: {e}"),
             Self::Session(why) => write!(f, "the data plane did not enter the session: {why}"),
             Self::Socket(e) => e.fmt(f),
@@ -819,50 +813,84 @@ fn vm_shape(config: &Config) -> VmShape {
     }
 }
 
-/// What the base registry holds that a floor in the `TART_HOME` at `tart_home` must go with,
-/// if anything: what `ours_without_floor` and `service install` both refuse on. It is the record
-/// in use, whatever folder it names, and the one set aside for this folder, which a move away
-/// and back leaves there. Other folders' records set aside say nothing of this one. Pinned by
-/// `tests/daemon.rs::should_refuse_a_former_folder_without_its_floor_when_its_own_record_has_bases`
-/// and `should_start_in_an_empty_folder_when_only_another_homes_record_has_bases`.
-pub(crate) fn recorded_bases(bases: &BaseRecords, tart_home: &Path) -> Option<String> {
-    let own = places::home_id(tart_home, crate::trusted_file::effective_uid())
-        .map_or(Ok(None), |id| bases.set_aside(&id));
-    let (Ok(used), Ok(own)) = (bases.read(), own) else {
+/// What says that the `TART_HOME` at `tart_home` may not be used without its floor file, if
+/// anything does: what `ours_without_floor` and `service install` both refuse on (ADR 0026, ADR
+/// 0087; `formal/recovery.qnt`'s `mayStartWithoutItsFloor`, the VM listing apart).
+///
+/// - The history has seen a floor in this very folder: an unmounted disk leaves an empty folder
+///   at its path.
+/// - This folder has a record of bases of its own (the one in use when it names this folder or
+///   none, and the one set aside for it).
+/// - No floor in the history stands in, and the registry records another folder's bases: that
+///   folder is forgotten, and its VMs would be recorded as gone.
+///
+/// Pinned by
+/// `tests/daemon.rs::should_refuse_a_former_folder_without_its_floor_when_its_own_record_has_bases`,
+/// `should_start_in_an_empty_folder_when_another_folders_record_has_bases`,
+/// `should_refuse_a_folder_that_held_a_floor_when_it_is_empty_and_lost_its_floor` and
+/// `should_refuse_an_empty_folder_when_the_history_is_lost_and_another_folder_has_bases`.
+pub(crate) fn recorded_bases(
+    bases: &BaseRecords,
+    tart_home: &Path,
+    history: Option<&places::History>,
+    state_dir: &Path,
+    host: Option<&str>,
+) -> Option<String> {
+    let id = places::home_id(tart_home, crate::trusted_file::effective_uid());
+    let own = id.as_deref().map_or(Ok(None), |id| bases.set_aside(id));
+    let (Ok(used), Ok(own), Ok(mut others)) = (bases.read(), own, bases.others()) else {
         return Some("the base registry does not read".to_owned());
     };
-    let recorded = used.bases.len() + own.map_or(0, |record| record.bases.len());
-    (recorded > 0).then(|| format!("{recorded} recorded base(s)"))
-}
-
-/// Makes the base registry that of the `TART_HOME` in use, before anything reads it. A registry
-/// that does not read is left to the image store, which fails closed on it; any other failure
-/// stops the start, since this run's listing would forget another home's records. Pinned by
-/// `tests/daemon.rs::should_keep_each_homes_bases_when_the_tart_home_is_changed_and_changed_back`.
-fn use_bases_of(bases: &BaseRecords, tart_home: &Path) -> Result<(), DaemonError> {
-    let id = places::home_id(tart_home, crate::trusted_file::effective_uid());
-    match bases.use_home(id.as_deref(), tart_home) {
-        Err(_) if bases.read().is_ok() => Err(DaemonError::BaseRegistry(bases.dir().to_path_buf())),
-        _ => Ok(()),
+    others.retain(|(other, _)| Some(other) != id.as_ref());
+    let here = used.home.is_none() || used.home == id;
+    let noted = history
+        .zip(host)
+        .and_then(|(history, host)| places::highest_floor(history, state_dir, host));
+    let mut recorded = own.map_or(0, |record| record.bases.len());
+    if here || noted.is_none() {
+        recorded += used.bases.len();
+    }
+    if recorded > 0 {
+        Some(format!("{recorded} recorded base(s)"))
+    } else if history.is_some_and(|history| places::held(history, state_dir, tart_home, host)) {
+        Some("record of an earlier floor in this folder".to_owned())
+    } else if noted.is_none() && !others.is_empty() {
+        Some("record of another Tart folder's bases".to_owned())
+    } else {
+        None
     }
 }
 
+/// Makes the base registry that of the `TART_HOME` in use, before anything reads it. When it
+/// cannot be switched now it is held as one that does not read ([`BaseRecords::switch_to`]): the
+/// image listing fails and recovery waits, finished VMs are still deleted, `doctor` names it
+/// and the switch is tried again. Pinned by
+/// `tests/daemon.rs::should_keep_each_homes_bases_when_the_tart_home_is_changed_and_changed_back`
+/// and `should_hold_the_images_when_the_registry_cannot_be_switched`.
+fn use_bases_of(bases: &BaseRecords, tart_home: &Path) {
+    let id = places::home_id(tart_home, crate::trusted_file::effective_uid());
+    if bases.switch_to(id.as_deref(), tart_home).is_err() {
+        tracing::warn!(registry = %bases.dir().display(), "base_registry_not_switched");
+    }
+}
+
+/// The service's history of places; none when there is none or it does not read. A terminal run
+/// and `--role data` read it as the service does.
+fn service_history(options: &Options) -> Option<places::History> {
+    options.env.home.as_deref().and_then(|user| {
+        places::read(user, crate::trusted_file::effective_uid())
+            .ok()
+            .flatten()
+    })
+}
+
 /// What the service's history says of a missing floor: whether it has seen one in `home`, and
-/// if not, the last other `TART_HOME` it has for `state_dir`. A run from a terminal keeps no
-/// history, and one that does not read says nothing. For a message only. Pinned by
+/// if not, the last other `TART_HOME` it has for `state_dir`. One that does not read says
+/// nothing. For a message only. Pinned by
 /// `tests/daemon.rs::should_not_name_an_older_folder_when_this_one_held_a_floor` and
 /// `should_name_the_folder_before_when_no_session_ran_in_this_one`.
 fn floor_history(options: &Options, state_dir: &Path, home: &Path) -> (bool, Option<PathBuf>) {
-    let history = options
-        .installed
-        .as_ref()
-        .and(options.env.home.as_deref())
-        .and_then(|user| {
-            places::read(user, crate::trusted_file::effective_uid())
-                .ok()
-                .flatten()
-        });
-    let Some(history) = history else {
+    let Some(history) = service_history(options) else {
         return (false, None);
     };
     let ours = || {
@@ -881,11 +909,11 @@ fn floor_history(options: &Options, state_dir: &Path, home: &Path) -> (bool, Opt
 }
 
 /// The highest floor the service's history has seen for this journal and host, in any home; zero
-/// for a terminal run. The data plane starts no lower, so a `TART_HOME` whose floor file is older
+/// with no history. Every kind of run reads it. The data plane starts no lower, so a `TART_HOME` whose floor file is older
 /// than the last session, or absent, does not let an earlier session's frames run again (I17).
 /// Pinned by `tests/daemon.rs::should_start_at_the_noted_floor_when_the_floor_file_is_behind_it`.
 fn noted_floor(options: &Options, state_dir: &Path, host: &HostId) -> Result<Epoch, DaemonError> {
-    let Some(user) = options.installed.as_ref().and(options.env.home.as_deref()) else {
+    let Some(user) = options.env.home.as_deref() else {
         return Ok(Epoch::new(0));
     };
     let history =
@@ -900,45 +928,51 @@ fn noted_floor(options: &Options, state_dir: &Path, host: &HostId) -> Result<Epo
 /// `tests/daemon.rs::should_start_at_the_noted_floor_when_the_floor_file_is_behind_it`.
 fn below_floor(state_dir: &Path, tart_home: &Path) -> String {
     format!(
-        "the journal in {} is older than a session this host has run with {}: an older copy of the state directory was probably put back. This release has no command that ends it (OPS-08)",
-        state_dir.display(),
-        tart_home.display()
+        "the journal in {state} is older than a session this host has entered: the floor noted for {home}, for a former Tart folder or in {state}/images/epoch-floor.json is higher. An older copy of the state directory was probably put back. This release has no command that ends it (OPS-08)",
+        state = state_dir.display(),
+        home = tart_home.display()
     )
 }
 
-/// The service's records of the places it used, and what this run writes in them.
-struct Records {
+/// The records of the places used, and what this run writes in them. Every kind of run writes
+/// them, the service's, a terminal's and `--role data` alike: a home a run does not note is
+/// forgotten once `tart_home` changes again, and the VMs left there are read as gone
+/// (`formal/recovery.qnt`'s `noVmInAForgottenHome`).
+pub(crate) struct Records {
     home: PathBuf,
+    /// The places the service was installed for; `current` in a run that is not the service's.
     installed: Whereabouts,
     current: Whereabouts,
+    service: bool,
     host: HostId,
 }
 
 impl Records {
-    /// `None` for a terminal run, which keeps no records.
-    fn of(options: &Options, loaded: &Loaded, host: &HostId) -> Result<Option<Self>, DaemonError> {
-        let Some(installed) = &options.installed else {
-            return Ok(None);
-        };
-        let home = options
-            .env
-            .home
-            .clone()
-            .ok_or(DaemonError::Start("HOME, where the service's records are"))?;
-        Ok(Some(Self {
+    pub(crate) fn of(
+        options: &Options,
+        loaded: &Loaded,
+        host: &HostId,
+    ) -> Result<Self, DaemonError> {
+        let home = options.env.home.clone().ok_or(DaemonError::Start(
+            "HOME is not set, and a run notes the folders it uses under it: set HOME to the \
+             user's home directory and start again",
+        ))?;
+        let current = paths::whereabouts(
+            loaded.config.state_dir.as_deref(),
+            &loaded.places,
+            &options.env,
+        );
+        Ok(Self {
             home,
-            installed: installed.clone(),
-            current: paths::whereabouts(
-                loaded.config.state_dir.as_deref(),
-                &loaded.places,
-                &options.env,
-            ),
+            installed: options.installed.clone().unwrap_or_else(|| current.clone()),
+            current,
+            service: options.installed.is_some(),
             host: host.clone(),
-        }))
+        })
     }
 
     /// Notes where this run is, and the floor it finds there.
-    async fn note(&self) -> Result<(), HistoryError> {
+    pub(crate) async fn note(&self) -> Result<(), HistoryError> {
         let writing = places::lock(&self.home).await?;
         places::record(
             &writing,
@@ -951,13 +985,15 @@ impl Records {
     }
 }
 
-/// The service's run notes where it is before its data plane makes anything there.
-async fn note_places(records: Option<&Records>) -> Result<(), DaemonError> {
-    let Some(records) = records else {
-        return Ok(());
-    };
+/// A run notes where it is before its data plane makes anything there, and ends if it cannot.
+/// The service's run goes on over a failure that may end by itself, as launchd would leave it
+/// stopped, and makes no VM until the note succeeds ([`Unnoted`]). Pinned by
+/// `tests/daemon.rs::should_end_before_making_anything_when_a_terminal_run_cannot_note_its_home`.
+pub(crate) async fn note_places(records: &Records) -> Result<(), DaemonError> {
+    // in a folder the install does not name, the history is what keeps the named one listed
+    let moved = records.current.tart_home != records.installed.tart_home;
     match records.note().await {
-        Err(error) if error.may_go_on() => {
+        Err(error) if records.service && error.may_go_on() && !moved => {
             tracing::warn!(error = %error, "places_not_recorded");
             Ok(())
         }
@@ -1009,26 +1045,46 @@ impl Unnoted {
     }
 }
 
-/// The epoch floor of this process's data plane: the file in `TART_HOME` and then, in the
-/// service's run, the records. A floor the records do not take is held over ([`Unnoted`]) and
+/// The epoch floor of this process's data plane: the file in `TART_HOME`, the mark, and then
+/// the records of places. A floor the records do not take is held over ([`Unnoted`]) and
 /// noted again until they do. Pinned by
 /// `tests/daemon.rs::should_make_no_vm_until_the_floor_is_noted_when_the_records_cannot_be_written`.
-struct NotedFloor {
-    file: HomesFloor,
-    records: Option<Records>,
+pub(crate) struct NotedFloor {
+    pub(crate) file: HomesFloor,
+    records: Records,
     unnoted: Unnoted,
+    /// `--role data`, whose sink holds nothing: a floor the records do not take enters no
+    /// session.
+    refuses: bool,
+}
+
+impl NotedFloor {
+    /// The floor of `--role data`.
+    pub(crate) fn refusing(file: HomesFloor, records: Records) -> Self {
+        Self {
+            file,
+            records,
+            unnoted: Unnoted::new(),
+            refuses: true,
+        }
+    }
+
+    /// The records, to be noted before a session is asked for.
+    pub(crate) fn records(&self) -> &Records {
+        &self.records
+    }
 }
 
 impl FloorStore for NotedFloor {
     async fn raise(&self, epoch: Epoch) -> Result<(), FloorFailed> {
         self.file.raise(epoch).await?;
-        let Some(records) = &self.records else {
-            return Ok(());
-        };
-        match records.note().await {
+        match self.records.note().await {
             Ok(()) => self.unnoted.lift(),
             Err(error) => {
                 tracing::warn!(error = %error, "floor_not_noted");
+                if self.refuses {
+                    return Err(FloorFailed);
+                }
                 self.unnoted.hold(&error);
             }
         }
@@ -1043,13 +1099,9 @@ impl FloorStore for NotedFloor {
 /// Pinned by
 /// `tests/daemon.rs::should_refuse_to_start_when_the_floor_is_missing_beside_our_vms` and
 /// `tests/daemon.rs::should_start_and_report_nothing_when_a_leftover_vm_vanishes_between_list_and_get`.
-async fn ours_without_floor(
-    bases: &BaseRecords,
-    tart_home: &Path,
-    provider: &TartProvider,
-) -> Option<String> {
-    if let Some(evidence) = recorded_bases(bases, tart_home) {
-        return Some(evidence);
+async fn ours_without_floor(provider: &TartProvider, recorded: Option<String>) -> Option<String> {
+    if recorded.is_some() {
+        return recorded;
     }
     match mayfly_data::VmProvider::inventory(provider).await {
         Inventory::Incomplete { .. } => Some("the VM listing is incomplete".to_owned()),
@@ -1174,7 +1226,10 @@ pub(crate) async fn data_plane(
     private_dir(&tart.tart_home)?;
     private_dir(&tart.shims)?;
     private_dir(&state_dir.join("diagnostics"))?;
+    private_dir(&state_dir.join("images"))?;
     let floor = FloorFile::in_home(&tart.tart_home);
+    let mark = FloorFile::in_state(state_dir);
+    let marked = mark.stored().map_err(DaemonError::Floor)?;
     let bases = Arc::new(BaseRecords::open(
         state_dir.join("images").join("bases.json"),
     ));
@@ -1182,7 +1237,14 @@ pub(crate) async fn data_plane(
     let floor_epoch = match floor.stored().map_err(DaemonError::Floor)? {
         Some(epoch) => epoch,
         None => {
-            if let Some(evidence) = ours_without_floor(&bases, &tart.tart_home, &view.0).await {
+            let recorded = recorded_bases(
+                &bases,
+                &tart.tart_home,
+                service_history(options).as_ref(),
+                state_dir,
+                Some(&host.to_string()),
+            );
+            if let Some(evidence) = ours_without_floor(&view.0, recorded).await {
                 let (held, before) = floor_history(options, state_dir, &tart.tart_home);
                 return Err(DaemonError::FloorMissing {
                     path: floor.path().to_path_buf(),
@@ -1194,12 +1256,15 @@ pub(crate) async fn data_plane(
             Epoch::new(0)
         }
     };
-    let floor_epoch = floor_epoch.max(noted_floor(options, state_dir, host)?);
-    use_bases_of(&bases, &tart.tart_home)?;
+    let floor_epoch = floor_epoch
+        .max(noted_floor(options, state_dir, host)?)
+        .max(marked.unwrap_or(Epoch::new(0)));
+    use_bases_of(&bases, &tart.tart_home);
     let manifests = RegistryManifests::with_realm_hosts(images.realm_hosts.clone())
         .map_err(|_| DaemonError::Start("the registry client's TLS setup"))?;
     // the homes first: a home whose id two folders share may not forget a clone's disk
-    let (homes, unknown) = tart_homes(options, state_dir, &tart, &bases, host)?;
+    let (homes, unknown, forgotten) = tart_homes(options, state_dir, &tart, &bases, host)?;
+    let floor_epoch = floor_epoch.max(homes.older_floor().await);
     let store = TartImageStore::new(
         tart.clone(),
         ImageConfig {
@@ -1267,13 +1332,18 @@ pub(crate) async fn data_plane(
     .map_err(|_| DaemonError::Start("a probe of the host"))?;
     let floor = HomesFloor {
         file: floor,
+        mark,
         homes: Arc::clone(&homes),
     };
     Ok(DataPlaneParts {
         exec,
         floor,
         boot_id,
-        folders: TartFolders { homes, unknown },
+        folders: TartFolders {
+            homes,
+            unknown,
+            forgotten,
+        },
     })
 }
 
@@ -1290,19 +1360,30 @@ pub struct TartFolders {
     homes: Arc<Homes>,
     /// Folders used before that recorded no id, so nothing is done with them.
     unknown: Vec<PathBuf>,
+    /// The base records of folders the history no longer lists, each listed as an unread home.
+    forgotten: Vec<(PathBuf, String)>,
 }
 
 impl TartFolders {
     /// What is wrong with them; `started` says that the run finished starting.
     pub(crate) fn problems(&self, started: bool) -> Vec<crate::operator::wire::TartFolderProblem> {
-        crate::tart_folders::problems(&self.homes.report(), &self.unknown, started)
+        crate::tart_folders::problems(
+            &self.homes.report(),
+            &self.unknown,
+            &self.forgotten,
+            started,
+        )
     }
 }
 
-/// The floor file of the `TART_HOME` in use, and word of each floor to the other homes, which
-/// get it in their own files before anything is done there.
+/// The floor file of the `TART_HOME` in use and then the mark in the state directory, so that a
+/// session is entered only above both, and word of each floor to the other homes, which get it
+/// in their own files before anything is done there. Pinned by
+/// `tests/daemon.rs::should_enter_no_session_when_the_mark_cannot_be_written` and
+/// `should_stay_in_safe_mode_when_the_journal_is_behind_the_mark`.
 pub(crate) struct HomesFloor {
     file: FloorFile,
+    mark: FloorFile,
     homes: Arc<Homes>,
 }
 
@@ -1314,27 +1395,60 @@ impl std::ops::Deref for HomesFloor {
     }
 }
 
+impl HomesFloor {
+    /// [`FloorFile::check`] of the home's file and of the mark, both asked before a session is:
+    /// one that cannot be raised would have a run recorded and an epoch minted at every retry.
+    /// The floor is the home's. Pinned by
+    /// `daemon::tests::should_ask_for_no_session_when_the_mark_is_away`.
+    pub(crate) async fn check(&self) -> Result<Option<Epoch>, FloorFailed> {
+        check_both(&self.file, &self.mark).await
+    }
+
+    /// [`Homes::ahead`] of this process's homes.
+    pub(crate) fn ahead(&self) -> watch::Receiver<u64> {
+        self.homes.ahead()
+    }
+}
+
+/// The floor of `file`, once `mark` reads too.
+async fn check_both(file: &FloorFile, mark: &FloorFile) -> Result<Option<Epoch>, FloorFailed> {
+    let stored = file.check().await?;
+    mark.check().await?;
+    Ok(stored)
+}
+
 impl FloorStore for HomesFloor {
     async fn raise(&self, epoch: Epoch) -> Result<(), FloorFailed> {
         self.file.raise(epoch).await?;
+        self.mark.raise(epoch).await?;
         self.homes.floor_raised(epoch);
         Ok(())
     }
 }
 
+/// [`Homes`], the folders known by name alone, and the forgotten records with their home ids.
+type KnownHomes = (Arc<Homes>, Vec<PathBuf>, Vec<(PathBuf, String)>);
+
 /// The `TART_HOME` in use and the others the service's records have for this journal and host,
 /// where VMs mayfly made may still be (ADR 0095 decision 10). All share the shim directory. A run
-/// from a terminal reads the same records, and writes none: with one home only it would read a VM
+/// from a terminal reads the same records, and notes itself in them: with one home only it would read a VM
 /// in another as absent. Pinned by
 /// `tests/daemon.rs::should_keep_the_former_folder_listed_when_mayflyd_is_run_from_a_terminal` and
 /// `tests/daemon.rs::should_delete_the_finished_vm_of_the_former_folder_when_the_tart_home_changed`.
+///
+/// A base record set aside for a folder that is neither the one in use nor listed here, or the
+/// record in use while it still names such a folder (it could not be switched), is of a
+/// former folder the history forgot, with a base in it or none: the id alone says that a run
+/// used it, and the VMs of a base since removed may be there (it was lost): it is listed as a folder that cannot be read,
+/// so nothing is read as absent and no job starts. Pinned by
+/// `tests/daemon.rs::should_start_no_job_when_a_record_is_of_a_folder_the_history_forgot`.
 fn tart_homes(
     options: &Options,
     state_dir: &Path,
     tart: &TartConfig,
     bases: &Arc<BaseRecords>,
     host: &HostId,
-) -> Result<(Arc<Homes>, Vec<PathBuf>), DaemonError> {
+) -> Result<KnownHomes, DaemonError> {
     let history = match options.env.home.as_deref() {
         Some(user) => places::read(user, crate::trusted_file::effective_uid())
             .map_err(DaemonError::History)?,
@@ -1347,6 +1461,27 @@ fn tart_homes(
         id: used.current.clone(),
         provider: TartProvider::new(tart.clone(), Arc::clone(bases)),
     };
+    let in_use = places::home_id(&tart.tart_home, crate::trusted_file::effective_uid());
+    let listed = |id: &String| {
+        Some(id) == in_use.as_ref()
+            || Some(id) == used.current.as_ref()
+            || used.older.iter().any(|(_, older)| older == id)
+    };
+    // a directory that cannot be listed holds the images back already, as a registry that does
+    // not read
+    let unswitched = bases
+        .read()
+        .ok()
+        .and_then(|record| record.home)
+        .map(|id| (id, state_dir.join("images").join("bases.json")));
+    let forgotten: Vec<(PathBuf, String)> = bases
+        .set_aside_ids()
+        .unwrap_or_default()
+        .into_iter()
+        .chain(unswitched)
+        .filter(|(id, _)| !listed(id))
+        .map(|(id, record)| (record, id))
+        .collect();
     let older = used
         .older
         .into_iter()
@@ -1369,19 +1504,28 @@ fn tart_homes(
                 provider: TartProvider::new(config, records),
             }
         })
-        .chain(used.unrecorded.into_iter().map(|tart_home| {
-            // listed so that nothing is read as absent; never read, its id being unknown
-            let config = TartConfig {
-                tart_home,
-                ..tart.clone()
-            };
-            Home {
-                id: None,
-                provider: TartProvider::new(config, Arc::clone(bases)),
-            }
-        }))
+        .chain(
+            used.unrecorded
+                .into_iter()
+                .chain(forgotten.iter().map(|(record, _)| record.clone()))
+                .map(|tart_home| {
+                    // listed so that nothing is read as absent; never read, its id being unknown
+                    let config = TartConfig {
+                        tart_home,
+                        ..tart.clone()
+                    };
+                    Home {
+                        id: None,
+                        provider: TartProvider::new(config, Arc::clone(bases)),
+                    }
+                }),
+        )
         .collect();
-    Ok((Arc::new(Homes::new(current, older)), used.unknown))
+    Ok((
+        Arc::new(Homes::new(current, older)),
+        used.unknown,
+        forgotten,
+    ))
 }
 
 /// How long each call into a guest may take, at most. A read's ends `mayfly_data::ANSWER_MARGIN` before
@@ -1736,7 +1880,8 @@ pub(crate) fn prepared(options: &Options) -> Result<Loaded, DaemonError> {
             &loaded.places,
             &options.env,
         );
-        if !paths::same_places(&configured, installed) {
+        // another `tart_home` starts: the folders on record are listed beside it
+        if configured.state_dir != installed.state_dir {
             return Err(DaemonError::Moved {
                 config: options.config.clone(),
                 installed: Box::new(installed.clone()),
@@ -1807,7 +1952,7 @@ async fn run_control_plane(
     let journal_path = state_dir.join("journal.db");
     let host = host_id(state_dir, &journal_path).map_err(DaemonError::Identity)?;
     // the service's run notes where it is before its data plane makes anything there
-    note_places(Records::of(&options, &loaded, &host)?.as_ref()).await?;
+    note_places(&Records::of(&options, &loaded, &host)?).await?;
     let secrets = UriSecretProvider::from_process(
         std::slice::from_ref(&config.github.private_key),
         mayfly_adapter_secrets::DEFAULT_DEADLINE,
@@ -1842,6 +1987,7 @@ async fn run_control_plane(
                     file: floor,
                     records: Records::of(&options, &loaded, &host)?,
                     unnoted: unnoted.clone(),
+                    refuses: false,
                 }),
                 cut: &seams.cut,
             };
@@ -2225,9 +2371,10 @@ impl Daemon<'_> {
             .map_err(|e| DaemonError::Session(e.to_string()))?;
         let (clock, at) = (exec.ports().clock, exec.session_clock());
         self.begin(opened.epoch, &cp_directives).await;
+        let (ahead, epoch) = (floor.file.ahead(), opened.epoch);
         let data = async move {
-            let (mut source, sink) = (Cuttable::new(dp_directives, cut.clone()), dp_observations);
-            exec.serve(&mut source, &sink).await
+            let (source, sink) = (Cuttable::new(dp_directives, cut.clone()), dp_observations);
+            crate::data_role::serve_below(exec, source, &sink, ahead, epoch).await
         };
         let control = self.control_plane(
             Session {
@@ -2239,7 +2386,7 @@ impl Daemon<'_> {
                 version: opened.accepted_version,
                 directives: cp_directives,
                 observations: cp_observations,
-                records: floor.records.as_ref(),
+                records: Some(floor.records()),
             },
             shutdown,
             graceful,
@@ -3294,6 +3441,26 @@ mod tests {
             .pool_terms
             .get(&lin)
             .map(|t| t.open)
+    }
+
+    #[tokio::test]
+    async fn should_ask_for_no_session_when_the_mark_is_away() {
+        // given: a home's floor and a mark, both raised by this process
+        let dir = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("images")).expect("the images folder");
+        let file = FloorFile::in_home(dir.path());
+        let mark = FloorFile::in_state(dir.path());
+        file.raise(Epoch::new(3)).await.expect("the home's floor");
+        mark.raise(Epoch::new(3)).await.expect("the mark");
+        let both = check_both(&file, &mark).await.expect("both read");
+
+        // when
+        std::fs::remove_file(mark.path()).expect("the mark goes away");
+        let without = check_both(&file, &mark).await;
+
+        // then: the check that comes before a session is asked for fails
+        assert_eq!(both, Some(Epoch::new(3)));
+        assert!(without.is_err());
     }
 
     #[test]

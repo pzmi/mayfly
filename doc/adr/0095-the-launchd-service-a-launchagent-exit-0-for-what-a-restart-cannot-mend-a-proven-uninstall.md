@@ -139,7 +139,8 @@ process group. A VM's `tart run` runs under its shim in the shim's own session (
     a newer format is a proven refusal that says what ends it. So the record of decision 8 is no
     longer the only file of the service there.
 
-    **Until each other case lands, what OPS-01 built stands:** the plist names the places. Install writes
+    **Until each other case lands, what OPS-01 built stands** (an edited `tart_home`: see the
+    proposed amendment of 2026-12-25 below)**:** the plist names the places. Install writes
     the state directory, `TART_HOME` and operator socket it resolved into the job's arguments:
     `--installed-state-dir`, `--installed-tart-home`, `--installed-socket`. A `mayflyd` given
     them starts nothing and writes nothing when its configuration resolves to another state
@@ -165,6 +166,7 @@ process group. A VM's `tart run` runs under its shim in the shim's own session (
   elsewhere is not seen here either.
 
 - **After an edit of a place and a restart, the service stays down and its VMs are unmanaged**
+  (for `tart_home`, see the proposed amendment of 2026-12-25)
   until someone puts the old values back and starts it, or runs install. `install --replace`
   then cannot ask the old daemon, so it needs the old values back first, or `--leave-vms`.
   Nothing alerts anyone (decision 3).
@@ -195,14 +197,59 @@ process group. A VM's `tart run` runs under its shim in the shim's own session (
 It extends ADR 0026 decision 2, which keeps the external epoch floor in `TART_HOME` alone. A full
 disk at the start still only warns, but no longer because nothing depends on the write. Built:
 
-- **A second source of the floor, in the service's run.** Its data plane starts at the highest
-  floor the history of places holds for this journal and host, in any home, so a journal behind
-  that floor is safe mode (`epoch_below_floor`) even where the file in `TART_HOME` is lower or
-  gone. A limitation: a terminal run and `--role data` note nothing there and start from no floor
-  of the history. Pinned by
-  `crates/mayfly-composition/tests/daemon.rs::should_start_at_the_noted_floor_when_the_floor_file_is_behind_it`.
-- **The note is tried before a session is entered.** A note that fails does not stop the run: the
-  session is entered all the same, as the floor file in `TART_HOME` holds its epoch, and the note
+- **Two more sources of the floor.** The mark, `images/epoch-floor.json` in the state directory,
+  is raised by every kind of run, a terminal run and `--role data` included: the file in
+  `TART_HOME`, then the mark, then the history. A mark that cannot be written fails the raise and
+  ends the run (`--role data` asks for no session while either file does not read), unlike the
+  history's note. A data plane starts at
+  the highest of the three, whichever home the history holds it for, and of the files of the
+  former homes it can read; a journal behind that is safe mode (`epoch_below_floor`). Every run
+  reads the history. A former home found ahead of the session while it runs ends the session, and
+  the next is entered above it. Pinned by
+  `crates/mayfly-composition/tests/daemon.rs::should_start_at_the_noted_floor_when_the_floor_file_is_behind_it`,
+  `should_start_at_the_noted_floor_when_mayflyd_is_run_from_a_terminal`,
+  `should_stay_in_safe_mode_when_the_journal_is_behind_the_mark`,
+  `should_enter_no_session_when_the_mark_cannot_be_written`,
+  `should_start_in_safe_mode_when_a_former_folder_is_ahead` and
+  `should_end_the_session_when_a_former_folder_comes_back_ahead_of_it`.
+- **An edited `tart_home` starts.** A home with no floor file is refused only when this host holds
+  something of mayfly's in it: a record of bases that names it or no home, or the history's floor
+  for that very path. With no floor in the history at all (a lost history, or a host that only an earlier
+  version ran from a terminal),
+  any recorded base refuses, another home's too. A service run with another `tart_home` than it
+  was installed for starts; `--installed-state-dir` alone still refuses. `service install
+  --replace` still asks the daemon of the old home for its VMs, and while the old folder reads it
+  names the drain and a restart, not `--leave-vms`; a replacement that needs no drain is planned
+  (OPS-01C). Pinned by
+  `crates/mayfly-composition/tests/service.rs::should_name_no_way_to_leave_vms_when_the_former_tart_folder_is_there`,
+  `crates/mayfly-composition/tests/daemon.rs::should_start_in_an_empty_folder_when_another_folders_record_has_bases`,
+  `should_refuse_a_former_folder_without_its_floor_when_its_own_record_has_bases`,
+  `should_refuse_a_folder_that_held_a_floor_when_it_is_empty_and_lost_its_floor` and
+  `should_refuse_an_empty_folder_when_the_history_is_lost_and_another_folder_has_bases`.
+- **Every run notes its home before it makes anything there** (the orchestrator's choice): the
+  service's, a terminal's and `--role data` alike, its path, its `mayfly-home-id` and its floor in
+  `places.json`, under the user's `~/Library/Application Support/mayfly` (made by a terminal run
+  too). A home that no run noted is forgotten at the next edit of `tart_home`, and its VMs are
+  then read as gone (`formal/recovery.qnt`: `noVmInAForgottenHome`, and its control
+  `runNotingNothingLosesItsHomeViolatesTest`). A terminal run or `--role data` that cannot write
+  the note ends; the service goes on over a failure that may mend, and holds as below. Nothing is
+  removed from the file: each state directory, host and home it has seen keeps an entry of some
+  hundred bytes, throwaway ones too. It has no size limit. Pinned by
+  `crates/mayfly-composition/tests/daemon.rs::should_list_every_folder_when_terminal_runs_used_three`,
+  `should_keep_a_terminal_runs_folder_listed_when_the_service_goes_back_from_it` and
+  `should_end_before_making_anything_when_a_terminal_run_cannot_note_its_home`. A run without
+  `HOME` is refused, as it has nowhere to note to.
+- **A forgotten home is listed as unread.** A base record set aside for a home that is neither in
+  use nor listed by the history (or the record in use, while it still names one), with a base in it or none, keeps the inventory incomplete and admission closed. Pinned by
+  `crates/mayfly-composition/tests/daemon.rs::should_start_no_job_when_a_record_is_of_a_folder_the_history_forgot`.
+- **Limits.** This version has no command to give up a former home that is gone for good: it holds
+  new jobs for as long as it is listed (planned with OPS-01C's commit 8). A folder lost together
+  with its record of bases and the history leaves no trace. A VM moved by hand into a folder
+  mayfly never worked in is read as gone. A build older than the mark does not raise it, so after
+  a downgrade it can be behind. Going back to a folder that has lost its floor file is not
+  modelled.
+- **The note is tried before a session is entered.** In the service's run a note that fails does
+  not stop it: the session is entered all the same, as the floor file in `TART_HOME` holds its epoch, and the note
   is retried.
 - **A hold until the floor is noted.** No VM is reserved, cloned, started, granted or launched,
   every scale set is told 0 and no image base is built; pulls, evictions and deletes go on. Pinned

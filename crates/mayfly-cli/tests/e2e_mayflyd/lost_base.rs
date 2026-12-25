@@ -387,7 +387,7 @@ fn resumed_and_ran(world: &World, earlier: &Waiting) -> Events {
 }
 
 #[test]
-fn should_run_again_on_a_new_tart_home_when_the_floor_is_copied_into_it() {
+fn should_run_again_on_a_new_tart_home_when_it_has_no_floor_file() {
     // given: a drained and stopped host, and its config edited to an empty folder
     let world = World::new(&setup(Flow::Direct, 1, ALLOWED));
     let reaped = Reaped(&world);
@@ -397,18 +397,11 @@ fn should_run_again_on_a_new_tart_home_when_the_floor_is_copied_into_it() {
     let _leash = world.new_tart_home(&new);
     world.move_tart_home(&new);
 
-    // when: it is started as it is, then with the floor copied over
-    let refused = world.start_unready();
-    let refused = refused.exited(world.budget.waits(), "the start refused");
-    let why = world.daemon_output();
-    let floor = "mayfly-epoch-floor.json";
-    std::fs::copy(old.join(floor), new.join(floor)).expect("the floor copied");
+    // when: it is started as it is
     let events = resumed_and_ran(&world, &ran);
 
-    // then: the first start was refused for the floor; with it, the base was recorded lost,
-    // built again in the new folder, and a job ran; the old folder kept its base
-    assert_eq!(refused.code, Some(1), "{why}");
-    assert!(why.contains("Only if you have just edited it"), "{why}");
+    // then: the base was recorded lost and built again in the new folder, and a job ran; the
+    // old folder kept its base
     assert_eq!(events.payloads("base_lost").count(), 1);
     assert_eq!(events.payloads("image_materialised").count(), 2);
     let kept = old

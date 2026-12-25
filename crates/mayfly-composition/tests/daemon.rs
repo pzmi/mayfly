@@ -417,6 +417,9 @@ max_running = 2
         let mut command = cleared(sibling("mayflyd"));
         command
             .env("PATH", self.path("bin"))
+            // a run notes its places under `HOME`, and is refused without one: no test can
+            // reach the user's own records
+            .env("HOME", self.path("home"))
             .env("MAYFLY_APP_KEY", self.app_key.as_deref().unwrap_or(SECRET))
             .envs(self.trust.as_ref().map(|ca| ("SSL_CERT_FILE", ca)))
             .arg("--guest-launchers")
@@ -1385,7 +1388,10 @@ fn should_name_the_folder_before_when_no_session_ran_in_this_one() {
     let why = why_refused(&world, installed_at(&world, new));
 
     // then
-    let old = format!("was {} until now", world.tart_home().display());
+    let old = format!(
+        "`[provider] tart_home` was {}:",
+        world.tart_home().display()
+    );
     assert!(why.contains(&old), "{why}");
 }
 
@@ -1407,7 +1413,7 @@ fn should_not_name_an_older_folder_when_this_one_held_a_floor() {
 
     // then
     assert!(why.contains("This folder held a floor"), "{why}");
-    assert!(!why.contains("until now"), "{why}");
+    assert!(!why.contains("`[provider] tart_home` was"), "{why}");
 }
 
 #[test]
@@ -1457,7 +1463,7 @@ fn should_keep_each_homes_bases_when_the_tart_home_is_changed_and_changed_back()
 }
 
 #[test]
-fn should_start_in_an_empty_folder_when_only_another_homes_record_has_bases() {
+fn should_start_in_an_empty_folder_when_another_folders_record_has_bases() {
     // given: a base being evicted recorded in the first home, then a session in a second that has
     // the floor, where recovery forgot it before homes kept their own records, then the service
     // installed for a third, empty one
@@ -1521,37 +1527,47 @@ fn should_refuse_a_former_folder_without_its_floor_when_its_own_record_has_bases
 }
 
 #[test]
-fn should_name_the_registry_folder_when_this_homes_record_does_not_parse() {
-    // given: the working record names another home, and the one set aside for this home is
-    // damaged
+fn should_hold_the_images_when_the_registry_cannot_be_switched() {
+    // given: the service ran in one folder, then in a second; the working record names the
+    // first, and the one set aside for the second is damaged
     let world = World::new(true);
-    served_until_noted(&world, installed_at(&world, world.tart_home()));
+    let new = ran_in_two_folders(&world);
     record_a_base(&world, &world.tart_home(), "ready");
     let images = world.state().join("images");
     let path = images.join("bases.json");
-    let id = home_id_of(&world.tart_home());
-    let other = std::fs::read_to_string(&path)
-        .expect("the registry")
-        .replace(&id, &"0".repeat(32));
-    std::fs::write(&path, &other).expect("another home's");
+    let id = home_id_of(&new);
+    let other = std::fs::read_to_string(&path).expect("the registry");
     let aside = images.join(format!("bases.{id}.json"));
     std::fs::write(&aside, "no registry").expect("the damaged record");
     let shutdown = Shutdown::new();
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
 
     // when
-    let ran = in_process_installed(
-        &world,
-        Some(installed_at(&world, world.tart_home())),
-        &Seams::default(),
-        &shutdown,
-        async {},
-        tx,
-    );
+    let (ran, seen) = std::thread::scope(|scope| {
+        let watching = scope.spawn(|| {
+            let _stop = StopOnDrop(&shutdown);
+            let mut failing = Value::Null;
+            mayfly_testkit_shared::poll::wait_until(BOUND, "the image listing named", || {
+                failing = world.try_status()["hosts"][0]["failing_listing"].clone();
+                !failing.is_null()
+            });
+            failing
+        });
+        let ran = in_process_installed(
+            &world,
+            Some(installed_at(&world, new.clone())),
+            &Seams::default(),
+            &shutdown,
+            async {},
+            tx,
+        );
+        (ran, watching.join())
+    });
 
-    // then
-    let why = ran.expect_err("a refusal").to_string();
-    assert!(why.contains(&images.display().to_string()), "{why}");
+    // then: it runs, lists no image and writes over neither record
+    assert!(ran.is_ok(), "{ran:?}");
+    let failing = seen.expect("the watcher");
+    assert_eq!(failing["listing"], "images", "{failing}");
     assert_eq!(std::fs::read_to_string(&path).expect("unchanged"), other);
     assert_eq!(
         std::fs::read_to_string(&aside).expect("unchanged"),
@@ -1642,6 +1658,491 @@ fn should_start_at_the_noted_floor_when_the_floor_file_is_behind_it() {
     ] {
         assert!(detail.contains(&said), "{said}: {detail}");
     }
+}
+
+/// A base record set aside for a folder no history lists, and no record in use; its path.
+fn record_of_a_forgotten_folder(world: &World) -> PathBuf {
+    record_a_base(world, &world.tart_home(), "ready");
+    let images = world.state().join("images");
+    let forgotten = "0".repeat(32);
+    let registry = std::fs::read_to_string(images.join("bases.json"))
+        .expect("the registry")
+        .replace(&home_id_of(&world.tart_home()), &forgotten);
+    let record = images.join(format!("bases.{forgotten}.json"));
+    std::fs::write(&record, registry).expect("the record");
+    set_mode(&record, 0o600);
+    std::fs::remove_file(images.join("bases.json")).expect("the record in use gone");
+    record
+}
+
+/// Points the config's `tart_home` at `home`, made if it is not there.
+fn point_at(world: &World, home: &Path) {
+    if !home.exists() {
+        std::fs::create_dir(home).expect("the folder");
+        set_mode(home, 0o700);
+    }
+    let config = std::fs::read_to_string(world.config()).expect("the config");
+    let line = |line: &str| {
+        if line.starts_with("tart_home = ") {
+            format!("tart_home = \"{}\"", home.display())
+        } else {
+            line.to_owned()
+        }
+    };
+    let config: Vec<String> = config.lines().map(line).collect();
+    std::fs::write(world.config(), config.join("\n") + "\n").expect("the config");
+}
+
+/// Runs `mayflyd` until `status` names at least `folders` Tart folders that are wrong, and with
+/// none until it says the run is ready. Gives what it names.
+fn folder_problems(world: &World, installed: Option<Whereabouts>, folders: usize) -> Value {
+    let shutdown = Shutdown::new();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (ran, seen) = std::thread::scope(|scope| {
+        let watching = scope.spawn(|| {
+            let _stop = StopOnDrop(&shutdown);
+            let mut problems = Value::Null;
+            mayfly_testkit_shared::poll::wait_until(BOUND, "the folder problems", || {
+                let status = world.try_status();
+                // a folder that is away keeps the run from ever being ready; none wrong is told
+                // only once it is
+                let answered = status["run"].is_object();
+                if !answered || (folders == 0 && status["run"]["ready"] != Value::Bool(true)) {
+                    return false;
+                }
+                // absent when nothing is wrong
+                problems = match &status["tart_folders"] {
+                    Value::Null => serde_json::json!([]),
+                    listed => listed.clone(),
+                };
+                problems.as_array().is_some_and(|all| all.len() >= folders)
+            });
+            problems
+        });
+        let ran =
+            in_process_installed(world, installed, &Seams::default(), &shutdown, async {}, tx);
+        (ran, watching.join())
+    });
+    assert!(ran.is_ok(), "{ran:?}");
+    seen.expect("the watcher")
+}
+
+/// The folder at `home` is moved away, as an unmounted disk is.
+fn away(home: &Path) {
+    std::fs::rename(home, home.with_extension("away")).expect("the folder goes away");
+}
+
+#[test]
+fn should_list_every_folder_when_terminal_runs_used_three() {
+    // given: mayflyd run by hand in three folders, one after the other
+    let world = World::new(true);
+    first_ready(&world, None);
+    let second = world.state().join("tart-second");
+    point_at(&world, &second);
+    first_ready(&world, None);
+    point_at(&world, &world.state().join("tart-third"));
+    first_ready(&world, None);
+    let first = world.tart_home();
+
+    // when: the two it left are away
+    away(&first);
+    away(&second);
+    let problems = folder_problems(&world, None, 2).to_string();
+
+    // then: both are listed, so nothing in them is read as gone
+    for folder in [first, second] {
+        assert!(
+            problems.contains(&folder.display().to_string()),
+            "{problems}"
+        );
+    }
+}
+
+#[test]
+fn should_keep_a_terminal_runs_folder_listed_when_the_service_goes_back_from_it() {
+    // given: the service ran in one folder, then mayflyd by hand in another, and the config is
+    // set back
+    let world = World::new(true);
+    let first = world.tart_home();
+    served_until_noted(&world, installed_at(&world, first.clone()));
+    let by_hand = world.state().join("tart-new");
+    point_at(&world, &by_hand);
+    first_ready(&world, None);
+    point_at(&world, &first);
+
+    // when: the folder used by hand is away
+    away(&by_hand);
+    let problems = folder_problems(&world, Some(installed_at(&world, first)), 1).to_string();
+
+    // then
+    assert!(
+        problems.contains(&by_hand.display().to_string()),
+        "{problems}"
+    );
+}
+
+#[test]
+fn should_end_before_making_anything_when_a_terminal_run_cannot_note_its_home() {
+    // given: the history of places cannot be written, for a reason that may end by itself
+    let world = World::new(true);
+    let history = places::history_path(&world.path("home"));
+    std::fs::create_dir_all(history.with_extension("mayfly-new")).expect("in the way");
+    let shutdown = Shutdown::new();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // when
+    let ran = in_process_installed(&world, None, &Seams::default(), &shutdown, async {}, tx);
+
+    // then: it ends, with no session entered and nothing noted
+    assert!(matches!(ran, Err(DaemonError::History(_))), "{ran:?}");
+    assert!(!world.tart_home().join("mayfly-epoch-floor.json").exists());
+    assert!(!mark_of(&world).exists());
+    assert!(!history.exists());
+}
+
+#[test]
+fn should_start_jobs_again_when_a_forgotten_folder_was_started_in_once() {
+    // given: a record set aside for a folder no history lists
+    let world = World::new(true);
+    let first = world.tart_home();
+    served_until_noted(&world, installed_at(&world, first.clone()));
+    record_of_a_forgotten_folder(&world);
+    let forgotten = world.state().join("tart-forgotten");
+    point_at(&world, &forgotten);
+    let id = forgotten.join(places::HOME_ID_FILE);
+    std::fs::write(&id, format!("{}\n", "0".repeat(32))).expect("its id");
+    set_mode(&id, 0o600);
+    // a folder a run used holds that run's floor
+    write_floor(&forgotten.join("mayfly-epoch-floor.json"), 1);
+
+    // when: one start there, and the config set back
+    served_until_noted(&world, installed_at(&world, forgotten));
+    point_at(&world, &first);
+    let ready = first_ready(&world, Some(installed_at(&world, first)));
+    let problems = folder_problems(&world, None, 0);
+
+    // then
+    assert_eq!(ready.mode, mayfly_protocol::Mode::Normal);
+    assert_eq!(problems, serde_json::json!([]), "{problems}");
+}
+
+/// The floor file at `path`, holding `epoch`.
+fn write_floor(path: &Path, epoch: u64) {
+    let floor = serde_json::json!({ "v": 1, "epoch": epoch });
+    std::fs::write(path, floor.to_string()).expect("a floor");
+}
+
+/// The mark in the state directory.
+fn mark_of(world: &World) -> PathBuf {
+    world.state().join("images").join("epoch-floor.json")
+}
+
+/// The epoch in the floor file at `path`.
+fn floor_in(path: &Path) -> u64 {
+    let text = std::fs::read_to_string(path).expect("a floor file");
+    let floor: Value = serde_json::from_str(&text).expect("a floor");
+    floor["epoch"].as_u64().expect("an epoch")
+}
+
+/// Runs `mayflyd`, as the service when `installed` names its places, up to its ready report,
+/// which this returns.
+fn first_ready(world: &World, installed: Option<Whereabouts>) -> Ready {
+    let shutdown = Shutdown::new();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut first = None;
+    let script = async {
+        first = next_ready(&mut rx).await;
+        shutdown.cancel();
+    };
+    let ran = in_process_installed(world, installed, &Seams::default(), &shutdown, script, tx);
+    assert!(ran.is_ok(), "{ran:?}");
+    first.expect("a ready report")
+}
+
+/// OPS-01C: a terminal run notes nothing in the history, and its sessions are recorded all the
+/// same, so their numbers are not minted again.
+#[test]
+fn should_stay_in_safe_mode_when_the_journal_is_behind_the_mark() {
+    // given: a terminal run, then a mark later than the journal and the Tart folder's file, as
+    // after both were restored from a backup
+    let world = World::new(true);
+    let entered = first_ready(&world, None).epoch.get();
+    let raised = floor_in(&mark_of(&world));
+    write_floor(&mark_of(&world), 7);
+
+    // when
+    let next = first_ready(&world, None);
+
+    // then
+    assert_eq!(raised, entered);
+    assert_eq!(
+        (next.epoch, next.mode),
+        (Epoch::new(8), mayfly_protocol::Mode::Safe)
+    );
+}
+
+#[test]
+fn should_enter_no_session_when_the_mark_cannot_be_written() {
+    // given: the folder the mark is written through first is taken
+    let world = World::new(true);
+    first_ready(&world, None);
+    let before = floor_in(&mark_of(&world));
+    let taken = world
+        .state()
+        .join("images")
+        .join(format!("epoch-floor.json.tmp-{}", std::process::id()));
+    std::fs::create_dir(&taken).expect("in the way");
+    let shutdown = Shutdown::new();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // when
+    let ran = in_process_installed(&world, None, &Seams::default(), &shutdown, async {}, tx);
+
+    // then: the run ended, though the Tart folder's file took the floor
+    assert!(matches!(ran, Err(DaemonError::Session(_))), "{ran:?}");
+    assert!(rx.try_recv().is_err());
+    assert_eq!(floor_in(&mark_of(&world)), before);
+    let file = world.tart_home().join("mayfly-epoch-floor.json");
+    assert_eq!(floor_in(&file), before + 1);
+}
+
+#[test]
+fn should_start_at_the_noted_floor_when_mayflyd_is_run_from_a_terminal() {
+    // given: the service ran one session, and its records hold a later floor than any file
+    let world = World::new(true);
+    served_until_noted(&world, installed_at(&world, world.tart_home()));
+    let path = places::history_path(&world.path("home"));
+    let text = std::fs::read_to_string(&path).expect("the history");
+    let mut history: Value = serde_json::from_str(&text).expect("the history reads");
+    for used in history["places"].as_array_mut().expect("the places") {
+        used["floor"] = serde_json::json!(7);
+    }
+    std::fs::write(&path, history.to_string()).expect("the later floor");
+    let noted = std::fs::read_to_string(&path).expect("the history");
+
+    // when
+    let ready = first_ready(&world, None);
+
+    // then: above it, and the history's floor raised to the session's, nothing else
+    assert_eq!(
+        (ready.epoch, ready.mode),
+        (Epoch::new(8), mayfly_protocol::Mode::Safe)
+    );
+    let now = std::fs::read_to_string(&path).expect("the history");
+    let mut raised: Value = serde_json::from_str(&noted).expect("the history reads");
+    for used in raised["places"].as_array_mut().expect("the places") {
+        used["floor"] = serde_json::json!(8);
+    }
+    assert_eq!(
+        serde_json::from_str::<Value>(&now).expect("the history reads"),
+        raised
+    );
+}
+
+#[test]
+fn should_refuse_a_folder_that_held_a_floor_when_it_is_empty_and_lost_its_floor() {
+    // given: a session, and nothing of mayfly's left in the folder but the history's memory
+    let world = World::new(true);
+    served_until_noted(&world, installed_at(&world, world.tart_home()));
+    std::fs::remove_file(world.tart_home().join("mayfly-epoch-floor.json")).expect("lost");
+    let shutdown = Shutdown::new();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // when
+    let ran = in_process_installed(
+        &world,
+        Some(installed_at(&world, world.tart_home())),
+        &Seams::default(),
+        &shutdown,
+        async {},
+        tx,
+    );
+
+    // then
+    let why = ran.expect_err("a refusal").to_string();
+    assert!(why.contains("earlier floor in this folder"), "{why}");
+    assert!(why.contains("name another, empty folder"), "{why}");
+}
+
+#[test]
+fn should_refuse_an_empty_folder_when_the_history_is_lost_and_another_folder_has_bases() {
+    // given: a base record of another folder, set aside or still the one in use, the history
+    // gone, and the config on a new one
+    for (in_use, evidence) in [
+        (false, "another Tart folder's bases"),
+        (true, "1 recorded base(s)"),
+    ] {
+        let world = World::new(true);
+        served_until_noted(&world, installed_at(&world, world.tart_home()));
+        if in_use {
+            record_a_base(&world, &world.tart_home(), "ready");
+        } else {
+            record_of_a_forgotten_folder(&world);
+        }
+        std::fs::remove_file(places::history_path(&world.path("home"))).expect("the history lost");
+        let new = edit_tart_home(&world);
+        std::fs::create_dir(&new).expect("the new folder");
+        set_mode(&new, 0o700);
+        let id = new.join(places::HOME_ID_FILE);
+        std::fs::write(&id, format!("{}\n", "1".repeat(32))).expect("its id");
+        set_mode(&id, 0o600);
+        let shutdown = Shutdown::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        // when
+        let ran = in_process_installed(
+            &world,
+            Some(installed_at(&world, new)),
+            &Seams::default(),
+            &shutdown,
+            // one that starts after all is stopped, so that the test fails and does not hang
+            async {
+                if next_ready(&mut rx).await.is_some() {
+                    shutdown.cancel();
+                }
+            },
+            tx,
+        );
+
+        // then
+        let why = ran.expect_err("a refusal").to_string();
+        assert!(why.contains(evidence), "{why}");
+        assert!(why.contains("put the old value back"), "{why}");
+    }
+}
+
+#[test]
+fn should_start_no_job_when_a_record_is_of_a_folder_the_history_forgot() {
+    // given: a record set aside for a folder no history lists
+    let world = World::new(true);
+    served_until_noted(&world, installed_at(&world, world.tart_home()));
+    let record = record_of_a_forgotten_folder(&world);
+    let shutdown = Shutdown::new();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // when
+    let (ran, seen) = std::thread::scope(|scope| {
+        let watching = scope.spawn(|| {
+            let _stop = StopOnDrop(&shutdown);
+            let mut problem = Value::Null;
+            mayfly_testkit_shared::poll::wait_until(BOUND, "the folder problem", || {
+                problem = world.try_status()["tart_folders"][0].clone();
+                !problem.is_null()
+            });
+            problem
+        });
+        let ran = in_process_installed(
+            &world,
+            Some(installed_at(&world, world.tart_home())),
+            &Seams::default(),
+            &shutdown,
+            async {},
+            tx,
+        );
+        (ran, watching.join())
+    });
+
+    // then
+    assert!(ran.is_ok(), "{ran:?}");
+    let problem = seen.expect("the watcher");
+    assert_eq!(problem["blocks"], true, "{problem}");
+    let said = problem["message"].as_str().unwrap_or_default();
+    assert!(said.contains(&record.display().to_string()), "{said}");
+    assert!(said.contains("no new job starts"), "{said}");
+}
+
+#[test]
+fn should_start_no_job_when_a_forgotten_folders_record_is_empty() {
+    // given: a record with no base, set aside for a folder no history lists
+    let world = World::new(true);
+    served_until_noted(&world, installed_at(&world, world.tart_home()));
+    let record = record_of_a_forgotten_folder(&world);
+    let mut registry: Value =
+        serde_json::from_str(&std::fs::read_to_string(&record).expect("the record"))
+            .expect("a registry");
+    registry["bases"] = serde_json::json!({});
+    std::fs::write(&record, registry.to_string()).expect("no base");
+
+    // when
+    let installed = installed_at(&world, world.tart_home());
+    let problems = folder_problems(&world, Some(installed), 1);
+
+    // then
+    assert_eq!(problems[0]["blocks"], true, "{problems}");
+    let said = problems[0]["message"].as_str().unwrap_or_default();
+    assert!(said.contains(&record.display().to_string()), "{said}");
+}
+
+/// The service ran in the first folder, then in a second, which lists the first from then on.
+fn ran_in_two_folders(world: &World) -> PathBuf {
+    served_until_noted(world, installed_at(world, world.tart_home()));
+    let new = edit_tart_home(world);
+    std::fs::create_dir(&new).expect("the new folder");
+    set_mode(&new, 0o700);
+    served_until_noted(world, installed_at(world, new.clone()));
+    new
+}
+
+#[test]
+fn should_start_in_safe_mode_when_a_former_folder_is_ahead() {
+    // given: the former folder's floor is later than all else, as after another state directory
+    // ran there
+    let world = World::new(true);
+    let new = ran_in_two_folders(&world);
+    write_floor(&world.tart_home().join("mayfly-epoch-floor.json"), 50);
+
+    // when
+    let ready = first_ready(&world, Some(installed_at(&world, new)));
+
+    // then
+    assert_eq!(
+        (ready.epoch, ready.mode),
+        (Epoch::new(51), mayfly_protocol::Mode::Safe)
+    );
+}
+
+#[test]
+fn should_end_the_session_when_a_former_folder_comes_back_ahead_of_it() {
+    // given: a run that lists a former folder, which reads and is not ahead
+    let world = World::new(true);
+    let new = ran_in_two_folders(&world);
+    let shutdown = Shutdown::new();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let former = world.tart_home().join("mayfly-epoch-floor.json");
+
+    // when: the former folder's floor turns out to be later than the session
+    let (ran, seen) = std::thread::scope(|scope| {
+        let watching = scope.spawn(|| {
+            let _stop = StopOnDrop(&shutdown);
+            mayfly_testkit_shared::poll::wait_until(BOUND, "the daemon's ready report", || {
+                rx.try_recv().is_ok()
+            });
+            write_floor(&former, 50);
+            let mut detail = Value::Null;
+            // the safe mode is told before the data plane has raised its floor: `ready` promises
+            // the session is entered, and with it the floor
+            mayfly_testkit_shared::poll::wait_until(BOUND, "safe mode, ready", || {
+                let run = world.try_status()["run"].clone();
+                detail = run["safe_mode_detail"].clone();
+                !detail.is_null() && run["ready"] == Value::Bool(true)
+            });
+            (detail, floor_in(&new.join("mayfly-epoch-floor.json")))
+        });
+        let ran = in_process_installed(
+            &world,
+            Some(installed_at(&world, new.clone())),
+            &Seams::default(),
+            &shutdown,
+            async {},
+            tx,
+        );
+        (ran, watching.join())
+    });
+
+    // then: a later session, above that floor, changes nothing
+    assert!(ran.is_ok(), "{ran:?}");
+    let (_, entered) = seen.expect("the watcher");
+    assert_eq!(entered, 51);
 }
 
 #[test]
@@ -6342,9 +6843,6 @@ mod placement {
         let former = world.tart_home();
         let new = edit_tart_home(&world);
         private_dir(&new);
-        // this release starts in another folder only with the floor file there
-        let floor = "mayfly-epoch-floor.json";
-        std::fs::copy(former.join(floor), new.join(floor)).expect("the floor copied");
         mayfly_testkit_shared::world::guests_without_launcher(&new).expect("guests");
         let leash = mayfly_testkit_shared::world::leash(&new).expect("the leash");
         seed_tart_home(&new, &repository, &image).expect("fake-tart's registry");

@@ -874,6 +874,47 @@ fn should_raise_an_older_homes_floor_when_acting_there() {
 }
 
 #[test]
+fn should_give_the_highest_floor_of_the_older_homes_when_they_read() {
+    // given: the older home at 9, the current one higher
+    let two = Two::new();
+    let runtime = runtime();
+    for (fake, epoch) in [(&two.older, 9), (&two.current, 12)] {
+        let floor = FloorFile::in_home(&fake.home());
+        runtime
+            .block_on(floor.raise(Epoch::new(epoch)))
+            .expect("a floor");
+    }
+
+    // when
+    let older = runtime.block_on(two.homes().older_floor());
+
+    // then
+    assert_eq!(older, Epoch::new(9));
+}
+
+#[test]
+fn should_report_the_floor_when_an_older_home_is_ahead_of_the_session() {
+    // given: a session at epoch 7 and the older home at 9
+    let two = Two::new();
+    let runtime = runtime();
+    let floor = FloorFile::in_home(&two.older.home());
+    runtime
+        .block_on(floor.raise(Epoch::new(9)))
+        .expect("a floor");
+    let homes = two.homes();
+    homes.floor_raised(Epoch::new(7));
+    let ahead = homes.ahead();
+    let before = *ahead.borrow();
+
+    // when
+    let inventory = runtime.block_on(HomesProvider::new(homes).inventory());
+
+    // then
+    assert_eq!(inventory, UNLISTED);
+    assert_eq!((before, *ahead.borrow()), (0, 9));
+}
+
+#[test]
 fn should_report_incomplete_when_an_older_homes_floor_cannot_be_raised() {
     // given: the older home holds a floor above this session's, as after a later session
     let two = Two::new();

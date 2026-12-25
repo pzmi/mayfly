@@ -181,6 +181,7 @@ max_running = 2
     fn start(&self) -> Daemon {
         let mut child = cleared(assert_cmd::cargo::cargo_bin("mayflyd"))
             .env("PATH", self.path("bin"))
+            .env("HOME", self.path("home"))
             .env("MAYFLY_APP_KEY", "a-test-secret-never-resolved")
             .arg("--config")
             .arg(self.config())
@@ -840,6 +841,7 @@ fn should_start_with_hw01s_configuration_when_its_port_is_free() {
     // when
     let refused = Command::from_std(cleared(assert_cmd::cargo::cargo_bin("mayflyd")))
         .env("PATH", world.path("bin"))
+        .env("HOME", world.path("home"))
         .arg("--config")
         .arg(world.config())
         .arg("--launchd")

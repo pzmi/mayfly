@@ -47,16 +47,16 @@ use mayfly_control_domain::Rejection as _;
 use mayfly_control_domain::operations::hostrun::HostRunRejection;
 use mayfly_data::{
     EnterError, Executor, FloorStore, GuestTransport, HostProbe, ImageStore, ObservationIds,
-    ProcessClock, SessionClock, VmProvider,
+    ProcessClock, SessionClock, SessionEnd, VmProvider,
 };
 use mayfly_domain::{Epoch, HostId, Millis};
-use mayfly_protocol::{HandshakeInitiator, LinkError, SUPPORTED};
+use mayfly_protocol::{DirectiveSource, HandshakeInitiator, LinkError, ObservationSink, SUPPORTED};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::daemon::{
-    DaemonError, DataPlaneParts, Exec, Options, SHUTDOWN_DEADLINE, SharedLaunches, data_plane,
-    prepared, shipped_launchers,
+    DaemonError, DataPlaneParts, Exec, NotedFloor, Options, Records, SHUTDOWN_DEADLINE,
+    SharedLaunches, data_plane, note_places, prepared, shipped_launchers,
 };
 use crate::identity::known_host_id;
 use crate::operator::server::Operators;
@@ -178,6 +178,9 @@ async fn sessions(
     let Some(first) = connected(&socket, &mut pace, &mut stop).await else {
         return Ok(());
     };
+    // before anything is made in the home, and before its id is read
+    let records = Records::of(&options, &loaded, &host)?;
+    note_places(&records).await?;
     let DataPlaneParts {
         mut exec, floor, ..
     } = data_plane(&loaded, &options, launchers, &host).await?;
@@ -189,6 +192,7 @@ async fn sessions(
             HostRunRejection::EpochExhausted.code(),
         )));
     }
+    let floor = NotedFloor::refusing(floor, records);
     let (clock, launches) = (exec.ports().clock, exec.ports().guest.secrets().clone());
     let (entered, at) = watch::channel(exec.session_clock());
     let mut wire = Some(first);
@@ -196,7 +200,14 @@ async fn sessions(
         loop {
             // asked before the control plane is: a run is recorded and an epoch minted for every
             // hello, and a disk that is away would have both at every retry
-            match floor.check().await {
+            if floor.records().note().await.is_err() {
+                wire = None;
+                if !pace.wait(stop.cancelled()).await {
+                    return Ok(());
+                }
+                continue;
+            }
+            match floor.file.check().await {
                 // a file that returns with a higher floor is reported as it reads, or every
                 // welcome below it would be refused until a restart
                 Ok(stored) => stored.into_iter().for_each(|floor| exec.raise_floor(floor)),
@@ -228,7 +239,7 @@ async fn sessions(
                         host: host.clone(),
                         epoch,
                     });
-                    if !session(&mut exec, link, &mut stop).await? {
+                    if !session(&mut exec, link, &mut stop, floor.file.ahead(), epoch).await? {
                         return Ok(());
                     }
                     tracing::warn!("control_plane_session_ended");
@@ -308,24 +319,59 @@ async fn with_expiry<C: ProcessClock, T>(
     }
 }
 
+/// Serves the session of `epoch` over `directives` until the link ends, or until an older Tart
+/// folder turns out to hold a higher floor (`ahead`, [`Homes::ahead`]): a later session acted
+/// there, so the link is ended and the next session is entered above that floor, in which a
+/// journal behind it is safe mode (`formal/recovery.qnt`'s `homeAheadEndsSession`). Both roles
+/// with a data plane serve through here. Pinned by
+/// `tests/daemon.rs::should_end_the_session_when_a_former_folder_comes_back_ahead_of_it`.
+///
+/// [`Homes::ahead`]: mayfly_adapter_tart::Homes::ahead
+pub(crate) async fn serve_below<S: DirectiveSource, O: ObservationSink>(
+    exec: &mut Exec,
+    directives: S,
+    observations: &O,
+    mut ahead: watch::Receiver<u64>,
+    epoch: Epoch,
+) -> SessionEnd {
+    let end = SessionCut::default();
+    let mut source = Cuttable::new(directives, end.clone());
+    let watching = async {
+        if ahead.wait_for(|seen| *seen > epoch.get()).await.is_ok() {
+            tracing::warn!("older_tart_folder_ahead");
+            end.cut();
+        }
+        std::future::pending::<Infallible>().await
+    };
+    let served = tokio::select! {
+        served = exec.serve(&mut source, observations) => served,
+        never = watching => match never {},
+    };
+    let seen = *ahead.borrow();
+    exec.raise_floor(Epoch::new(seen));
+    served
+}
+
 /// Serves the session `link` opened until it ends (`true`) or the stop did (`false`).
 async fn session(
     exec: &mut Exec,
     link: DataPlaneLink<UdsWire>,
     stop: &mut ShutdownSignal,
+    ahead: watch::Receiver<u64>,
+    epoch: Epoch,
 ) -> Result<bool, DaemonError> {
     let (directives, observations) = link
         .split()
         .map_err(|e| DaemonError::Session(e.to_string()))?;
     let cut = SessionCut::default();
-    let mut source = Cuttable::new(directives, cut.clone());
+    let source = Cuttable::new(directives, cut.clone());
     let stopping = async {
         stop.cancelled().await;
         cut.cut();
         tokio::time::sleep(SHUTDOWN_DEADLINE).await;
     };
     tokio::select! {
-        _ = exec.serve(&mut source, &observations) => {}
+        _ = serve_below(exec, source, &observations, ahead, epoch) => {}
         () = stopping => tracing::error!("shutdown_deadline_passed"),
     }
     Ok(!stop.is_cancelled())

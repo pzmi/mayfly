@@ -56,23 +56,24 @@ can look like a root-owned folder until the volume is mounted, and that stays st
 
 **Another configuration or program** (after moving either): run
 `mayfly --config <config> service install --replace`. The new `mayflyd` adopts the running VMs. If `state_dir` or `tart_home` change, also by
-an edit of the same file, it could not, so the command is refused while the old daemon has VMs
+an edit of the same file, the command is refused while the old daemon has VMs
 or cannot be asked: drain it first with the command the refusal prints,
-`mayfly --socket '<its socket>' host drain`, or pass `--leave-vms`. After an install that was
+`mayfly --socket '<its socket>' host drain`. For `state_dir` there is also `--leave-vms`; for a
+`tart_home` that is still there there is not (see "Moving the Tart folder"). After an install that was
 cut short, two places are on record and, with no daemon answering in either, each refusal names
 the other: `--leave-vms` ends that, and leaves whatever VMs run there unmanaged.
 
-**Editing `tart_home` on a host that has built an image base stops `mayflyd` from starting**, in
-this release, unless you follow "Moving the Tart folder" below.
+**After editing `tart_home`** `mayflyd` starts in the new folder and keeps managing what is left
+in the old one: see "Moving the Tart folder" below.
 
-**After editing `state_dir` or `tart_home`** run that command before anything restarts
-`mayflyd`; `mayfly doctor` fails its service check while the two differ, and names the old and
-new values. The plist names the places it was installed for, and a `mayflyd` started by the
-service with others starts nothing and stays stopped (the log says
-`the service was installed for state_dir ...`). Its VMs are then unmanaged until you put the old
+**After editing `state_dir`** run that command before anything restarts
+`mayflyd`. The plist names the places it was installed for, and a `mayflyd` started by the
+service with another `state_dir` starts nothing and stays stopped (the log says
+`the service was installed for state_dir ...`); `mayfly doctor` fails its service check while the
+two differ. Its VMs are then unmanaged until you put the old
 values back and `launchctl kickstart gui/$(id -u)/io.github.pzmi.mayfly`, or run install. To
 move `state_dir` with a drain: old value back, kickstart, drain, edit again, and install with
-`--replace`, then `mayfly host resume`; to move `tart_home`, see below. A link pointed elsewhere above either directory is not seen. A change of the operator socket
+`--replace`, then `mayfly host resume`. A link pointed elsewhere above either directory is not seen. A change of the operator socket
 alone stops nothing: the daemon serves the configured one.
 
 **A start refused for the history of places** (`places.json`, or `mayfly-home-id` in
@@ -110,100 +111,62 @@ behind whatever VMs run (and their runner registrations), which nothing manages 
 `mayflyd` runs again with the same state directory. Without a drain, a job may take a VM between
 the check and the unload.
 
-## `mayflyd` ends with `the record of the images in ... could not be made that of this Tart folder`
-
-<!-- Pinned by crates/mayfly-composition/tests/daemon.rs
-     should_name_the_registry_folder_when_this_homes_record_does_not_parse. No test fills a
-     disk. -->
-
-The folder it names (`<state_dir>/images`) holds `bases.json`, the record of the bases of the Tart
-folder in use, and one `bases.<id>.json` for every other folder a service has run in; `<id>` is
-what that folder's `mayfly-home-id` holds. A start on another folder moves one aside and the other
-back, and stops if it cannot: going on would forget the other folder's bases. Nothing was lost.
-
-1. Make sure the disk is not full and each file is `mayflyd`'s user's, mode `0600`. The service
-   tries again by itself.
-2. If a file does not parse, keep a copy and restore it from a backup.
-3. Only without one, move it aside. **This costs that folder's bases:** mayfly then knows nothing
-   of them, so it neither uses them nor builds new ones under their names until you delete its
-   `mfb-*` VMs with `TART_HOME='<that folder>' tart delete <name>`.
-
 ## Moving the Tart folder (`tart_home`)
 
-**In this release, a `mayflyd` whose `tart_home` was edited does not start on a host that has
-built an image base**, running jobs or not. The new folder has no epoch floor
-(`mayfly-epoch-floor.json`, the fence against a journal restored from a backup) while the state
-directory records bases. `mayflyd` then ends saying `the epoch floor ... is missing`, and
-`service install --replace` refuses the same before it touches the running daemon. The same
-message with no edit means the disk holding the folder is not mounted: mount it.
+Edit `tart_home` and start `mayflyd` again: a service with
+`launchctl kickstart -k gui/$(id -u)/io.github.pzmi.mayfly`, which needs no drain. **Before the
+edit, wait until `TART_HOME='<old>' tart list` shows no `mfb-*` VM running:** a base being built
+in the old folder is looked after by nothing once `mayflyd` has left it, and its VM goes on
+holding memory and one of the Mac's VM places. It starts in the
+new folder, which needs no floor file, and pulls and builds the base there. **Keep the old folder and leave its disk connected.**
+The service goes on looking in every folder it has used, finishes and deletes the VMs left there,
+and a VM already prepared there may still take a job before it is deleted. A `mayflyd` run by
+hand by the same user, with the same `state_dir`, looks in the same folders. While one cannot be
+read it takes no new job; `mayfly status` and the `tart_folders` row of `mayfly doctor` name the
+folder and what to do. An old folder that held no VM when it went away cannot be given up in this
+version either.
 
-Do not create the floor file by hand. If the old folder is gone for good, it depends on its VMs:
+<!-- Pinned by crates/mayfly-composition/tests/daemon.rs
+     should_delete_the_finished_vm_of_the_former_folder_when_the_tart_home_changed,
+     should_say_the_former_folder_is_away_and_go_on_when_it_is_back,
+     should_keep_the_former_folder_listed_when_mayflyd_is_run_from_a_terminal and
+     should_keep_each_homes_bases_when_the_tart_home_is_changed_and_changed_back. No test runs a
+     move under launchd, and no test clones from a base after a move back. -->
 
-- **Every VM of it was finished and deleted before it went** (`mayfly vm list` was empty while
-  `mayflyd` still ran, and `tart list` showed nothing running): restore its floor file from a
-  backup, or from a copy of the folder, into a new empty folder (`mkdir -m 0700`). Remove a
-  service with `mayfly service uninstall`; a stopped one cannot be asked for its VMs and needs
-  `--leave-vms`, in this case only. Point `tart_home` at the new folder and start `mayflyd`, a
-  service with `mayfly --config <config> service install`. With no floor file anywhere, this
-  release has no way out.
-- **Otherwise, or if you cannot be sure:** do not. A new empty folder would read as proof that
-  the old VMs are gone, and they may still exist, on a disk that is only away. Bring the folder or
-  its disk back. If it is really lost, this release has no way out; a command for that is planned.
-
-**Before either move**, with the config unchanged:
+**Draining first**, which `service install --replace` still asks for while the old folder is
+there (`--leave-vms` is not needed: the history of places keeps the old folder listed, and its
+VMs managed):
 
 - `mayfly host drain`, then wait until `mayfly vm list` is empty. Resolve quarantined VMs with
   `mayfly quarantine resolve <attempt> --delete|--release`, not `--keep`: a kept one stays listed.
 - `TART_HOME='<old>' tart list` shows nothing running. A base still being built is not in
   `mayfly vm list`: wait for it.
-- **Never skip this.** A `mayflyd` run from a terminal by another user, or with another
-  `state_dir`, does not know the old folder: a VM left there is managed and removed by nothing,
-  and may be recorded as gone while it still runs.
-- **Keep the old folder.** The service goes on looking in every folder it has used, and finishes
-  and deletes the VMs left there; a VM already prepared in an old folder may still take a job
-  before it is deleted. A `mayflyd` run by hand by the same user, with the same `state_dir`,
-  looks in the same folders. While one cannot be read it takes no new job; `mayfly status`
-  and the `tart_folders` row of `mayfly doctor` name the folder and what to do (pinned by
-  `crates/mayfly-composition/tests/daemon.rs` `should_delete_the_finished_vm_of_the_former_folder_when_the_tart_home_changed`,
-  `should_say_the_former_folder_is_away_and_go_on_when_it_is_back` and
-  `should_keep_the_former_folder_listed_when_mayflyd_is_run_from_a_terminal`).
-- A VM that vanished may stay in `vm list` with no way to resolve it. Once `tart list` shows no
-  `mf-*` VM at all (the flag skips the question for every VM), a service is stopped with
-  `mayfly service uninstall --leave-vms`, which only skips asking for VMs; go on with the stopped
-  daemon, using `service install` to start it.
 
-**Edit `tart_home` last.** A restart that meets the edit before the move is done does not start:
-a service stays stopped, with its VMs unmanaged.
+A record of the bases is kept for each folder that a service has run in (the file `mayfly-home-id`
+in it): the one in use in `<state_dir>/images/bases.json`, the others beside it in
+`bases.<id>.json`. Do not remove those. If the list of folders is lost (`places.json`), a record of
+a folder no longer listed, an empty one too, holds every new job until a start in that folder has
+listed it again: put its path back in `tart_home`, start `mayflyd` once, and change it again.
 
-<!-- Pinned by crates/mayfly-cli/tests/e2e_mayflyd/lost_base.rs
-     should_run_again_on_a_new_tart_home_when_the_floor_is_copied_into_it and
-     should_run_on_the_same_base_when_the_tart_home_is_renamed (both with `mayflyd` run as from a
-     terminal), and crates/mayfly-composition/tests/service.rs
-     should_leave_the_daemon_running_when_the_new_tart_home_has_no_floor,
-     should_leave_the_daemon_running_when_the_floor_does_not_read,
-     should_refuse_to_move_the_tart_home_when_a_base_is_being_built and
-     should_install_for_a_renamed_tart_home_when_the_service_was_uninstalled_first. No test runs a
-     move under launchd or copies the floor under a running daemon, and the loss of a VM left in
-     the old folder is not tested. The record kept for each folder:
-     crates/mayfly-composition/tests/daemon.rs
-     should_keep_each_homes_bases_when_the_tart_home_is_changed_and_changed_back. No test clones
-     from a base after a move back. -->
+**Every run of `mayflyd` notes the folder it uses**, a run from a terminal too, in
+`~/Library/Application Support/mayfly/places.json` of the user who runs it. It refuses to start
+when it cannot write there (a full disk, a mode): the message names the file. Nothing removes an
+entry; a run with a throwaway `state_dir` leaves one too, of some hundred bytes. A host that only
+an earlier version ran from a terminal has no list yet: a start on a new folder is refused with
+`the epoch floor ... is missing`. Start once on the old folder, then edit `tart_home`.
 
-**To another folder** (the base and image are pulled and built again, so both folders hold a
-copy until you delete the old one). `<new>` must be a new, empty folder. To go back to a folder
-used before, copy the newer floor over the one there. `mayflyd` keeps a record of the bases for
-each folder that a service has run in (the file `mayfly-home-id` in it): the current one in
-`<state_dir>/images/bases.json`, the others beside it in `bases.<id>.json`. Do not remove those.
-For a folder with no `mayfly-home-id`, or one you left before upgrading to this version, first
-delete its `mfb-*` VMs with `TART_HOME='<that folder>' tart delete <name>`.
+<!-- Pinned by crates/mayfly-composition/tests/daemon.rs
+     should_end_before_making_anything_when_a_terminal_run_cannot_note_its_home and
+     should_keep_a_terminal_runs_folder_listed_when_the_service_goes_back_from_it. -->
 
-1. Drain and wait, as above.
-2. With `mayflyd` run from a terminal, stop it. A service stays running.
-3. `mkdir -m 0700 '<new>'` and `cp -p '<old>/mayfly-epoch-floor.json' '<new>/'`.
-4. Edit `tart_home` in the config.
-5. Start it: from a terminal as before; as a service,
-   `mayfly --config <config> service install --replace`.
-6. `mayfly host resume`.
+**The same message** with no edit means the disk holding the folder is not mounted: mount it.
+If the folder was wiped for good, name another, empty folder. Do not create the floor file by hand.
+
+<!-- Pinned by crates/mayfly-composition/tests/daemon.rs
+     should_start_no_job_when_a_record_is_of_a_folder_the_history_forgot,
+     should_refuse_an_empty_folder_when_the_history_is_lost_and_another_folder_has_bases and
+     should_refuse_a_folder_that_held_a_floor_when_it_is_empty_and_lost_its_floor. No test starts
+     in the wiped folder's replacement under launchd. -->
 
 **The same folder, renamed or moved on its volume** (the base is kept, nothing is pulled):
 
@@ -233,9 +196,25 @@ directory's device and inode, so a copy is refused and quarantined
 `should_refuse_a_look_alike_with_the_same_name_and_mac_when_cloning_or_evicting`).
 
 **What stays in the old folder:** the pulled images, the image base (`mfb-*`), the floor file,
-`mayfly-home-id`, and anything of yours. mayfly deletes none of it. Delete it by hand only once a
-job has run from the new folder, and `TART_HOME='<old>' tart list` shows nothing running, no
-`mf-*` VM and nothing you want.
+`mayfly-home-id`, and anything of yours. mayfly deletes none of it. **Never delete the old folder
+itself, its `mayfly-home-id` or its floor file**: the history of places still lists it, and a
+listed folder that cannot be read holds every new job, which this version has no command to end.
+Only its images and `mfb-*` VMs may go, with `TART_HOME='<old>' tart delete <name>`.
+
+## `mayfly status` says the image listing keeps failing after `tart_home` changed
+
+The record of the bases could not be moved: `<state_dir>/images` holds `bases.json`, the record of
+the folder in use, and one `bases.<id>.json` for every other folder. `mayflyd` runs, lists no image
+and writes over neither until it can move them; it tries again by itself. Nothing is lost.
+
+1. Make sure the disk is not full and each file is `mayflyd`'s user's, mode `0600`.
+2. If a file does not parse, keep a copy and restore it from a backup.
+3. Only without one, move it aside. **This costs that folder's bases:** mayfly then knows nothing
+   of them, so it neither uses them nor builds new ones under their names until you delete its
+   `mfb-*` VMs with `TART_HOME='<that folder>' tart delete <name>`.
+
+<!-- Pinned by crates/mayfly-composition/tests/daemon.rs
+     should_hold_the_images_when_the_registry_cannot_be_switched. No test fills a disk. -->
 
 ## Releasing (the owner only)
 

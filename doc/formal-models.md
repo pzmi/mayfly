@@ -1177,6 +1177,67 @@ seen to fail its two. Not modelled: what GitHub is told of the host's capacity m
 tells every scale set 0, its wire mode unchanged, prepared VMs not counted
 (`should_advertise_no_prepared_vm_when_the_closing_is_not_yet_lifted`, `tests/store/reconciler.rs`).
 
+**A missing floor file, and an epoch minted again (OPS-01C).** The floor is the folder's file, a
+mark the state folder keeps (`places.mark`) and what the history noted. Every session raises the
+file and then the mark; only the service's notes the history (`welcomeUnrecorded` is a terminal
+run or a data plane of its own, which makes VMs all the same, and `welcomeUnnoted` a service that
+could not write it, which does not). `crashAfterTheHomesFile` ends a run between the two writes.
+`editHome`, `loseFloorFile`, `loseMark` and
+`loseHistory` take the records apart. A start takes the highest of what it reads. One whose folder
+has no file goes ahead only where the folder never held one, shows nothing of mayfly's, and no
+former folder is forgotten: the history lists them, or the base registry records no other one. The
+mark names no folder, so it does not count there.
+
+No epoch a session made something under is minted again (`madeEpochMintedAgain`, under
+`i17EpochsIncrease`) unless the mark was lost (the ghost `markLost`, set by `loseMark`, which the
+random relations take too, so they see what a repeated number does to the rest; a session entered
+above everything made ends the excuse where no number was repeated), and a session is
+at or below both the file and the mark. The number of a session that made nothing may come back
+(`numberOfASessionThatMadeNothingComesBackTest`,
+`theNumberOfASessionCutBeforeItsMarkComesBackTest`): nothing carries it, and nothing it sent is
+carried out later (`noFrameCrossesSessions`), since the link ends with either process. A data
+plane that lives on refuses a welcome at its floor, which `formal/link.qnt` checks and this model
+does not (`should_enter_nothing_when_the_welcome_is_at_or_below_the_floor`), and a `tart` child
+that outlives a killed daemon is outside the property.
+
+The mark's controls: `markIgnoredViolatesTest` against
+`restoredJournalBelowTheMarkIsSafeModeTest`, and `unnotedSessionThatMakesViolatesTest` against
+`theMarkHoldsTheNumberOfAnUnnotedSessionTest`. What the folder shows, with a history:
+`evidenceIgnoredWithARecordedFloorViolatesTest` against
+`evidenceInAFolderThatNeverHeldAFloorRefusesTheStartTest`; with nothing recorded:
+`evidenceIgnoredWithNoFloorViolatesTest` against `thisFoldersBasesRefuseTheStartWithNoFloorTest`.
+Forgotten folders: `otherEvidenceIgnoredViolatesTest` against
+`anotherFoldersBasesRefuseTheStartWithNoHistoryTest`; with the mark still there,
+`theMarkDoesNotExcuseAnotherFoldersBasesTest`, and `oneStartInTheOldFolderMendsALostHistoryTest`
+is the way out. The other controls: `heldIgnoredViolatesTest` (which needs the unnoted session to
+make and the mark gone), `linkThatOutlivesItsDataPlaneViolatesTest`. The rest:
+`editedHomeStartsAboveEverySessionTest`, `editedHomeWithARestoredJournalIsSafeModeTest`,
+`lostFloorOfAFolderThatHeldOneRefusesTheStartTest`, `unnotedSessionsLostFloorRefusesTheStartTest`,
+`heldRefusesAfterAnUnnotedSessionThatMadeTest`,
+`theNextStartMintsAboveAFileWrittenWithoutItsMarkTest`,
+`unreadHomesUnnotedSessionMakesNothingTest`, `unreadHomeAloneHoldsAnUnmarkedStartTest`,
+`theUnmarkedStartCompletesOnceTheOldHomeReadsTest`.
+
+A restore takes the recovery plan back with the journal, which holds both: a repeated epoch binds
+no plan (`restoredPlanIsNotBoundByARepeatedEpochTest`). In the code the restored journal's next
+epoch is above that of every plan it holds, and a plan applies only under its own
+(`crates/mayfly-control/tests/store/repair.rs::should_refuse_the_plan_when_it_is_applied_under_a_new_run_epoch`).
+
+`held` is what stops a start on an unmounted disk: the empty mount point left at the same path
+shows nothing, and starting there would read its VMs as gone.
+
+Limits: the model has **one former home** (two are left to a Rust test, planned), and it **stays
+listed after `loseHistory`**, which the code cannot do: it takes its former homes from the history,
+so a lost history also forgets them when the current folder has its file, and then nothing is
+asked. In the code a base record of a home neither current nor listed counts as an unread former
+home (`crates/mayfly-composition/tests/daemon.rs::should_start_no_job_when_a_record_is_of_a_folder_the_history_forgot`);
+the model has no such step. Making is the saga's
+`CLONE_VM` alone (no start or launch, and no image build, which leaves a VM recorded in the base
+registry); a folder that made something is taken to keep a record of a base; the mark lost or
+rolled back, with the home's file lost, rolled back or in a folder left unread and no history
+covering the session, can bring a number back (`markLost`); and state restored together with the
+journal (`restoreWithHistory`) is not judged.
+
 Each was seen to fail on a copy of the model broken for it (not committed): a listing that skips an
 unreadable home and calls itself complete, a data plane that routes without looking at the homes, a
 recovery that ignores the abandonment; `abandon` allowed for a listed quarantined VM, for any

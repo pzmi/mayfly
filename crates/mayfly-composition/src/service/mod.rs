@@ -8,9 +8,10 @@
 //! writes no configuration, no state and nothing outside the user's home, and no log rotation
 //! rule (ADR 0095: a limitation).
 //!
-//! **Where the service's daemon can run**: only in the state directory and `TART_HOME` the
-//! plist names, which are on record; `mayflyd` refuses a configuration that gives others
-//! (ADR 0095 decision 10). The socket may differ: it says only where the daemon answers.
+//! **Where the service's daemon can run**: only in the state directory the plist names, which
+//! is on record; `mayflyd` refuses a configuration that gives another (ADR 0095 decision 10).
+//! An edited `tart_home` starts, and the history of places keeps the former folder listed. The
+//! socket may differ: it says only where the daemon answers.
 //!
 //! **What uninstall removes**: only what the record proves. The plist is removed when its bytes
 //! hash to what the record holds, never for its name; a modified or foreign plist is left and
@@ -349,6 +350,20 @@ pub enum ServiceError {
         /// The configuration it was installed with.
         config: PathBuf,
     },
+    /// A replacement that would move `tart_home` was refused for the VMs of the daemon there,
+    /// while the folder it had still reads: it is not to be left behind. Pinned by
+    /// `tests/service.rs::should_name_no_way_to_leave_vms_when_the_former_tart_folder_is_there`.
+    FormerFolderInUse {
+        /// The refusal: VMs running, or a daemon that could not be asked.
+        refused: Box<ServiceError>,
+        /// The `tart_home` installed.
+        old: PathBuf,
+        /// The operator socket of the daemon there.
+        socket: PathBuf,
+        /// The configuration asked for is the installed one, so a restart of the service reads
+        /// it and starts in the new folder.
+        restarts: bool,
+    },
     /// Another `service` command is at work for this user.
     Busy,
     /// An `env:` secret reference: the service's environment holds no secret.
@@ -477,6 +492,34 @@ impl std::fmt::Display for ServiceError {
                 trusted_file::shell_quoted(&at.socket),
                 state = at.state_dir.display(),
             ),
+            Self::FormerFolderInUse {
+                refused,
+                old,
+                socket,
+                restarts,
+            } => {
+                let socket = trusted_file::shell_quoted(socket);
+                match refused.as_ref() {
+                    Self::VmsRunning { count, .. } => {
+                        write!(f, "{count} VM(s) may be running")?;
+                    }
+                    Self::VmsUnknown { why, .. } => {
+                        write!(f, "mayflyd could not be asked about its VMs ({why})")?;
+                    }
+                    other => write!(f, "{other}")?,
+                }
+                write!(f, ", and `tart_home` changes from {}, which is still there", old.display())?;
+                if *restarts {
+                    write!(
+                        f,
+                        ": `launchctl kickstart -k gui/$(id -u)/{LABEL}` starts mayflyd in the new folder, and it goes on managing what is in the old one"
+                    )?;
+                }
+                write!(
+                    f,
+                    ". To install again, first run `mayfly --socket {socket} host drain` and wait until `mayfly --socket {socket} vm list` is empty; resolve a quarantined VM with `mayfly --socket {socket} quarantine resolve <attempt> --delete|--release`. Nothing was changed"
+                )
+            }
             Self::Busy => f.write_str(
                 "another `mayfly service` command is at work for this user: wait for it to end",
             ),
@@ -522,7 +565,7 @@ impl std::fmt::Display for ServiceError {
                 before,
             } => write!(
                 f,
-                "{} is not there but this host holds mayfly's {evidence}, so mayflyd would refuse to start: did `[provider] tart_home` change{}, or is its disk not mounted? To move the folder, follow \"Moving the Tart folder\" in https://github.com/pzmi/mayfly/blob/main/doc/runbook.md. Nothing was changed",
+                "{} is not there, though this host shows mayfly's earlier work ({evidence}), so mayflyd would refuse to start: did `[provider] tart_home` change{}, or is its disk not mounted? To move the folder, follow \"Moving the Tart folder\" in https://github.com/pzmi/mayfly/blob/main/doc/runbook.md. Nothing was changed",
                 floor.display(),
                 before.as_ref().map_or_else(String::new, |before| format!(
                     " from {}",
@@ -1065,7 +1108,11 @@ fn none_being_built(new: &Whereabouts, old: Option<&Record>) -> Result<(), Servi
 /// recorded bases, or one that does not read. Pinned by
 /// `tests/service.rs::should_leave_the_daemon_running_when_the_new_tart_home_has_no_floor` and
 /// `should_leave_the_daemon_running_when_the_floor_does_not_read`.
-fn has_floor(new: &Whereabouts, old: Option<&Record>) -> Result<(), ServiceError> {
+fn has_floor(
+    new: &Whereabouts,
+    old: Option<&Record>,
+    history: Option<&places::History>,
+) -> Result<(), ServiceError> {
     let floor = FloorFile::in_home(&new.tart_home);
     match floor.stored() {
         Ok(Some(_)) => return Ok(()),
@@ -1073,7 +1120,17 @@ fn has_floor(new: &Whereabouts, old: Option<&Record>) -> Result<(), ServiceError
         Err(error) => return Err(ServiceError::FloorUnreadable(error)),
     }
     let bases = BaseRecords::open(new.state_dir.join("images").join("bases.json"));
-    let Some(evidence) = daemon::recorded_bases(&bases, &new.tart_home) else {
+    let host = known_host_id(&new.state_dir)
+        .ok()
+        .flatten()
+        .map(|host| host.to_string());
+    let Some(evidence) = daemon::recorded_bases(
+        &bases,
+        &new.tart_home,
+        history,
+        &new.state_dir,
+        host.as_deref(),
+    ) else {
         return Ok(());
     };
     Err(ServiceError::NoFloor {
@@ -1098,9 +1155,9 @@ fn has_floor(new: &Whereabouts, old: Option<&Record>) -> Result<(), ServiceError
 /// first, and its VMs or its silence refuse the command, unless `leave_vms`.
 ///
 /// The plist gives `mayflyd` the places it was installed for, and `mayflyd` starts nothing when
-/// its configuration gives another state directory or `TART_HOME`
-/// (`daemon::DaemonError::Moved`). So a daemon of this service runs only in a state directory
-/// and `TART_HOME` the record holds, whatever is edited and however it is restarted.
+/// its configuration gives another state directory (`daemon::DaemonError::Moved`). So a daemon
+/// of this service runs only in a state directory the record holds. One started with another
+/// `TART_HOME` notes it in the history of places ([`places`]) and keeps the former one listed.
 ///
 /// The order, what a restart of the job would do, and what the record holds, so that a failure
 /// or a crash after any step leaves every place that may have VMs on record:
@@ -1197,6 +1254,16 @@ pub fn install(
             };
             match how {
                 places::Renamed::Same => Ok(()),
+                // the folder it had is there: draining is the only way, as `--leave-vms` would
+                // leave its VMs
+                places::Renamed::Unrelated if moved && fs::read_dir(&old.tart_home).is_ok() => {
+                    Err(ServiceError::FormerFolderInUse {
+                        refused: Box::new(error),
+                        old: old.tart_home.clone(),
+                        socket: old.socket.clone(),
+                        restarts: record.config == request.config,
+                    })
+                }
                 places::Renamed::Unrelated => Err(error),
                 how => Err(ServiceError::NotRenamed {
                     old: old.tart_home.clone(),
@@ -1214,7 +1281,8 @@ pub fn install(
             &excuse,
         )?;
     }
-    has_floor(&new, old.as_ref())?;
+    let history = places::read(home, request.uid).ok().flatten();
+    has_floor(&new, old.as_ref(), history.as_ref())?;
     none_being_built(&new, old.as_ref())?;
     if let Some(temp) = clear_staged(&plist, old.as_ref())? {
         return Err(ServiceError::Foreign(temp));
@@ -1432,7 +1500,8 @@ pub enum State {
 /// `mayflyd` compares when the job starts again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NextStart {
-    /// The configuration gives the state directory and `TART_HOME` on record.
+    /// The configuration gives the state directory on record; `mayflyd` starts in another
+    /// `TART_HOME` too.
     AsInstalled,
     /// It gives others.
     Moved {
@@ -1470,7 +1539,7 @@ fn next_start(record: &Record, uid: u32, env: &PlatformEnv) -> NextStart {
             if record
                 .daemons
                 .iter()
-                .all(|daemon| same_places(daemon, &configured))
+                .all(|daemon| daemon.state_dir == configured.state_dir)
             {
                 NextStart::AsInstalled
             } else {

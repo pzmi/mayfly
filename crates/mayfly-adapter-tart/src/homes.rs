@@ -36,6 +36,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
 
 use mayfly_data::FloorStore as _;
@@ -104,6 +105,8 @@ pub struct Homes {
     describe_bound: Duration,
     /// Each home's floor file, in the homes' order; the current home's is not used here.
     floors: Vec<Arc<OlderFloor>>,
+    /// The highest floor found in an older home's file above the session's: 0 while none was.
+    ahead: watch::Sender<u64>,
     /// What the last listing of every home found wrong.
     report: Mutex<HomesReport>,
 }
@@ -117,6 +120,12 @@ struct OlderFloor {
 }
 
 impl OlderFloor {
+    /// The floor the file holds, when it is above `floor`: a later session acted in this home.
+    async fn above(&self, floor: u64) -> Option<u64> {
+        let there = self.file.check().await.ok().flatten()?.get();
+        (there > floor).then_some(there)
+    }
+
     /// Raises the file to `floor`; `false` when it cannot be, or holds a higher one (a later
     /// session ran there).
     async fn raise(&self, floor: u64) -> bool {
@@ -376,6 +385,7 @@ impl Homes {
             // within the 30 s a listing is given
             describe_bound: bound + bound / 2,
             floor: AtomicU64::new(0),
+            ahead: watch::channel(0).0,
             report: Mutex::default(),
         }
     }
@@ -384,6 +394,40 @@ impl Homes {
     /// anything is done there.
     pub fn floor_raised(&self, epoch: Epoch) {
         self.floor.fetch_max(epoch.get(), Ordering::Release);
+    }
+
+    /// The floors of the older homes that can be read, the highest; 0 when none holds one. A
+    /// start takes it where it is above its own, so a journal behind a session that acted in
+    /// an older home is safe mode. Each home is looked at as a listing does, so a disk that
+    /// hangs holds it no longer than a listing. Pinned by
+    /// `tests/tart/homes.rs::should_give_the_highest_floor_of_the_older_homes_when_they_read`.
+    pub async fn older_floor(&self) -> Epoch {
+        let looked = self
+            .each(|home| async move {
+                let file = FloorFile::in_home(home.path());
+                blocking(move || Ok::<_, ()>(file.stored().ok().flatten()))
+                    .await
+                    .ok()
+                    .flatten()
+            })
+            .await;
+        let older = looked
+            .into_iter()
+            .skip(1)
+            .filter_map(|looked| match looked {
+                Looked::Own(floor) => floor,
+                Looked::Repeat | Looked::Unread(_) => None,
+            });
+        older.max().unwrap_or(Epoch::new(0))
+    }
+
+    /// The highest floor a look has found in an older home's file above the session's, 0 while
+    /// none was: a home that came back with a later session's floor ends the session
+    /// (`formal/recovery.qnt`'s `homeAheadEndsSession`). Pinned by
+    /// `tests/tart/homes.rs::should_report_the_floor_when_an_older_home_is_ahead_of_the_session`.
+    #[must_use]
+    pub fn ahead(&self) -> watch::Receiver<u64> {
+        self.ahead.subscribe()
     }
 
     /// What the last listing found wrong.
@@ -458,6 +502,7 @@ impl Homes {
                 let (bound, again) = self.older;
                 let older_floor = Arc::clone(&self.floors[index]);
                 let floor = self.floor.load(Ordering::Acquire);
+                let ahead = self.ahead.clone();
                 // of the current home only the file checks are bounded here: its calls have
                 // their deadlines
                 let files = home.provider.config().deadlines.list;
@@ -471,8 +516,18 @@ impl Homes {
                     } else {
                         let look = async move {
                             let folder = identify(home, false).await?;
-                            if floor > 0 && !older_floor.raise(floor).await {
-                                return Err(Unread::Floor);
+                            if floor > 0 {
+                                if let Some(there) = older_floor.above(floor).await {
+                                    ahead.send_if_modified(|seen| {
+                                        let higher = there > *seen;
+                                        *seen = there.max(*seen);
+                                        higher
+                                    });
+                                    return Err(Unread::Floor);
+                                }
+                                if !older_floor.raise(floor).await {
+                                    return Err(Unread::Floor);
+                                }
                             }
                             Ok((folder, asked.await))
                         };

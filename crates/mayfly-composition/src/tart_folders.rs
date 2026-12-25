@@ -111,7 +111,25 @@ fn unread(folder: &Path, why: Unread, started: bool) -> TartFolderProblem {
     )
 }
 
+/// A former folder the history forgot, told by the record of bases it left.
+fn forgotten_folder(record: &Path, id: &str) -> TartFolderProblem {
+    problem(
+        &[record.to_path_buf()],
+        true,
+        format!(
+            "{} is the record of a Tart folder that mayfly no longer knows where to find, the \
+             one whose mayfly-home-id holds {id}: its records of the folders it used were lost \
+             or removed. VMs mayfly made may still be \
+             there, so no new job starts. Put that folder back in `[provider] tart_home`, start \
+             mayfly once, then change it again. This version has no command to \
+             give the folder up.",
+            record.display()
+        ),
+    )
+}
+
 /// The problems of `report`, and of the folders `unknown` that can be told nothing of.
+/// `forgotten` are the base records listed in the report as folders that cannot be read.
 /// `started` says that this run finished starting. Pinned by
 /// `tests::should_tell_why_when_a_folder_hangs_is_not_there_or_cannot_be_read`,
 /// `tests::should_say_what_goes_on_only_when_the_run_has_finished_starting` and
@@ -119,12 +137,18 @@ fn unread(folder: &Path, why: Unread, started: bool) -> TartFolderProblem {
 pub(crate) fn problems(
     report: &HomesReport,
     unknown: &[PathBuf],
+    forgotten: &[(PathBuf, String)],
     started: bool,
 ) -> Vec<TartFolderProblem> {
     let mut found: Vec<TartFolderProblem> = report
         .unread
         .iter()
-        .map(|(folder, why)| unread(folder, *why, started))
+        .map(
+            |(folder, why)| match forgotten.iter().find(|(record, _)| record == folder) {
+                Some((_, id)) => forgotten_folder(folder, id),
+                None => unread(folder, *why, started),
+            },
+        )
         .collect();
     let same = |folders: &[PathBuf]| report.same_id.iter().any(|(_, ids)| ids == folders);
     found.extend(report.doubled.iter().map(|(name, folders)| {
@@ -171,7 +195,8 @@ pub(crate) fn problems(
             format!(
                 "mayfly used the Tart folder {0} before but recorded no id for it, so it does not \
                  manage VMs left there, and may record them as gone. See them with \
-                 `TART_HOME={0} tart list`.",
+                 `TART_HOME={0} tart list`. If you renamed or removed that folder, this can be \
+                 ignored: it holds no new job back.",
                 folder.display()
             ),
         )
@@ -195,7 +220,7 @@ mod tests {
 
         // when
         let [running, starting] =
-            [true, false].map(|started| problems(&report, &[], started).remove(0));
+            [true, false].map(|started| problems(&report, &[], &[], started).remove(0));
 
         // then
         assert!(running.blocks && starting.blocks);
@@ -211,7 +236,7 @@ mod tests {
                 unread: vec![(PathBuf::from("/old"), why)],
                 ..HomesReport::default()
             };
-            problems(&report, &[], true).remove(0).message
+            problems(&report, &[], &[], true).remove(0).message
         };
 
         // when
@@ -239,7 +264,7 @@ mod tests {
         };
 
         // when
-        let found = problems(&report, &[], true);
+        let found = problems(&report, &[], &[], true);
 
         // then: one problem, not one for the name and one for the id
         assert_eq!(found.len(), 1);

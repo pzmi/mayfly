@@ -2202,6 +2202,54 @@ fn should_treat_an_edited_tart_home_as_a_replacement_when_the_state_directory_st
 }
 
 #[test]
+fn should_name_no_way_to_leave_vms_when_the_former_tart_folder_is_there() {
+    // given: installed and used, then `tart_home` edited to a new folder
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let old = installed_and_used(&mut world, &mut launchd);
+    let new = world.dir.path().join("tart-new");
+    ok(std::fs::create_dir(&new));
+    set_mode(&new, 0o700);
+    configure_tart_home(&world, &new);
+    world.request.replace = true;
+
+    // when: a replacement asked while VMs run, then while the daemon does not answer
+    world.vms = Ok(2);
+    let running = world
+        .install(&mut launchd)
+        .expect_err("refused")
+        .to_string();
+    world.vms = Err("no answer".to_owned());
+    let silent = world
+        .install(&mut launchd)
+        .expect_err("refused")
+        .to_string();
+
+    // then: drain or a plain restart, and no word of leaving them
+    for said in [&running, &silent] {
+        assert!(said.contains(&old.display().to_string()), "{said}");
+        assert!(said.contains("host drain"), "{said}");
+        assert!(said.contains("launchctl kickstart -k"), "{said}");
+        assert!(!said.contains("leave-vms"), "{said}");
+    }
+    assert!(running.contains("2 VM(s)"), "{running}");
+
+    // when: asked with another configuration than the installed one
+    let other = world.request.config.with_file_name("other.toml");
+    ok(std::fs::copy(&world.request.config, &other));
+    set_mode(&other, 0o600);
+    world.request.config = other;
+    let elsewhere = world
+        .install(&mut launchd)
+        .expect_err("refused")
+        .to_string();
+
+    // then: a restart would read the old one, so none is named
+    assert!(elsewhere.contains("host drain"), "{elsewhere}");
+    assert!(!elsewhere.contains("launchctl kickstart -k"), "{elsewhere}");
+}
+
+#[test]
 fn should_refuse_uninstall_when_only_an_older_place_still_has_vms() {
     // given: a replacement whose record could not be settled, so both places are on it, and
     // only the daemon of the old one has a VM
@@ -2601,11 +2649,8 @@ fn should_see_a_moved_place_when_the_configuration_changes_under_the_installed_s
     assert_eq!(configured.state_dir, other);
     assert!(matches!(refused, NextStart::Untold { .. }), "{refused:?}");
     assert_eq!(back, NextStart::AsInstalled);
-    assert!(
-        matches!(&tart_moved, NextStart::Moved { configured, .. }
-            if configured.tart_home == elsewhere && configured.state_dir == world.state()),
-        "{tart_moved:?}"
-    );
+    // another `tart_home` alone starts, so it is no move that stops the service (OPS-01C)
+    assert_eq!(tart_moved, NextStart::AsInstalled);
     assert!(
         matches!(&two, State::Installed { next: NextStart::Moved { recorded, .. }, .. }
             if recorded.len() == 2),

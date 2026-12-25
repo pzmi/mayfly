@@ -5423,8 +5423,8 @@ Eight commits, each safe alone:
    listed homes have one id (a copied folder), neither's listing may forget what the shared base
    record holds of clones.
    **As built (commit 3).** The service's run manages the home in use and every other one
-   `places.json` records, with an id, for its journal and host; a terminal run reads the same
-   records and writes none. A
+   `places.json` records, with an id, for its journal and host; every run, a terminal's and
+   `--role data` too, notes its home there before it makes anything (commit 6a). A
    former home shows its `mf-*` VMs only, so that an old base does not count as the current
    one's; its clones' disks come from its record set aside (`bases.<id>.json`, shared by a copy);
    its floor file is raised to the session's floor by the first look at it, and one that cannot be
@@ -5451,17 +5451,47 @@ Eight commits, each safe alone:
 6. Lift the refusal for a `TART_HOME` change: old homes listed until a complete listing shows no
    `mf-*` VM there (drained); an unreadable one keeps the inventory incomplete and admission
    closed; warnings, `doctor` and uninstall rules (a drained place needs no answer, an undrained
-   one refuses without `--leave-vms`). A renamed home is recognised by its id and file identity.
+   one refuses without `--leave-vms`, which item 8 narrows to a folder gone for good). A renamed
+   home is recognised by its id and file identity.
    Uninstall removes history entries proven drained (a complete listing of the home, its id file
    matching) and keeps the rest, so a reinstall still knows about homes that may hold VMs, and
    `doctor` lists them. It never removes an abandoned home's entry or the highest floor.
    Several old homes at once (the model has one) are tested here: each is drained on its own.
+   Commit 6b also: a base being built (`mfb-*` running) in a former folder is looked after, or
+   the edit is refused while one runs; bases there that are not `Ready` are settled or retired;
+   "drained" covers bases; `none_being_built` names the folder of the record it reads; and `vm
+   list` and `status` say which folder a VM is in.
+   **A replacement needs no drain (the owner's answer: the next restart starts in the new places,
+   and the VMs of the old folder are managed until they are done).** As built in 6a a restart does
+   that, and `install --replace` with another `tart_home` still refuses while the old daemon has
+   VMs or cannot be asked, naming the drain and the restart, never `--leave-vms`, while the old
+   folder reads. Before this item is done it goes through without a drain when the old folder
+   reads, since the new run manages both; it asks the old daemon only what stopping it safely
+   takes. Tests with a job running in the old folder: the job ends as usual, its VM is deleted and
+   the new folder takes new jobs.
    **From the runbook's move (commit 4's procedures), decide here:** an old home recorded by this
    build whose folder was deleted on the runbook's advice can never be listed, so it must not keep
    admission closed (no release has shipped either way); and the refusals a move meets today,
    `service install`'s `has_floor` and `BaseBeingBuilt`, `FloorMissing`, and the runbook's "Moving
    the Tart folder", change with this commit. Keep the refusal where the history says the folder
    once held a floor.
+   **The mark and the refusal (the orchestrator's, 2026-12-25).**
+   - The mark, `images/epoch-floor.json` in the state directory, is raised by every kind of run and
+     both roles with a data plane: the home's file, then the mark, then the history. A mark that
+     cannot be written fails the raise and ends the run. A start takes the highest of the three
+     and of the floor files of the former homes it can read.
+   - `recorded_bases` tells this folder's records from another's. The record in use is this
+     folder's when it names this folder's id or none; one set aside is when it has this id. For a
+     current folder with no id file, a record that names a folder is another's.
+   - The refusal for a missing floor names its ways out: the old `tart_home` back, one start as the
+     service, then the edit again (every run notes its home, so one start is enough).
+     It names commit 8's command only once that exists.
+   **Before the refusal is lifted (the orchestrator's, 2026-12-25).** A lost history forgets the
+   former folders, and their VMs would be recorded as gone. At every start a base record
+   (`bases.<id>.json`), with bases or none, of an id neither the current folder's nor a listed former
+   one's, counts as an unread former folder: inventory incomplete, admission closed, named by
+   `status` and `doctor`. Not judged by the records' `clones`, which are pruned only at an
+   eviction.
    **Added with 5b (the orchestrator's, 2026-12-25).** When the refusal is lifted, only this
    home's own record is evidence against a start without a floor file; other homes' records count
    only when the history holds no floor for this journal and host; the refusal stays when the
@@ -5486,6 +5516,18 @@ Eight commits, each safe alone:
    attempt whose VM no remaining home lists with a new `Abandon` command
    (`AttemptLost{HomeAbandoned}`), **before** the inventory is recorded, else it reads as
    `VmVanished`. Until this lands, a home gone for good keeps admission closed, which is safe.
+   - **`--leave-vms` is for a folder that is gone for good.** `install --replace --leave-vms`
+     refuses while the folder at the old path reads and holds the old home's id, and names the
+     normal way (the edit, then a restart): used there it would forget running VMs.
+     A folder with no id file is wiped only if Tart also lists no VM there that the journal knows
+     (an id file deleted by hand, a folder restored without it): with such VMs it refuses too and
+     names them, and a listing that fails proves neither, so it refuses with that reason. A test
+     for each of the three: the id there, the id gone with VMs listed, the listing failing.
+   - **With no history too** (the orchestrator's, 2026-12-25): the command gives up an old folder
+     the history does not list, naming it by the id in the base registry. Until this commit is
+     there, no refusal or message names it.
+   - **A folder wiped at the same path** (the orchestrator's, 2026-12-25) is accepted by the
+     command, with a test.
    - **A copied folder has the id of its original** (the orchestrator's, 2026-12-25). Recording
      the original as given up by id would also give up the copy, and refusing it would strand
      someone who moved the folder by copying and then wiped the old disk. So `install --replace
