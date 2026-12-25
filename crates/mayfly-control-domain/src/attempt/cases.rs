@@ -73,6 +73,15 @@ fn timeout(n: u128, at_ms: u64) -> Step {
     )
 }
 
+/// Directive `unanswered`, a read, asked once more as `n`.
+fn ask_again(unanswered: u128, n: u128) -> AttemptCommand {
+    AttemptCommand::AskAgain {
+        unanswered: directive(unanswered),
+        directive_id: directive(n),
+        deadline: Deadline::at(Millis::new(120_000)),
+    }
+}
+
 fn directive(n: u128) -> DirectiveId {
     DirectiveId::from_u128(0xD000 + n)
 }
@@ -433,6 +442,30 @@ fn unanswered_launch() -> Vec<Step> {
     path
 }
 
+/// A verification whose deadline passed with no answer (CP-17).
+fn unanswered_verification() -> Vec<Step> {
+    let mut path = then(verifying(), [issue(3), sent(3)]);
+    path.push(timeout(3, 60_000));
+    path
+}
+
+/// The question that replaces it, issued at its deadline.
+fn asked_again() -> Vec<Step> {
+    let mut path = unanswered_verification();
+    path.push(asked_at_the_deadline());
+    path
+}
+
+fn asked_at_the_deadline() -> Step {
+    Command::new(
+        CommandId::from_u128(0xC1),
+        Millis::new(60_000),
+        Epoch::new(1),
+        SAGA,
+        ask_again(3, 4),
+    )
+}
+
 fn unanswered_launch_retiring() -> Vec<Step> {
     then(
         unanswered_launch(),
@@ -767,6 +800,33 @@ pub(super) fn cases() -> Vec<DeterminismCase<Attempt>> {
             "exit_settles_an_unanswered_launch",
             unanswered_launch(),
             observe(Fact::RunnerExited { code: 0 }),
+        ),
+        case(
+            "unanswered_verification_is_asked_again",
+            unanswered_verification(),
+            asked_at_the_deadline(),
+            Expect::Accepted,
+        ),
+        accepted(
+            "read_asked_again_is_sent",
+            asked_again(),
+            AttemptCommand::RecordDirectiveSent {
+                directive_id: directive(4),
+                deadline: Deadline::at(Millis::new(120_000)),
+            },
+        ),
+        accepted(
+            "verification_that_never_began_settles_nothing",
+            asked_again(),
+            observe(Fact::DirectiveRefused {
+                directive_id: directive(4),
+                reason: RefusalReason::DeadlineExpired,
+            }),
+        ),
+        refused(
+            "unanswered_launch_is_not_asked_again",
+            unanswered_launch(),
+            ask_again(5, 6),
         ),
         accepted("delete_with_proof", stopped(), issue(8)),
         accepted(

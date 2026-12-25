@@ -361,6 +361,55 @@ fn should_drop_a_late_directive_when_a_later_one_is_pending() {
 }
 
 #[test]
+fn should_send_a_read_asked_again_with_a_fresh_deadline_when_nobody_answered_it() {
+    use mayfly_control_domain::attempt::AttemptCommand;
+    // given: a verification sent and answered "unknown", then asked again past its deadline
+    let h = harness();
+    h.start(1);
+    let (clone, boot) = (DirectiveId::from_u128(0xd1), DirectiveId::from_u128(0xd2));
+    issue(&h, 1, 0xd1);
+    let instance_id = ProviderInstanceId::sample();
+    let cloned = Fact::VmCloned {
+        directive_id: clone,
+        instance_id,
+    };
+    answer(&h, 1, 1, cloned);
+    issue(&h, 1, 0xd2);
+    answer(&h, 1, 2, Fact::VmBooted { directive_id: boot });
+    issue(&h, 1, 0xd3);
+    let link = Link::default();
+    let sink = sink(&h, &link, &h.sessions);
+    let unanswered = DirectiveId::from_u128(0xd3);
+    let first = relayed(&h, 1).remove(2);
+    assert_eq!(block_on(sink.send(first.clone())), Ok(()));
+    let lost = Fact::OutcomeUnknown {
+        directive_id: unanswered,
+    };
+    answer(&h, 1, 3, lost);
+    h.store.clock().advance(Millis::new(120_000));
+    let ask = AttemptCommand::AskAgain {
+        unanswered,
+        directive_id: DirectiveId::from_u128(0xd4),
+        deadline: Deadline::at(Millis::new(0)),
+    };
+    block_on(save(&h.store, 1, 0x70d4, EPOCH, ask));
+
+    // when: the relay hands over the new one, twice, and the old one late
+    let again = relayed(&h, 1).remove(3);
+    let sent = [again.clone(), again, first].map(|relayed| block_on(sink.send(relayed)));
+
+    // then: sent once, with its own time to answer, and recorded sent
+    assert_eq!(sent, [Ok(()), Ok(()), Ok(())]);
+    let frames = link.sent();
+    let ids: Vec<_> = frames.iter().map(|f| f.directive_id.as_u128()).collect();
+    assert_eq!(ids, [0xd3, 0xd4]);
+    let two_minutes = Deadline::after(h.store.clock().now(), Millis::new(120_000));
+    assert_eq!(frames[1].deadline, two_minutes);
+    let pending = h.state(1).pending;
+    assert!(pending.is_some_and(|p| p.sent && p.deadline == two_minutes));
+}
+
+#[test]
 fn should_hold_create_and_destroy_kinds_when_the_session_is_in_safe_mode() {
     // given: attempt 1's clone and attempt 2's verification are pending; safe mode
     let h = harness();

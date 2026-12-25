@@ -14,6 +14,7 @@ mod quarantines;
 mod registrations;
 mod slots;
 
+pub(crate) use attempts::tag_code;
 pub use attempts::{AttemptRow, Attempts, PendingEffectRow, PendingEffects};
 pub use hosts::{HostRow, HostTermsRow, Hosts, ScaleSetRow, ScaleSets};
 pub use images::{

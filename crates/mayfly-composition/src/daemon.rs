@@ -1228,12 +1228,7 @@ pub(crate) async fn data_plane(
     let guest = TartGuestTransport::new(
         tart.clone(),
         GuestConfig {
-            deadlines: GuestDeadlines {
-                verify: Duration::from_secs(60),
-                launch: Duration::from_secs(120),
-                status: Duration::from_secs(30),
-                diagnostics: Duration::from_secs(120),
-            },
+            deadlines: GUEST_DEADLINES,
             claims_limit: 64 << 10,
             diagnostics_limit: 8 << 20,
             diagnostics_dir: state_dir.join("diagnostics"),
@@ -1267,6 +1262,20 @@ pub(crate) async fn data_plane(
     .map_err(|_| DaemonError::Start("a probe of the host"))?;
     Ok((exec, floor, boot_id))
 }
+
+/// How long each call into a guest may take, at most. A read's ends `mayfly_data::ANSWER_MARGIN` before
+/// its directive's deadline does (`DirectiveTimeouts`), so that the data plane says what became of it:
+/// an export from a guest that hangs is `lost`, and its VM is stopped. Were the directive's deadline
+/// first, the outcome would be unknown, the late "lost" dropped, and the finished VM would keep its
+/// slot. Pinned by `tests::should_end_each_read_of_a_guest_before_its_directive_when_the_guest_hangs`.
+/// An export that waited for a place gets less: the executor gives it only what is left before that
+/// margin.
+pub const GUEST_DEADLINES: GuestDeadlines = GuestDeadlines {
+    verify: Duration::from_secs(60),
+    launch: Duration::from_secs(120),
+    status: Duration::from_secs(30),
+    diagnostics: Duration::from_secs(90),
+};
 
 /// The first wait after a failed start-up `catch_up`; it doubles up to [`CATCH_UP_BACKOFF_MAX`].
 const CATCH_UP_BACKOFF_FIRST: Duration = Duration::from_millis(500);
@@ -3107,6 +3116,26 @@ mod tests {
     use mayfly_testkit::journal::MemoryJournal;
 
     use super::*;
+
+    #[test]
+    fn should_end_each_read_of_a_guest_before_its_directive_when_the_guest_hangs() {
+        // given: a verification asks Tart for the VM first; an export only reads the guest
+        let calls = [
+            Deadlines::host().get + GUEST_DEADLINES.verify,
+            GUEST_DEADLINES.diagnostics,
+        ];
+
+        // when
+        let timeouts = mayfly_control::saga::DirectiveTimeouts::default();
+        let directives =
+            [timeouts.verify, timeouts.diagnostics].map(|t| Duration::from_millis(t.get()));
+
+        // then
+        let margin = Duration::from_millis(mayfly_data::ANSWER_MARGIN.get());
+        for (call, directive) in calls.into_iter().zip(directives) {
+            assert!(call + margin <= directive, "{call:?} of {directive:?}");
+        }
+    }
 
     /// A fleet with one host and one pool, both terms already applied by the kit, then the
     /// pool paused without them: terms due on the host.

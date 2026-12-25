@@ -37,7 +37,8 @@
 # `lateJobRetiredDoneAfterDeregistration`, `orphanedRunnerRetiredAfterItsBusyAnswer`) pin P12's
 # grace: a job over whose runner's exit is never reported, an exit without a completed job, a job
 # read only after the exit, and one taken by the runner of an orphaned handle; CP-17's (`unansweredLaunchRetiresOnTheRemoval`,
-# `unansweredLaunchRetiresAcrossRestarts`, `exitSettlesAnUnansweredLaunch`) pin a launch nobody answers. The image store's scripts are `image_store_traces` in
+# `unansweredLaunchRetiresAcrossRestarts`, `exitSettlesAnUnansweredLaunch`) pin a launch nobody answers, and
+# (`verificationAskedAgain`, `exportAskedAgain`) a read that is asked again until somebody does. The image store's scripts are `image_store_traces` in
 # `formal/image_store.qnt` (`main = "image_store_traces"`, `init = "tinit"`), one model action per
 # step: DP-08's decision B (`sentAtRestartListedResolves`, `sentAtRestartAbsentNotApplied`,
 # `heldAtRestartSentUnderNewRun`); the image store has no driver yet, so they are decoded and
@@ -677,6 +678,26 @@ main = "lifecycle_traces"
 init = "tinit"
 step = "exitSettlesAnUnansweredLaunch"
 max_steps = 9
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "lifecycle-verificationAskedAgain.itf.json"
+model = "lifecycle.qnt"
+main = "lifecycle_traces"
+init = "tinit"
+step = "verificationAskedAgain"
+max_steps = 14
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "lifecycle-exportAskedAgain.itf.json"
+model = "lifecycle.qnt"
+main = "lifecycle_traces"
+init = "tinit"
+step = "exportAskedAgain"
+max_steps = 14
 seed = "0x5ce1"
 invariant = "allInvariants"
 

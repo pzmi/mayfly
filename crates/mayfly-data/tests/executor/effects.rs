@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mayfly_data::{
-    Ambiguity, Diagnostics, GuestAnswer, ImageListing, LaunchAnswer, MeasuredDisks, RunnerStatus,
-    VmError,
+    ANSWER_MARGIN, Ambiguity, Diagnostics, GuestAnswer, ImageListing, LaunchAnswer, MeasuredDisks,
+    ProcessClock as _, RunnerStatus, VmError,
 };
 use mayfly_domain::{ImageDigest, Millis, ProviderInstanceId, SecretHandleId};
 use mayfly_protocol::{
@@ -12,11 +12,11 @@ use mayfly_protocol::{
     ImageStoreListing, ListedBase, Nonce, ObservationKind, RefusalReason, ResourceDimension,
     SecretHandle,
 };
-use mayfly_testkit_data::{FakeImageStore, GuestScript};
+use mayfly_testkit_data::{FakeImageStore, GuestScript, Op};
 
 use crate::support::{
-    Fakes, GIB, answers, answers_to, base, config, described, digest, directive, facts, probe, run,
-    run_options, session, vm,
+    Fakes, GIB, START, answers, answers_to, base, clone, config, described, digest, directive, due,
+    facts, probe, run, run_options, session, vm,
 };
 
 fn instance() -> ProviderInstanceId {
@@ -606,5 +606,78 @@ fn should_send_no_image_listing_when_the_store_cannot_be_listed() {
 
         // then: the inventory goes alone: an absent image is never read from a failed listing
         assert_eq!(listed, None);
+    });
+}
+
+/// What an export of diagnostics with 120 s to answer says when the only place was taken for `wait`
+/// and the guest hangs, whether it asked the guest, and the time left when it answered.
+async fn hung_export_after(wait: Millis) -> (Vec<ObservationKind>, bool, Millis) {
+    let fakes = Fakes::new(probe(4));
+    fakes.guest.script(GuestScript {
+        verify: Err(VmError::Definite),
+        launch: Err(VmError::Definite),
+        status: Err(VmError::Definite),
+        export: Ok(Diagnostics::Lost(DiagnosticsLoss::GuestUnreachable)),
+    });
+    fakes
+        .guest
+        .export_takes(&fakes.clock, Millis::new(u64::MAX));
+    let mut exec = fakes.open(1).await;
+    let held = fakes.provider.hold_next(Op::Clone);
+    let (clock, guest) = (fakes.clock.clone(), fakes.guest.clone());
+    let export = DirectiveKind::ExportDiagnostics { vm_name: vm(2) };
+    let deadline = Millis::new(START.get() + 120_000);
+    let now = clock.clone();
+    let (_, seen) = session(&mut exec, |feed, mut tap| async move {
+        feed.send(directive(1, clone(1))).await;
+        held.started().await;
+        feed.send(due(2, export, deadline)).await;
+        feed.send(directive(3, DirectiveKind::ReportCapacity)).await;
+        tap.wait_for(answers(3)).await;
+        clock.advance(wait);
+        held.release();
+        tap.wait_for(answers(1)).await;
+        let long_after = Millis::new(deadline.get() + 120_000);
+        while clock.monotonic() <= long_after && !tap.drain().iter().any(answers(2)) {
+            clock.advance(Millis::new(5_000));
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+        }
+        tap
+    })
+    .await;
+    let left = Millis::new(deadline.get().saturating_sub(now.monotonic().get()));
+    (answers_to(&seen, 2), guest.exports() > 0, left)
+}
+
+#[test]
+fn should_answer_an_export_in_time_when_it_waited_for_a_place() {
+    run(async {
+        // given: a wait of a minute, which leaves less than the transport's own 90 s
+
+        // when
+        let (answer, asked, left) = hung_export_after(Millis::new(60_000)).await;
+
+        // then
+        let reason = DiagnosticsLoss::GuestUnreachable;
+        assert_eq!(answer, [ObservationKind::DiagnosticsLost { reason }]);
+        assert!(asked);
+        assert!(left >= ANSWER_MARGIN, "{left:?} left");
+    });
+}
+
+#[test]
+fn should_lose_an_export_without_asking_the_guest_when_too_little_time_is_left() {
+    run(async {
+        // given: a wait that leaves the margin and less than a call is worth
+
+        // when
+        let (answer, asked, _) = hung_export_after(Millis::new(86_000)).await;
+
+        // then
+        let reason = DiagnosticsLoss::Refused;
+        assert_eq!(answer, [ObservationKind::DiagnosticsLost { reason }]);
+        assert!(!asked);
     });
 }

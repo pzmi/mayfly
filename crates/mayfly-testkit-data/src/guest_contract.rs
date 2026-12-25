@@ -19,6 +19,7 @@
 use std::collections::BTreeSet;
 use std::fmt::{self, Display};
 use std::future::Future;
+use std::time::Duration;
 
 use mayfly_data::{Diagnostics, GuestAnswer, GuestTransport, LaunchAnswer, RunnerStatus, VmError};
 use mayfly_domain::{OwnedVmName, ProviderInstanceId, SecretHandleId};
@@ -34,6 +35,9 @@ use crate::provider_contract::{CASE_BOUND, CHILD_ALLOWLIST, vm};
 
 /// The JIT config every case delivers: distinctive, so a leak is found by a substring search.
 pub const CANARY: &str = "bWF5Zmx5LWNhbmFyeS1qaXQtY29uZmlnLTdmM2E5";
+
+/// What a case leaves an export: more than any transport's own bound.
+const WITHIN: Duration = Duration::from_secs(60);
 
 /// A transport and what a case needs around it.
 pub trait GuestWorld {
@@ -430,7 +434,7 @@ async fn secret_never_recorded<W: GuestWorld>(w: &mut W) -> Check {
         ));
     }
     let _status = w.transport().runner_status(&vm(1)).await;
-    let _exported = w.transport().export_diagnostics(&vm(1)).await;
+    let _exported = w.transport().export_diagnostics(&vm(1), WITHIN).await;
     let leaked: Vec<String> = w
         .recorded_text()
         .into_iter()
@@ -447,7 +451,7 @@ async fn diagnostics_bounded_redacted<W: GuestWorld>(w: &mut W) -> Check {
             "runner started\n{JIT_VARIABLE}=c2VjcmV0LWNvbmZpZw\n{CANARY}\n\x1b[0mghs_\x1b[0mtoken\nrunner listening\n"
         ),
     );
-    let got = w.transport().export_diagnostics(&vm(1)).await;
+    let got = w.transport().export_diagnostics(&vm(1), WITHIN).await;
     let Ok(Diagnostics::Exported { bytes, sha256 }) = got else {
         return Err(format!("an export: expected Exported, got {got:?}"));
     };
@@ -476,7 +480,7 @@ async fn diagnostics_bounded_redacted<W: GuestWorld>(w: &mut W) -> Check {
         &<[u8; 32]>::from(Sha256::digest(&artefact)),
     )?;
     w.write_log(1, &"x".repeat(w.diagnostics_limit() + 1));
-    let over = w.transport().export_diagnostics(&vm(1)).await;
+    let over = w.transport().export_diagnostics(&vm(1), WITHIN).await;
     expect(
         "an export over the bound",
         &over,
@@ -534,7 +538,7 @@ async fn child_environment_cleared<W: GuestWorld>(w: &mut W) -> Check {
     let _verified = w.transport().verify(&vm(1), nonce()).await;
     let _launched = w.transport().launch(&vm(1), &id, handle()).await;
     let _status = w.transport().runner_status(&vm(1)).await;
-    let _exported = w.transport().export_diagnostics(&vm(1)).await;
+    let _exported = w.transport().export_diagnostics(&vm(1), WITHIN).await;
     for names in w.child_environments() {
         if let Some(probe) = &probe
             && names.contains(probe)

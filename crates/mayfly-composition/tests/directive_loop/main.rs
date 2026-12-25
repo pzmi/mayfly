@@ -17,15 +17,16 @@ use mayfly_control::saga::SagaConfig;
 use mayfly_control::saga::TimeoutReport;
 use mayfly_control::store::Clock as _;
 use mayfly_control_domain::attempt::{
-    AttemptEvent, AttemptState, DirectiveIssued, Outcome, Phase, Staleness,
+    AttemptCommand, AttemptEvent, AttemptState, DirectiveIssued, Outcome, Phase, RetireReason,
+    Staleness,
 };
-use mayfly_data::SessionEnd;
+use mayfly_data::{Diagnostics, SessionEnd, VmError};
 use mayfly_domain::{AttemptId, Deadline, Generation, HostId, Millis, Sample};
-use mayfly_protocol::{DirectiveTag, LinkError, Mode, ObservationKind};
-use mayfly_testkit::attempts::instance;
-use mayfly_testkit_data::Op;
+use mayfly_protocol::{DiagnosticsLoss, DirectiveTag, LinkError, Mode, ObservationKind};
+use mayfly_testkit::attempts::{instance, save};
+use mayfly_testkit_data::{GuestScript, Op};
 
-use support::{Backend, Cp, Dp, NeverFires, Tapped, connect, memory, run, sqlite};
+use support::{Backend, Cp, Dp, EPOCH, NeverFires, Tapped, connect, memory, run, sqlite};
 
 fn closed() -> SessionEnd {
     SessionEnd::SourceClosed(LinkError::Closed)
@@ -158,6 +159,90 @@ fn should_record_unknown_not_retry_with_a_new_name_when_the_reply_is_lost_on_sql
 
     // then
     assert_unknown_and_not_retried(&seen);
+}
+
+#[test]
+fn should_stop_and_delete_the_vm_when_its_export_hangs() {
+    run(async {
+        // given: a prepared VM whose guest hangs for good once its attempt retires: the call into it
+        // ends, unreachable, when the time the data plane gives it is over
+        let cp = Cp::new(memory());
+        let mut dp = Dp::start().await;
+        let (provider, guest, dp_clock) = (dp.provider.clone(), dp.guest.clone(), dp.clock.clone());
+        let (mut cp_link, mut dp_link) = connect(&cp, &mut dp, Mode::Normal).await;
+        let saga = cp.saga();
+        let tap = Tapped::new(cp_link.directives.clone());
+        let log = tap.log();
+        let relay = cp.relay(tap, NeverFires);
+        let (saga_worker, relay_worker) = (cp.worker(NeverFires), cp.worker(NeverFires));
+
+        // when
+        let script = async {
+            cp.start(1).await;
+            let mut answers = Vec::new();
+            let mut hung = false;
+            loop {
+                saga_worker
+                    .catch_up(&saga)
+                    .await
+                    .unwrap_or_else(|e| panic!("{e}"));
+                relay_worker
+                    .catch_up(&relay)
+                    .await
+                    .unwrap_or_else(|e| panic!("{e}"));
+                if answers.len() < log.sent().len() {
+                    if hung
+                        && log.sent().last().map(|d| d.kind.tag())
+                            == Some(DirectiveTag::ExportDiagnostics)
+                    {
+                        guest.exports_began(1).await;
+                        // well past the directive's deadline, in steps, so that what is due
+                        // first comes first
+                        for _ in 0..20 {
+                            cp.clock.advance(Millis::new(10_000));
+                            dp_clock.advance(Millis::new(10_000));
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                    let answer = cp_link.next_answer().await;
+                    cp.record(1, &answer).await;
+                    answers.push(answer.kind);
+                } else if hung {
+                    break;
+                } else {
+                    hung = true;
+                    guest.export_takes(&dp_clock, Millis::new(u64::MAX));
+                    guest.script(GuestScript {
+                        verify: Err(VmError::Definite),
+                        launch: Err(VmError::Definite),
+                        status: Err(VmError::Definite),
+                        export: Ok(Diagnostics::Lost(DiagnosticsLoss::GuestUnreachable)),
+                    });
+                    let retire = AttemptCommand::RequestRetirement {
+                        reason: RetireReason::Drain,
+                    };
+                    save(&cp.store, 1, 0x6001, EPOCH, retire).await;
+                }
+            }
+            drop((relay, cp_link));
+            answers
+        };
+        let (end, answers) = tokio::join!(
+            dp.exec
+                .serve(&mut dp_link.directives, &dp_link.observations),
+            script
+        );
+
+        // then: the export is lost, not unknown, and its VM is stopped and deleted
+        assert_eq!(end, closed());
+        let lost = ObservationKind::DiagnosticsLost {
+            reason: DiagnosticsLoss::GuestUnreachable,
+        };
+        let last = [lost, ObservationKind::VmStopped, ObservationKind::VmDeleted];
+        assert_eq!(answers[answers.len() - 3..], last);
+        assert!(provider.vms().is_empty());
+        assert_eq!(cp.state(1).await.phase, Phase::Closed);
+    });
 }
 
 #[test]

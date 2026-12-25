@@ -342,7 +342,7 @@ const fn phase_code(phase: Phase) -> &'static str {
 }
 
 /// The directive's `snake_case` code.
-const fn tag_code(tag: DirectiveTag) -> &'static str {
+pub(crate) const fn tag_code(tag: DirectiveTag) -> &'static str {
     match tag {
         DirectiveTag::CloneVm => "clone_vm",
         DirectiveTag::StartVm => "start_vm",

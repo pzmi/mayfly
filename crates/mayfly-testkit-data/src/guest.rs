@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use mayfly_data::{
     AlreadyHeld, Ambiguity, Diagnostics, GuestAnswer, GuestTransport, LaunchAnswer, LaunchBinding,
@@ -332,7 +333,11 @@ impl GuestTransport for MemoryGuests {
             .ok_or(VmError::Definite)
     }
 
-    async fn export_diagnostics(&self, vm: &OwnedVmName) -> Result<Diagnostics, VmError> {
+    async fn export_diagnostics(
+        &self,
+        vm: &OwnedVmName,
+        _within: Duration,
+    ) -> Result<Diagnostics, VmError> {
         let mut world = lock(&self.world);
         let Some(answering) = Self::answering(&world, vm)? else {
             return Ok(Diagnostics::Lost(DiagnosticsLoss::GuestUnreachable));
@@ -384,7 +389,11 @@ impl GuestTransport for UncheckedLockTransport {
         self.0.runner_status(vm).await
     }
 
-    async fn export_diagnostics(&self, vm: &OwnedVmName) -> Result<Diagnostics, VmError> {
-        self.0.export_diagnostics(vm).await
+    async fn export_diagnostics(
+        &self,
+        vm: &OwnedVmName,
+        within: Duration,
+    ) -> Result<Diagnostics, VmError> {
+        self.0.export_diagnostics(vm, within).await
     }
 }

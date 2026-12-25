@@ -3,8 +3,9 @@
 //! the operator ask for; and the capacity report a host held after a refusal is asked for when none
 //! comes by itself (CP-20, `mayfly_control::holds`).
 //!
-//! One loop, from recovery on and in safe mode too, since it acts on no VM: each turn passes
-//! them, asks for at most one listing, and waits for what is due next, at most
+//! One loop, from recovery on and in safe mode too, since it changes no VM: each turn passes
+//! them, asks for at most one listing, issues each read nobody answered as a new directive once it
+//! is due (CP-17), and waits for what is due next, at most
 //! [`crate::daemon::COARSE`]. It reads projections, so it needs no kick: an escalation is hours
 //! away, and an unknown outcome waits minutes for its first ask. Pinned by
 //! `tests::should_ask_for_one_listing_and_wait_for_what_is_due_when_an_effect_is_unknown` and
@@ -26,7 +27,7 @@ use mayfly_control::projection::ProjectionStore;
 use mayfly_control::quarantine::Escalation;
 use mayfly_control::reconciler::Reconciler;
 use mayfly_control::store::{AggregateStore, Clock, Rng, StoreNotifier};
-use mayfly_control::unknown::UnknownWatch;
+use mayfly_control::unknown::{UnknownWatch, ask_again};
 use mayfly_control_domain::attempt::Reobserve;
 use mayfly_control_domain::operations::quarantine::{EscalateAfter, EscalationLevel};
 use mayfly_domain::{Epoch, HostId, Millis};
@@ -36,6 +37,9 @@ use tokio::time::Instant;
 
 use crate::daemon::COARSE;
 use crate::supervise::ShutdownSignal;
+
+/// How long after a read could not be asked again it is tried once more.
+const ASK_AGAIN_RETRY: Millis = Millis::new(10_000);
 
 /// Who holds hosts after a refusal: the run's [`Reconciler`], or a test's.
 pub trait Holder {
@@ -162,6 +166,16 @@ where
                 tracing::warn!("inventory_request_not_sent");
             }
         }
+        let mut retry = None;
+        for read in &effects.again {
+            match ask_again(self.store, self.epoch, read).await {
+                Ok(()) => self.unknown.asked_again(read, now),
+                Err(cause) => {
+                    tracing::warn!(attempt_id = %read.attempt_id, cause, "read_not_asked_again");
+                    retry = Some(ASK_AGAIN_RETRY.get());
+                }
+            }
+        }
         let held = self.hold.holder.holds(self.inventories.host());
         let elapsed = u64::try_from(self.began.elapsed().as_millis()).unwrap_or(u64::MAX);
         let since_began = Millis::new(elapsed);
@@ -177,6 +191,7 @@ where
             left(cases.next_due, now),
             left(effects.next_due, now),
             left(hold.next_due, since_began),
+            retry,
         ];
         due.into_iter().flatten().min().map_or(COARSE, |left| {
             Duration::from_millis(left).clamp(Duration::from_secs(1), COARSE)
@@ -201,8 +216,12 @@ where
 mod tests {
     use super::{Attention, COARSE, Hold, Holder};
     use crate::supervise::Shutdown;
-    use mayfly_domain::{DirectiveId, HostId, Millis};
+    use mayfly_control::store::{Outcome as Saved, SaveRequest};
+    use mayfly_control_domain::attempt::{Attempt, AttemptCommand, Outcome};
+    use mayfly_control_domain::{Actor, Command};
+    use mayfly_domain::{CommandId, Deadline, DirectiveId, HostId, Millis};
     use mayfly_protocol::{Directive, DirectiveKind, DirectiveSink, LinkError};
+    use mayfly_testkit::attempts::instance;
     use mayfly_testkit::fleet::EPOCH;
     use mayfly_testkit::held::HeldAttempts;
     use mayfly_testkit_shared::poll::within;
@@ -291,6 +310,57 @@ mod tests {
             assert_eq!(sent.kinds(), [DirectiveKind::ReportInventory]);
             assert_eq!([before, asked], [COARSE; 2]);
             assert_eq!(after, Duration::from_secs(1));
+        });
+    }
+
+    #[test]
+    fn should_issue_a_read_again_once_an_instant_when_it_is_due() {
+        block_on(async {
+            // given: a verification nobody answered, two minutes ago
+            let mut kit = HeldAttempts::new();
+            kit.appear(1);
+            let unanswered = kit.lose_the_answer(1);
+            let sent = Sent::default();
+            let attention = Attention::new(kit.store(), EPOCH, &kit.inventories, &sent, free());
+            let stop = Shutdown::new();
+            let mut cancel = stop.signal();
+            kit.pass_time(Millis::new(120_000));
+
+            // when
+            let _ = attention.turn(false, &mut cancel).await;
+            let first = kit.attempt(1).pending;
+            let _ = attention.turn(false, &mut cancel).await;
+            let unsent = kit.attempt(1).pending;
+            let asked = first.map(|p| p.directive_id).unwrap_or(unanswered);
+            let deadline = Deadline::after(kit.now(), Millis::new(60_000));
+            let actor = Actor::Automation { policy: "relay" };
+            let body = AttemptCommand::RecordDirectiveSent {
+                directive_id: asked,
+                deadline,
+            };
+            let command = Command::new(CommandId::from_u128(0x5E27), kit.now(), EPOCH, actor, body);
+            let attempt = instance(1);
+            let recorded = kit
+                .store()
+                .execute::<Attempt>(SaveRequest::new(&attempt, command))
+                .await;
+            kit.pass_time(Millis::new(100_000));
+            let _ = attention.turn(false, &mut cancel).await;
+            let early = kit.attempt(1).pending.map(|p| p.directive_id);
+            kit.pass_time(Millis::new(20_000));
+            let _ = attention.turn(false, &mut cancel).await;
+            let later = kit.attempt(1).pending.map(|p| p.directive_id);
+
+            // then: a new directive, whose outcome is as unknown as the last one's
+            assert!(first.is_some_and(|p| p.directive_id != unanswered
+                && !p.sent
+                && p.outcome != Outcome::InFlight));
+            assert_eq!(unsent, first);
+            assert!(matches!(recorded, Ok(Saved::Accepted { .. })));
+            // unanswered again, it waits for the next instant (four minutes), and not only for
+            // its own deadline
+            assert_eq!(early, Some(asked));
+            assert!(later.is_some_and(|id| id != asked));
         });
     }
 

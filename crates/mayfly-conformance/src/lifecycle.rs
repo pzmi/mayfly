@@ -779,6 +779,7 @@ impl<A: AttemptLike> crate::replay::Driver for LifecycleDriver<A> {
             }
             "replySucceeded" => self.reply_succeeded(step)?,
             "replyRefused" => self.refusal(RefusalReason::EffectFailed)?,
+            "replyNotBegun" => self.refusal(RefusalReason::DeadlineExpired)?,
             "replyProofRefused" => self.refusal(RefusalReason::ProofMismatch)?,
             "replyTargetAbsent" => self.refusal(RefusalReason::TargetAbsent)?,
             "replyGuestRejected" => {
@@ -809,6 +810,22 @@ impl<A: AttemptLike> crate::replay::Driver for LifecycleDriver<A> {
                 self.send_at(
                     SAGA,
                     AttemptCommand::RecordDirectiveTimeout { directive_id },
+                    DEADLINE,
+                )?;
+            }
+            // the watch over unknown outcomes, past the last question's deadline (CP-17)
+            "askAgain" => {
+                let (unanswered, _) = self.pending()?;
+                let id = self.mint();
+                self.send_at(
+                    Actor::Automation {
+                        policy: "unknown_watch",
+                    },
+                    AttemptCommand::AskAgain {
+                        unanswered,
+                        directive_id: DirectiveId::from_u128(0xD000_0000 + id),
+                        deadline: Deadline::at(DEADLINE),
+                    },
                     DEADLINE,
                 )?;
             }

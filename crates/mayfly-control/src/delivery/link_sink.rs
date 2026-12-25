@@ -5,7 +5,7 @@
 //! **Each directive is judged on its own** (the ES-05F note of CP-02): sends are at least once
 //! and not ordered across a relay takeover, so the sink never assumes "the one after the last
 //! sent". It reads the attempt's state and sends a directive only while it is the attempt's
-//! pending directive, in flight, decided under the session's epoch; anything else is dropped
+//! pending directive, in flight (or a read asked again, CP-17), decided under the session's epoch; anything else is dropped
 //! as answered or superseded (a late directive 5 after 6 is not sent). A directive still
 //! pending is sent again on every redelivery, with its one `directive_id`, which the data plane
 //! executes at most once per epoch (`formal/link.qnt`, `executesAtMostOncePerEpoch`).
@@ -40,7 +40,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use mayfly_control_domain::attempt::{
     Attempt, AttemptCommand, DirectiveKind as Decided, Identity, Outcome,
-    OwnershipProof as DecidedProof,
+    OwnershipProof as DecidedProof, read_of,
 };
 use mayfly_control_domain::{Actor, Command};
 use mayfly_domain::{Deadline, DirectiveId, ImageDigest, Millis, PoolName, ProviderInstanceId};
@@ -335,9 +335,12 @@ where
             .load::<Attempt>(instance)
             .await
             .map_err(|_| SinkError::new("attempt_unreadable"))?;
-        let pending = state
-            .pending
-            .filter(|p| p.directive_id == directive.directive_id && p.outcome == Outcome::InFlight);
+        // in flight, or a read asked again and not sent yet: that one's outcome is unknown until it
+        // is answered (CP-17)
+        let pending = state.pending.filter(|p| {
+            p.directive_id == directive.directive_id
+                && (p.outcome == Outcome::InFlight || (!p.sent && read_of(p.tag).is_some()))
+        });
         let (Some(pending), Some(identity)) = (pending, &state.identity) else {
             self.count(|s| s.superseded += 1);
             return Ok(());

@@ -139,7 +139,7 @@ module lifecycle {
     cloneTargets: Set[(int, int)],
     // CloneVm directives issued
     clones: int,
-    // a directive issued while another was pending
+    // a directive issued while another was pending, other than a read asked again
     doubleIssue: bool,
     launches: int,
     jobsBound: Set[int],
@@ -616,7 +616,9 @@ module lifecycle {
     replySucceededWith(fresh, claim)
   }
 
-  /// `DirectiveRefused`: definitely nothing happened.
+  /// `DirectiveRefused`: definitely nothing happened. For a verification nobody answered before, this is
+  /// the effect that was tried and failed (`effect_failed`), an answer like any; one that never began is
+  /// `replyNotBegun`.
   action replyRefused = all {
     not(idle(a)),
     not(w.applied),
@@ -624,6 +626,20 @@ module lifecycle {
       // a launch refused definitely never reached the launcher: no runner in the VM
       { ...g, runnerMayLive: g.runnerMayLive and a.pending != LAUNCH_RUNNER }),
   }
+
+  /// A verification asked again and refused before it began: its deadline had passed, its epoch was over,
+  /// the host was in safe mode or had no room (CP-17). That says something of this question and
+  /// nothing of the earlier one, whose outcome stays unknown: it settles nothing, spends no try, and the
+  /// verification is asked again. The first question's own refusal, when it comes after its timeout was
+  /// recorded, is read the same. A refused export stays lost (`replyRefused`). `settles` is false, but for a
+  /// negative control. Its kind is its own, as it is no observation of the outcome (I10).
+  action replyNotBegunOf(settles: bool): bool = all {
+    a.pending == VERIFY_GUEST,
+    a.unknown,
+    not(w.applied),
+    commit("notBegun", if (settles) notApplied(a) else a, g),
+  }
+  action replyNotBegun = replyNotBegunOf(false)
 
   /// `DirectiveRefused{proof_mismatch}` for a stop, a delete, a launch or a start whose
   /// target's instance id differs from the recorded one: quarantine (ADR 0026, ADR 0038); inside
@@ -714,15 +730,38 @@ module lifecycle {
     lateCloneLandsWith(fresh)
   }
 
+  /// The directives that only read the guest: asked twice, they do nothing twice (an export writes
+  /// its one file again).
+  pure val READS = Set(VERIFY_GUEST, EXPORT_DIAGNOSTICS)
+
   /// Whether the relay's sink sends the pending directive: issued, not sent yet, its outcome
-  /// known, and the cleanup not held (CP-04C: a delete issued before a restart and still unsent
-  /// waits for the release).
+  /// known or, for a read, still unknown from the time it was asked before (CP-17), and the cleanup
+  /// not held (CP-04C: a delete issued before a restart and still unsent waits for the release).
   pure def canRelaySend(x: Attempt): bool = and {
     not(idle(x)),
     not(x.sent),
-    not(x.unknown),
+    not(x.unknown) or READS.contains(x.pending),
     not(x.hold),
   }
+
+  /// `AskAgain` (CP-17): a read nobody answered is asked once more, under a new directive id, for as
+  /// long as nobody does. Its outcome stays unknown, so I10 holds as it stands: only the answer to the
+  /// question asked last, an observation, ends it. No try of the stage is spent. One asked and not
+  /// sent yet is not asked again. When it is due (P19's pace, and never before the last one's deadline)
+  /// is time, which this model does not have. `kinds` is `READS`, but for a negative control.
+  action askAgainOf(kinds: Set[str]): bool = all {
+    kinds.contains(a.pending),
+    a.unknown,
+    a.sent,
+    not(a.hold),
+    commitWorld("command", { ...a, sent: false }, { ...w, applied: false },
+      {
+        ...g,
+        launches: if (a.pending == LAUNCH_RUNNER) g.launches + 1 else g.launches,
+        doubleIssue: g.doubleIssue or not(READS.contains(a.pending)),
+      }),
+  }
+  action askAgain = askAgainOf(READS)
 
   /// `DirectiveSent`: the relay put the pending directive on the link and recorded it (CP-02);
   /// from now on its deadline runs. A held directive (safe mode, no session, not adopted, a
@@ -1110,6 +1149,7 @@ module lifecycle {
     issueNext,
     replySucceeded,
     replyRefused,
+    replyNotBegun,
     replyProofRefused,
     replyTargetAbsent,
     replyGuestRejected,
@@ -1118,6 +1158,7 @@ module lifecycle {
     lateCloneLands,
     relaySend,
     directiveTimeout,
+    askAgain,
     replyLaunchUnknown,
     inventoryPresent,
     inventoryAbsent,
@@ -1158,6 +1199,7 @@ module lifecycle {
     effectApplied,
     relaySend,
     directiveTimeout,
+    askAgain,
     replyLaunchUnknown,
     inventoryPresent,
     inventoryAbsent,
@@ -1223,11 +1265,13 @@ module lifecycle {
     issueNext,
     replySucceeded,
     replyRefused,
+    replyNotBegun,
     replyProofRefused,
     replyTargetAbsent,
     replyLost,
     relaySend,
     directiveTimeout,
+    askAgain,
     replyLaunchUnknown,
     inventoryPresent,
     listingIncomplete,
@@ -1253,7 +1297,8 @@ module lifecycle {
   /// busyNeverWarm: no path from Listening, Busy or Finished back to Prepared.
   val busyNeverWarm = g.served implies a.phase != PREPARED
 
-  /// I10: `Unknown` leaves only on an observation: no command, no saga step, no timeout.
+  /// I10: `Unknown` leaves only on an observation: no command, no saga step, no timeout, and no refusal
+  /// of a verification that never began.
   val i10UnknownLeavesOnlyOnObservation =
     (g.prevUnknown and not(a.unknown)) implies g.lastKind == "observation"
 
@@ -1265,9 +1310,9 @@ module lifecycle {
   val timeoutNeverAdvances =
     g.lastKind == "timeout" implies (a.phase == g.prevPhase and a.unknown)
 
-  /// I13: at most one in-flight directive per target, every clone is of the one (name,
-  /// generation), so the provider's names keep it to one VM, and the clones are bounded by the
-  /// stage's retry budget.
+  /// I13: at most one in-flight directive per target (a read nobody answered may be replaced by the
+  /// same read: `askAgain`), every clone is of the one (name, generation), so the provider's names
+  /// keep it to one VM, and the clones are bounded by the stage's retry budget.
   val i13NoDuplicateClones = and {
     not(g.doubleIssue),
     g.cloneTargets.size() <= 1,
@@ -2010,6 +2055,56 @@ module lifecycle {
       .then(confirmRetirement).expect(a.phase == RETIRING and allInvariants)
   }
 
+  action toVerification: bool =
+    initWith(1, 1).then(issueNext).then(ok).then(issueNext).then(ok).then(issueNext)
+
+  // CP-17: a verification nobody answers, over a restart, is asked until the guest answers
+  run anUnansweredVerificationIsAskedAgainTest = {
+    toVerification.then(relaySend).then(directiveTimeoutWith(1, false))
+      .expect(not(canIssueNext(a)))
+      .then(askAgain).expect(and { a.unknown, not(a.sent), a.tries == 1, not(canTimeOut(a)) })
+      .then(relaySend).then(askAgain).then(adopt).expect(a.unknown and canRelaySend(a))
+      .then(relaySend).then(askAgain).then(relaySend).expect(a.tries == 1 and allInvariants)
+      .then(replySucceededWith(1, 3))
+      .expect(and { a.phase == PREPARED, idle(a), not(a.unknown), allInvariants })
+  }
+
+  // CP-17: refused before it began, however often, it stays unanswered: no try is spent and the VM is
+  // kept; a verification that was tried and failed is an answer, and two of them retire the VM
+  run aVerificationThatNeverBeganIsAskedAgainTest = {
+    toVerification.then(relaySend).then(directiveTimeoutWith(1, false)).then(replyNotBegun)
+      .then(askAgain).then(relaySend).then(replyNotBegun)
+      .then(askAgain).then(relaySend).then(replyNotBegun)
+      .expect(and { a.phase == VERIFYING, a.unknown, a.sent, a.tries == 1, allInvariants })
+      .then(askAgain).then(relaySend).then(replyRefused)
+      .expect(and { idle(a), not(a.unknown), canIssueNext(a) })
+      .then(issueNext).then(relaySend).then(directiveTimeoutWith(1, false)).then(replyNotBegun)
+      .expect(a.unknown and a.tries == 2)
+      .then(askAgain).then(relaySend).then(replyRefused)
+      .expect(a.phase == RETIRING and allInvariants)
+  }
+
+  // negative control: read as an answer, "not begun" would end what nobody answered, and give up its VM
+  run aVerificationThatNeverBeganReadAsAnAnswerIsCaughtTest = {
+    toVerification.then(relaySend).then(directiveTimeoutWith(1, false)).then(replyNotBegunOf(true))
+      .expect(not(i10UnknownLeavesOnlyOnObservation))
+  }
+
+  // the same of an export, which holds the stop back until it is answered
+  run anUnansweredExportIsAskedAgainTest = {
+    toVerification.then(replySucceededWith(1, 3)).then(requestRetirement)
+      .expect(a.phase == RETIRING).then(issueNext).expect(a.pending == EXPORT_DIAGNOSTICS)
+      .then(relaySend).then(adopt).expect(a.unknown and not(canIssueNext(a)))
+      .then(askAgain).then(relaySend).then(replyRefused)
+      .expect(and { a.diagnostics == "lost", nextDirective(a) == STOP_VM, allInvariants })
+  }
+
+  // negative control: a launch is no read; asked again, it could start a second runner
+  run askingALaunchAgainIsCaughtTest = {
+    toUnansweredLaunch(true).then(askAgainOf(READS.union(Set(LAUNCH_RUNNER))))
+      .expect(not(i22JitMintedOnceAfterGrantAndVerification) and not(i13NoDuplicateClones))
+  }
+
   // Negative controls of CP-17. A request that drops the pending launch reads an outcome out of a
   // command, which I10 catches; a retirement that goes on before GitHub's answer stops a VM whose
   // runner may be registered, which I21 catches.
@@ -2624,6 +2719,17 @@ module lifecycle_traces {
     prepare(true), s("recordJitHandle"), ISSUE, s("relaySend"), timedOut(true), s("runnerExited"),
     s("requestRetirement"), s("runnerDeregistered"), s("confirmRetirement"),
   ]
+  /// CP-17: a verification is asked until the guest answers: past its deadline, held unsent over a
+  /// restart, and after the next question was refused before it began.
+  pure val VERIFICATION_ASKED_AGAIN = [
+    ISSUE, OK, ISSUE, OK, ISSUE, SENT, timedOut(false), s("askAgain"), s("adopt"), SENT,
+    s("replyNotBegun"), s("askAgain"), SENT, OK,
+  ]
+  /// CP-17: an export cut off by a restart is asked again; refused, it lets the stop go on.
+  pure val EXPORT_ASKED_AGAIN = [
+    ISSUE, OK, ISSUE, OK, ISSUE, OK, s("requestRetirement"), ISSUE, SENT, s("adopt"),
+    s("askAgain"), SENT, s("replyRefused"), ISSUE,
+  ]
   /// A clone whose reply was lost and whose VM was then removed, answered by a re-delivery.
   pure val CLONE_ANSWERED_AFTER_REMOVAL =
     [ISSUE, lost(true), replaced(1, true), OK]
@@ -2723,6 +2829,7 @@ module lifecycle_traces {
       all { x.kind == "issueNext", L::issueNext },
       all { x.kind == "replySucceeded", L::replySucceededWith(fresh, claim) },
       all { x.kind == "replyRefused", L::replyRefused },
+      all { x.kind == "replyNotBegun", L::replyNotBegun },
       all { x.kind == "replyProofRefused", L::replyProofRefused },
       all { x.kind == "replyTargetAbsent", L::replyTargetAbsent },
       all { x.kind == "replyGuestRejected", L::replyGuestRejected },
@@ -2731,6 +2838,7 @@ module lifecycle_traces {
       all { x.kind == "lateCloneLands", L::lateCloneLandsWith(fresh) },
       all { x.kind == "relaySend", L::relaySend },
       all { x.kind == "directiveTimeout", L::directiveTimeoutWith(fresh, applied) },
+      all { x.kind == "askAgain", L::askAgain },
       all { x.kind == "replyLaunchUnknown", L::replyLaunchUnknown },
       all { x.kind == "inventoryPresent", L::inventoryPresent },
       all { x.kind == "inventoryAbsent", L::inventoryAbsent },
@@ -2792,6 +2900,8 @@ module lifecycle_traces {
   action unansweredLaunchRetiresOnTheRemoval = script(UNANSWERED_LAUNCH_RETIRES_ON_THE_REMOVAL)
   action unansweredLaunchRetiresAcrossRestarts = script(UNANSWERED_LAUNCH_RETIRES_ACROSS_RESTARTS)
   action exitSettlesAnUnansweredLaunch = script(EXIT_SETTLES_AN_UNANSWERED_LAUNCH)
+  action verificationAskedAgain = script(VERIFICATION_ASKED_AGAIN)
+  action exportAskedAgain = script(EXPORT_ASKED_AGAIN)
   action cloneAnsweredAfterRemoval = script(CLONE_ANSWERED_AFTER_REMOVAL)
   action requarantineAfterResolution = script(REQUARANTINE_AFTER_RESOLUTION)
   action retirementInBackoffWaitsForDeregistration =

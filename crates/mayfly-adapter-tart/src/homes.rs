@@ -560,11 +560,20 @@ impl<S: LaunchSecrets> GuestTransport for HomesGuest<S> {
             .await
     }
 
-    async fn export_diagnostics(&self, vm: &OwnedVmName) -> Result<Diagnostics, VmError> {
-        let index = self.seen(vm).await.map_or(Some(0), |seen| seen.existing());
-        match index {
-            Some(index) => self.guests[index].export_diagnostics(vm).await,
-            None => Ok(Diagnostics::Lost(DiagnosticsLoss::GuestUnreachable)),
-        }
+    /// The look at the homes spends `within` too. Pinned by `tests/tart/homes.rs::
+    /// should_answer_lost_diagnostics_in_time_when_a_home_hangs`.
+    async fn export_diagnostics(
+        &self,
+        vm: &OwnedVmName,
+        within: Duration,
+    ) -> Result<Diagnostics, VmError> {
+        let began = tokio::time::Instant::now();
+        let seen = tokio::time::timeout(within, self.seen(vm)).await;
+        let index = seen.map_or(None, |seen| seen.map_or(Some(0), |seen| seen.existing()));
+        let Some(index) = index else {
+            return Ok(Diagnostics::Lost(DiagnosticsLoss::GuestUnreachable));
+        };
+        let left = within.saturating_sub(began.elapsed());
+        self.guests[index].export_diagnostics(vm, left).await
     }
 }

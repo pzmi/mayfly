@@ -39,6 +39,16 @@ pub enum AttemptCommand {
         /// The directive whose deadline passed.
         directive_id: DirectiveId,
     },
+    /// The watch over unknown outcomes (P19): the pending read nobody answered is asked once more,
+    /// as a new directive (CP-17). Its outcome stays `Unknown` until the new one is answered (I10).
+    AskAgain {
+        /// The directive nobody answered.
+        unanswered: DirectiveId,
+        /// The new directive's id.
+        directive_id: DirectiveId,
+        /// Its deadline if it were sent at once.
+        deadline: Deadline,
+    },
     /// Activation begins after the Host's grant (policy P9).
     BeginActivation {
         /// The Host's `LeaseActivated` event.
@@ -104,6 +114,7 @@ impl CommandBody for AttemptCommand {
         "resolve_quarantine",
         "close",
         "record_directive_timeout",
+        "ask_again",
         "record_directive_sent",
         "hold_cleanup",
         "release_cleanup",
@@ -126,6 +137,7 @@ impl CommandBody for AttemptCommand {
             Self::Close => "close",
             Self::RecordDirectiveTimeout { .. } => "record_directive_timeout",
             Self::RecordDirectiveSent { .. } => "record_directive_sent",
+            Self::AskAgain { .. } => "ask_again",
             Self::HoldCleanup => "hold_cleanup",
             Self::ReleaseCleanup => "release_cleanup",
         }

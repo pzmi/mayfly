@@ -333,8 +333,9 @@ impl Fake {
     }
 
     /// Stops every running VM, then waits for every shim to let go; kills a `tart run` that a
-    /// hang fault left behind.
+    /// hang fault left behind. The faults end first: with a `list` that hangs this would never end.
     pub fn clean_up(&self) {
+        let _none = std::fs::remove_file(self.home().join("faults.toml"));
         let listed = self.tart(&["list", "--format", "json", "--source", "local"]);
         let entries: Vec<Value> = serde_json::from_slice(&listed.stdout).unwrap_or_default();
         for entry in entries.iter().filter(|e| e["Running"] == true) {

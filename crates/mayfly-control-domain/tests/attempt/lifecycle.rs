@@ -2,9 +2,9 @@
 //! `formal/lifecycle.qnt`.
 
 use mayfly_control_domain::attempt::{
-    AttemptCommand, AttemptEvent, AttemptRejection, AttemptState, DirectiveKind, Fact, Jit,
-    Outcome, Phase, QuarantineReason, RefusalReason, RetireReason, RunnerRequestId, SagaStep,
-    Stage, StopDeregistration, VanishDiscovery, VmCondition, VmVanished, next_step,
+    AttemptCommand, AttemptEvent, AttemptRejection, AttemptState, DiagnosticsLoss, DirectiveKind,
+    Fact, Jit, Outcome, Phase, QuarantineReason, RefusalReason, RetireReason, RunnerRequestId,
+    SagaStep, Stage, StopDeregistration, VanishDiscovery, VmCondition, VmVanished, next_step,
 };
 use mayfly_control_domain::{Actor, Rejection};
 
@@ -163,7 +163,7 @@ fn should_leave_unknown_only_on_an_observation_when_every_command_is_tried() {
         })),
     );
     // then
-    assert_eq!(after_commands.len(), 20);
+    assert_eq!(after_commands.len(), 21);
     assert!(
         after_commands.iter().all(|(_, unknown)| *unknown),
         "{after_commands:?}"
@@ -1288,6 +1288,188 @@ fn should_make_the_outcome_unknown_never_success_when_a_deadline_passes() {
     ));
     assert!(again.is_ok_and(|(state, events)| events.is_empty() && state == unknown));
     assert_eq!(reissued.err(), Some(AttemptRejection::OutcomeUnknown));
+}
+
+/// `AskAgain` of directive `unanswered` as `n`, under run epoch `epoch`.
+fn ask_again_at(epoch: u64, at_ms: u64, unanswered: u128, n: u128) -> Step {
+    mayfly_control_domain::Command::new(
+        mayfly_domain::CommandId::from_u128(0xC4),
+        mayfly_domain::Millis::new(at_ms),
+        mayfly_domain::Epoch::new(epoch),
+        SAGA,
+        AttemptCommand::AskAgain {
+            unanswered: directive(unanswered),
+            directive_id: directive(n),
+            deadline: mayfly_domain::Deadline::at(mayfly_domain::Millis::new(at_ms + 60_000)),
+        },
+    )
+}
+
+#[test]
+fn should_ask_a_read_again_without_end_when_nobody_answers_it() {
+    // given: a verification and an export of diagnostics whose deadlines passed unanswered
+    let exporting = then(
+        prepared(),
+        [
+            AttemptCommand::RequestRetirement {
+                reason: RetireReason::Drain,
+            },
+            issue(3),
+        ],
+    );
+    let mut verifying = then(verifying(), [issue(3)]);
+    verifying.push(saga(sent(3, 60_000)));
+    let exporting = then(exporting, [sent(3, 60_000)]);
+
+    let asked = [verifying, exporting].map(|path| {
+        let (state, _) = reach(&path);
+        let (mut state, _) =
+            apply(&state, timeout_at(60_000, 3)).unwrap_or_else(|r| panic!("{r:?}"));
+        let before = state.clone();
+        let mut spent = Vec::new();
+
+        // when: each further question is as lost as the one before
+        for n in 0..20_u128 {
+            let at_ms = 100_000 * (u64::try_from(n).unwrap_or(0) + 1);
+            let (issued, events) = apply(&state, ask_again_at(1, at_ms, 3 + n, 4 + n))
+                .unwrap_or_else(|r| panic!("{r:?}"));
+            assert!(matches!(
+                events.as_slice(),
+                [AttemptEvent::DirectiveIssued(..)]
+            ));
+            let (sent, _) = apply(&issued, saga(sent(4 + n, at_ms + 60_000)))
+                .unwrap_or_else(|r| panic!("{r:?}"));
+            spent.push((
+                sent.phase,
+                sent.tries,
+                sent.pending.map(|p| (p.outcome, p.sent)),
+            ));
+            state = sent;
+        }
+        (before, spent, state)
+    });
+
+    // then: unknown since the same instant throughout, and no try spent; the answer to the last ends it
+    for (before, spent, _) in &asked {
+        let outcome = before.pending.map(|p| (p.outcome, true));
+        assert!(matches!(outcome, Some((Outcome::Unknown { .. }, _))));
+        assert_eq!(spent, &vec![(before.phase, before.tries, outcome); 20]);
+    }
+    let [(_, _, verifying), (_, _, exporting)] = asked;
+    let verified = |n| Fact::GuestVerified {
+        directive_id: directive(n),
+        facts: facts(),
+    };
+    let late = apply(&verifying, saga(observe(verified(22)))).map(|(s, _)| s.phase);
+    let answered = apply(&verifying, saga(observe(verified(23)))).map(|(s, _)| s.phase);
+    let lost = apply(
+        &exporting,
+        saga(observe(Fact::DiagnosticsLost {
+            directive_id: directive(23),
+            reason: DiagnosticsLoss::GuestUnreachable,
+        })),
+    )
+    .map(|(s, _)| s);
+    assert_eq!(
+        (late, answered),
+        (Ok(Phase::Verifying), Ok(Phase::Prepared))
+    );
+    let stops =
+        lost.map(|s| matches!(next_step(&s), SagaStep::Issue(DirectiveKind::StopVm { .. })));
+    assert_eq!(stops, Ok(true));
+}
+
+#[test]
+fn should_keep_an_unanswered_verification_unknown_when_a_later_one_never_began() {
+    // given: a verification in flight, one unanswered and asked again, and the same of an export
+    let refuse = |n, reason| {
+        saga(observe(Fact::DirectiveRefused {
+            directive_id: directive(n),
+            reason,
+        }))
+    };
+    let mut verifying = then(verifying(), [issue(3)]);
+    verifying.push(saga(sent(3, 60_000)));
+    let retiring = AttemptCommand::RequestRetirement {
+        reason: RetireReason::Drain,
+    };
+    let exporting = then(prepared(), [retiring, issue(3), sent(3, 60_000)]);
+    let (in_flight, _) = reach(&verifying);
+    let [question, export] = [verifying, exporting].map(|path| {
+        let mut state = reach(&path).0;
+        for step in [
+            timeout_at(60_000, 3),
+            ask_again_at(1, 60_000, 3, 4),
+            saga(sent(4, 120_000)),
+        ] {
+            state = apply(&state, step).unwrap_or_else(|r| panic!("{r:?}")).0;
+        }
+        state
+    });
+    let never_began = [
+        RefusalReason::DeadlineExpired,
+        RefusalReason::StaleEpoch,
+        RefusalReason::SafeMode,
+        RefusalReason::InsufficientResources,
+    ];
+
+    // when
+    let kept = never_began.map(|reason| apply(&question, refuse(4, reason)));
+    let asked_next = apply(&question, ask_again_at(1, 120_000, 4, 5));
+    let failed = apply(&question, refuse(4, RefusalReason::EffectFailed));
+    let first = apply(&in_flight, refuse(3, RefusalReason::DeadlineExpired));
+    let lost = apply(&export, refuse(4, RefusalReason::DeadlineExpired));
+
+    // then: nothing recorded, nothing spent, and it can be asked again
+    for decided in kept {
+        assert_eq!(decided, Ok((question.clone(), Vec::new())));
+    }
+    assert!(asked_next.is_ok());
+    // one that was tried, or never unanswered, is answered; an export is lost and its stop goes on
+    for decided in [failed, first] {
+        let (state, _) = decided.unwrap_or_else(|r| panic!("{r:?}"));
+        assert_eq!(state.pending, None);
+    }
+    let stops =
+        lost.map(|(s, _)| matches!(next_step(&s), SagaStep::Issue(DirectiveKind::StopVm { .. })));
+    assert_eq!(stops, Ok(true));
+}
+
+#[test]
+fn should_refuse_to_ask_again_when_it_is_no_read_or_its_answer_may_still_come() {
+    // given
+    let (in_flight, _) = reach(&then(verifying(), [issue(3), sent(3, 60_000)]));
+    let (unanswered, _) =
+        apply(&in_flight, timeout_at(60_000, 3)).unwrap_or_else(|r| panic!("{r:?}"));
+    let (asked, _) =
+        apply(&unanswered, ask_again_at(1, 60_000, 3, 4)).unwrap_or_else(|r| panic!("{r:?}"));
+    let (sent_again, _) = apply(&asked, saga(sent(4, 120_000))).unwrap_or_else(|r| panic!("{r:?}"));
+    let (cloning, _) = reach(&then(cloning(), [sent(1, 60_000)]));
+    let (clone, _) = apply(&cloning, timeout_at(60_000, 1)).unwrap_or_else(|r| panic!("{r:?}"));
+
+    // when
+    let refusals = [
+        apply(&in_flight, ask_again_at(1, 60_000, 3, 4)),
+        apply(&unanswered, ask_again_at(1, 60_000, 2, 4)),
+        apply(&unanswered, ask_again_at(2, 60_000, 3, 4)),
+        apply(&asked, ask_again_at(1, 900_000, 4, 5)),
+        apply(&sent_again, ask_again_at(1, 119_999, 4, 5)),
+        apply(&clone, ask_again_at(1, 60_000, 1, 2)),
+    ]
+    .map(|decided| decided.err());
+
+    // then
+    assert_eq!(
+        refusals,
+        [
+            Some(AttemptRejection::DirectivePending),
+            Some(AttemptRejection::DirectiveNotPending),
+            Some(AttemptRejection::NotAdopted),
+            Some(AttemptRejection::DirectiveNotSent),
+            Some(AttemptRejection::DeadlineNotReached),
+            Some(AttemptRejection::OutcomeUnknown),
+        ]
+    );
 }
 
 #[test]

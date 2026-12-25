@@ -18,8 +18,8 @@ pub mod ports;
 pub mod redaction;
 
 pub use executor::{
-    Config, EnterError, Executor, HYPERVISOR_RETRY, MIN_STATUS_EVERY, Ports, SessionClock,
-    SessionEnd, StartError, Stats,
+    ANSWER_MARGIN, Config, EnterError, Executor, HYPERVISOR_RETRY, MIN_STATUS_EVERY, Ports,
+    SessionClock, SessionEnd, StartError, Stats,
 };
 pub use launch_store::{AlreadyHeld, LaunchBinding, LaunchStore, USED_GRACE};
 /// The reading [`HostProbe::resources`] answers with, named apart from the port.

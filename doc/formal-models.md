@@ -560,7 +560,7 @@ was changed: which side is wrong is the follow-up's decision (ver §6.2 item 9).
 | `i06CompletedNeverServesAgain` | I06: no job is bound and no activation begins after the attempt finished or was retired | `formal-verify`; `tests/attempt/lifecycle.rs::should_never_return_to_prepared_when_a_runner_has_served` |
 | `busyNeverWarm` | no path from Listening, Busy or Finished back to Prepared | `formal-verify`; the same Rust test |
 | `i10UnknownLeavesOnlyOnObservation` | I10: when the pending outcome stops being `Unknown`, the last stimulus was an observation | `formal-verify`; `tests/attempt/lifecycle.rs::should_leave_unknown_only_on_an_observation_when_every_command_is_tried` (mutant 27) |
-| `i13NoDuplicateClones` | I13: no directive issued while one is pending, every clone targets the one (name, generation), clones bounded by the retry budget | `formal-verify`; `tests/attempt/lifecycle.rs::should_keep_name_and_generation_when_a_stage_is_retried` |
+| `i13NoDuplicateClones` | I13: no directive issued while one is pending, but a read nobody answered, asked again as the same read (`askAgain`), every clone targets the one (name, generation), clones bounded by the retry budget | `formal-verify`; `tests/attempt/lifecycle.rs::should_keep_name_and_generation_when_a_stage_is_retried` |
 | `i14OneJob` | I14: at most one job is ever bound | `formal-verify`; `tests/attempt/lifecycle.rs::should_bind_one_job_when_a_second_is_offered` |
 | `i21DeregisterBeforeStop` | I21 (attempt half, KER-04G): while a runner of the registration may be registered and idle in the VM (a launch sent and not refused, the runner not seen exiting), the attempt retires with its VM running, which commits to its stop, only on `ConfirmRetirement` (P11 had the deregistration's answer; `registration.qnt`'s `deregisterBeforeStop` says when it may confirm); the automatic stop of a quarantined VM likewise waits for that answer (ADR 0076); an operator's resolution is outside it | `formal-verify`; `tests/attempt/properties.rs::should_keep_the_lifecycle_invariants_when_any_two_stimuli_are_accepted` (matrix states `backoff/registered`, `backoff/retirement_waiting`, `quarantined/deregistering`, `quarantined/busy`); `tests/attempt/lifecycle.rs::should_wait_for_the_deregistration_when_a_retirement_is_requested_in_backoff_holding_a_registration`, `should_request_the_retirement_when_the_activation_budget_is_spent_holding_a_registration`, `should_stop_a_quarantined_vm_only_after_the_deregistration_when_a_runner_may_be_registered`, `should_keep_a_quarantined_vm_running_when_github_answers_busy_for_its_deregistration`, `should_keep_waiting_when_the_deregistration_of_a_quarantine_stop_is_not_answered`, `should_stop_a_quarantined_vm_at_once_when_no_runner_can_be_registered_in_it` |
 | `busyRetiredOnlyOnceJobOver`, `jobNeverStoppedUnderItsRunner` | I14, I21 (GH-12): a busy attempt has a retirement waiting only once GitHub reported its job completed (`jobOver`), or, with no completion recorded, once GitHub holds its runner no more (`runnerGone`; the first conjunct keeps the plain rule for every runner GitHub still holds), and an attempt whose runner was not seen exiting retires with its VM running only then; an operator's resolution is outside it | `formal-verify`; `tests/attempt/properties.rs` (the policy's word, `job_done`, stands for either evidence); `tests/attempt/lifecycle.rs::should_wait_for_the_deregistration_when_a_busy_attempts_job_is_known_over`, `should_refuse_every_other_retirement_when_the_attempt_is_busy` |
@@ -1378,6 +1378,17 @@ request that drops the pending launch (`droppingAnUnansweredLaunchIsFlaggedTest`
 (`retiringAnUnansweredLaunchUnaskedIsFlaggedTest`: `i21DeregisterBeforeStop`). **Not modelled:** a runner that
 registers after GitHub answered "gone", which HW-02 checks; and, in `registration.qnt`, a late answer to
 the launch, after which the attempt binds its job (`launchUnknown` never ends there).
+
+A verification or an export of diagnostics that nobody answers is asked again (`askAgain`, CP-17): it is
+pending as a new directive, still `Unknown`, so `i10UnknownLeavesOnlyOnObservation` holds as it stands and only
+the answer ends it, over a restart too (`anUnansweredVerificationIsAskedAgainTest`,
+`anUnansweredExportIsAskedAgainTest`). A question refused before it began
+(`replyNotBegun`) leaves it unknown and spends no try (`aVerificationThatNeverBeganIsAskedAgainTest`); read as an
+answer it breaks I10 (`aVerificationThatNeverBeganReadAsAnAnswerIsCaughtTest`). Another control asks a launch again
+(`askingALaunchAgainIsCaughtTest`: `i13NoDuplicateClones` and
+`i22JitMintedOnceAfterGrantAndVerification`). **Not modelled:** the pace and the deadline before which nothing is
+asked again, which `mayfly-control`'s `tests/store/unknown.rs` pins, and an answer to an earlier question, which
+the aggregate reads as stale. Apalache has not run on `askAgain` yet.
 
 After a busy answer the reconciler waits before it asks for another retirement (CP-12): the
 withdrawal starts the wait (`waits`), and `waitElapses`, the world's, or an end of the job ends it.

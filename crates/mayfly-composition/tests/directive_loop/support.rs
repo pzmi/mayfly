@@ -259,6 +259,9 @@ pub struct Dp {
     pub provider: FakeVmProvider,
     /// What its host shows: a test changes the reading with it.
     pub probe: FakeHostProbe,
+    pub guest: FakeGuest,
+    /// The clock its deadlines run on.
+    pub clock: DpClock,
     pub floor: MemoryFloor,
     pub exec: Exec,
 }
@@ -343,12 +346,13 @@ impl Dp {
             boot_id: "boot-1".to_owned(),
             dp_version: "0.1.0".to_owned(),
         };
+        let clock = DpClock::new(Millis::new(1_000));
         let ports = Ports {
             provider: provider.clone(),
             images,
-            guest,
+            guest: guest.clone(),
             host: host.clone(),
-            clock: DpClock::new(Millis::new(1_000)),
+            clock: clock.clone(),
             ids: SequentialIds::default(),
         };
         let exec = Exec::start(config, ports, floor.floor())
@@ -357,6 +361,8 @@ impl Dp {
         Self {
             provider,
             probe: host,
+            guest,
+            clock,
             floor,
             exec,
         }

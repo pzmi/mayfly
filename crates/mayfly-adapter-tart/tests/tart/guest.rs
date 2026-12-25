@@ -16,7 +16,10 @@ use mayfly_adapter_tart::{
     GuestConfig, GuestDeadlines, HOME_ID_FILE, Home, Homes, HomesGuest, TartGuestTransport,
     TartProvider,
 };
-use mayfly_data::{BaseName, GuestTransport, LaunchAnswer, RunOptions, SecretHandle, VmProvider};
+use mayfly_data::{
+    BaseName, Diagnostics, DiagnosticsLoss, GuestTransport, LaunchAnswer, RunOptions, SecretHandle,
+    VmProvider,
+};
 use mayfly_domain::{ProviderInstanceId, Resources};
 
 use mayfly_testkit_data::MemorySecrets;
@@ -380,11 +383,11 @@ fn should_write_the_artefact_owner_only_when_diagnostics_are_exported_into_a_wid
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 
         // when
-        let exported = world.transport().export_diagnostics(&vm(1)).await;
+        let exported = world.transport().export_diagnostics(&vm(1), CALL).await;
 
         // then
         assert!(
-            matches!(exported, Ok(mayfly_data::Diagnostics::Exported { .. })),
+            matches!(exported, Ok(Diagnostics::Exported { .. })),
             "{exported:?}"
         );
         let mode = |p: &std::path::Path| {
@@ -392,5 +395,25 @@ fn should_write_the_artefact_owner_only_when_diagnostics_are_exported_into_a_wid
         };
         assert_eq!(mode(&dir), 0o700);
         assert_eq!(mode(&dir.join(format!("{}.log", vm(1)))), 0o600);
+    });
+}
+
+#[test]
+fn should_give_the_guest_up_when_an_export_has_less_time_than_the_transports_bound() {
+    runtime().block_on(async {
+        // given: a guest that never ends the call, and a bound no test would wait for
+        let hour = Duration::from_secs(3_600);
+        let base = BaseName::new("mfb-guests").expect("a valid base name");
+        let world = FakeTartGuests::over(Fake::new(), base, hour);
+        world.boot(1).await.expect("boot");
+        world.rule("action = \"hang\"");
+
+        // when
+        let within = Duration::from_millis(200);
+        let exported = world.transport().export_diagnostics(&vm(1), within).await;
+
+        // then
+        let lost = Diagnostics::Lost(DiagnosticsLoss::GuestUnreachable);
+        assert_eq!(exported, Ok(lost));
     });
 }

@@ -53,6 +53,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::task::Poll;
+use std::time::Duration;
 
 use mayfly_data_domain::{
     DataPlane, Inventory, Ledger, Link, LinkIgnored, LinkOutcome, LinkStimulus, Progress, Receipt,
@@ -60,9 +61,10 @@ use mayfly_data_domain::{
 };
 use mayfly_domain::{Deadline, DirectiveId, Epoch, HostId, ImageDigest, Millis, OwnedVmName};
 use mayfly_protocol::{
-    BaseName, CapacityReport, Directive, DirectiveKind, DirectiveRef, DirectiveSource, GuestOs,
-    HandshakeInitiator, Hello, ImageStoreListing, InventoryGap, LinkError, ListedBase, Observation,
-    ObservationKind, ObservationSink, ProtocolVersion, ResourceDimension, SUPPORTED, UnknownReason,
+    BaseName, CapacityReport, DiagnosticsLoss, Directive, DirectiveKind, DirectiveRef,
+    DirectiveSource, GuestOs, HandshakeInitiator, Hello, ImageStoreListing, InventoryGap,
+    LinkError, ListedBase, Observation, ObservationKind, ObservationSink, ProtocolVersion,
+    ResourceDimension, SUPPORTED, UnknownReason,
 };
 
 use crate::gate::{ListingGate, Ticket};
@@ -106,6 +108,26 @@ pub const MIN_STATUS_EVERY: Millis = Millis::new(1_000);
 /// so a limit that lasts costs one clone per period. Pinned by
 /// `tests/executor/main.rs::should_try_a_macos_start_again_when_the_hypervisors_refusal_lapsed`.
 pub const HYPERVISOR_RETRY: Millis = Millis::new(300_000);
+
+/// What a read of a guest's directive has beyond the call into the guest: to reach the data plane, to
+/// kill and reap a hung `tart exec`, and for an export to redact and write up to 8 MiB.
+pub const ANSWER_MARGIN: Millis = Millis::new(30_000);
+
+/// The least time a call into a guest for its diagnostics is worth.
+pub const LEAST_EXPORT: Millis = Millis::new(5_000);
+
+/// How long an export starting now may keep the guest, its directive being due at `due`: what is left
+/// but for [`ANSWER_MARGIN`], so that its answer comes before the deadline however long it waited for a
+/// place. `None` when less than [`LEAST_EXPORT`] remains. Pinned by
+/// `tests/executor/effects.rs::should_answer_an_export_in_time_when_it_waited_for_a_place` and
+/// `should_lose_an_export_without_asking_the_guest_when_too_little_time_is_left`.
+fn export_time<C: ProcessClock>(clock: &C, due: Millis) -> Option<Duration> {
+    let left = due
+        .get()
+        .saturating_sub(clock.monotonic().get())
+        .saturating_sub(ANSWER_MARGIN.get());
+    (left >= LEAST_EXPORT.get()).then_some(Duration::from_millis(left))
+}
 
 /// The ports the executor drives.
 #[derive(Debug, Clone)]
@@ -881,16 +903,18 @@ fn beside(observed: ObservationKind, listing: Option<&ImageListing>) -> Observat
 }
 
 /// Runs the effect of `kind`, answering what was observed and, for a `MaterialiseImage` that
-/// was applied, the guest the store lists for the base it made (CP-10).
+/// was applied, the guest the store lists for the base it made (CP-10). The directive is due at `due`.
 async fn effect<V, I, G, H, C, D>(
     ports: &Ports<V, I, G, H, C, D>,
     kind: DirectiveKind,
+    due: Millis,
 ) -> (Stimulus, Option<(BaseName, GuestOs)>)
 where
     V: VmProvider,
     I: ImageStore,
     G: GuestTransport,
     H: HostProbe,
+    C: ProcessClock,
 {
     let stimulus = match kind {
         DirectiveKind::PullImage { digest } => outcome(ports.images.pull(&digest).await, |()| {
@@ -967,15 +991,18 @@ where
             Ok(LaunchAnswer::ConfigAbsent) => Stimulus::ConfigAbsent,
             Err(error) => outcome::<()>(Err(error), |()| ObservationKind::RunnerLaunched),
         },
-        DirectiveKind::ExportDiagnostics { vm_name } => outcome(
-            ports.guest.export_diagnostics(&vm_name).await,
-            |exported| match exported {
+        DirectiveKind::ExportDiagnostics { vm_name } => {
+            let exported = match export_time(&ports.clock, due) {
+                Some(within) => ports.guest.export_diagnostics(&vm_name, within).await,
+                None => Ok(Diagnostics::Lost(DiagnosticsLoss::Refused)),
+            };
+            outcome(exported, |exported| match exported {
                 Diagnostics::Exported { bytes, sha256 } => {
                     ObservationKind::DiagnosticsExported { bytes, sha256 }
                 }
                 Diagnostics::Lost(reason) => ObservationKind::DiagnosticsLost { reason },
-            },
-        ),
+            })
+        }
         DirectiveKind::StopVm { grace, proof } => {
             outcome(ports.provider.stop(&proof, grace).await, |()| {
                 ObservationKind::VmStopped
@@ -1293,7 +1320,7 @@ impl Core {
                     },
                 );
                 run.in_flight.push(Box::pin(async move {
-                    let (stimulus, base_guest) = effect(ports, kind).await;
+                    let (stimulus, base_guest) = effect(ports, kind, due).await;
                     Work::Effect {
                         key,
                         stimulus,

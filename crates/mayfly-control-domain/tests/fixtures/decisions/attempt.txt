@@ -141,6 +141,8 @@ case quarantine_stop_deregistration_refused_busy accepted
 case quarantine_stop_needs_no_confirmation_without_a_registration refused no_retirement_requested
 case quarantine_stop_waits_for_the_deregistration refused nothing_to_issue
 case quarantined refused quarantined
+case read_asked_again_is_sent accepted
+  directive_sent/v1 {"directive_id":"0000000000000000000000000000d004","deadline":120000}
 case record_clone accepted
   vm_cloned/v1 {"directive_id":"0000000000000000000000000000d001","instance_id":"0a:00:00:00:00:01"}
 case record_jit_handle accepted
@@ -187,9 +189,12 @@ case startup_only refused startup_only
 case terminal refused terminal
 case timeout_makes_unknown accepted
   directive_outcome_unknown/v1 {"directive_id":"0000000000000000000000000000d001","since":60000}
+case unanswered_launch_is_not_asked_again refused outcome_unknown
 case unanswered_launch_is_not_confirmed_by_a_command refused outcome_unknown
 case unanswered_launch_retires_on_the_removals_answer accepted
   attempt_retired/v1 {"reason":"jit_presumed_leaked"}
+case unanswered_verification_is_asked_again accepted
+  directive_issued/v1 {"directive_id":"0000000000000000000000000000d004","kind":"verify_guest","deadline":120000}
 case unknown_left_by_inventory accepted
   vm_cloned/v1 {"directive_id":"0000000000000000000000000000d001","instance_id":"0a:00:00:00:00:01"}
 case vanished_vm_closes accepted
@@ -198,6 +203,7 @@ case vanished_vm_closes accepted
 case verification_prepares accepted
   guest_verified/v1 {"nonce_ref":"0000000000000000000000000000d003","facts":{"os":"macos","uptime":30000}}
   attempt_prepared/v1 {}
+case verification_that_never_began_settles_nothing accepted
 case withdraw_retirement_of_a_busy_attempt accepted
   retirement_withdrawn/v1 {}
 case withdraw_retirement_when_github_says_busy accepted

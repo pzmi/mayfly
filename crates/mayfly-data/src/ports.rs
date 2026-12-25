@@ -17,6 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::time::Duration;
 
 /// What the launcher's status file says, defined beside the watch that reads it (DP-09).
 pub use mayfly_data_domain::RunnerStatus;
@@ -316,13 +317,15 @@ pub trait GuestTransport: Send + Sync {
         vm: &OwnedVmName,
     ) -> impl Future<Output = Result<RunnerStatus, VmError>> + Send;
 
-    /// Exports bounded, redacted diagnostics of `vm`.
+    /// Exports bounded, redacted diagnostics of `vm`. The guest is given up as unreachable after
+    /// `within`, or sooner by the transport's own bound.
     ///
     /// # Errors
     /// [`VmError`].
     fn export_diagnostics(
         &self,
         vm: &OwnedVmName,
+        within: Duration,
     ) -> impl Future<Output = Result<Diagnostics, VmError>> + Send;
 }
 

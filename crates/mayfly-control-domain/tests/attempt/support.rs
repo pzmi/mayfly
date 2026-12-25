@@ -844,6 +844,20 @@ pub fn stimuli(state: &AttemptState) -> Vec<(&'static str, Step)> {
                 },
             ),
         ),
+        (
+            "ask_again",
+            Command::new(
+                CommandId::from_u128(0xC0),
+                Millis::new(60_000),
+                Epoch::new(epoch),
+                SAGA,
+                AttemptCommand::AskAgain {
+                    unanswered: answered,
+                    directive_id: directive(0x77),
+                    deadline: Deadline::at(Millis::new(120_000)),
+                },
+            ),
+        ),
         ("hold_cleanup", startup(AttemptCommand::HoldCleanup)),
         ("release_cleanup", startup(AttemptCommand::ReleaseCleanup)),
         // the same two kinds by another actor: only start-up holds or releases (CP-04C)

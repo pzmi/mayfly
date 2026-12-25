@@ -28,10 +28,16 @@ pub fn evolve(state: AttemptState, event: &AttemptEvent) -> AttemptState {
         }
         AttemptEvent::DirectiveIssued(e) => {
             let tag = e.kind.tag();
+            // a read of unknown outcome asked again (CP-17): unknown since the same instant, and no
+            // new try; no other directive is issued while one is pending
+            let unanswered = s
+                .pending
+                .map(|pending| pending.outcome)
+                .filter(|outcome| *outcome != Outcome::InFlight);
             s.pending = Some(Pending {
                 directive_id: e.directive_id,
                 tag,
-                outcome: Outcome::InFlight,
+                outcome: unanswered.unwrap_or(Outcome::InFlight),
                 deadline: e.deadline,
                 sent: false,
             });
@@ -43,7 +49,7 @@ pub fn evolve(state: AttemptState, event: &AttemptEvent) -> AttemptState {
                 | DirectiveTag::DeleteVm => true,
                 DirectiveTag::LaunchRunner | DirectiveTag::ExportDiagnostics => false,
             };
-            if counted {
+            if counted && unanswered.is_none() {
                 s.tries = s.tries.saturating_add(1);
             }
             s.phase = evolve_issued_phase(s.phase, tag);

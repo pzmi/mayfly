@@ -4,7 +4,7 @@
 
 use mayfly_control_domain::attempt::{
     AttemptCommand, AttemptEvent, AttemptState, DirectiveKind, DirectiveTag, Jit, Outcome, Phase,
-    RetireReason,
+    RetireReason, read_of,
 };
 
 use super::support::{apply, matrix_states, stimuli};
@@ -45,7 +45,16 @@ fn broken(
     if was_unknown && !is_unknown && !observed {
         return Some("I10: Unknown left without an observation");
     }
-    if !issued.is_empty() && before.pending.is_some() {
+    // the one exception: a read nobody answered, asked again as the same read (CP-17)
+    let asked_again = before.pending.is_some_and(|p| {
+        let read = read_of(p.tag);
+        was_unknown
+            && p.sent
+            && is_unknown
+            && read.is_some()
+            && issued.first() == read.as_ref().as_ref()
+    });
+    if !issued.is_empty() && before.pending.is_some() && !asked_again {
         return Some("I13: a directive issued while another is pending");
     }
     if minted && !(before.grant_ref.is_some() && before.fresh_verification) {

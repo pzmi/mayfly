@@ -73,8 +73,12 @@ impl Two {
     }
 
     fn guest(&self, secrets: &MemorySecrets) -> HomesGuest<MemorySecrets> {
+        self.guest_over(&self.homes(), secrets)
+    }
+
+    fn guest_over(&self, homes: &Arc<Homes>, secrets: &MemorySecrets) -> HomesGuest<MemorySecrets> {
         let diagnostics = self.current.dir.path().join("diagnostics");
-        self.homes().guest(|tart| {
+        homes.guest(|tart| {
             TartGuestTransport::new(
                 tart,
                 GuestConfig {
@@ -122,6 +126,9 @@ fn listed_names(inventory: Inventory) -> Vec<String> {
     names.sort();
     names
 }
+
+/// Time enough for an export.
+const WITHIN: Duration = Duration::from_secs(60);
 
 const UNLISTED: Inventory = Inventory::Incomplete {
     reason: InventoryGap::ListFailed,
@@ -448,7 +455,7 @@ fn should_answer_lost_diagnostics_when_two_homes_show_the_vm() {
     let runtime = runtime();
 
     // when
-    let exported = runtime.block_on(guest.export_diagnostics(&vm(1)));
+    let exported = runtime.block_on(guest.export_diagnostics(&vm(1), WITHIN));
     let status = runtime.block_on(guest.runner_status(&vm(1)));
 
     // then
@@ -457,6 +464,41 @@ fn should_answer_lost_diagnostics_when_two_homes_show_the_vm() {
         Ok(Diagnostics::Lost(DiagnosticsLoss::GuestUnreachable))
     );
     assert_eq!(status, Err(VmError::Definite));
+}
+
+#[test]
+fn should_answer_lost_diagnostics_in_time_when_a_home_hangs() {
+    // given: a listing of the older home that hangs for far longer than the export may take
+    let hangs = Duration::from_secs(5);
+    let two = Two::new();
+    cloned_in(&two.current, 1);
+    two.older
+        .faults("[[rule]]\ncommand = \"list\"\naction = \"hang\"\n");
+    let mut older = home(&two.older, &two.current, OLDER);
+    let mut slow = config(&two.older.home(), &two.current.shims());
+    slow.deadlines.list = hangs;
+    older.provider = TartProvider::new(slow, two.older.records());
+    let current = home(&two.current, &two.current, CURRENT);
+    let homes = Arc::new(Homes::bounded(current, vec![older], hangs, Duration::ZERO));
+    let guest = two.guest_over(&homes, &MemorySecrets::default());
+
+    // when
+    let within = Duration::from_millis(200);
+    let runtime = runtime();
+    let exported = std::thread::scope(|scope| {
+        let export = scope.spawn(|| runtime.block_on(guest.export_diagnostics(&vm(1), within)));
+        mayfly_testkit_shared::poll::wait_until(hangs / 2, "the export's answer", || {
+            export.is_finished()
+        });
+        export.join().expect("the export")
+    });
+
+    // then: its time ran out over the listings, so it did not wait for them to end, and the
+    // guest, which the current home alone shows, was never asked
+    let lost = Diagnostics::Lost(DiagnosticsLoss::GuestUnreachable);
+    assert_eq!(exported, Ok(lost));
+    let log = two.current.log();
+    assert!(log.iter().all(|r| r["argv"][0] != "exec"), "{log:?}");
 }
 
 /// The provider contract's world over the composite: the fake world's home as the current one,

@@ -1,10 +1,10 @@
 //! The watch over effects of unknown outcome (P19, CP-06; component level): F47, a provider
 //! that never answers, and the pace of the asks.
 
-use mayfly_control::unknown::{UnknownWatch, Watched, limited};
+use mayfly_control::unknown::{UnknownWatch, Watched, ask_again, limited};
 use mayfly_control::{projection::views::PendingEffectRow, queries};
-use mayfly_control_domain::attempt::{Outcome, QuarantineReason, Reobserve};
-use mayfly_domain::{AttemptId, DirectiveId, Millis};
+use mayfly_control_domain::attempt::{AttemptCommand, Outcome, Phase, QuarantineReason, Reobserve};
+use mayfly_domain::{AttemptId, Deadline, DirectiveId, Millis};
 use mayfly_testkit::block_on;
 use mayfly_testkit::failing::attempt_stream;
 use mayfly_testkit::fleet::EPOCH;
@@ -62,6 +62,93 @@ fn should_hold_the_slot_and_report_when_the_provider_cannot_answer() {
     let (rows, _) =
         block_on(queries::pending_effects(&kit.world.journal)).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(limited(&rows, Reobserve::default(), kit.now()).len(), 1);
+}
+
+/// Asks each read again that `watch` names, and the relay sends it with two minutes to answer.
+fn ask_what_is_due(kit: &mut HeldAttempts, watch: &UnknownWatch) -> Watched {
+    let watched = pass(kit, watch);
+    for row in &watched.again {
+        block_on(ask_again(kit.store(), EPOCH, row)).unwrap_or_else(|e| panic!("{e}"));
+        watch.asked_again(row, kit.now());
+        let directive_id = unknown(kit, 1).unwrap_or_else(|| panic!("no question"));
+        assert_ne!(directive_id, row.directive_id);
+        let deadline = Deadline::after(kit.now(), Millis::new(2 * MINUTE));
+        kit.world.attempt(
+            1,
+            AttemptCommand::RecordDirectiveSent {
+                directive_id,
+                deadline,
+            },
+        );
+    }
+    watched
+}
+
+#[test]
+fn should_ask_a_verification_again_for_ever_when_the_guest_never_answers() {
+    // given
+    let mut kit = HeldAttempts::new();
+    kit.appear(1);
+    kit.lose_the_answer(1);
+    let since = kit.attempt(1).pending.map(|p| p.outcome);
+    let mut watch = UnknownWatch::new(Reobserve::default());
+
+    // when: a day of a pass a minute, with another run after twelve hours and ten minutes
+    let (mut asked, mut reported) = (Vec::new(), 0);
+    for minute in 1..=24 * 60 {
+        kit.pass_time(Millis::new(MINUTE));
+        if minute == 730 {
+            watch = UnknownWatch::new(Reobserve::default());
+        }
+        let watched = ask_what_is_due(&mut kit, &watch);
+        if !watched.again.is_empty() {
+            asked.push(minute);
+        }
+        reported += watched.newly_limited.len();
+    }
+    let silent = kit.attempt(1);
+    kit.answer_late(1);
+
+    // then: never while an answer may still come, at the pace of the listings, once more by the new
+    // run; one effect, reported once a run; and the guest's answer ends it
+    assert_eq!(asked[..6], [2, 5, 8, 16, 31, 46]);
+    assert_eq!(asked.len(), 4 + (24 * 60 - 16) / 15 + 1);
+    assert!(asked.contains(&730));
+    assert_eq!(reported, 2);
+    assert_eq!(silent.pending.map(|p| p.outcome), since);
+    assert_eq!(silent.phase, Phase::Verifying);
+    assert_eq!(kit.attempt(1).phase, Phase::Prepared);
+}
+
+#[test]
+fn should_name_a_read_until_it_was_asked_again_when_a_pass_could_not() {
+    // given: a verification due
+    let mut kit = HeldAttempts::new();
+    kit.appear(1);
+    kit.lose_the_answer(1);
+    let watch = UnknownWatch::new(Reobserve::default());
+    kit.pass_time(Millis::new(2 * MINUTE));
+
+    // when: two passes ask nothing; then it is asked, and again by a second worker
+    let named = [pass(&kit, &watch).again, pass(&kit, &watch).again];
+    let asked =
+        [&named[0][0], &named[1][0]].map(|row| block_on(ask_again(kit.store(), EPOCH, row)));
+    watch.asked_again(&named[0][0], kit.now());
+    let after = pass(&kit, &watch).again;
+    kit.pass_time(Millis::new(20 * MINUTE));
+    let unsent = pass(&kit, &watch).again;
+
+    // then: one new directive, whoever asks, and none while it was not sent
+    assert_eq!(named[0], named[1]);
+    assert_eq!(asked, [Ok(()), Ok(())]);
+    assert_eq!([after, unsent], [[], []]);
+    let issued = kit
+        .world
+        .stream(&attempt_stream(1))
+        .iter()
+        .filter(|e| e.kind.event_type.as_str() == "directive_issued")
+        .count();
+    assert_eq!(issued, 4);
 }
 
 #[test]

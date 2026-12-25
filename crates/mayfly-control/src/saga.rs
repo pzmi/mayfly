@@ -79,6 +79,15 @@ pub fn timeout_of(directive_id: DirectiveId) -> CommandId {
     CommandId::from_u128(derive(b"timeout\n", directive_id.as_u128()))
 }
 
+/// The id of the `AskAgain` that replaces `unanswered`, a read nobody answered (CP-17): one per
+/// directive, so a repeat is answered by the first one's receipt, and [`directive_of`] gives the new
+/// directive's id. Pinned by
+/// `tests/store/saga.rs::should_derive_the_golden_ids_when_an_event_id_is_given`.
+#[must_use]
+pub fn again_of(unanswered: DirectiveId) -> CommandId {
+    CommandId::from_u128(derive(b"ask-again\n", unanswered.as_u128()))
+}
+
 /// The id of the `RecordDirectiveSent` for `directive_id`: one per directive, so every relay
 /// worker that sends it records it under the one command (a second send is a receipt replay or,
 /// under another deadline, `CommandIdReused`: recorded before).

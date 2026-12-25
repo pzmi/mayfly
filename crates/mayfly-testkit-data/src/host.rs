@@ -6,10 +6,13 @@ use std::time::Duration;
 
 use mayfly_data::{
     Diagnostics, FloorFailed, FloorStore, GuestAnswer, GuestTransport, HostProbe, ImageListing,
-    ImageStore, LaunchAnswer, ProbeFailed, RunnerStatus, VmError,
+    ImageStore, LaunchAnswer, ProbeFailed, ProcessClock as _, RunnerStatus, VmError,
 };
-use mayfly_domain::{Epoch, ImageDigest, OwnedVmName, ProviderInstanceId};
+use mayfly_domain::{Epoch, ImageDigest, Millis, OwnedVmName, ProviderInstanceId};
 use mayfly_protocol::{BaseName, GuestOs, HostFacts, Nonce, SecretHandle};
+use tokio::sync::watch;
+
+use crate::clock::FakeClock;
 
 fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -155,7 +158,8 @@ impl ImageStore for FakeImageStore {
 /// A guest transport answering every call as scripted, for the executor's tests; the
 /// `GuestTransport` contract's world is [`crate::guest::MemoryGuests`]. A status read answers
 /// the VM's own status when one is set ([`FakeGuest::set_status`]), else the script's, and never
-/// answers for a VM set hanging ([`FakeGuest::hang_status`]); every read is counted by VM.
+/// answers for a VM set hanging ([`FakeGuest::hang_status`]); every read is counted by VM. An export
+/// can be made to take its time ([`FakeGuest::export_takes`]).
 #[derive(Debug, Clone)]
 pub struct FakeGuest {
     state: Arc<Mutex<GuestScript>>,
@@ -163,6 +167,8 @@ pub struct FakeGuest {
     statuses: Arc<Mutex<BTreeMap<OwnedVmName, Result<RunnerStatus, VmError>>>>,
     hanging: Arc<Mutex<BTreeSet<OwnedVmName>>>,
     status_reads: Arc<Mutex<Vec<OwnedVmName>>>,
+    slow_export: Arc<Mutex<Option<(FakeClock, Millis)>>>,
+    exports: Arc<watch::Sender<usize>>,
 }
 
 /// What [`FakeGuest`] answers.
@@ -188,7 +194,27 @@ impl FakeGuest {
             statuses: Arc::new(Mutex::new(BTreeMap::new())),
             hanging: Arc::new(Mutex::new(BTreeSet::new())),
             status_reads: Arc::new(Mutex::new(Vec::new())),
+            slow_export: Arc::default(),
+            exports: Arc::new(watch::Sender::new(0)),
         }
+    }
+
+    /// Every later export answers only once `clock` moved on by `time` since it began, or by what the
+    /// caller gave it if that is less, as the call into a guest that hangs does.
+    pub fn export_takes(&self, clock: &FakeClock, time: Millis) {
+        *lock(&self.slow_export) = Some((clock.clone(), time));
+    }
+
+    /// Waits until `n` exports began in all: each has read its clock by then, so moving it on
+    /// counts towards its time.
+    pub async fn exports_began(&self, n: usize) {
+        let _ = self.exports.subscribe().wait_for(|began| *began >= n).await;
+    }
+
+    /// How many exports began.
+    #[must_use]
+    pub fn exports(&self) -> usize {
+        *self.exports.borrow()
     }
 
     /// A status read of `vm` answers `status` from now on, whatever the script says.
@@ -252,7 +278,24 @@ impl GuestTransport for FakeGuest {
         own.unwrap_or_else(|| lock(&self.state).status)
     }
 
-    async fn export_diagnostics(&self, _vm: &OwnedVmName) -> Result<Diagnostics, VmError> {
+    async fn export_diagnostics(
+        &self,
+        _vm: &OwnedVmName,
+        within: Duration,
+    ) -> Result<Diagnostics, VmError> {
+        let slow = lock(&self.slow_export).clone();
+        let within = u64::try_from(within.as_millis()).unwrap_or(u64::MAX);
+        let ends = slow.map(|(clock, time)| {
+            let at = clock
+                .monotonic()
+                .get()
+                .saturating_add(time.get().min(within));
+            (clock, Millis::new(at))
+        });
+        self.exports.send_modify(|began| *began += 1);
+        if let Some((clock, at)) = ends {
+            clock.sleep_until(at).await;
+        }
         lock(&self.state).export
     }
 }

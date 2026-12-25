@@ -3084,7 +3084,8 @@ minutes on GitHub), with a test like `should_leave_no_lease_when_cancelled_durin
 stop takes no longer than before.
 
 #### CP-17 A launch nobody answers does not hold its slot for good
-Partly built: the launch (17A). Open: the verification and the export of diagnostics (17B). Found in
+Partly built: the launch (17A), and a verification or an export of diagnostics asked again (17B's first
+half). Open: whether to give a verification up at all, the owner's. Found in
 CP-06's review; before HW-03. Cites: ADR 0025 (and its note of 2026-12-25, proposed); I10, I20, I21;
 plan §6, §10; CP-06's rule 5.
 What was wrong, read in the code on 2026-12-23: a launch that was sent and is unanswered at a restart
@@ -3159,16 +3160,59 @@ Pinned by `mayfly-control-domain`'s
 `tests/daemon.rs::should_give_the_waiting_job_another_vm_when_mayflyd_dies_during_the_launch_for_it`,
 `should_never_stop_the_vm_when_a_job_runs_on_a_launch_that_mayflyd_never_saw_answered`.
 
-**17B, open.** `VerifyGuest` and `ExportDiagnostics` are not settled by a listing either.
-- Decided by the orchestrator, next: a verification of unknown outcome is asked again, as the idempotent
-  read it is, under a new directive id, at P19's pace (2 minutes, doubling to 15), without end. Model
-  first: it has to allow a pending read to be replaced by the same read. Until then such an attempt goes
-  on counting as its job's runner. Whether asking an export again is enough for the diagnostics is
-  looked at with it.
-- Not decided, the owner's: to give a verification up after its budget (`stage_failed`, counted once by the
-  breaker), and to record diagnostics as lost when no answer comes.
-Accept (17B): a guest that never answers a verification is asked again at that pace, with a test over a
-restart; the attempt goes on once it answers; whether such a VM still counts for its job is decided.
+**17B, the reads, as built** (the orchestrator's decisions, 2026-12-25). `VerifyGuest` and
+`ExportDiagnostics` are not settled by a listing either, but both only read the guest: asked twice, they do
+nothing twice (an export writes its one file again).
+- One of unknown outcome is issued again as a new directive (`AskAgain`, a `DirectiveIssued` as any), at
+  P19's pace (2 minutes, doubling to 15), without end, and never before the last one's deadline and the
+  reply grace are over. A new run asks once at once, then at the pace;
+- its outcome stays `Unknown` since the same instant until the answer to the last question, so I10 holds as
+  it stands, and the alert and its age go on. No try of the stage is spent. An answer to an earlier question
+  is stale, as any for a directive no longer pending. I13 gains this one exception: a read nobody answered
+  is replaced by the same read;
+- a launch is never asked again: it could start a second runner. Nor a clone, a start, a stop or a delete,
+  which a listing settles.
+
+**A question that never began settles nothing.** The data plane can refuse a later question before it begins
+(`deadline_expired`, when other work held its places past the deadline; `stale_epoch`, `safe_mode`,
+`insufficient_resources` are read alike). For a verification nobody answered that is no answer: its outcome stays
+`Unknown`, no try is spent, and it is asked again at the pace. Two of them would otherwise have given up a VM that
+never answered, which is the owner's to decide. `effect_failed` stays an answer and spends a try: `tart get`
+failed, the VM is not there, or the call did not start. Two of those still retire the VM (`stage_failed`). A
+refused export stays lost, whatever the reason: its stop waits for it.
+**What this does for an export:** one from a guest that hangs is `lost`. The call into the guest gets the smaller
+of 90 s and what is left of the directive's 120 s less 30 s (`GUEST_DEADLINES`, `ANSWER_MARGIN`; it had 120 s
+like its directive, and the late "lost" was dropped). So the data plane answers each export it starts, with the
+file or with "lost", however long that waited for a place. With less than 5 s for the call it is lost without
+one, and past its deadline it is refused, which is lost too. What still leaves one unknown is an answer lost on
+the way, a restart, or a wait so long that the next asking replaced it; asking again ends that. So diagnostics
+need no rule for giving up. The 30 s are for reaching the data plane, reaping the hung call, and writing up to
+8 MiB; nothing else runs inside the directive.
+**What it does not do for a verification:** a guest that hangs for good is asked for good, and its VM keeps its
+slot and counts for its job, which has one such VM and not the whole pool (17A's rule).
+**Open, the owner's:** to give a verification up after a budget (`stage_failed`, counted once by the breaker).
+**After the first release** a change like this ships as prepare, then activate: an older build reads a question
+asked again as one more try in flight, so after a downgrade the budget looks spent and the alert's age restarts.
+Before it, one commit is enough.
+Model: `formal/lifecycle.qnt` (`askAgain`, `replyNotBegun`; `anUnansweredVerificationIsAskedAgainTest`,
+`aVerificationThatNeverBeganIsAskedAgainTest`, `anUnansweredExportIsAskedAgainTest`; the controls
+`askingALaunchAgainIsCaughtTest` and `aVerificationThatNeverBeganReadAsAnAnswerIsCaughtTest`).
+Pinned by `mayfly-control-domain`'s
+`tests/attempt/lifecycle.rs::should_ask_a_read_again_without_end_when_nobody_answers_it`,
+`should_refuse_to_ask_again_when_it_is_no_read_or_its_answer_may_still_come`,
+`should_keep_an_unanswered_verification_unknown_when_a_later_one_never_began`; `mayfly-control`'s
+`tests/store/unknown.rs::should_ask_a_verification_again_for_ever_when_the_guest_never_answers` (a day, with a
+restart), `should_name_a_read_until_it_was_asked_again_when_a_pass_could_not`,
+`tests/store/link_sink.rs::should_send_a_read_asked_again_with_a_fresh_deadline_when_nobody_answered_it`; and
+`mayfly-composition`'s `src/attention.rs::should_issue_a_read_again_once_an_instant_when_it_is_due`, and for the
+hanging export `tests/directive_loop/main.rs::should_stop_and_delete_the_vm_when_its_export_hangs` (the
+VM goes, through both planes; it fails when a call may last 150 s, not at 120 s, where both ends fall together),
+`src/daemon.rs::should_end_each_read_of_a_guest_before_its_directive_when_the_guest_hangs` (the 60 and 90 s
+themselves), `mayfly-data`'s `tests/executor/effects.rs::should_answer_an_export_in_time_when_it_waited_for_a_place`
+(60 s of waiting) and `should_lose_an_export_without_asking_the_guest_when_too_little_time_is_left`, and
+`mayfly-adapter-tart`'s
+`tests/tart/guest.rs::should_give_the_guest_up_when_an_export_has_less_time_than_the_transports_bound`. Not run
+under `mayflyd` with a hanging guest: the first asking comes after more than four minutes.
 
 #### CP-18 One table of every refusal reason
 Built. One of the four guardrails the owner agreed to (2026-12-23). Cites:

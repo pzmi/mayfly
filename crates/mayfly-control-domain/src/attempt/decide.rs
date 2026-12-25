@@ -72,6 +72,7 @@ fn decide_not_started(run_epoch: Epoch, body: AttemptCommand) -> Decision {
         | AttemptCommand::RecordObservation(..)
         | AttemptCommand::RecordDirectiveTimeout { .. }
         | AttemptCommand::RecordDirectiveSent { .. }
+        | AttemptCommand::AskAgain { .. }
         | AttemptCommand::BeginActivation { .. }
         | AttemptCommand::RecordJitHandle { .. }
         | AttemptCommand::BindJob { .. }
@@ -113,7 +114,7 @@ fn started(start: StartAttempt, epoch: Epoch) -> AttemptEvent {
 /// is refused (I18); `Adopt`, `HoldCleanup` and observations may carry a newer epoch, any other
 /// command must wait for the adoption; with an outcome `Unknown`, nothing but an observation,
 /// an adoption or the hold and release of a cleanup is decided (I10: neither touches the
-/// pending outcome), nor, beside an unanswered launch, but the request and the withdrawal of a
+/// pending outcome), nor but the next asking of a read (CP-17: its outcome stays unknown), nor, beside an unanswered launch, but the request and the withdrawal of a
 /// retirement (CP-17: they leave it pending too); with a directive in flight, no other command is.
 fn decide_started(
     state: &AttemptState,
@@ -129,6 +130,7 @@ fn decide_started(
             | AttemptCommand::RecordObservation(..)
             | AttemptCommand::RecordDirectiveTimeout { .. }
             | AttemptCommand::RecordDirectiveSent { .. }
+            | AttemptCommand::AskAgain { .. }
             | AttemptCommand::BeginActivation { .. }
             | AttemptCommand::RecordJitHandle { .. }
             | AttemptCommand::BindJob { .. }
@@ -176,6 +178,16 @@ fn decide_started(
                 return Err(AttemptRejection::NotAdopted);
             }
             decide_sent(state, directive_id, deadline)
+        }
+        AttemptCommand::AskAgain {
+            unanswered,
+            directive_id,
+            deadline,
+        } => {
+            if run_epoch > state.epoch {
+                return Err(AttemptRejection::NotAdopted);
+            }
+            decide_ask_again(state, issued_at, unanswered, directive_id, deadline)
         }
         // a retirement waits for GitHub beside an unanswered launch: neither its request nor its
         // withdrawal touches what is pending (CP-17)
@@ -237,6 +249,7 @@ fn decide_command(state: &AttemptState, actor: Actor, body: AttemptCommand) -> D
         | AttemptCommand::RecordObservation(..)
         | AttemptCommand::RecordDirectiveTimeout { .. }
         | AttemptCommand::RecordDirectiveSent { .. }
+        | AttemptCommand::AskAgain { .. }
         | AttemptCommand::HoldCleanup
         | AttemptCommand::ReleaseCleanup => Err(AttemptRejection::ObservationMismatch),
     }
@@ -371,13 +384,15 @@ fn decide_timeout(state: &AttemptState, issued_at: Millis, directive_id: Directi
 }
 
 /// `RecordDirectiveSent`: the relay put the pending directive on the link; its deadline runs
-/// from the one the frame carried. A repeat (another relay worker's send) changes nothing, and
+/// from the one the frame carried. So it does for a read asked again, whose outcome is unknown until
+/// it is answered (CP-17). A repeat (another relay worker's send) changes nothing, and
 /// one for a directive no longer pending (answered first) is refused. Pinned by
 /// `tests/attempt/lifecycle.rs::should_time_out_only_a_sent_directive_when_its_deadline_passes`.
 fn decide_sent(state: &AttemptState, directive_id: DirectiveId, deadline: Deadline) -> Decision {
     match state.pending {
         Some(pending) if pending.directive_id == directive_id => {
-            if pending.sent || pending.outcome != Outcome::InFlight {
+            let unknown = pending.outcome != Outcome::InFlight;
+            if pending.sent || (unknown && read_of(pending.tag).is_none()) {
                 Ok(Vec::new())
             } else {
                 Ok(vec![AttemptEvent::DirectiveSent(DirectiveSent {
@@ -388,6 +403,59 @@ fn decide_sent(state: &AttemptState, directive_id: DirectiveId, deadline: Deadli
         }
         Some(..) | None => Err(AttemptRejection::DirectiveNotPending),
     }
+}
+
+/// The directive of `tag` if it only reads the guest: asked twice, it does nothing twice (an export
+/// writes its one file again), so one nobody answered may be asked again (CP-17). A launch is none: it
+/// could start a second runner (`formal/lifecycle.qnt`, `askingALaunchAgainIsCaughtTest`).
+#[must_use]
+pub const fn read_of(tag: DirectiveTag) -> Option<DirectiveKind> {
+    match tag {
+        DirectiveTag::VerifyGuest => Some(DirectiveKind::VerifyGuest),
+        DirectiveTag::ExportDiagnostics => Some(DirectiveKind::ExportDiagnostics),
+        DirectiveTag::CloneVm
+        | DirectiveTag::StartVm
+        | DirectiveTag::LaunchRunner
+        | DirectiveTag::StopVm
+        | DirectiveTag::DeleteVm => None,
+    }
+}
+
+/// `AskAgain`: the pending read of unknown outcome is issued as a new directive, once the last one
+/// was sent and its deadline is over, so that no answer still due is made stale. Nothing is read into
+/// the silence: the outcome stays `Unknown` since the instant it became so, and no try of the stage is
+/// spent (CP-17). Pinned by
+/// `tests/attempt/lifecycle.rs::should_ask_a_read_again_without_end_when_nobody_answers_it` and
+/// `should_refuse_to_ask_again_when_it_is_no_read_or_its_answer_may_still_come`.
+fn decide_ask_again(
+    state: &AttemptState,
+    issued_at: Millis,
+    unanswered: DirectiveId,
+    directive_id: DirectiveId,
+    deadline: Deadline,
+) -> Decision {
+    let pending = state
+        .pending
+        .filter(|pending| pending.directive_id == unanswered)
+        .ok_or(AttemptRejection::DirectiveNotPending)?;
+    if pending.outcome == Outcome::InFlight {
+        return Err(AttemptRejection::DirectivePending);
+    }
+    let kind = read_of(pending.tag).ok_or(AttemptRejection::OutcomeUnknown)?;
+    if state.cleanup_held {
+        return Err(AttemptRejection::CleanupHeld);
+    }
+    if !pending.sent {
+        return Err(AttemptRejection::DirectiveNotSent);
+    }
+    if !pending.deadline.is_expired(issued_at) {
+        return Err(AttemptRejection::DeadlineNotReached);
+    }
+    Ok(vec![AttemptEvent::DirectiveIssued(DirectiveIssued {
+        directive_id,
+        kind,
+        deadline,
+    })])
 }
 
 const fn stage_directive(stage: Stage) -> DirectiveKind {
@@ -1189,6 +1257,9 @@ fn decide_answer(
             events.extend(quarantined(state, QuarantineReason::GuestIdentityRefused));
             Ok(events)
         }
+        Fact::DirectiveRefused { reason, .. } if unanswered_still(pending, *reason) => {
+            Ok(Vec::new())
+        }
         Fact::DirectiveRefused { reason, .. } => Ok(refused(state, pending, *reason)),
         Fact::OutcomeUnknown { .. } => match pending.outcome {
             Outcome::InFlight => Ok(vec![AttemptEvent::DirectiveOutcomeUnknown(
@@ -1520,6 +1591,27 @@ fn decide_inventory(state: &AttemptState, fact: &Fact) -> Decision {
         | Fact::VmStopped { .. }
         | Fact::VmDeleted { .. } => Err(AttemptRejection::ObservationMismatch),
     }
+}
+
+/// Whether a refusal leaves a verification nobody answered as unanswered as it was (CP-17): the
+/// question asked again never began, which says nothing of the one before it. It settles nothing and
+/// spends no try, and is asked again at its pace; read as an answer, two of them would give up a VM
+/// that never answered. The first question's own refusal is read the same when it comes after its
+/// timeout was recorded: it is then asked once more. An effect that was tried and failed is an answer,
+/// and a refused export is lost whatever the reason, as its stop waits for it. Pinned by
+/// `tests/attempt/lifecycle.rs::should_keep_an_unanswered_verification_unknown_when_a_later_one_never_began`.
+fn unanswered_still(pending: Pending, reason: RefusalReason) -> bool {
+    let never_began = match reason {
+        RefusalReason::DeadlineExpired
+        | RefusalReason::StaleEpoch
+        | RefusalReason::SafeMode
+        | RefusalReason::InsufficientResources => true,
+        RefusalReason::ProofMismatch
+        | RefusalReason::TargetAbsent
+        | RefusalReason::LaunchConfigAbsent
+        | RefusalReason::EffectFailed => false,
+    };
+    never_began && pending.tag == DirectiveTag::VerifyGuest && pending.outcome != Outcome::InFlight
 }
 
 /// The runner exited. Seen under an unanswered launch it settles that launch too: a runner that ended

@@ -78,7 +78,7 @@ pub struct GuestDeadlines {
     pub launch: Duration,
     /// A status read.
     pub status: Duration,
-    /// A diagnostics export.
+    /// A diagnostics export, at most.
     pub diagnostics: Duration,
 }
 
@@ -411,13 +411,17 @@ impl<S: LaunchSecrets> GuestTransport for TartGuestTransport<S> {
         claims::parse_status(&out.stdout).map_err(|_| VmError::Definite)
     }
 
-    async fn export_diagnostics(&self, vm: &OwnedVmName) -> Result<Diagnostics, VmError> {
+    async fn export_diagnostics(
+        &self,
+        vm: &OwnedVmName,
+        within: Duration,
+    ) -> Result<Diagnostics, VmError> {
         let answered = self
             .exec(
                 vm,
                 Some("diagnostics"),
                 Stdin::Null,
-                self.guest.deadlines.diagnostics,
+                self.guest.deadlines.diagnostics.min(within),
                 self.guest.diagnostics_limit,
             )
             .await;
