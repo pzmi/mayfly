@@ -5463,9 +5463,9 @@ Eight commits, each safe alone:
    the edit is refused while one runs; bases there that are not `Ready` are settled or retired;
    `none_being_built` names the folder of the record it reads; and `vm
    list` and `status` say which folder a VM is in. Done: former folders'
-   bases are settled there, `none_being_built` reads only the installed folder's record, and both
-   views say the folder. Open: "drained" still covers no base, and `install --replace` still asks
-   for a drain.
+   bases are settled there, both
+   views say the folder. `drained` stays about VMs; `status` says when a
+   former folder's base is still being settled.
    **A replacement needs no drain (the owner's answer: the next restart starts in the new places,
    and the VMs of the old folder are managed until they are done).** As built in 6a a restart does
    that, and `install --replace` with another `tart_home` still refuses while the old daemon has

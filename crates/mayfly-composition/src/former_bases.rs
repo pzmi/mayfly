@@ -2,12 +2,15 @@
 //! edited is left in the folder it was made in, maybe booted, and no directive names it again. It
 //! is settled there by the start-up recovery's table, on that folder's own record
 //! (`formal/image_homes.qnt`'s `settleAside`). A `Ready` base is kept: the folder may be set
-//! again.
+//! again. A quarantined base counts as settled, as mayfly never deletes it, and `status`
+//! names it.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use mayfly_adapter_tart::bases::BaseState;
 use mayfly_adapter_tart::{
     BaseRecords, HUNG_HOME_AGAIN, OLDER_HOME_BOUND, TartImageStore, holds_home_id,
 };
@@ -29,51 +32,137 @@ pub(crate) struct FormerBases {
     pub(crate) open: OpenStore,
 }
 
+/// What one try to settle a former folder's bases came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tried {
+    /// Nothing is left to settle.
+    Settled,
+    /// The folder does not answer with its id: it is not acted in.
+    Away,
+    /// The folder answered and a base could not be settled.
+    Failed,
+}
+
 impl FormerBases {
-    /// Whether nothing is left to settle. The folder is asked only when something is, and acted
-    /// in only while it holds the id its record was made under: another folder at the same path
-    /// would not list the base, and the record would be forgotten.
-    async fn settle(&self) -> bool {
+    /// The folder is asked only when something is left to settle, and acted in only while it
+    /// holds the id its record was made under: another folder at the same path would not list
+    /// the base, and the record would be forgotten.
+    async fn settle(&self) -> Tried {
         if !self.records.has_unsettled() {
-            return true;
+            return Tried::Settled;
         }
         if !holds_home_id(&self.folder, &self.id).await {
-            return false;
+            return Tried::Away;
         }
-        let settled = match (self.open)() {
-            Some(store) => store.settle_bases().await.is_ok(),
-            None => false,
-        };
-        if !settled {
-            tracing::warn!(path = %self.folder.display(), "former_bases_not_settled");
+        match (self.open)() {
+            Some(store) if store.settle_bases().await.is_ok() => Tried::Settled,
+            _ => Tried::Failed,
         }
-        settled
+    }
+
+    /// The bases its record holds as quarantined; none from a record that does not read, which
+    /// counts as unsettled.
+    fn quarantined(&self) -> Vec<String> {
+        self.records.read().map_or_else(
+            |_| Vec::new(),
+            |record| {
+                let quarantined = record.bases.into_iter();
+                quarantined
+                    .filter(|(_, entry)| entry.state == BaseState::Quarantined)
+                    .map(|(name, _)| name)
+                    .collect()
+            },
+        )
+    }
+}
+
+/// What `status` says of the bases in former folders.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Former(Arc<Mutex<Found>>);
+
+#[derive(Debug, Default)]
+struct Found {
+    unsettled: BTreeSet<PathBuf>,
+    quarantined: BTreeSet<(PathBuf, String)>,
+}
+
+impl Former {
+    /// The folders that hold a base still to settle.
+    pub(crate) fn unsettled(&self) -> Vec<PathBuf> {
+        self.found().unsettled.iter().cloned().collect()
+    }
+
+    /// The quarantined bases, each with its folder.
+    pub(crate) fn quarantined(&self) -> Vec<(PathBuf, String)> {
+        self.found().quarantined.iter().cloned().collect()
+    }
+
+    fn found(&self) -> std::sync::MutexGuard<'_, Found> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn note(&self, former: &FormerBases, unsettled: bool) {
+        let quarantined = former.quarantined();
+        let mut found = self.found();
+        if unsettled {
+            found.unsettled.insert(former.folder.clone());
+        } else {
+            found.unsettled.remove(&former.folder);
+        }
+        let names = quarantined.into_iter();
+        found
+            .quarantined
+            .extend(names.map(|name| (former.folder.clone(), name)));
     }
 }
 
 /// Settles each of `former` in a task of its own, again every [`HUNG_HOME_AGAIN`] until it is
 /// settled, and waits at most [`OLDER_HOME_BOUND`] for the first try of all: a folder that does
 /// not answer holds no start. The tasks end when the returned set is dropped.
-pub(crate) async fn settle(former: Vec<FormerBases>) -> JoinSet<()> {
+pub(crate) async fn settle(former: Vec<FormerBases>) -> (JoinSet<()>, Former) {
     let mut tasks = JoinSet::new();
+    let found = Former::default();
     let mut first = Vec::new();
     for one in former {
         let (tried, done) = oneshot::channel();
         first.push(done);
-        tasks.spawn(try_until_settled(one, tried, HUNG_HOME_AGAIN));
+        found.note(&one, one.records.has_unsettled());
+        tasks.spawn(try_until_settled(
+            one,
+            found.clone(),
+            tried,
+            HUNG_HOME_AGAIN,
+        ));
     }
     let until = Instant::now() + OLDER_HOME_BOUND;
     for done in first {
         let _tried = timeout_at(until, done).await;
     }
-    tasks
+    (tasks, found)
 }
 
-async fn try_until_settled(former: FormerBases, tried: oneshot::Sender<()>, again: Duration) {
-    let mut settled = former.settle().await;
-    let _waited_no_longer = tried.send(());
-    while !settled {
+/// `former_bases_not_settled` is logged when a folder starts to fail, not at every try.
+async fn try_until_settled(
+    former: FormerBases,
+    found: Former,
+    tried: oneshot::Sender<()>,
+    again: Duration,
+) {
+    let mut first = Some(tried);
+    let mut last = Tried::Settled;
+    loop {
+        let now = former.settle().await;
+        found.note(&former, now != Tried::Settled);
+        if now == Tried::Failed && last != Tried::Failed {
+            tracing::warn!(path = %former.folder.display(), "former_bases_not_settled");
+        }
+        last = now;
+        if let Some(tried) = first.take() {
+            let _waited_no_longer = tried.send(());
+        }
+        if now == Tried::Settled {
+            return;
+        }
         sleep(again).await;
-        settled = former.settle().await;
     }
 }

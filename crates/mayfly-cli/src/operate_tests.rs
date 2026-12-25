@@ -184,6 +184,8 @@ fn status() -> Status {
         },
         tart_folders: Vec::new(),
         vm_folders: Vec::new(),
+        settling_bases: Vec::new(),
+        quarantined_former_bases: Vec::new(),
         metrics: Some("127.0.0.1:9464".to_owned()),
     }
 }

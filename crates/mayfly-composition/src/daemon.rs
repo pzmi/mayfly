@@ -1308,7 +1308,7 @@ pub(crate) async fn data_plane(
             open,
         });
     }
-    let settling = former_bases::settle(former_stores).await;
+    let (settling, former_found) = former_bases::settle(former_stores).await;
     let probe = OsProbe::new(probe_config(config, &tart.tart_home), view);
     let boot_id = probe
         .boot_id()
@@ -1365,6 +1365,7 @@ pub(crate) async fn data_plane(
             homes,
             unknown,
             forgotten,
+            former_found,
         },
     })
 }
@@ -1386,9 +1387,20 @@ pub struct TartFolders {
     unknown: Vec<PathBuf>,
     /// The base records of folders the history no longer lists, each listed as an unread home.
     forgotten: Vec<(PathBuf, String)>,
+    former_found: former_bases::Former,
 }
 
 impl TartFolders {
+    /// The former folders with a base still to settle.
+    pub(crate) fn unsettled(&self) -> Vec<PathBuf> {
+        self.former_found.unsettled()
+    }
+
+    /// The quarantined bases of former folders, each with its folder.
+    pub(crate) fn quarantined_former_bases(&self) -> Vec<(PathBuf, String)> {
+        self.former_found.quarantined()
+    }
+
     /// The folder each VM was last seen in; empty when this run uses one folder only.
     pub(crate) fn vm_folders(&self) -> BTreeMap<String, PathBuf> {
         self.homes.folders()

@@ -57,8 +57,8 @@ use tokio::sync::{Notify, broadcast, watch};
 
 use super::status;
 use super::wire::{
-    API, Answer, COMMANDS, DEFAULT_DRAIN_SECS, EventLine, Following, Lagged, MAX_SINCE_SECS,
-    PoolList, QuarantineList, QuarantineResolution, Request, Reset, Status, VmList,
+    API, Answer, COMMANDS, DEFAULT_DRAIN_SECS, EventLine, Following, FormerBase, Lagged,
+    MAX_SINCE_SECS, PoolList, QuarantineList, QuarantineResolution, Request, Reset, Status, VmList,
 };
 use crate::daemon::TartFolders;
 use crate::github::{DOCTOR_WAIT, ReaperDesk, TrustDesk};
@@ -622,9 +622,27 @@ where
         let tart_folders = self
             .folders
             .map_or_else(Vec::new, |folders| folders.problems(*self.ready.borrow()));
+        let quarantined_former_bases = self.folders.map_or_else(Vec::new, |folders| {
+            folders
+                .quarantined_former_bases()
+                .into_iter()
+                .map(|(folder, base)| FormerBase {
+                    folder: folder.display().to_string(),
+                    base,
+                })
+                .collect()
+        });
         Answer::served(&Status {
+            quarantined_former_bases,
             tart_folders,
             vm_folders: status::by_folder(&self.vm_folders()),
+            settling_bases: self.folders.map_or_else(Vec::new, |folders| {
+                folders
+                    .unsettled()
+                    .iter()
+                    .map(|folder| folder.display().to_string())
+                    .collect()
+            }),
             host: self.host.as_str().to_owned(),
             version: self.version.to_owned(),
             run: {

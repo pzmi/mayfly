@@ -244,6 +244,25 @@ pub struct Status {
     /// from a daemon older than this field; an older client ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vm_folders: Vec<FolderVms>,
+    /// The former Tart folders in which a base is still being settled: it was being built or
+    /// deleted when `tart_home` changed. `drained` says nothing of bases. Absent when none is,
+    /// and from a daemon older than this field; an older client ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settling_bases: Vec<String>,
+    /// The quarantined bases in former Tart folders: mayfly never deletes them, and no other
+    /// view names them. Absent when there is none, and from a daemon older than this field; an
+    /// older client ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quarantined_former_bases: Vec<FormerBase>,
+}
+
+/// A base in a former Tart folder, in [`Status::quarantined_former_bases`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormerBase {
+    /// The folder.
+    pub folder: String,
+    /// The base's name (`mfb-…`).
+    pub base: String,
 }
 
 /// The VMs one Tart folder held at the last listing, in [`Status::vm_folders`].

@@ -1346,6 +1346,32 @@ fn served_until_noted(world: &World, installed: Whereabouts) {
     assert!(ran.is_ok(), "{ran:?}");
 }
 
+/// Runs the service's daemon until `status` answers that it is ready and names no folder with
+/// a base still to settle.
+fn served_until_settled(world: &World, installed: Whereabouts) {
+    let shutdown = Shutdown::new();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    std::thread::scope(|scope| {
+        let watching = scope.spawn(|| {
+            let _stop = StopOnDrop(&shutdown);
+            mayfly_testkit_shared::poll::wait_until(BOUND, "the bases settled", || {
+                let status = world.try_status();
+                status["run"]["ready"] == true && status["settling_bases"].is_null()
+            });
+        });
+        let ran = in_process_installed(
+            world,
+            Some(installed),
+            &Seams::default(),
+            &shutdown,
+            async {},
+            tx,
+        );
+        assert!(ran.is_ok(), "{ran:?}");
+        watching.join().expect("the watcher");
+    });
+}
+
 /// Runs the service's daemon beside a base registry that does not read, and says why it
 /// refused to start.
 fn why_refused(world: &World, installed: Whereabouts) -> String {
@@ -1478,13 +1504,106 @@ fn should_settle_a_former_folders_base_when_the_tart_home_changed_while_it_was_r
     std::fs::copy(world.tart_home().join(floor), new.join(floor)).expect("the floor copied");
 
     // when
-    served_until_noted(&world, installed_at(&world, new));
+    served_until_settled(&world, installed_at(&world, new));
 
     // then: its record, set aside, is settled
     let aside = world.state().join(format!("images/bases.{old}.json"));
     let record: Value =
         serde_json::from_str(&std::fs::read_to_string(aside).expect("a registry")).expect("reads");
     assert_eq!(record["bases"], serde_json::json!({}));
+}
+
+#[test]
+fn should_say_a_base_is_being_settled_when_the_former_folder_has_no_id() {
+    // given: a base being retired recorded in the first folder, the service installed for
+    // another, and the first folder's id gone, so nothing may be done in it
+    let world = World::new(true);
+    served_until_noted(&world, installed_at(&world, world.tart_home()));
+    record_a_base(&world, &world.tart_home(), "retiring");
+    let new = world.state().join("tart-new");
+    point_at(&world, &new);
+    let floor = "mayfly-epoch-floor.json";
+    std::fs::copy(world.tart_home().join(floor), new.join(floor)).expect("the floor copied");
+    std::fs::remove_file(world.tart_home().join("mayfly-home-id")).expect("the id gone");
+
+    // when: status is asked for once it names the folder
+    let installed = Some(installed_at(&world, new));
+    let shutdown = Shutdown::new();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let settling = std::thread::scope(|scope| {
+        let watching = scope.spawn(|| {
+            let _stop = StopOnDrop(&shutdown);
+            let mut settling = Value::Null;
+            mayfly_testkit_shared::poll::wait_until(BOUND, "the settling line", || {
+                settling = world.try_status()["settling_bases"].clone();
+                settling.is_array()
+            });
+            settling
+        });
+        let ran = in_process_installed(
+            &world,
+            installed,
+            &Seams::default(),
+            &shutdown,
+            async {},
+            tx,
+        );
+        assert!(ran.is_ok(), "{ran:?}");
+        watching.join().expect("the watcher")
+    });
+
+    // then
+    let old = world.tart_home().display().to_string();
+    assert_eq!(settling, serde_json::json!([old]));
+}
+
+#[test]
+fn should_name_the_quarantined_base_when_the_former_folder_holds_one() {
+    // given: a quarantined base recorded in the first folder, then the service installed for
+    // another
+    let world = World::new(true);
+    served_until_noted(&world, installed_at(&world, world.tart_home()));
+    record_a_base(&world, &world.tart_home(), "quarantined");
+    let new = world.state().join("tart-new");
+    point_at(&world, &new);
+    let floor = "mayfly-epoch-floor.json";
+    std::fs::copy(world.tart_home().join(floor), new.join(floor)).expect("the floor copied");
+
+    // when
+    let installed = Some(installed_at(&world, new));
+    let shutdown = Shutdown::new();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let named = std::thread::scope(|scope| {
+        let watching = scope.spawn(|| {
+            let _stop = StopOnDrop(&shutdown);
+            let mut named = Value::Null;
+            mayfly_testkit_shared::poll::wait_until(BOUND, "the quarantined base", || {
+                named = world.try_status()["quarantined_former_bases"].clone();
+                named.is_array()
+            });
+            named
+        });
+        let ran = in_process_installed(
+            &world,
+            installed,
+            &Seams::default(),
+            &shutdown,
+            async {},
+            tx,
+        );
+        assert!(ran.is_ok(), "{ran:?}");
+        watching.join().expect("the watcher")
+    });
+
+    // then
+    let old = world.tart_home().display().to_string();
+    assert_eq!(named[0]["folder"], old);
+    assert!(
+        named[0]["base"]
+            .as_str()
+            .is_some_and(|b| b.starts_with("mfb-")),
+        "{named}"
+    );
 }
 
 #[test]

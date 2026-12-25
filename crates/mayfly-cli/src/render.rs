@@ -121,6 +121,19 @@ fn status(s: &Status, out: &mut dyn Write) {
             folder.vms.join(" ")
         );
     }
+    for folder in &s.settling_bases {
+        let _ = writeln!(
+            out,
+            "Tart folder {folder}: a base there is still being settled; keep the folder"
+        );
+    }
+    for former in &s.quarantined_former_bases {
+        let _ = writeln!(
+            out,
+            "Tart folder {}: the base {} there is quarantined; mayfly keeps it",
+            former.folder, former.base
+        );
+    }
     for problem in &s.tart_folders {
         let _ = writeln!(out, "Tart folders: {}", problem.message);
     }

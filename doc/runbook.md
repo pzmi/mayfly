@@ -150,6 +150,11 @@ path: fix what it names, or put `tart_home` back.
      should_refuse_the_replacement_when_the_former_tart_folder_does_not_read and
      should_refuse_the_replacement_when_another_folder_took_the_former_ones_path. -->
 
+**What is left in an old folder.** `mayfly status` names the VMs in each folder, and has a line of
+its own while a base there is still being settled; `drained` speaks of VMs with jobs or prepared
+ones only, never of bases. This version cannot give a folder up: keep it even when both are
+empty.
+
 A record of the bases is kept for each folder that a service has run in (the file `mayfly-home-id`
 in it): the one in use in `<state_dir>/images/bases.json`, the others beside it in
 `bases.<id>.json`. Do not remove those. If the list of folders is lost (`places.json`), a record of
@@ -204,7 +209,8 @@ directory's device and inode, so a copy is refused and quarantined
 `should_refuse_a_look_alike_with_the_same_name_and_mac_when_cloning_or_evicting`).
 
 **What stays in the old folder:** the pulled images, the image base (`mfb-*`), the floor file,
-`mayfly-home-id`, and anything of yours. mayfly deletes none of it. **Never delete the old folder
+`mayfly-home-id`, and anything of yours. mayfly deletes no finished base and nothing of yours
+there; `status` names a quarantined base it keeps (mayfly's own choice, not yet the owner's). **Never delete the old folder
 itself, its `mayfly-home-id` or its floor file**: the history of places still lists it, and a
 listed folder that cannot be read holds every new job, which this version has no command to end.
 Only its images and `mfb-*` VMs may go, with `TART_HOME='<old>' tart delete <name>`.
