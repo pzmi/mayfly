@@ -5052,7 +5052,7 @@ and its advisor's choice, not the owner's.** Until a case lands, the daemon goes
 Eight commits, each safe alone:
 1. Models: `formal/recovery.qnt` (two homes, an unlisted one, a name in two, abandonment;
    `noAbsenceWhileAHomeIsUnlisted`, `actOnlyInTheListingHome`, `abandonedIsLostNeverDeleted`,
-   `givenUpNeverDeleted`) and `formal/image_store.qnt` (a materialised base lost, then
+   `givenUpNeverDeleted`; with commit 5 `newWorkNeedsEveryHome` and `noAbsenceForAMovedVm`) and `formal/image_store.qnt` (a materialised base lost, then
    materialised again, with the relation `lossStep` from a materialised base;
    `baseLostOnlyWhenGone`). Neither model has a conformance driver (`DRIVEN`).
 2. Socket only: lift the refusal when only the socket differs; `--replace` asks no daemon whose
@@ -5150,6 +5150,27 @@ Eight commits, each safe alone:
    and only when no home lists the name), which the model states but does not record per home.
    Tested there too: homes are listed one after another, so a VM moved between two listings is
    not read as absent; and a move back to a home that still has its base registry.
+   **The route per effect (the orchestrator's choice with an advisor, 2026-12-25; model first,
+   `formal/recovery.qnt`), replacing "only where exactly one home lists the name, every home
+   readable" above.** A stop, a delete, a runner status and a diagnostics export act on a VM a
+   readable home shows, with the full proof, while another home cannot be read, and on no name two
+   homes show; a clone, a start, a verification, a launch and any reading of absence need every
+   home. Two listing passes that disagree give an incomplete inventory, with no loop; a home unread
+   in either pass does too. ADR 0087's amendment has the narrowing.
+   **The executor's re-observation changes with it (in the adapter commit).** Today it reads the
+   whole inventory before a stop or delete, which is incomplete with a home unread: the port gets a
+   re-observation per target (listed with its proof facts, unproven, absent with every home read and
+   two passes agreeing, or incomplete), ADR 0053 a proposed amendment. A stop's and a delete's "not
+   listed" answer follows the inventory's absence rule in all three places it is read, with a test
+   each.
+   **What this does not do.** It holds in a run that has completed recovery. After a restart with a
+   home unread nothing is deleted until it reads or is given up: without a complete listing
+   recovery classifies nothing. `doctor` and `status` say so, with the folder and the way out
+   (commit 3). A delete whose reply was lost stays `Unknown` while the home is away, and a graceful
+   stop then ends only by the further Ctrl-C.
+   **A limit:** if a VM is deleted while another of the service's folders cannot be read, a
+   hand-made copy of it there is deleted too once that folder reads again, by the retried delete or
+   at the next start.
 6. Lift the refusal for a `TART_HOME` change: old homes listed until a complete listing shows no
    `mf-*` VM there (drained); an unreadable one keeps the inventory incomplete and admission
    closed; warnings, `doctor` and uninstall rules (a drained place needs no answer, an undrained

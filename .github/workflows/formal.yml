@@ -32,7 +32,11 @@ jobs:
   # (doc/formal-models.md): event_store's storeOnlyStep alone took about 78 minutes at depth 4
   # in the sandbox. Pace's 240 minutes rest on no such measurement, as none was made on a quiet
   # machine: rowStep took 142 minutes of CPU time, 159 in all, in the loaded sandbox. The first
-  # weekly run sets the number. An xtask test keeps each relation in exactly one row:
+  # weekly run sets the number. Recovery's relations, at depth 11 in the loaded sandbox: step
+  # 11952 s, repairStep 8070 s, restartStep 5074 s. A job adds its setup and its simulation, so
+  # 240 minutes would leave step little room on a runner of unknown speed: 330 there, until a
+  # weekly run measures it.
+  # An xtask test keeps each relation in exactly one row:
   # should_verify_every_relation_in_one_job_when_the_formal_workflow_is_read (formal_verify.rs).
   verify:
     name: Formal verification (${{ matrix.model }}${{ matrix.step && format(' {0}', matrix.step) }})
@@ -51,7 +55,14 @@ jobs:
           - model: scheduling
             timeout: 210
           - model: recovery
-            timeout: 150
+            step: step
+            timeout: 330
+          - model: recovery
+            step: restartStep
+            timeout: 240
+          - model: recovery
+            step: repairStep
+            timeout: 240
           - model: registration
             timeout: 120
           - model: scaleset

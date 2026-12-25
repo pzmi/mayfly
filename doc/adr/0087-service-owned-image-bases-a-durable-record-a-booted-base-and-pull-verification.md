@@ -309,6 +309,15 @@ home on an older build forgets the newer home's records; its bases stay on disk 
 This replaces the first limit of the 2026-12-24 OPS-01C amendment: a base left in another home is found again
 when that home is used again, if a service has run there with this version.
 
+**Deleting while another home is unread (orchestrator's choice; narrows what the model claimed).** A
+delete runs on a VM a readable home shows, with the whole proof, while another home cannot be read;
+making a VM and reading one as absent still need every home. The proof a delete needs is unchanged;
+what is looked at before it (ADR 0053's re-observation) changes with the code that does this. This
+holds in a run that has completed recovery: after a restart with a home unread nothing is deleted
+until it reads or is given up. A limit: if a VM is deleted while another of the service's folders
+cannot be read, a hand-made copy of it there is deleted too once that folder reads again, by the
+retried delete or at the next start.
+
 ## Upstream Tart proposals (listed, not filed)
 
 - Immutable instance UUIDs in `tart get` and `tart list`.

@@ -37,8 +37,16 @@
  * new places and the VMs in the old home stay managed). Each VM is in the current home, in the
  * old one (`Vm.old`), or, as an operator's copy, in both (`Vm.twin`). One listing covers every
  * home: it is complete only if the old home could be listed (`old.unlisted`) and no name is in
- * two homes, so a VM is never absent because its home was not read, and the data plane acts on a
- * name only where exactly one home lists it. The operator can abandon a home gone for good
+ * two homes, so a VM is never absent because its home was not read. The homes are listed one after
+ * another, the current one first, in two passes that must agree, so that a VM an operator moved
+ * from one home to the other between two listings is not absent either (`inventoryRaced`; one
+ * move in each pass at most: a VM moved back between the passes and away again within the second
+ * would be missed by both). Each pass reads the old home or not on its own: unread in either, the
+ * listing is incomplete, never compared as empty. A delete's own "no such VM" answer, which
+ * records the VM deleted, is a reading of absence by the same rule (`answerAbsent`, ADR 0053).
+ * A delete of a listed VM needs no absence: it acts on the VM a listed home shows, by
+ * its proof, also while the other home cannot be read, and on no name two listed homes show. A
+ * clone, which makes something, waits for every home. The operator can abandon a home gone for good
  * (`abandonHome`, `install --replace --leave-vms`, while the daemon is down): the next recovery
  * records each attempt whose VM no remaining home lists as lost by abandonment, never as
  * deleted, and before the inventory is read as absence. An old home that holds no VM and is no
@@ -54,7 +62,11 @@
  *
  * The limit: a copy moved by hand out of the abandoned home into a listed one has the name and
  * instance id of a VM mayfly still manages, cannot be told apart from it, and is spared only while
- * it stays in the abandoned home.
+ * it stays in the abandoned home. The same holds of a copy, in another of the homes, of a VM
+ * being deleted: a delete that ran while that home could not be read takes the copy too once it
+ * reads again, by the retried delete or at the next start as a leaked VM, as it carries the name
+ * and instance id and so passes the whole proof. Not modelled: a current home that cannot be
+ * read.
  */
 module recovery {
   // ---- constants ----------------------------------------------------------------------------
@@ -268,8 +280,10 @@ module recovery {
     stopExitUnsettled: bool,
     // an absence was read while a home was not listed
     absenceWhileUnlisted: bool,
-    // an effect ran while a home was not listed, or on a name two homes listed
+    // an effect on an existing VM in a home that could not be read, or on a name two homes showed
     actedOutsideListingHome: bool,
+    // a VM was made without every remaining home read, or under a name one of them showed
+    newWorkWithoutEveryHome: bool,
     // a record was given up with no abandonment pending or with its VM listed, or one under a
     // pending abandonment ended other than lost by it, or a VM only in the abandoned home was
     // deleted
@@ -280,6 +294,8 @@ module recovery {
     admittedWithoutImages: bool,
     // an effect in a home whose floor file did not hold the session's epoch
     effectBelowFloor: bool,
+    // a listing was taken as complete without a VM that a move put past it
+    absentButThere: bool,
     // something that makes a VM was issued before the history held the session's floor
     cloneUnnoted: bool,
     // a record was classified twice in one run, or outside the run's one classification
@@ -330,6 +346,13 @@ module recovery {
   /// Two homes list the name: a copy an operator made, never acted on.
   pure def duplicated(h: OldHome, vm: Vm): bool =
     inCurrentHome(vm) and inOldHome(vm) and (not(h.abandoned) or h.back)
+
+  /// Whether a home that can be read shows the VM now.
+  pure def shownNow(h: OldHome, vm: Vm): bool =
+    inCurrentHome(vm) or (not(h.unlisted) and listedIn(h, vm))
+
+  /// Two homes that can be read show the name.
+  pure def shownTwice(h: OldHome, vm: Vm): bool = duplicated(h, vm) and not(h.unlisted)
 
   /// A home the listing must cover cannot be read.
   pure def homeUnlisted(h: OldHome): bool = h.unlisted and (not(h.abandoned) or h.back)
@@ -524,12 +547,15 @@ module recovery {
           and not(Set("observation", "abandonment", "fault").contains(kind))),
   }
 
-  action commit(kind: str, j2: Journal, daemon2: Run, ghost: Ghost): bool = all {
+  action commit(kind: str, j2: Journal, daemon2: Run, ghost: Ghost): bool =
+    commitWorld(kind, j2, daemon2, ghost, world)
+
+  action commitWorld(kind: str, j2: Journal, daemon2: Run, ghost: Ghost, w2: int -> Vm): bool = all {
     j' = j2,
     daemon' = daemon2,
     backup' = backup,
     floor' = floor, oldFloor' = oldFloor,
-    world' = world,
+    world' = w2,
     net' = net,
     dp' = dp,
     plan' = plan,
@@ -613,8 +639,9 @@ module recovery {
         unknownClearedWithoutObservation: false, inconsistentResolution: false,
         absenceFromIncomplete: false, admittedOnIncomplete: false, planUnbound: false,
         outcomeWithoutIntent: false, ackWithoutRecord: false, stopExitUnsettled: false,
-        absenceWhileUnlisted: false, actedOutsideListingHome: false, abandonedMisrecorded: false,
+        absenceWhileUnlisted: false, actedOutsideListingHome: false, newWorkWithoutEveryHome: false, abandonedMisrecorded: false,
         cloneBeforeComplete: false, admittedWithoutImages: false, reclassified: false, effectBelowFloor: false, cloneUnnoted: false,
+        absentButThere: false,
         ownHeads: STREAMS.mapBy(_ => 0),
       },
     }
@@ -767,6 +794,99 @@ module recovery {
   }
 
   action inventoryWith(complete: bool): bool = inventoryListing(complete, true)
+
+  /// An operator moves a VM's directory from one home to the other.
+  pure def movedOver(vm: Vm): Vm = { ...vm, old: not(vm.old) }
+
+  /// Which homes one pass saw the name in: the current one, listed first, as `before` had it, and
+  /// the old one, listed after, as `after` has it; nothing of the old one when the pass could not
+  /// read it (`reads`).
+  pure def passOver(h: OldHome, before: Vm, after: Vm, reads: bool): { cur: bool, old: bool } =
+    { cur: inCurrentHome(before), old: reads and listedIn(h, after) and inOldHome(after) }
+
+  /// One name looked for in every home while an operator may move it: two passes (`twice`), a
+  /// move during the first (`first`) and during the second (`second`), and whether each pass
+  /// read the old home (`r1`, `r2`; never one that is unlisted as the lookup starts). `read`:
+  /// every pass read every home. `whole`: what the lookup may be believed on. `empty`: a control
+  /// that takes an unread home for an empty one.
+  pure def lookup(h: OldHome, w: int -> Vm, n: int, first: bool, second: bool, r1: bool, r2: bool,
+                  twice: bool, empty: bool): { read: bool, whole: bool, shown: bool, vm: Vm } = {
+    val w0 = w.get(n)
+    val movable = w0.exists and not(w0.twin) and not(h.abandoned)
+    val w1 = if (first and movable) movedOver(w0) else w0
+    val w2 = if (twice and second and movable) movedOver(w1) else w1
+    val reads1 = r1 and not(homeUnlisted(h))
+    val reads2 = r2 and not(homeUnlisted(h))
+    val pass1 = passOver(h, w0, w1, reads1)
+    val pass2 = if (twice) passOver(h, w1, w2, reads2) else pass1
+    val read = reads1 and (reads2 or not(twice))
+    { read: read,
+      whole: (read or empty) and pass1 == pass2 and not(pass2.cur and pass2.old),
+      shown: pass2.cur or pass2.old,
+      vm: w2 }
+  }
+
+  /// `inventory` while an operator moves VM `n` between the two listings of a pass, and the old
+  /// home is read in one pass and not in the other.
+  action inventoryRaced(n: int, first: bool, second: bool, r1: bool, r2: bool): bool =
+    inventoryPasses(n, first, second, r1, r2, true)
+
+  /// `inventoryRaced` in one pass or two: its control takes one.
+  action inventoryPasses(n: int, first: bool, second: bool, r1: bool, r2: bool, twice: bool): bool = {
+    val found = lookup(old, world, n, first, second, r1, r2, twice, false)
+    val world2 = world.set(n, found.vm)
+    val whole = found.whole and listable(old, world) and listable(old, world2)
+    val inv2 = NAMES.mapBy(m =>
+      if (m == n) { if (found.shown) found.vm else NO_VM }
+      else if (listedIn(old, world.get(m))) world.get(m) else NO_VM)
+    all {
+      Set(INVENTORIED, CLEANING, OPERATING, STOPPING).contains(daemon.phase),
+      daemon.phase != INVENTORIED or not(daemon.invOk) or not(daemon.invImages) or daemon.safe,
+      n != BASE, world.get(n).exists, not(world.get(n).twin), not(old.abandoned),
+      commitWorld(if (not(whole)) "fault" else "env", j,
+        { ...daemon, invOk: whole, invImages: true, inv: if (whole) inv2 else EMPTY_INV,
+          invUnlisted: false },
+        { ...g, absentButThere: g.absentButThere or (whole and inv2.get(n) == NO_VM),
+          absenceWhileUnlisted: g.absenceWhileUnlisted
+            or (whole and inv2.get(n) == NO_VM and not(found.read)) },
+        world2),
+    }
+  }
+
+  /// A delete's own "no such VM" answer (ADR 0053): the data plane looks for the name in every
+  /// home, and only when none shows it, both passes having read every home, is the VM recorded
+  /// deleted. A moved VM is where the other listing sees it. Otherwise nothing is recorded, which
+  /// is this action not taken.
+  action answerAbsent(f: Frame, first: bool, second: bool, r1: bool, r2: bool): bool =
+    answerAbsentPasses(f, first, second, r1, r2, true, false)
+
+  /// `answerAbsent` with one rule changed for a control: one pass (`twice`), or an unread home
+  /// taken for empty (`empty`).
+  action answerAbsentPasses(f: Frame, first: bool, second: bool, r1: bool, r2: bool, twice: bool,
+                            empty: bool): bool = {
+    val found = lookup(old, world, f.name, first, second, r1, r2, twice, empty)
+    val r = j.recs.get(f.name)
+    val r2rec = { ...r, phase: DELETED, pending: NO_DIRECTIVE, unknown: false }
+    all {
+      net.contains(f),
+      f.kind == DELETE_VM, ATTEMPTS.contains(f.name), f.epoch == dp.session, not(dp.safe),
+      Set(CLEANING, OPERATING, STOPPING).contains(daemon.phase), daemon.epoch == f.epoch,
+      not(daemon.phase == CLEANING and abandonPending(old, j)),
+      r.pending == DELETE_VM,
+      found.whole, not(found.shown),
+      j' = { ...j, recs: j.recs.set(f.name, r2rec), heads: bump(j.heads, f.name) },
+      world' = world.set(f.name, found.vm),
+      net' = net.exclude(Set(f)),
+      backup' = backup, floor' = floor, oldFloor' = oldFloor, daemon' = daemon, dp' = dp,
+      plan' = plan, gh' = gh, old' = old, spared' = spared, left' = left,
+      g' = ghostAfter(
+        { ...g,
+          absentButThere: g.absentButThere or listedIn(old, found.vm),
+          absenceWhileUnlisted: g.absenceWhileUnlisted or not(found.read),
+          abandonedMisrecorded: g.abandonedMisrecorded or abandonPending(old, j) },
+        "observation", j, { ...j, recs: j.recs.set(f.name, r2rec) }),
+    }
+  }
 
   action inventory = {
     nondet complete = Set(true, false).oneOf()
@@ -979,31 +1099,44 @@ module recovery {
   /// The data plane takes one frame off the link, possibly leaving a duplicate behind. A frame
   /// of another session is never executed (answered Unknown, ADR 0042); in a safe session a
   /// clone or delete is refused (I29); a delete is refused unless the VM's instance id is the
-  /// proof's (ADR 0026) and never names a base. The name is looked up in every remaining home:
-  /// with one home unread, or the name in two, nothing is done; a clone goes to the current home,
-  /// only when no remaining home lists the name. A delete removes the listing home's copy: one in
-  /// an abandoned home stays.
+  /// proof's (ADR 0026) and never names a base. A delete acts on the VM a home that can be read
+  /// shows, whether or not the other can be read, and on no name two readable homes show; a clone
+  /// goes to the current home, only with every remaining home read and none showing the name. A
+  /// delete removes one home's copy: one in an abandoned or unread home stays.
   action dpExecuteWith(f: Frame, keep: bool, fresh: int): bool =
-    dpExecuteChecking(f, keep, fresh, true)
+    dpExecuteRouted(f, keep, fresh, true, "decided")
 
   /// `dpExecuteWith` with the old home's floor checked or not: its control leaves it out.
-  action dpExecuteChecking(f: Frame, keep: bool, fresh: int, checked: bool): bool = {
+  action dpExecuteChecking(f: Frame, keep: bool, fresh: int, checked: bool): bool =
+    dpExecuteRouted(f, keep, fresh, checked, "decided")
+
+  /// The controls, each with one rule changed: a delete waits for every home, as a clone does
+  /// ("waits"); it reaches into a home that cannot be read ("blind"); a clone does not wait for
+  /// every home ("eager"); a clone does not look at the old home for the name ("deaf"); a delete
+  /// acts on a name two homes show ("twice").
+  action dpExecuteUnder(f: Frame, keep: bool, fresh: int, rule: str): bool =
+    dpExecuteRouted(f, keep, fresh, true, rule)
+
+  action dpExecuteRouted(f: Frame, keep: bool, fresh: int, checked: bool, rule: str): bool = {
     val vm = world.get(f.name)
     val current = f.epoch == dp.session
-    val routed = not(homeUnlisted(old)) and not(duplicated(old, vm))
-    val runs = current and not(dp.safe) and routed
+    val everyHome = not(homeUnlisted(old)) and not(duplicated(old, vm))
+    val runs = current and not(dp.safe)
     // never on a VM found in an abandoned home, listed again or not
-    val found = inCurrentHome(vm) or (listedIn(old, vm) and not(old.abandoned))
+    val shown = if (rule == "blind") listedIn(old, vm) else shownNow(old, vm)
+    val found = inCurrentHome(vm) or (shown and not(old.abandoned))
     // a home is acted in only once its floor file holds the session's epoch
     val inOld = not(inCurrentHome(vm))
     val floored = not(inOld) or oldFloor == dp.session or not(checked)
-    val deletes = runs and f.kind == DELETE_VM and f.name != BASE and found and floored
+    val routed = (rule == "twice" or not(shownTwice(old, vm))) and (rule != "waits" or not(homeUnlisted(old)))
+    val deletes = runs and routed and f.kind == DELETE_VM and f.name != BASE and found and floored
       and vm.instance == f.proof
-    val clones = runs and f.kind == CLONE_VM and not(listedIn(old, vm))
+    val clones = runs and (everyHome or rule == "eager") and f.kind == CLONE_VM
+      and (rule == "deaf" or not(listedIn(old, vm)))
     // a delete reaches one home: a copy in an abandoned one stays
     val world2 =
       if (deletes)
-        world.set(f.name, if (old.abandoned and inOldHome(vm))
+        world.set(f.name, if (inOldHome(vm) and (old.abandoned or (old.unlisted and inCurrentHome(vm))))
                             { ...vm, old: true, twin: false }
                           else NO_VM)
       else if (clones) world.set(f.name, { exists: true, instance: fresh, running: false,
@@ -1027,8 +1160,9 @@ module recovery {
       g' = {
         ...ghostAfter(g, if (keep) "fault" else "env", j, j),
         actedOutsideListingHome: g.actedOutsideListingHome
-          or ((deletes or clones) and (homeUnlisted(old) or duplicated(old, vm)))
-          or (clones and listedIn(old, vm)),
+          or (deletes and (shownTwice(old, vm) or not(shownNow(old, vm)))),
+        newWorkWithoutEveryHome: g.newWorkWithoutEveryHome
+          or (clones and (homeUnlisted(old) or listedIn(old, vm))),
         abandonedMisrecorded: g.abandonedMisrecorded
           or (deletes and old.abandoned and not(inCurrentHome(vm))),
         staleExecuted: g.staleExecuted or ((deletes or clones)
@@ -1667,7 +1801,21 @@ module recovery {
 
   action homeChange = {
     nondet n = ATTEMPTS.oneOf()
-    any { homeUnlistedWith(not(old.unlisted)), copyWith(n), setBack, moveWith(n), abandonHome }
+    nondet first = Set(true, false).oneOf()
+    nondet second = Set(true, false).oneOf()
+    nondet r1 = Set(true, false).oneOf()
+    nondet r2 = Set(true, false).oneOf()
+    any { homeUnlistedWith(not(old.unlisted)), copyWith(n), setBack, moveWith(n), abandonHome,
+          inventoryRaced(n, first, second, r1, r2) }
+  }
+
+  action absentAnswer = {
+    nondet f = net.oneOf()
+    nondet first = Set(true, false).oneOf()
+    nondet second = Set(true, false).oneOf()
+    nondet r1 = Set(true, false).oneOf()
+    nondet r2 = Set(true, false).oneOf()
+    all { net != Set(), answerAbsent(f, first, second, r1, r2) }
   }
 
   // ---- the relations ------------------------------------------------------------------------
@@ -1682,6 +1830,7 @@ module recovery {
     terminalStop,
     issueNext,
     dpExecute,
+    absentAnswer,
     observe,
     github,
     planStep,
@@ -1705,6 +1854,7 @@ module recovery {
     terminalStop,
     issueNext,
     dpExecute,
+    absentAnswer,
     observe,
     safeModeWhileCleaning,
     raiseOldFloor,
@@ -1830,9 +1980,19 @@ module recovery {
   /// or given up) from a listing taken while a remaining home could not be read.
   val noAbsenceWhileAHomeIsUnlisted = not(g.absenceWhileUnlisted)
 
-  /// actOnlyInTheListingHome: a clone or delete runs only with every remaining home read and the
-  /// name in at most one of them.
+  /// actOnlyInTheListingHome: every effect on an existing VM goes only to a home whose complete
+  /// listing shows it, and to no name two such listings show; the proof it needs is
+  /// `deleteNeedsProof`'s. This model's only such effect is the delete (a stop is under it).
   val actOnlyInTheListingHome = not(g.actedOutsideListingHome)
+
+  /// newWorkNeedsEveryHome: a VM is made only with every remaining home read and none showing
+  /// the name. A start, a verify and a launch, which this model has no actions for, are new work
+  /// too; absence is `noAbsenceWhileAHomeIsUnlisted`'s.
+  val newWorkNeedsEveryHome = not(g.newWorkWithoutEveryHome)
+
+  /// noAbsenceForAMovedVm: a listing taken as complete shows every VM a move put past one of its
+  /// passes.
+  val noAbsenceForAMovedVm = not(g.absentButThere)
 
   /// abandonedIsLostNeverDeleted: only a pending abandonment gives a record up, and only one
   /// whose VM no remaining home lists; such a record is recorded lost by it, never as deleted,
@@ -1882,6 +2042,8 @@ module recovery {
     gracefulStopSettles,
     noAbsenceWhileAHomeIsUnlisted,
     actOnlyInTheListingHome,
+    newWorkNeedsEveryHome,
+    noAbsenceForAMovedVm,
     abandonedIsLostNeverDeleted,
     givenUpNeverDeleted,
     noCloneBeforeComplete,
@@ -2726,6 +2888,18 @@ module recovery {
       .expect(allInvariants)
   }
 
+  // The same delete delivered twice: its second answer is "no such VM", which holds although the
+  // abandoned home still has a copy no listing shows.
+  run theAbandonedCopyIsNoVmOfAListedHomeTest = {
+    initHomes(recWith(DELETING, 1), recWith(DELETED, 2), { ...stopped(1), twin: true }, R_ABSENT,
+              R_ABSENT, 1, true, Set(), HOME_GONE)
+      .then(abandonHome).then(startTo(true)).then(finish("offline", "unreachable"))
+      .then(issueNextWith(1))
+      .then(dpExecuteWith({ epoch: 2, name: 1, kind: DELETE_VM, proof: 1 }, true, 1))
+      .then(answerAbsent({ epoch: 2, name: 1, kind: DELETE_VM, proof: 1 }, false, false, true, true))
+      .expect(world.get(1).exists and j.recs.get(1).phase == DELETED and allInvariants)
+  }
+
   // A pending abandonment gives up no VM a remaining home lists, a quarantined one and a
   // running one included.
   run listedVmIsNeverGivenUpTest = {
@@ -2855,5 +3029,200 @@ module recovery {
       .expect(daemon.safe and j.epoch >= floor)
       .then(proposePlan)
       .expect(plan.actions.get(1) == QUARANTINE and allInvariants)
+  }
+
+  /// A finished VM of the current home, its delete on the link, and then the old home unmounted.
+  action deletingWithTheOldHomeGone: bool =
+    initWith(recWith(DELETING, 1), recWith(DELETED, 2), stopped(1), R_ABSENT, R_ABSENT, 1, true,
+             Set())
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .then(issueNextWith(1)).then(homeUnlistedWith(true))
+
+  run deleteGoesOnWhileAnotherHomeIsUnlistedTest = {
+    deletingWithTheOldHomeGone
+      .then(dpExecuteWith({ epoch: 2, name: 1, kind: DELETE_VM, proof: 1 }, false, 1))
+      .expect(not(world.get(1).exists) and allInvariants)
+      .then(inventoryWith(true)).expect(not(daemon.invOk) and j.recs.get(1).unknown)
+      .then(homeUnlistedWith(false)).then(inventoryWith(true)).then(observeWith(1))
+      .expect(j.recs.get(1).phase == DELETED and allInvariants)
+  }
+
+  // Control: with deletes waiting for every home, the finished VM stays as long as the disk is away.
+  run waitingWithDeletesLeavesTheFinishedVmTest = {
+    deletingWithTheOldHomeGone
+      .then(dpExecuteUnder({ epoch: 2, name: 1, kind: DELETE_VM, proof: 1 }, true, 1, "waits"))
+      .expect(world.get(1).exists and net.size() == 1)
+  }
+
+  run cloneWaitsForEveryHomeTest = {
+    initWith(recWith(CLONING, 1), recWith(DELETED, 2), R_ABSENT, R_ABSENT, R_ABSENT, 1, true, Set())
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .then(issueNextWith(1)).then(homeUnlistedWith(true))
+      .then(dpExecuteWith({ epoch: 2, name: 1, kind: CLONE_VM, proof: 0 }, false, 1))
+      .expect(not(world.get(1).exists) and allInvariants)
+  }
+
+  action operatingWithAVmInTheOldHome: bool =
+    initWith(recWith(BUSY, 1), recWith(DELETED, 2), inOld(running(1)), R_ABSENT, R_ABSENT, 1, true,
+             Set())
+      .then(startTo(true)).then(finish("busy", "unreachable"))
+
+  run aVmMovedBetweenTwoListingsIsNotAbsentTest = {
+    operatingWithAVmInTheOldHome
+      .then(inventoryRaced(1, true, false, true, true)).expect(not(daemon.invOk) and allInvariants)
+      .then(inventoryWith(true)).expect(daemon.invOk and daemon.inv.get(1).exists)
+  }
+
+  run aVmMovedIntoBothListingsIsNotTakenTwiceTest = {
+    operatingWithAVmInTheOldHome
+      .then(inventoryRaced(1, true, true, true, true))
+      .expect(not(daemon.invOk) and allInvariants)
+  }
+
+  // Control: one pass reads the moved VM as absent.
+  run oneListingPassViolatesTest = {
+    operatingWithAVmInTheOldHome
+      .then(inventoryPasses(1, true, false, true, true, false))
+      .expect(not(noAbsenceForAMovedVm))
+  }
+
+  // Control: a delete that reaches into the folder that cannot be read.
+  run actingInAnUnreadFolderViolatesTest = {
+    initWith(recWith(DELETING, 1), recWith(DELETED, 2), inOld(stopped(1)), R_ABSENT, R_ABSENT, 1,
+             true, Set())
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .then(issueNextWith(1)).then(raiseOldFloor).then(homeUnlistedWith(true))
+      .then(dpExecuteUnder({ epoch: 2, name: 1, kind: DELETE_VM, proof: 1 }, false, 1, "blind"))
+      .expect(not(actOnlyInTheListingHome))
+  }
+
+  // Control: a clone that does not wait for every folder.
+  run cloningWithoutEveryHomeViolatesTest = {
+    initWith(recWith(CLONING, 1), recWith(DELETED, 2), R_ABSENT, R_ABSENT, R_ABSENT, 1, true, Set())
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .then(issueNextWith(1)).then(homeUnlistedWith(true))
+      .then(dpExecuteUnder({ epoch: 2, name: 1, kind: CLONE_VM, proof: 0 }, false, 1, "eager"))
+      .expect(not(newWorkNeedsEveryHome))
+  }
+
+  // The same VM also lies in the unread folder (someone copied it): the delete acts in the read
+  // one only. Once the other reads again the copy has the name and instance id of the VM being
+  // deleted, and nothing tells it apart: the retried delete removes it, as it does a copy moved
+  // by hand (`copyMovedByHandIsDeletedAsTheManagedVmTest`).
+  run aCopyInAnUnreadFolderIsLeftUntilItIsReadAgainTest = {
+    deletingWithTheOldHomeGone
+      .then(copyWith(1))
+      .then(dpExecuteWith({ epoch: 2, name: 1, kind: DELETE_VM, proof: 1 }, false, 1))
+      .expect(world.get(1).exists and not(inCurrentHome(world.get(1))) and allInvariants)
+      .then(homeUnlistedWith(false)).then(inventoryWith(true)).then(observeWith(1))
+      .then(issueNextWith(1)).then(raiseOldFloor)
+      .then(dpExecuteWith({ epoch: 2, name: 1, kind: DELETE_VM, proof: 1 }, false, 1))
+      .expect(not(world.get(1).exists) and allInvariants)
+  }
+
+  // The VM moves past the second listing of a pass whose first did not read the old home, so
+  // both listings show nothing and only the rule on unread homes tells.
+  run aHomeUnreadInTheFirstPassMakesTheListingIncompleteTest = {
+    operatingWithAVmInTheOldHome
+      .then(inventoryRaced(1, false, true, false, true))
+      .expect(not(daemon.invOk) and allInvariants)
+  }
+
+  run aHomeUnreadInTheSecondPassMakesTheListingIncompleteTest = {
+    operatingWithAVmInTheOldHome
+      .then(inventoryRaced(1, false, false, true, false))
+      .expect(not(daemon.invOk) and allInvariants)
+  }
+
+  run aHomeUnreadInBothPassesMakesTheListingIncompleteTest = {
+    operatingWithAVmInTheOldHome
+      .then(inventoryRaced(1, false, false, false, false))
+      .expect(not(daemon.invOk) and allInvariants)
+  }
+
+  /// A clone frame of this session on the link for a name the old home holds: no action makes a
+  /// VM there, so the frame is put on the link from the start.
+  pure val CLONE_FRAME: Frame = { epoch: 2, name: 1, kind: CLONE_VM, proof: 0 }
+
+  action cloningANameTheOldHomeShows: bool =
+    initWith(recWith(CLONING, 1), recWith(DELETED, 2), inOld(stopped(2)), R_ABSENT, R_ABSENT, 1,
+             true, Set(CLONE_FRAME))
+      .then(startTo(true))
+
+  run cloneLeavesANameAnotherHomeShowsTest = {
+    cloningANameTheOldHomeShows
+      .then(dpExecuteWith(CLONE_FRAME, false, 1))
+      .expect(world.get(1).instance == 2 and not(inCurrentHome(world.get(1))) and allInvariants)
+  }
+
+  // Control: a clone that looks for the name in the current home alone.
+  run cloningOverAnotherHomesNameViolatesTest = {
+    cloningANameTheOldHomeShows
+      .then(dpExecuteUnder(CLONE_FRAME, false, 1, "deaf"))
+      .expect(not(newWorkNeedsEveryHome))
+  }
+
+  // Control: a delete that takes one of two copies.
+  run deletingADoubledNameViolatesTest = {
+    deletingWithTheOldHomeGone
+      .then(homeUnlistedWith(false)).then(copyWith(1))
+      .then(dpExecuteUnder({ epoch: 2, name: 1, kind: DELETE_VM, proof: 1 }, false, 1, "twice"))
+      .expect(not(actOnlyInTheListingHome))
+  }
+
+  // After a restart with a home unread nothing is classified, so nothing is deleted: not the
+  // finished VM of the current home either.
+  run afterARestartNothingIsDeletedWhileAHomeIsUnreadTest = {
+    deletingWithTheOldHomeGone
+      .then(crash).then(startTo(true))
+      .expect(not(daemon.invOk) and world.get(1).exists and allInvariants)
+      .then(classifyWith(1, "unreachable")).then(classifyWith(2, "unreachable"))
+      .expect(j.recs.get(1).seen != daemon.epoch)
+      .then(beginCleanup.fail())
+  }
+
+  /// A delete on the link for a VM that is already gone.
+  action deletingAGoneVm: bool =
+    deletingWithTheOldHomeGone
+      .then(homeUnlistedWith(false)).then(worldChangeWith(1, "vanish", 0))
+
+  run aDeleteOfAGoneVmIsRecordedWhenEveryHomeReadsTest = {
+    deletingAGoneVm
+      .then(answerAbsent({ epoch: 2, name: 1, kind: DELETE_VM, proof: 1 }, false, false, true, true))
+      .expect(j.recs.get(1).phase == DELETED and allInvariants)
+  }
+
+  run aGoneVmIsNotBelievedWhileAHomeIsUnreadTest = {
+    deletingAGoneVm
+      .then(answerAbsent({ epoch: 2, name: 1, kind: DELETE_VM, proof: 1 }, false, false, true, false)
+              .fail())
+  }
+
+  action deletingAVmOfTheOldHome: bool =
+    initWith(recWith(DELETING, 1), recWith(DELETED, 2), inOld(stopped(1)), R_ABSENT, R_ABSENT, 1,
+             true, Set())
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .then(issueNextWith(1))
+
+  run aVmMovedDuringTheLookupIsNotAnsweredAbsentTest = {
+    deletingAVmOfTheOldHome
+      .then(answerAbsent({ epoch: 2, name: 1, kind: DELETE_VM, proof: 1 }, true, false, true, true)
+              .fail())
+  }
+
+  // Control: an absent answer from one pass records a VM that was moved past it.
+  run answeringAbsentFromOnePassViolatesTest = {
+    deletingAVmOfTheOldHome
+      .then(answerAbsentPasses({ epoch: 2, name: 1, kind: DELETE_VM, proof: 1 }, true, false, true,
+                               true, false, false))
+      .expect(not(noAbsenceForAMovedVm))
+  }
+
+  // Control: an absent answer that takes an unread home for an empty one.
+  run answeringAbsentOverAnUnreadHomeViolatesTest = {
+    deletingAVmOfTheOldHome
+      .then(answerAbsentPasses({ epoch: 2, name: 1, kind: DELETE_VM, proof: 1 }, false, false, false,
+                               false, true, true))
+      .expect(not(noAbsenceWhileAHomeIsUnlisted))
   }
 }
