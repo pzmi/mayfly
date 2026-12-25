@@ -10,6 +10,8 @@ Amended 2026-12-22 (owner, ADR 0094): decision 3, for the split roles: under
 `--role control` a link that ends, at any point, is followed by the wait for the next data plane.
 Amended 2026-12-23 (owner): decision 8, the configuration file, a file's owner and the folders.
 Amended 2026-12-23 (owner, OPS-01, ADR 0095): decision 5, the macOS service's state directory.
+Amendment proposed 2026-12-25 (the orchestrator's, CP-34): a run's end releases its delivery
+claims.
 Amendment proposed 2026-12-24 (planner, IMG-01, ADR 0097): decision 6, `[launcher] sha256` optional.
 
 ## Context
@@ -281,7 +283,8 @@ Numbered on from the decisions above.
     run's end drops a GitHub call in flight rather than wait out its deadline: every save is
     one unit, an unacked message comes again, and an unanswered mint is an unknown issue, never
     minted again (I19); a `handle` so dropped keeps its delivery claim until the lease lapses
-    (about four minutes), so the next run's manager consumer may lag that long.
+    (about four minutes), so the next run's manager consumer may lag that long. *(Would be
+    replaced by the amendment proposed 2026-12-25 below, if accepted.)*
 14. **The manager's handle outlasts a mint**: its worker's handle deadline is the call budget
     (two minutes, `Retry-After` waits included) and a minute more, under a lease a third
     longer (CP-05's note).
@@ -325,3 +328,27 @@ Numbered on from the decisions above.
   optional keys.
 - The reaper's first sweep at once: before the listeners journal the scale sets, our own
   runners would read as foreign.
+
+## Amendment proposed 2026-12-25 (CP-34): a run that ends releases its delivery claims
+
+- **Why.** A run stopped while a consumer handled an event left that stream claimed until its
+  lease ended: 30 s, and about four minutes for the registration manager's. The next run then did
+  not see what arrived on it, so a finished attempt kept its VM and slot until the manager's pass.
+- **What.** Every loop that delivers ends the same way (`consume::until_stopped`): the event in
+  hand gets 5 s, then its `handle` is dropped, and the stream is released either way, nothing
+  advanced, so the next run is given the event again at once. For the registration manager this
+  replaces the immediate drop of decision 13: a run's end may now take up to those 5 s more.
+  A release the store does not take within 5 s more is given up, and that stream's lease runs
+  out, as a killed process leaves its leases to.
+- The loops are `consume::Consuming::run` (the registration manager, the job facts, the breaker,
+  the quarantine) and `consume::host_side` (the saga, the directive relay, the placement relay);
+  that no other code drives a delivery worker is read from the code, not checked by a rule.
+- Pinned by `crates/mayfly-composition/tests/daemon.rs`
+  `placement::should_leave_no_lease_when_a_run_ends_while_github_is_slow`, and in
+  `crates/mayfly-composition/src/consume.rs` by
+  `tests::should_leave_no_lease_when_the_event_in_hand_never_ends`,
+  `should_release_every_workers_stream_when_one_of_their_events_never_ends`,
+  `should_end_in_bounded_time_when_the_release_after_a_cut_hangs`,
+  `should_leave_the_stream_to_its_lease_when_the_release_after_a_cut_fails`,
+  `should_not_say_ready_when_the_first_catch_up_was_stopped` and
+  `should_not_say_cleaned_up_when_the_cleanup_catch_up_was_stopped`.

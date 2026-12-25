@@ -1086,10 +1086,12 @@ driver; `mayfly recover --rebuild-projections` triggers it.
 Accept: PC-07..PC-09 green; admission is never blocked by a version mismatch; a driver mutant that
 skips the dual write is caught.
 
-#### ES-13 Release claims when a run ends in order
-Open. Cites: ADR 0093; `doc/event-store.md` §5. A run that ends in order (SIGTERM, a session's end) may
-leave a lease on a stream it was handling, and the next run waits for it, up to 30 s (about four minutes
-for the registration manager's). Release the claims a consumer holds when its loop is stopped, without
+#### ES-13 Release claims when a run ends in order (done)
+Built with CP-34, the same card under its later name: every delivery loop ends through
+`consume::until_stopped`, which calls `DeliveryWorker::stop`, then `DeliveryWorker::cut` after 5 s
+(ADR 0091's proposed amendment). Cites: ADR 0093; `doc/event-store.md` §5. Before it, a run that
+ended in order (SIGTERM, a session's end) could leave a lease on a stream it was handling, and the
+next run waited for it, up to 30 s (about four minutes for the registration manager's). Release the claims a consumer holds when its loop is stopped, without
 moving a checkpoint; a killed run's leases still run out by themselves.
 Accept: after an orderly end with a handler in flight, the next run claims that stream at once; the
 event is delivered again, never skipped.

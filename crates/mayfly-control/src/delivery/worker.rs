@@ -9,8 +9,9 @@
 //! the end of the read is `release`. The worker starts no task and holds nothing between calls
 //! but its books (failure counts, reported short reads): the supervision tree (RT-02) owns the
 //! loop that calls it. That loop stops it by [`DeliveryWorker::stop`], which lets the event in hand
-//! finish and releases its stream; dropping the future instead leaves that stream's lease to run
-//! out, as a kill does.
+//! finish and releases its stream, and ends an event that does not finish by
+//! [`DeliveryWorker::cut`], which releases it too; dropping the future instead leaves that stream's
+//! lease to run out, as a kill does.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -18,7 +19,7 @@ use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
-use std::task::Poll;
+use std::task::{Context, Poll, Waker};
 
 use mayfly_domain::Millis;
 
@@ -261,6 +262,14 @@ pub struct DeliveryWorker<J, L, R, T> {
     books: Mutex<Books>,
     /// [`DeliveryWorker::stop`] was called.
     stopping: AtomicBool,
+    cut: Mutex<Cut>,
+}
+
+/// Whether [`DeliveryWorker::cut`] was called, and the `handle` calls to wake when it is.
+#[derive(Default)]
+struct Cut {
+    cut: bool,
+    waiting: Vec<Waker>,
 }
 
 impl<J, L, R, T> fmt::Debug for DeliveryWorker<J, L, R, T> {
@@ -315,6 +324,7 @@ impl<J: Journal, L: DeliveryLedger, R: Rng, T: DeliveryTimer> DeliveryWorker<J, 
             config,
             books: Mutex::new(Books::new(MAX_BOOK_ENTRIES)),
             stopping: AtomicBool::new(false),
+            cut: Mutex::default(),
         }
     }
 
@@ -326,6 +336,37 @@ impl<J: Journal, L: DeliveryLedger, R: Rng, T: DeliveryTimer> DeliveryWorker<J, 
     /// and `should_claim_nothing_when_the_worker_was_stopped`.
     pub fn stop(&self) {
         self.stopping.store(true, Ordering::SeqCst);
+    }
+
+    /// [`DeliveryWorker::stop`], and ends the event in hand now: its `handle` is dropped, as at
+    /// its deadline ([`DeliveryConfig::handle_budget`]), and its stream released with no backoff
+    /// and nothing advanced, so the next worker is given the event at once. A consumer's
+    /// idempotency by [`Delivery::key`] covers the effect done half way (DC-15). Pinned by
+    /// `tests/store/delivery.rs::should_release_the_stream_when_the_event_in_hand_is_cut`.
+    pub fn cut(&self) {
+        self.stop();
+        let waiting = {
+            let mut cut = self.cut.lock().unwrap_or_else(PoisonError::into_inner);
+            cut.cut = true;
+            std::mem::take(&mut cut.waiting)
+        };
+        waiting.into_iter().for_each(Waker::wake);
+    }
+
+    fn is_cut(&self) -> bool {
+        self.cut.lock().unwrap_or_else(PoisonError::into_inner).cut
+    }
+
+    /// Ready once [`DeliveryWorker::cut`] was called.
+    fn poll_cut(&self, cx: &mut Context<'_>) -> Poll<()> {
+        let mut cut = self.cut.lock().unwrap_or_else(PoisonError::into_inner);
+        if cut.cut {
+            return Poll::Ready(());
+        }
+        if !cut.waiting.iter().any(|w| w.will_wake(cx.waker())) {
+            cut.waiting.push(cx.waker().clone());
+        }
+        Poll::Pending
     }
 
     /// Whether [`DeliveryWorker::stop`] was called.
@@ -545,8 +586,13 @@ impl<J: Journal, L: DeliveryLedger, R: Rng, T: DeliveryTimer> DeliveryWorker<J, 
                 consumer: claim.consumer.clone(),
                 event_id: event.event_id,
             };
+            let mut spent = pin!(self.timer.sleep(budget));
+            let ends = poll_fn(|cx| match self.poll_cut(cx) {
+                Poll::Ready(()) => Poll::Ready(()),
+                Poll::Pending => spent.as_mut().poll(cx).map(drop),
+            });
             let handled = within(
-                self.timer.sleep(budget),
+                ends,
                 consumer.handle(Delivery {
                     event,
                     fence: claim.fence,
@@ -554,6 +600,10 @@ impl<J: Journal, L: DeliveryLedger, R: Rng, T: DeliveryTimer> DeliveryWorker<J, 
                 }),
             )
             .await;
+            if handled.is_none() && self.is_cut() {
+                self.hand_back(claim).await?;
+                return Ok(Ended::Done);
+            }
             if !matches!(handled, Some(Ok(()))) {
                 let after = self.retry_after(&claim.consumer, &claim.stream);
                 return match self.ledger.release(claim, Some(after)).await {

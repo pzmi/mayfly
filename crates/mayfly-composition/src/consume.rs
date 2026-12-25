@@ -16,19 +16,246 @@
 //! [`COARSE`]. Pinned by `tests::should_ask_the_store_a_bounded_number_of_times_when_another_holder_keeps_its_lease`
 //! and `tests::should_back_off_to_the_coarse_timer_when_the_store_keeps_failing`.
 
+use std::pin::pin;
 use std::time::Duration;
 
 use mayfly_control::delivery::{Consumer, DeliveryLedger, DeliveryTimer, DeliveryWorker, Kicks};
 use mayfly_control::journal::Journal;
 use mayfly_control::store::Rng;
+use mayfly_protocol::Mode;
+use tokio::sync::watch;
 use tokio::time::Instant;
 
-use crate::daemon::{COARSE, TIMER_FLOOR};
+use crate::daemon::{COARSE, TIMER_FLOOR, until_caught_up};
 use crate::supervise::ShutdownSignal;
 
 /// The longest a cancelled [`Consuming::run`] waits for the event in hand: well inside
 /// [`crate::daemon::SHUTDOWN_DEADLINE`], and far above what a consumer that only journals takes.
 const STOP_WITHIN: Duration = Duration::from_secs(5);
+
+/// Runs `turns`, a loop over one or more workers that returns by itself between two turns once
+/// `cancel` fires. Then `stop` ([`DeliveryWorker::stop`] on each): a turn under way ends after
+/// the event in hand, however much is left to read. An event still in hand after
+/// [`STOP_WITHIN`] is ended by `cut` ([`DeliveryWorker::cut`] on each). Either way its stream is
+/// released. A store that does not take the release is waited for [`STOP_WITHIN`] more and no
+/// longer: that stream's lease then runs out, as after a kill. Pinned by
+/// `tests::should_release_every_workers_stream_when_one_of_their_events_never_ends` and
+/// `tests::should_end_in_bounded_time_when_the_release_after_a_cut_hangs`.
+///
+/// Every loop that delivers ends through this: [`Consuming::run`] and [`host_side`], which are
+/// the only drivers of a [`DeliveryWorker`] in this crate. Nothing checks that mechanically.
+pub async fn until_stopped(
+    mut cancel: ShutdownSignal,
+    stop: impl FnOnce(),
+    cut: impl FnOnce(),
+    turns: impl Future<Output = ()>,
+) {
+    let mut turns = pin!(turns);
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => {}
+        () = &mut turns => return,
+    }
+    stop();
+    if tokio::time::timeout(STOP_WITHIN, &mut turns).await.is_err() {
+        cut();
+        if tokio::time::timeout(STOP_WITHIN, &mut turns).await.is_err() {
+            tracing::warn!("consumer_release_timed_out");
+        }
+    }
+}
+
+/// One durable consumer with the worker that delivers to it and its kicks.
+pub struct Durable<'a, J, L, R, T, C> {
+    pub worker: &'a DeliveryWorker<J, L, R, T>,
+    pub consumer: &'a C,
+    pub kicks: &'a Kicks,
+}
+
+impl<J, L, R, T, C> Clone for Durable<'_, J, L, R, T, C> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<J, L, R, T, C> Copy for Durable<'_, J, L, R, T, C> {}
+
+impl<J, L, R, T, C> std::fmt::Debug for Durable<'_, J, L, R, T, C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Durable").finish_non_exhaustive()
+    }
+}
+
+/// The consumers [`host_side`] runs, in the order it gives them their turns.
+#[derive(Debug)]
+pub struct HostSide<'a, J, L, R, T, S, D, P> {
+    pub saga: Durable<'a, J, L, R, T, S>,
+    pub relay: Durable<'a, J, L, R, T, D>,
+    pub placement: Durable<'a, J, L, R, T, P>,
+}
+
+/// What the host side's consumers wait for.
+#[derive(Debug)]
+pub struct Gates {
+    /// The mode recovery completed in, once it has.
+    pub recovered: watch::Receiver<Option<Mode>>,
+    /// Recovery waits for the image listing, and the saga and the directive relay clean up.
+    pub cleaning: watch::Receiver<bool>,
+    /// The base names a held clone needs are known.
+    pub placed: watch::Receiver<bool>,
+}
+
+/// The saga, the directive relay and the placement relay, one consumer at a time, until
+/// `cancel`; no stream of theirs stays leased, a turn under way or not ([`until_stopped`]).
+///
+/// While recovery waits for the image listing only the saga and the directive relay run
+/// (`cleaned_up` once they have caught up). After recovery all three catch up, then
+/// `terms_applied` passes, then `ready` is called; neither is called for a catch-up that a stop
+/// ended. Pinned by `tests::should_not_say_ready_when_the_first_catch_up_was_stopped` and
+/// `tests::should_not_say_cleaned_up_when_the_cleanup_catch_up_was_stopped`.
+pub async fn host_side<J, L, R, T, S, D, P, F>(
+    mut cancel: ShutdownSignal,
+    consumers: HostSide<'_, J, L, R, T, S, D, P>,
+    gates: Gates,
+    cleaned_up: impl FnOnce(),
+    terms_applied: impl Fn() -> F,
+    ready: impl FnOnce(Mode),
+) where
+    J: Journal,
+    L: DeliveryLedger,
+    R: Rng,
+    T: DeliveryTimer,
+    S: Consumer,
+    D: Consumer,
+    P: Consumer,
+    F: Future<Output = bool>,
+{
+    let HostSide {
+        saga,
+        relay,
+        placement,
+    } = consumers;
+    let stopped = cancel.clone();
+    let Gates {
+        mut recovered,
+        mut cleaning,
+        mut placed,
+    } = gates;
+    let turns = async move {
+        let cleans = tokio::select! {
+            () = cancel.cancelled() => return,
+            // `Ok` only: a run whose recovery failed drops the sender, and an `Err` here must
+            // not read as recovered (no ready, no consumer); the run's cancel ends this loop.
+            Ok(_) = recovered.wait_for(Option::is_some) => false,
+            Ok(_) = cleaning.wait_for(|c| *c) => true,
+        };
+        // recovery waits for the image listing alone: the saga and the directive relay
+        // clean up until it completes. Nothing else is consumed, and the sink holds what starts a VM
+        if cleans {
+            let cleanup = || async {
+                let saga_ok = saga.worker.catch_up(saga.consumer).await.is_ok();
+                let relay_ok = relay.worker.catch_up(relay.consumer).await.is_ok();
+                saga_ok && relay_ok
+            };
+            if !until_caught_up(cleanup, tokio::time::sleep, &mut cancel).await
+                // a stopped worker's catch-up ends early and caught up nothing
+                || cancel.is_cancelled()
+            {
+                return;
+            }
+            // one task with the loop that completes recovery, so this cannot set it late
+            if recovered.borrow().is_none() {
+                cleaned_up();
+            }
+            let mut sagas = Consuming::new(saga.worker, saga.consumer, saga.kicks).await;
+            let mut relays = Consuming::new(relay.worker, relay.consumer, relay.kicks).await;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return,
+                    Ok(_) = recovered.wait_for(Option::is_some) => break,
+                    wake = sagas.woken() => sagas.turn(wake).await,
+                    wake = relays.woken() => relays.turn(wake).await,
+                }
+            }
+        }
+        // before the relay's first turn after recovery: without the base names a held
+        // clone would be refused and back off again
+        tokio::select! {
+            () = cancel.cancelled() => return,
+            Ok(_) = placed.wait_for(|placed| *placed) => {}
+        }
+        // a directive held while recovery was incomplete, by this process or the one
+        // before, was released with a backoff of up to a minute. Pinned by
+        // `tests/daemon.rs::should_hold_a_retried_clone_when_a_later_run_only_cleans_up`,
+        // `should_send_a_held_clone_at_once_when_mayflyd_restarted_before_the_images_were_listed`
+        // and `should_send_a_held_clone_at_once_when_the_process_that_held_it_is_gone`
+        if relay.worker.expedite(relay.consumer).await.is_err() {
+            tracing::warn!(consumer = D::NAME, "consumer_backoff_kept");
+        }
+        let catch_up = || async {
+            let saga_ok = saga.worker.catch_up(saga.consumer).await.is_ok();
+            if !saga_ok {
+                tracing::warn!(consumer = S::NAME, "consumer_catch_up_failed");
+            }
+            let relay_ok = relay.worker.catch_up(relay.consumer).await.is_ok();
+            if !relay_ok {
+                tracing::warn!(consumer = D::NAME, "consumer_catch_up_failed");
+            }
+            let placement_ok = placement.worker.catch_up(placement.consumer).await.is_ok();
+            if !placement_ok {
+                tracing::warn!(consumer = P::NAME, "consumer_catch_up_failed");
+            }
+            saga_ok && relay_ok && placement_ok
+        };
+        // the ready line's promise: the host side's consumers caught up once and, after
+        // them, one terms pass (P4) over the recovered journal (the GitHub side's
+        // consumers are not waited for)
+        let first = {
+            let (catch_up, terms_applied) = (&catch_up, &terms_applied);
+            move || async move {
+                let caught_up = catch_up().await;
+                let applied = terms_applied().await;
+                caught_up && applied
+            }
+        };
+        if !until_caught_up(first, tokio::time::sleep, &mut cancel).await || cancel.is_cancelled() {
+            return;
+        }
+        let mode = (*recovered.borrow()).unwrap_or(Mode::Safe);
+        ready(mode);
+        let mut sagas = Consuming::new(saga.worker, saga.consumer, saga.kicks).await;
+        let mut relays = Consuming::new(relay.worker, relay.consumer, relay.kicks).await;
+        let mut placements =
+            Consuming::new(placement.worker, placement.consumer, placement.kicks).await;
+        loop {
+            // one consumer at a time, the saga first
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                wake = sagas.woken() => sagas.turn(wake).await,
+                wake = relays.woken() => relays.turn(wake).await,
+                wake = placements.woken() => placements.turn(wake).await,
+            }
+        }
+    };
+    let workers = (saga.worker, relay.worker, placement.worker);
+    until_stopped(
+        stopped,
+        move || {
+            workers.0.stop();
+            workers.1.stop();
+            workers.2.stop();
+        },
+        move || {
+            workers.0.cut();
+            workers.1.cut();
+            workers.2.cut();
+        },
+        turns,
+    )
+    .await;
+}
 
 /// Why a consumer's loop woke.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,21 +324,14 @@ where
         }
     }
 
-    /// Catches up, then takes a turn at each wake until `cancel`. A turn under way then ends
-    /// after the event in hand, however much is left to read, and its stream is released, so the
-    /// next run takes it up at once and not when a lease ends 30 s later
-    /// ([`DeliveryWorker::stop`]). An event still in hand after [`STOP_WITHIN`] is dropped, its
-    /// stream left under its lease as after a kill. Pinned by
+    /// Catches up, then takes a turn at each wake until `cancel`, ending as [`until_stopped`]
+    /// ends its turns: no stream is left leased, so the next run takes each up at once and not
+    /// when its lease ends. Pinned by
     /// `tests::should_leave_no_lease_when_cancelled_during_a_catch_up` and
-    /// `tests::should_stop_within_its_bound_when_the_event_in_hand_never_ends`.
+    /// `tests::should_leave_no_lease_when_the_event_in_hand_never_ends`.
     pub async fn run(mut self, mut cancel: ShutdownSignal) {
         let worker = self.worker;
-        let mut cancelled = cancel.clone();
-        let cut = async {
-            cancelled.cancelled().await;
-            worker.stop();
-            tokio::time::sleep(STOP_WITHIN).await;
-        };
+        let stopped = cancel.clone();
         let turns = async {
             let mut wake = Wake::Due;
             loop {
@@ -123,11 +343,7 @@ where
                 };
             }
         };
-        tokio::select! {
-            biased;
-            () = cut => {}
-            () = turns => {}
-        }
+        until_stopped(stopped, || worker.stop(), || worker.cut(), turns).await;
     }
 
     /// Drains the kicked streams, or catches every marked stream up, then settles when to look
@@ -221,7 +437,16 @@ mod tests {
         inner: MemoryLedger<PausedClock>,
         claims: Arc<AtomicU32>,
         failing: bool,
+        release: Releasing,
         holder: Option<Claim>,
+    }
+
+    /// What [`Counting`] does with a release.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Releasing {
+        Works,
+        Fails,
+        Hangs,
     }
 
     const RENEWED: Millis = Millis::new(40_000);
@@ -270,7 +495,11 @@ mod tests {
             claim: &Claim,
             retry_after: Option<Millis>,
         ) -> Result<(), LeaseError> {
-            self.inner.release(claim, retry_after).await
+            match self.release {
+                Releasing::Works => self.inner.release(claim, retry_after).await,
+                Releasing::Fails => Err(LeaseError::Storage(StorageError::new("busy"))),
+                Releasing::Hangs => std::future::pending().await,
+            }
         }
         async fn due_in(&self, consumer: &ConsumerName) -> Result<Option<Millis>, StorageError> {
             let due = self.inner.due_in(consumer).await;
@@ -372,6 +601,7 @@ mod tests {
                     inner: MemoryLedger::new(&journal, PausedClock(started)),
                     claims: Arc::default(),
                     failing: false,
+                    release: Releasing::Works,
                     holder: None,
                 },
                 journal,
@@ -500,7 +730,7 @@ mod tests {
     }
 
     #[test]
-    fn should_stop_within_its_bound_when_the_event_in_hand_never_ends() {
+    fn should_leave_no_lease_when_the_event_in_hand_never_ends() {
         paused(async {
             // given
             let world = Store::new();
@@ -522,6 +752,205 @@ mod tests {
             assert_eq!((ended, hung.calls.load(Ordering::SeqCst)), (Ok(()), 1));
             assert_eq!(world.started.elapsed(), STOP_WITHIN);
             assert!(STOP_WITHIN * 2 < crate::daemon::SHUTDOWN_DEADLINE);
+            let next = Probe::new(Does::Records, world.started);
+            let report = world
+                .worker(DeliveryConfig::default())
+                .catch_up(&next)
+                .await;
+            assert_eq!(report.map(|r| r.delivered), Ok(1));
+        });
+    }
+
+    #[test]
+    fn should_release_every_workers_stream_when_one_of_their_events_never_ends() {
+        paused(async {
+            // given: two workers, each with a stream in hand that one of them will finish
+            let world = Store::new();
+            world.record_on(1, "h1").await;
+            world.record_on(2, "h2").await;
+            let config = DeliveryConfig {
+                claim_limit: 1,
+                ..DeliveryConfig::default()
+            };
+            let workers = [world.worker(config), world.worker(config)];
+            let (hung, slow) = (
+                Probe::new(Does::Hangs, world.started),
+                Probe::new(Does::WaitsToFinish, world.started),
+            );
+            let stop = Shutdown::new();
+            let turns = async {
+                let (first, second) =
+                    tokio::join!(workers[0].catch_up(&hung), workers[1].catch_up(&slow));
+                assert!(first.is_ok() && second.is_ok(), "{first:?} {second:?}");
+            };
+
+            // when
+            let ended = within(
+                COARSE,
+                "the stop",
+                until_stopped(
+                    stop.signal(),
+                    || workers.iter().for_each(DeliveryWorker::stop),
+                    || workers.iter().for_each(DeliveryWorker::cut),
+                    turns,
+                ),
+            );
+            let (ended, ()) = tokio::join!(ended, async {
+                slow.begun.notified().await;
+                stop.cancel();
+                slow.finish.notify_one();
+            });
+
+            // then: the next run is given the hung one, and only it
+            assert_eq!(ended, Ok(()));
+            assert_eq!(world.started.elapsed(), STOP_WITHIN);
+            let next = Probe::new(Does::Records, world.started);
+            let report = world.worker(config).catch_up(&next).await;
+            assert_eq!(report.map(|r| r.delivered), Ok(1));
+        });
+    }
+
+    /// A stop of one hung event whose release the store then does not take as `release` says:
+    /// how long the stop took, and what the next run delivers at once and once the lease ended.
+    async fn cut_with(release: Releasing) -> (Duration, u64, u64) {
+        let mut world = Store::new();
+        world.record().await;
+        world.ledger.release = release;
+        let (worker, hung) = (
+            world.worker(DeliveryConfig::default()),
+            Probe::new(Does::Hangs, world.started),
+        );
+        let stop = Shutdown::new();
+        let consuming = Consuming::new(&worker, &hung, &world.kicks).await;
+        let run = within(COARSE, "the stop", consuming.run(stop.signal()));
+        let (ended, ()) = tokio::join!(biased; run, async { stop.cancel() });
+        assert_eq!(ended, Ok(()));
+        let stopped = world.started.elapsed();
+        world.ledger.release = Releasing::Works;
+        let next = Probe::new(Does::Records, world.started);
+        let delivered = async || {
+            let report = world
+                .worker(DeliveryConfig::default())
+                .catch_up(&next)
+                .await;
+            report
+                .map(|r| r.delivered)
+                .unwrap_or_else(|e| panic!("{e}"))
+        };
+        let at_once = delivered().await;
+        tokio::time::advance(LEASE).await;
+        (stopped, at_once, delivered().await)
+    }
+
+    #[test]
+    fn should_leave_the_stream_to_its_lease_when_the_release_after_a_cut_fails() {
+        paused(async {
+            // given: a store that refuses the release
+            // when
+            let after = cut_with(Releasing::Fails).await;
+
+            // then
+            assert_eq!(after, (STOP_WITHIN, 0, 1));
+        });
+    }
+
+    #[test]
+    fn should_end_in_bounded_time_when_the_release_after_a_cut_hangs() {
+        paused(async {
+            // given: a store that never answers the release
+            // when
+            let after = cut_with(Releasing::Hangs).await;
+
+            // then
+            assert_eq!(after, (STOP_WITHIN * 2, 0, 1));
+        });
+    }
+
+    /// [`host_side`] stopped while its saga still handles an event: with recovery waiting for
+    /// the image listing (`cleaning`) or complete. Whether it said cleaned up, whether it said
+    /// ready, and how many events the next run is given at once.
+    async fn host_side_stopped(cleaning: bool) -> (bool, bool, u64) {
+        let world = Store::new();
+        world.record().await;
+        let worker = [
+            world.worker(DeliveryConfig::default()),
+            world.worker(DeliveryConfig::default()),
+            world.worker(DeliveryConfig::default()),
+        ];
+        let saga = Probe::new(Does::Hangs, world.started);
+        let others = Probe::new(Does::Records, world.started);
+        let durable = |n: usize, consumer| Durable {
+            worker: &worker[n],
+            consumer,
+            kicks: &world.kicks,
+        };
+        let (_recovered, recovered) = watch::channel((!cleaning).then_some(Mode::Normal));
+        let (_cleaning, cleaning) = watch::channel(cleaning);
+        let (_placed, placed) = watch::channel(true);
+        let (cleaned_up, ready) = (AtomicU32::new(0), AtomicU32::new(0));
+        let stop = Shutdown::new();
+        let run = within(
+            COARSE,
+            "the stop",
+            host_side(
+                stop.signal(),
+                HostSide {
+                    saga: durable(0, &saga),
+                    relay: durable(1, &others),
+                    placement: durable(2, &others),
+                },
+                Gates {
+                    recovered,
+                    cleaning,
+                    placed,
+                },
+                || {
+                    cleaned_up.fetch_add(1, Ordering::SeqCst);
+                },
+                || async { true },
+                |_| {
+                    ready.fetch_add(1, Ordering::SeqCst);
+                },
+            ),
+        );
+        let (ended, ()) = tokio::join!(biased; run, async { stop.cancel() });
+        assert_eq!(ended, Ok(()));
+        assert_eq!(saga.calls.load(Ordering::SeqCst), 1);
+        let next = Probe::new(Does::Records, world.started);
+        let report = world
+            .worker(DeliveryConfig::default())
+            .catch_up(&next)
+            .await;
+        (
+            cleaned_up.load(Ordering::SeqCst) > 0,
+            ready.load(Ordering::SeqCst) > 0,
+            report
+                .map(|r| r.delivered)
+                .unwrap_or_else(|e| panic!("{e}")),
+        )
+    }
+
+    #[test]
+    fn should_not_say_ready_when_the_first_catch_up_was_stopped() {
+        paused(async {
+            // given: recovery complete
+            // when
+            let after = host_side_stopped(false).await;
+
+            // then: and its stream is released
+            assert_eq!(after, (false, false, 1));
+        });
+    }
+
+    #[test]
+    fn should_not_say_cleaned_up_when_the_cleanup_catch_up_was_stopped() {
+        paused(async {
+            // given: recovery waiting for the image listing
+            // when
+            let after = host_side_stopped(true).await;
+
+            // then
+            assert_eq!(after, (false, false, 1));
         });
     }
 

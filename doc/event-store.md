@@ -437,6 +437,12 @@ lives in the worker's memory. Migration 0002 adds the four tables and raises the
 compatibility floor to 2: a build without delivery would commit units with no marks, which a
 consumer already bootstrapped would never deliver.
 
+**As built (CP-34, ES-13).** A loop that stops calls `DeliveryWorker::stop`, and after 5 s
+`DeliveryWorker::cut`, which drops the `handle` as its deadline does and releases the claim with
+no backoff and nothing advanced: the event is delivered again to the next holder (the model's
+`release` after an effect, `cutAfterEffectRedeliversTest`). A release the store does not take is
+left to the lease. ADR 0091 has the proposed amendment.
+
 **As built (ES-05F, the review of ES-05).** (1) *A deadline on `handle`.* Nothing renews a lease
 while `Consumer::handle` runs, so a call longer than the lease could only end in a refused
 advance and the same event delivered again, round after round. The worker therefore races each

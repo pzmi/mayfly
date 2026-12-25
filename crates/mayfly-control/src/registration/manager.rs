@@ -481,8 +481,9 @@ const fn moved(appended: bool) -> Step {
 }
 
 /// Holds an attempt in [`Local::stepping`] while a step is taken for it, and lets go however the
-/// call ends: dropped mid-way (the delivery worker's handle deadline) during a mint, the
-/// registration stays `Requested`, which the next step records as an unknown issue.
+/// call ends: dropped mid-way (the delivery worker's handle deadline, or its cut when a run
+/// stops) during a mint, the registration stays `Requested`, which the next step records as an
+/// unknown issue.
 struct Stepping<'l> {
     local: &'l Mutex<Local>,
     attempt: AttemptId,

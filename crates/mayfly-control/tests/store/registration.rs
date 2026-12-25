@@ -1162,6 +1162,55 @@ fn should_block_a_second_step_when_a_mint_is_in_flight_for_the_attempt() {
 }
 
 #[test]
+fn should_remove_the_one_runner_and_mint_no_other_when_a_mint_is_cut_and_answered_late() {
+    // given: attempt 1's mint waits inside GitHub's answer
+    let w = fixture();
+    w.activating(1);
+    let api = GatedApi {
+        inner: w.api.clone(),
+        gate: Arc::new(Gate::default()),
+    };
+    let m = RegistrationManager::new(
+        &w.h.store,
+        w.h.sessions.clone(),
+        &api,
+        &w.registry,
+        &w.directory,
+        &w.broker,
+        RegistrationConfig::default(),
+    );
+    {
+        let mut step = pin!(m.step(attempt(1)));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(step.as_mut().poll(&mut cx).is_pending());
+        // when: the step is dropped, as at a stop
+    }
+    assert_eq!(w.registration(1).phase, Phase::Requested);
+
+    // when: the next run looks, lists nothing, and only then GitHub does what was asked
+    let broker = JitBroker::new();
+    let next = w.manager_with(&broker);
+    block_on(next.step(attempt(1))).unwrap_or_else(|e| panic!("{e}"));
+    let first = block_on(next.pass());
+    let late = block_on(
+        w.api
+            .generate_jit_config(w.directory.set, &w.vm_name(1), "_work"),
+    );
+    assert!(late.is_ok(), "{late:?}");
+    assert_eq!(w.runners_named(&w.vm_name(1)), 1);
+    w.h.clock
+        .advance(RegistrationConfig::default().listing_grace);
+    let second = block_on(next.pass());
+
+    // then: found by name and removed; no other was asked for and none launched
+    assert_eq!(first.waiting, vec![(attempt(1), "listing_grace")]);
+    assert_eq!(second.moved, vec![attempt(1)]);
+    assert_eq!(w.registration(1).phase, Phase::Deregistered);
+    assert_eq!(w.runners_named(&w.vm_name(1)), 0);
+    assert_eq!(launches(&w.h.events(1)), 0);
+}
+
+#[test]
 fn should_ask_again_at_once_and_once_only_when_the_runner_exits_during_the_busy_backoff() {
     // given: a listening runner presumed leaked (identity doubt) runs a job; GitHub answered
     // busy to its removal

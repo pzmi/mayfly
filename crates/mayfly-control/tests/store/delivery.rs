@@ -157,6 +157,18 @@ impl Consumer for StopsAt<'_> {
     }
 }
 
+/// Cuts its worker while it handles an event, and never returns.
+struct CutsItself<'h>(&'h Harness);
+
+impl Consumer for CutsItself<'_> {
+    const NAME: &'static str = Seen::NAME;
+
+    async fn handle(&self, _: Delivery<'_>) -> Result<(), ConsumerError> {
+        self.0.worker.cut();
+        std::future::pending().await
+    }
+}
+
 /// A worker of the next run, over the same journal and ledger.
 fn next_worker(h: &Harness) -> Worker {
     DeliveryWorker::new(
@@ -194,6 +206,23 @@ fn should_release_the_stream_after_the_event_in_hand_when_stopped() {
     assert_eq!(revisions(&stopped.seen), [0, 1]);
     assert_eq!(rest.delivered, 2);
     assert_eq!(revisions(&next), [2, 3]);
+}
+
+#[test]
+fn should_release_the_stream_when_the_event_in_hand_is_cut() {
+    // given: an event whose handle never returns
+    let h = harness(8);
+    increment(&h, 1);
+    let next = Seen::default();
+
+    // when: cut while it is handled, and the next worker catches up at once
+    let first = block_on(h.worker.catch_up(&CutsItself(&h))).unwrap_or_else(|e| panic!("{e}"));
+    let rest = block_on(next_worker(&h).catch_up(&next)).unwrap_or_else(|e| panic!("{e}"));
+
+    // then: nothing advanced or failed, and no lease or backoff is waited for
+    assert_eq!((first.delivered, first.failed), (0, Vec::new()));
+    assert_eq!(rest.delivered, 1);
+    assert_eq!(next.seen(), [(counter_1(), StreamRevision::new(0))]);
 }
 
 #[test]

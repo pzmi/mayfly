@@ -907,12 +907,13 @@ module event_store {
     }
   }
 
-  /// Ends the claim (its work done, or `handle` failed: `fail`); a lost lease ends it too.
+  /// Ends the claim (its work done, `handle` failed or was cut); a lost lease ends it too. An
+  /// effect done and not advanced is given up with it: the event comes again (ES-I14), as when a
+  /// `handle` is dropped at its deadline or at a stop.
   action endClaim(name: str, w: int): bool = {
     val wk = d.workers.get(w)
     all {
       wk.stream != "",
-      wk.done == NOREV,
       deliveryStep(name, {
         ...d,
         lease:
@@ -1797,6 +1798,16 @@ module event_store {
   ]
   run workerCrashRedeliversTest = play(WORKER_CRASH_REDELIVERS)
     .expect(d.ckpt.get("a") == 0 and allInvariants)
+
+  // ES-I14 (CP-34): a `handle` cut after its effect: the claim is released with nothing
+  // advanced, and the event is delivered again under the next fence, with no lease to wait out.
+  pure val CUT_AFTER_EFFECT_REDELIVERS: List[Stim] = [
+    Dl("register", 1, "a", ""), Cmd(1, 1, 1, "a", "", 1, 0, ""), Tx("appendUnit", 1, COMMITTED),
+    Dl("claim", 1, "a", ""), Dl("effect", 1, "a", ""), Dl("release", 1, "a", NONE),
+    Dl("claim", 2, "a", ""), Dl("effect", 2, "a", ""), Dl("advance", 2, "a", ""),
+  ]
+  run cutAfterEffectRedeliversTest = play(CUT_AFTER_EFFECT_REDELIVERS)
+    .expect(d.lease.get("a").fence == 2 and d.ckpt.get("a") == 0 and allInvariants)
 
   // ES-I15: a consumer that keeps failing never moves past the event.
   pure val FAILING_CONSUMER_NO_SKIP: List[Stim] = [

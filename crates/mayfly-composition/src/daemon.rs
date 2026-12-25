@@ -216,7 +216,7 @@ use tokio::sync::watch;
 use crate::attention::{Attention, Hold};
 use crate::clocks::{AnchoredStoreClock, DataClock, OsRng, RandomObservationIds, SystemClock};
 use crate::config::{Config, ConfigError, ConfigErrorKind, ConfigErrors, GuestOs, LoadError, Tier};
-use crate::consume::Consuming;
+use crate::consume::{Consuming, Durable, Gates, HostSide, host_side};
 use crate::data_role::Pace;
 use crate::details::{ConfigDetails, Placements};
 use crate::exit_code;
@@ -1117,7 +1117,7 @@ const CATCH_UP_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// [`CATCH_UP_BACKOFF_MAX`] between attempts; `false` when `cancel` ends it first. The ready line
 /// follows only a `true`, so it never claims consumers that have not caught up. Pinned by
 /// `tests::should_report_caught_up_only_after_a_failed_catch_up_succeeds_when_retried`.
-async fn until_caught_up<C, CF, S, SF>(
+pub(crate) async fn until_caught_up<C, CF, S, SF>(
     mut catch_up: C,
     mut sleep: S,
     cancel: &mut ShutdownSignal,
@@ -2238,7 +2238,7 @@ impl Daemon<'_> {
         let (readied_tx, readied) = watch::channel(false);
         // set after the first placement pass, which tells the relay the base names a clone is
         // composed with; a pass that failed sets it too, so it holds up no ready line
-        let (placed_tx, mut placed) = watch::channel(false);
+        let (placed_tx, placed) = watch::channel(false);
         // set once the reconciler passed with this host stopping: the graceful stop reads the
         // leases only then, so a pass that read the fleet before the stop cannot reserve after
         // the stop found the host empty
@@ -2443,119 +2443,51 @@ impl Daemon<'_> {
         };
 
         let consume = {
-            let mut cancel = run.signal();
-            let mut recovered = recovered.clone();
-            let mut cleaning = cleaning.clone();
-            let (saga, relay, placement_relay) = (&saga, &relay, &placement_relay);
-            let (saga_worker, relay_worker, placement_worker) =
-                (&saga_worker, &relay_worker, &placement_worker);
-            let terms = &terms;
-            async move {
-                let cleans = tokio::select! {
-                    () = cancel.cancelled() => return,
-                    // `Ok` only: a run whose recovery failed drops the sender, and an `Err` here must
-                    // not read as recovered (no ready, no consumer); the run's cancel ends this loop.
-                    Ok(_) = recovered.wait_for(Option::is_some) => false,
-                    Ok(_) = cleaning.wait_for(|c| *c) => true,
-                };
-                // recovery waits for the image listing alone: the saga and the directive relay
-                // clean up until it completes. Nothing else is consumed, and the sink holds what starts a VM
-                if cleans {
-                    let cleanup = || async {
-                        let saga_ok = saga_worker.catch_up(saga).await.is_ok();
-                        let relay_ok = relay_worker.catch_up(relay).await.is_ok();
-                        saga_ok && relay_ok
-                    };
-                    if !until_caught_up(cleanup, tokio::time::sleep, &mut cancel).await {
-                        return;
+            let (cancel, notifier, terms) = (run.signal(), &self.notifier, &terms);
+            let gates = Gates {
+                recovered: recovered.clone(),
+                cleaning: cleaning.clone(),
+                placed: placed.clone(),
+            };
+            host_side(
+                cancel,
+                HostSide {
+                    saga: Durable {
+                        worker: &saga_worker,
+                        consumer: &saga,
+                        kicks: &notifier.saga,
+                    },
+                    relay: Durable {
+                        worker: &relay_worker,
+                        consumer: &relay,
+                        kicks: &notifier.relay,
+                    },
+                    placement: Durable {
+                        worker: &placement_worker,
+                        consumer: &placement_relay,
+                        kicks: &notifier.placement_relay,
+                    },
+                },
+                gates,
+                || {
+                    self.cleanup.send_replace(true);
+                },
+                move || async move {
+                    let applied = terms.run_pass().await.is_ok_and(|r| r.complete());
+                    if !applied {
+                        tracing::warn!("terms_pass_failed");
                     }
-                    // one task with the loop that completes recovery, so this cannot set it late
-                    if recovered.borrow().is_none() {
-                        self.cleanup.send_replace(true);
-                    }
-                    let notifier = &self.notifier;
-                    let mut sagas = Consuming::new(saga_worker, saga, &notifier.saga).await;
-                    let mut relays = Consuming::new(relay_worker, relay, &notifier.relay).await;
-                    loop {
-                        tokio::select! {
-                            biased;
-                            () = cancel.cancelled() => return,
-                            Ok(_) = recovered.wait_for(Option::is_some) => break,
-                            wake = sagas.woken() => sagas.turn(wake).await,
-                            wake = relays.woken() => relays.turn(wake).await,
-                        }
-                    }
-                }
-                // before the relay's first turn after recovery: without the base names a held
-                // clone would be refused and back off again
-                tokio::select! {
-                    () = cancel.cancelled() => return,
-                    Ok(_) = placed.wait_for(|placed| *placed) => {}
-                }
-                // a directive held while recovery was incomplete, by this process or the one
-                // before, was released with a backoff of up to a minute. Pinned by
-                // `tests/daemon.rs::should_hold_a_retried_clone_when_a_later_run_only_cleans_up`,
-                // `should_send_a_held_clone_at_once_when_mayflyd_restarted_before_the_images_were_listed`
-                // and `should_send_a_held_clone_at_once_when_the_process_that_held_it_is_gone`
-                if relay_worker.expedite(relay).await.is_err() {
-                    tracing::warn!(consumer = "directive_relay", "consumer_backoff_kept");
-                }
-                let catch_up = || async {
-                    let saga_ok = saga_worker.catch_up(saga).await.is_ok();
-                    if !saga_ok {
-                        tracing::warn!(consumer = "attempt_saga", "consumer_catch_up_failed");
-                    }
-                    let relay_ok = relay_worker.catch_up(relay).await.is_ok();
-                    if !relay_ok {
-                        tracing::warn!(consumer = "directive_relay", "consumer_catch_up_failed");
-                    }
-                    let placement_ok = placement_worker.catch_up(placement_relay).await.is_ok();
-                    if !placement_ok {
-                        tracing::warn!(consumer = "placement_relay", "consumer_catch_up_failed");
-                    }
-                    saga_ok && relay_ok && placement_ok
-                };
-                // the ready line's promise: the host side's consumers caught up once and, after
-                // them, one terms pass (P4) over the recovered journal (the GitHub side's
-                // consumers are not waited for)
-                let first = {
-                    let catch_up = &catch_up;
-                    move || async move {
-                        let caught_up = catch_up().await;
-                        let applied = terms.run_pass().await.is_ok_and(|r| r.complete());
-                        if !applied {
-                            tracing::warn!("terms_pass_failed");
-                        }
-                        caught_up && applied
-                    }
-                };
-                if !until_caught_up(first, tokio::time::sleep, &mut cancel).await {
-                    return;
-                }
-                let mode = (*recovered.borrow()).unwrap_or(Mode::Safe);
-                ready(&Ready {
-                    host: self.host.clone(),
-                    epoch,
-                    mode,
-                });
-                let _ = readied_tx.send(true);
-                let notifier = &self.notifier;
-                let mut sagas = Consuming::new(saga_worker, saga, &notifier.saga).await;
-                let mut relays = Consuming::new(relay_worker, relay, &notifier.relay).await;
-                let mut placements =
-                    Consuming::new(placement_worker, placement_relay, &notifier.placement_relay)
-                        .await;
-                loop {
-                    // one consumer at a time, the saga first
-                    tokio::select! {
-                        biased;
-                        () = cancel.cancelled() => return,
-                        wake = sagas.woken() => sagas.turn(wake).await,
-                        wake = relays.woken() => relays.turn(wake).await,
-                        wake = placements.woken() => placements.turn(wake).await,
-                    }
-                }
-            }
+                    applied
+                },
+                |mode| {
+                    ready(&Ready {
+                        host: self.host.clone(),
+                        epoch,
+                        mode,
+                    });
+                    let _ = readied_tx.send(true);
+                },
+            )
         };
 
         // CP-06: the consumers that only journal (P15, P16), in a loop of their own from recovery on:

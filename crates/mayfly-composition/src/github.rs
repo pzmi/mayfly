@@ -34,9 +34,9 @@
 //!   [`registration_delivery`]'s deadline, longer than a mint's whole call budget with its
 //!   `Retry-After` waits ([`DEFAULT_CALL_POLICY`]), so a mint is never cut mid-call and
 //!   recorded as an unknown issue for that alone (CP-05's note). A run that ends mid-`handle`
-//!   drops it without releasing its claim: the stream is taken again when that lease lapses
-//!   (about four minutes, [`registration_delivery`]), so after a link that flapped the manager's
-//!   consumer may lag that long; the pass and the sweep do not wait on it.
+//!   gives it a few seconds, then cuts it, and releases its stream either way
+//!   ([`crate::consume::until_stopped`]), so the next run takes the event up at once. Pinned by
+//!   `tests/daemon.rs::placement::should_leave_no_lease_when_a_run_ends_while_github_is_slow`.
 //! - **The pass** (`RegistrationManager::pass`) once a minute, and **the sweep** (P14): at run
 //!   start once every pool's scale set is journaled, daily, when a session opens after an
 //!   outage of [`LONG_OUTAGE`] or more, and when `doctor` asks; at most one listing an hour
@@ -64,7 +64,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 
-use crate::consume::{Consuming, Wake};
+use crate::consume::Consuming;
 pub use crate::trust::TrustDesk;
 use crate::trust::{Gate, compare_permissions, fork_state, needed_permissions};
 use mayfly_adapter_github::{
@@ -952,16 +952,10 @@ impl<'r> GithubRun<'r> {
             return;
         }
         let kicks: &Kicks = &self.inputs.notifier.job_facts;
-        let mut facts = Consuming::new(&self.facts_worker, &self.facts, kicks).await;
-        let mut wake = Wake::Due;
-        loop {
-            facts.turn(wake).await;
-            wake = tokio::select! {
-                biased;
-                () = cancel.cancelled() => return,
-                wake = facts.woken() => wake,
-            };
-        }
+        Consuming::new(&self.facts_worker, &self.facts, kicks)
+            .await
+            .run(cancel)
+            .await;
     }
 
     /// The registration manager's consumer (P9, P11, P13).
@@ -974,22 +968,11 @@ impl<'r> GithubRun<'r> {
             return;
         }
         let kicks: &Kicks = &self.inputs.notifier.registration;
-        let mut manager = Consuming::new(&self.manager_worker, &self.manager, kicks).await;
-        let mut wake = Wake::Due;
-        loop {
-            // a mint may wait minutes on GitHub: the run's end cuts it
-            if unless_cancelled(&mut cancel, manager.turn(wake))
-                .await
-                .is_none()
-            {
-                return;
-            }
-            wake = tokio::select! {
-                biased;
-                () = cancel.cancelled() => return,
-                wake = manager.woken() => wake,
-            };
-        }
+        // a mint may wait minutes on GitHub: the run's end cuts it, its stream released
+        Consuming::new(&self.manager_worker, &self.manager, kicks)
+            .await
+            .run(cancel)
+            .await;
     }
 
     /// The manager's level-triggered pass, at most once a minute.

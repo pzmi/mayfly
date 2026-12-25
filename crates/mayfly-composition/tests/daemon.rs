@@ -5225,6 +5225,103 @@ mod placement {
             .count()
     }
 
+    /// How long until the first stream of `consumer` that a run left leased (or backed off) in
+    /// the stopped daemon's journal can be claimed; `None` when it left none. The ledger answers
+    /// with the soonest of all its streams, so every stream that can be claimed now is claimed
+    /// for an hour first, and handed back after the question.
+    fn leased_for(world: &World, consumer: &str) -> Option<Millis> {
+        use mayfly_control::delivery::{ConsumerName, DeliveryLedger as _};
+        const HOUR: Millis = Millis::new(3_600_000);
+        let ledger = open_journal(world)
+            .ledger(mayfly_composition::clocks::AnchoredStoreClock::now_anchored());
+        let consumer = ConsumerName::new(consumer).expect("a consumer's name");
+        block_on(async {
+            let free = ledger
+                .claim(&consumer, HOUR, 1_000, None)
+                .await
+                .expect("claims");
+            let due = ledger.due_in(&consumer).await.expect("the ledger");
+            for claim in &free {
+                ledger.release(claim, None).await.expect("released");
+            }
+            due.filter(|due| due.get() < HOUR.get() / 2)
+        })
+    }
+
+    #[test]
+    fn should_leave_no_lease_when_a_run_ends_while_github_is_slow() {
+        // given: a launched runner, the registration manager's look at it held by GitHub
+        // unanswered, so its stream is claimed
+        let started = std::time::Instant::now();
+        let (image, registry) = registry();
+        let github = ServedGithub::start(daemon_knobs());
+        let gate = github.fake.hold(mayfly_fake_github::Route::RunnerById);
+        let mut world = serving(&registry, &image, true);
+        world.serve_github(&github);
+        let _reaped = Reaped(&world);
+        std::fs::write(world.tart_home().join("faults.toml"), runner_rule(20_000))
+            .expect("the rule");
+        let job = github.fake.queue_job(pool_job(9));
+        let (daemon, host) = pinned_run(&world);
+        let launched = await_attempt(&world, &host, left(started), "a runner launched", |e| {
+            matches!(e, AttemptEvent::RunnerLaunched(_))
+        });
+        mayfly_testkit_shared::poll::wait_until(left(started), "the look at GitHub", || {
+            gate.arrivals() > 0
+        });
+
+        // when: mayflyd stops
+        let exit = daemon.terminate();
+
+        // then: it left no stream of the manager's leased
+        assert_eq!(exit, Some(0));
+        assert_eq!(
+            leased_for(&world, mayfly_control::registration::REGISTRATION_MANAGER),
+            None
+        );
+
+        // when: the next run sees the job complete first and the runner exit after it, so that
+        // the exit, on the attempt's stream, is the last thing the manager can act on
+        gate.release();
+        let (daemon, _) = pinned_run(&world);
+        let ready = std::time::Instant::now();
+        let runner = runner_named(&github, &launched.vm);
+        github
+            .fake
+            .start_job(job, runner)
+            .expect("the runner takes the job");
+        github
+            .fake
+            .complete_job(job, "succeeded")
+            .expect("the job completes");
+        mayfly_testkit_shared::poll::wait_until(left(started), "the completion recorded", || {
+            registration_events(&open_journal(&world), launched.attempt)
+                .iter()
+                .any(|e| matches!(e, mayfly_control_domain::registration::RegistrationEvent::RegistrationCompleted(_)))
+        });
+        assert_eq!(exits(&open_journal(&world), launched.attempt), 0);
+        await_attempt(
+            &world,
+            &host,
+            left(started),
+            "the runner's exit recorded",
+            |e| matches!(e, AttemptEvent::RunnerExited(_)),
+        );
+
+        // then: the slot is released before the manager's first pass could stand in for a
+        // consumer that waits for a lease
+        mayfly_testkit_shared::poll::wait_until(
+            BEFORE_THE_FIRST_PASS.saturating_sub(ready.elapsed()),
+            "the finished attempt's slot released",
+            || released(&open_journal(&world), &host, launched.attempt),
+        );
+        assert_eq!(daemon.terminate(), Some(0));
+    }
+
+    /// Under the manager's pass (60 s after a run's recovery), which alone would otherwise
+    /// finish an attempt whose stream is leased (for about four minutes).
+    const BEFORE_THE_FIRST_PASS: Duration = Duration::from_secs(45);
+
     #[test]
     fn should_finish_delete_and_release_when_a_launched_runner_exits_after_its_job() {
         // given: the mint test's world (an offered job acquired for the pool, an attempt granted
