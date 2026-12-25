@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::child::{self, Call, Finished};
+use crate::child::{self, Call, Finished, Process};
 use crate::guest_launcher::LIST;
 
 use super::Env;
@@ -113,7 +113,7 @@ impl Places {
 }
 
 /// What launchd says of a job of this user.
-enum Job {
+pub enum Job {
     /// It holds none of the name.
     None,
     /// It holds one, and this is what it prints of it.
@@ -515,11 +515,99 @@ pub fn checks(s: &mut Session<'_>, launchers: &Result<Launchers, String>) {
     uninstall(s, &service);
 }
 
+/// What `launchctl print` puts before the number of a job's program: one tab deep, as everything of
+/// the job itself is. What it prints of the job's surroundings is deeper.
+const PID: &str = "\tpid = ";
+
+/// What the program of a [`outlives`] job is once its script has started the shim.
+const HOLDS_ON: &str = "/bin/sleep 3600";
+
+/// The program of `job`, which runs `script`, and what runs in its process group. `None` when launchd
+/// names none, `ps` does not show it, or nothing proves that the group is the job's: the program must
+/// lead it, be what this run gave launchd, and not share the run's own group. Pinned by
+/// `hw01::tests::service::should_not_know_a_jobs_processes_when_the_group_may_be_anothers`.
+pub fn members(ps: &Path, job: &Job, script: &Path) -> Option<Vec<Process>> {
+    let Job::Loaded(said) = job else {
+        return None;
+    };
+    let pid = (said.lines()).find_map(|line| line.strip_prefix(PID)?.parse().ok())?;
+    let ours = [HOLDS_ON.to_owned(), format!("/bin/sh {}", script.display())];
+    child::led_by(ps, pid, &ours)
+}
+
+/// What became of the `members` of a job after its unload, for the report. One that still runs is
+/// named to the owner, and noted when its number, start and group are those of before, so that the
+/// cleanup ends it. Pinned by
+/// `hw01::tests::service::should_name_and_end_a_process_when_launchd_left_it_running`,
+/// `hw01::tests::service::should_say_what_ends_a_process_when_it_outlived_its_job` and
+/// `hw01::tests::service::should_name_a_process_at_the_end_when_it_left_the_jobs_group`.
+pub fn afterwards(s: &mut Session<'_>, members: Option<&[Process]>) -> Value {
+    let Some(members) = members else {
+        return text(
+            "not known: launchd named no process of the job, or `ps` did not show that it is the job's",
+        );
+    };
+    let commands: Vec<&str> = members.iter().map(|p| p.command.as_str()).collect();
+    let Some(left) = child::alive(&s.env.ps, members) else {
+        return json!({"before": commands, "gone": "not known: `ps` did not answer"});
+    };
+    let mut still = Vec::new();
+    for process in &left {
+        // the number, the start and the group are those of before: it is the job's, so the cleanup may
+        // end it. The command may have changed, as when a shell became what it ran.
+        let before = members
+            .iter()
+            .any(|m| m.pid == process.pid && m.group == process.group);
+        let said = still_runs(process, before);
+        s.say(&said);
+        still.push(said);
+        if before {
+            s.note_or_keep(Entry::Below {
+                process: process.clone(),
+            });
+        } else {
+            s.loose.push(process.clone());
+        }
+    }
+    json!({"before": commands, "gone": left.is_empty(), "still_run": still})
+}
+
+/// What is said of a `process` that outlived its job, and of what ends it; `before` when it is still
+/// in the job's process group.
+pub fn still_runs(process: &Process, before: bool) -> String {
+    let what = if !before {
+        return left_its_group(process);
+    } else if child::holds_a_vm(process) {
+        "`tart stop` ends it"
+    } else {
+        "the cleanup ends it"
+    };
+    format!(
+        "process {} still runs after its job was unloaded: {}; {what}",
+        process.pid, process.command
+    )
+}
+
+/// What is said of a `process` that left the process group of its job, when it is seen and at the end.
+pub fn left_its_group(process: &Process) -> String {
+    let what = if child::holds_a_vm(process) {
+        "`tart stop` for its VM ends it"
+    } else {
+        "you can end it if it is still the same one"
+    };
+    format!(
+        "process {pid} still runs after its job was unloaded: {}; it left the job's process group, so \
+         this run sends it no signal. Look with `ps -p {pid}`: {what}",
+        process.command,
+        pid = process.pid
+    )
+}
+
 /// Whether a program of `job` runs, which `launchctl print` names by its number; `None` when launchd
 /// did not say or holds no such job.
 fn runs(job: &Job) -> Option<bool> {
     match job {
-        Job::Loaded(said) => Some(said.lines().any(|line| line.trim().starts_with("pid = "))),
+        Job::Loaded(said) => Some(said.lines().any(|line| line.starts_with(PID))),
         Job::None | Job::Unknown(_) => None,
     }
 }
@@ -738,12 +826,15 @@ fn retries(s: &mut Session<'_>, service: &mut Result<Service, String>) {
 
 /// A `mayflyd` that ended well stays down, and `launchctl kickstart`, which mayfly's messages name,
 /// starts it. That it is down is launchd's word: `mayfly status` fails for other reasons too. Pinned
-/// by `hw01::tests::service::should_not_say_that_it_stays_stopped_when_it_was_not_seen_to_run`.
+/// by `hw01::tests::service::should_not_say_that_it_stays_stopped_when_it_was_not_seen_to_run`. When
+/// mayfly answers and launchd, which holds the job, names no process this run can read, it is launchd's
+/// text that was not understood: the check is `not_run`, with that text's lines on a process.
 fn stays_stopped(s: &mut Session<'_>, service: &Result<Service, String>) {
     let id = "service-stays-stopped";
     after(s, service, id, TASK, |s, service| {
         let asked = target(LABEL);
-        let before = (answers(s, service), runs(&job(s.env, LABEL)));
+        let at_first = job(s.env, LABEL);
+        let before = (answers(s, service), runs(&at_first));
         let ended = launchctl(s.env, &["kill", "SIGTERM", &asked]);
         let is_down =
             |s: &Session<'_>| runs(&job(s.env, LABEL)) == Some(false) && !answers(s, service);
@@ -755,26 +846,32 @@ fn stays_stopped(s: &mut Session<'_>, service: &Result<Service, String>) {
         let started = launchctl(s.env, &["kickstart", &asked]);
         let up = until(s, AGAIN, || answers(s, service));
         let good = |call: &Result<Finished, String>| call.as_ref().is_ok_and(Finished::ok);
-        CheckResult::verdict(
-            id,
-            TASK,
-            before == (true, Some(true))
-                && good(&ended)
-                && stayed
-                && good(&started)
-                && up.is_some(),
-            vec![json!({
-                "before": {"answered": before.0, "launchd_named_its_process": before.1},
-                "kill": how(&ended),
-                "seconds_to_its_end": seconds(down),
-                "stayed_down_for_seconds": s.env.quiet.as_secs(),
-                "stayed_down": stayed,
-                "launchd": of_job(&loaded),
-                "launchd_names_a_process": runs(&loaded),
-                "kickstart": how(&started),
-                "seconds_to_an_answer": seconds(up),
-            })],
-        )
+        let held = before == (true, Some(true))
+            && good(&ended)
+            && stayed
+            && good(&started)
+            && up.is_some();
+        let mut evidence = vec![json!({
+            "before": {"answered": before.0, "launchd_named_its_process": before.1},
+            "kill": how(&ended),
+            "seconds_to_its_end": seconds(down),
+            "stayed_down_for_seconds": s.env.quiet.as_secs(),
+            "stayed_down": stayed,
+            "launchd": of_job(&loaded),
+            "launchd_names_a_process": runs(&loaded),
+            "kickstart": how(&started),
+            "seconds_to_an_answer": seconds(up),
+        })];
+        if let (Job::Loaded(said), (true, Some(false))) = (&at_first, before) {
+            let lines = said
+                .lines()
+                .filter(|line| line.contains("pid") || line.contains("state"));
+            evidence.push(json!({"launchd_said": lines.take(10).collect::<Vec<_>>()}));
+            let why = "launchd's text was not understood: `mayfly status` answered, launchd holds the \
+                       job, and its text names no process in the way this check reads";
+            return CheckResult::not_run(id, TASK, why).with(evidence);
+        }
+        CheckResult::verdict(id, TASK, held, evidence)
     });
 }
 
@@ -850,7 +947,7 @@ fn outlives(s: &mut Session<'_>, base: &str) -> Result<(bool, Value), String> {
         &script,
         &format!(
             "{} vm-shim --tart {} --vm {vm} --dir {} --run-id hw01 --log-limit 1048576 &\n\
-             exec /bin/sleep 3600\n",
+             exec {HOLDS_ON}\n",
             quoted(&program),
             quoted(&s.env.tart),
             quoted(&shim),
@@ -873,10 +970,17 @@ fn outlives(s: &mut Session<'_>, base: &str) -> Result<(bool, Value), String> {
     let running = |s: &Session<'_>| matches!(s.inspect(&vm), Ok(Some((_, true))));
     let ran = until(s, BOOT, || running(s));
     let before = job(s.env, &label);
+    let members = members(&s.env.ps, &before, &script);
     let unloaded = unload(s.env, &label);
     let at_once = running(s);
     s.wait(s.env.quiet);
     let later = running(s);
+    // told, not judged: what launchd does here decides nothing about the VM
+    let processes = if unloaded.is_ok() {
+        afterwards(s, members.as_deref())
+    } else {
+        text("not known: launchd did not confirm that the job was unloaded")
+    };
     let _stopped = s.tart(&["stop", &vm, "--timeout", "60"], SHORT);
     // a VM that ended with the job took its shim along, or the shim noted its end long ago
     let noted = later.then(|| until(s, GONE, || shim.join("exit.json").is_file()).is_some());
@@ -892,6 +996,7 @@ fn outlives(s: &mut Session<'_>, base: &str) -> Result<(bool, Value), String> {
             "seconds_to_run": seconds(ran),
             "launchd_before": of_job(&before),
             "unloaded": unloaded.map_or_else(text, |()| json!(true)),
+            "processes_of_the_job": processes,
             "runs_right_after": at_once,
             "runs_seconds_later": {"seconds": s.env.quiet.as_secs(), "runs": later},
             "shim_noted_the_end_after_tart_stop": noted,

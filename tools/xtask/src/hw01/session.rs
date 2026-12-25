@@ -72,7 +72,8 @@ pub enum Entry {
         #[serde(default)]
         seen: Option<Process>,
     },
-    /// A contract suite about to be ended, or a process below it.
+    /// A contract suite about to be ended, or a process below it; or one of a job of the run that
+    /// launchd dropped and left running.
     Below { process: Process },
     /// A suite about to be ended, of which `ps` did not say what runs below it.
     BelowUnknown,
@@ -152,6 +153,9 @@ pub struct Session<'e> {
     done: Vec<(Part, Section)>,
     /// Why the report could not be written, said once.
     unwritten: Option<String>,
+    /// Processes of a dropped job that left its group: not proven to be the run's any more, so they are
+    /// only named, and in no record.
+    pub loose: Vec<Process>,
     /// The run's other `TART_HOME`s.
     homes: Vec<PathBuf>,
     /// Where the run mounts its volume.
@@ -756,6 +760,7 @@ impl<'e> Session<'e> {
             current: None,
             done: Vec::new(),
             unwritten: None,
+            loose: Vec::new(),
             homes: Vec::new(),
             volumes: Vec::new(),
             _lock: lock,
@@ -1448,13 +1453,27 @@ impl<'e> Session<'e> {
             },
         );
         for entry in entries {
-            if let Err(why) = self.note(entry.clone()) {
-                self.env.tell(&why);
-                // this run's own cleanup still knows it
-                self.record.push(entry);
-            }
+            self.note_or_keep(entry);
         }
         self.step("end-suite");
+    }
+
+    /// Notes `entry`; where the record cannot be written, this run's own cleanup still knows it. Pinned
+    /// by `hw01::tests::service::should_know_a_process_when_the_record_cannot_be_written`.
+    pub fn note_or_keep(&mut self, entry: Entry) {
+        if let Err(why) = self.note(entry.clone()) {
+            self.env
+                .tell(&format!("{why}: only this run's own cleanup knows of it"));
+            self.record.push(entry);
+        }
+    }
+
+    /// What is said at the end of the processes in [`Self::loose`] that still run.
+    pub fn still_loose(&self) -> Vec<String> {
+        let runs = child::alive(&self.env.ps, &self.loose);
+        // one that `ps` does not show for want of an answer may still run
+        let runs = runs.as_ref().unwrap_or(&self.loose);
+        runs.iter().map(service::left_its_group).collect()
     }
 
     /// The local VMs Tart lists in `home` (the run's own, or one of its contract worlds'), by
@@ -1492,7 +1511,9 @@ impl<'e> Session<'e> {
     /// in it, or Tart did not say whether one does. A folder that is deleted under a VM leaves it
     /// running where nobody finds it. Pinned by
     /// `hw01::tests::should_keep_the_folder_when_a_home_cannot_be_listed` and
-    /// `hw01::tests::should_know_a_survivor_by_its_start_when_the_record_names_it`.
+    /// `hw01::tests::should_know_a_survivor_by_its_start_when_the_record_names_it`; that a process that
+    /// holds a VM is named without a `kill`, by
+    /// `hw01::tests::should_not_say_to_kill_a_process_when_it_holds_a_vm`.
     fn still_used(&self, homes: &[PathBuf]) -> Vec<String> {
         let mut why = Vec::new();
         for home in homes {
@@ -1524,7 +1545,13 @@ impl<'e> Session<'e> {
         match alive {
             Some(alive) => why.extend(alive.iter().map(|process| {
                 let (pid, command) = (process.pid, &process.command);
-                if ours.iter().any(|started| child::same(started, process)) {
+                if child::holds_a_vm(process) {
+                    format!(
+                        "process {pid} still runs and holds a VM: {command}. It was sent no signal, \
+                         which would cut the VM's power: stop the VM with `tart stop`, as said \
+                         above, and it ends"
+                    )
+                } else if ours.iter().any(|started| child::same(started, process)) {
                     format!("process {pid} still runs: {command}. End it: `kill {pid}`")
                 } else {
                     format!(

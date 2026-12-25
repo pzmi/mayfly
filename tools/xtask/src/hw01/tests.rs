@@ -661,7 +661,7 @@ fn ps(world: &World, command: &str) -> PathBuf {
     let ps = world.root.join("bin/ps");
     script(
         &ps,
-        &format!("#!/bin/sh\necho '4711 1 S Thu Dec 25 10:00:00 2026 {command}'\n"),
+        &format!("#!/bin/sh\necho '4711 1 4711 S Thu Dec 25 10:00:00 2026 {command}'\n"),
     );
     ps
 }
@@ -770,6 +770,33 @@ fn should_know_a_survivor_by_its_start_when_the_record_names_it() {
         "{silent}"
     );
     assert!(untouched);
+}
+
+#[test]
+fn should_not_say_to_kill_a_process_when_it_holds_a_vm() {
+    // given: a `ps` that shows the shim of a VM
+    let world = World::new();
+    let mut env = world.env("", Identity::default(), None);
+    env.ps = world.root.join("bin/ps");
+    let shim = "/x/mayfly vm-shim --tart /x/tart --vm vm";
+    let line = format!("4242 1 4242 S Thu Dec 25 10:00:00 2025 {shim}");
+    script(&env.ps, &format!("#!/bin/sh\necho '{line}'\n"));
+    let process = child::seen(&env.ps, 4242).expect("it is shown");
+    let record = serde_json::to_string(&Entry::Below { process }).expect("an entry") + "\n";
+    let run_dir = crashed(&world, Some(&record));
+    let page = Page::of(&env);
+
+    // when
+    let code = super::clean_up(&env, None);
+
+    // then
+    let text = page.text();
+    assert_eq!((code, run_dir.is_dir()), (1, true), "{text}");
+    assert!(
+        text.contains("process 4242 still runs and holds a VM"),
+        "{text}"
+    );
+    assert!(!text.contains("kill"), "{text}");
 }
 
 #[test]

@@ -5968,7 +5968,7 @@ where it is answered ("planned": no part does it yet):
 | OPS-01C | `tart stop` and `tart exec` on a running VM of a second and of a renamed home; that `tart pull` makes no `vms` | `linux` |
 | OPS-01, OPS-01C | `mayfly service install` and `uninstall` under the real launchd; its retries on an exit that may mend, here a taken port; that a `mayflyd` that ended well stays down until `launchctl kickstart` | `service` |
 | DP-07 | that a VM goes on when the launchd job that started its shim is unloaded | `service` |
-| DP-07 | whether launchd ends the processes of a job when it drops the job (planned: the check notes the job's process and group before the unload, says in its evidence whether they were gone, and names one that still lives) | `service` |
+| DP-07 | whether launchd ends the processes of a job when it drops the job (evidence of `vm-outlives-bootout`, not a verdict) | `service` |
 | TART-01, DEC-01, DP-07 | the Tart command line, the run lock, the cache, `tart exec`, `install-runner` | `linux`, `macos` |
 | DP-04, DP-07 | the `VmProvider` and `ImageStore` contracts (IC-14 with `macos` too) | `contracts` |
 | SEC-02 | the `SecretProvider` contract and `security -w` | `keychain` |

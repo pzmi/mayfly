@@ -160,6 +160,9 @@ pub struct Process {
     pub pid: i32,
     #[serde(skip)]
     parent: i32,
+    /// Its process group; an earlier record has none.
+    #[serde(default)]
+    pub group: Option<i32>,
     /// When it began, in UTC.
     pub started: String,
     /// Its command line.
@@ -180,7 +183,7 @@ const PS_PRINTS: usize = 16 << 20;
 fn processes(ps: &Path) -> Option<Vec<Process>> {
     let mut call = Call::new(
         ps,
-        &["-A", "-ww", "-o", "pid=,ppid=,stat=,lstart=,command="],
+        &["-A", "-ww", "-o", "pid=,ppid=,pgid=,stat=,lstart=,command="],
         &[("LC_ALL".into(), "C".into()), ("TZ".into(), "UTC0".into())],
         PS_ANSWERS,
     );
@@ -194,13 +197,14 @@ fn processes(ps: &Path) -> Option<Vec<Process>> {
         .lines()
         .filter_map(|line| {
             let words: Vec<&str> = line.split_whitespace().collect();
-            let ended = words.get(2)?.starts_with('Z');
+            let ended = words.get(3)?.starts_with('Z');
             // the start is five words, `Thu Dec 25 10:00:00 2026`
             (!ended).then_some(Process {
                 pid: words.first()?.parse().ok()?,
                 parent: words.get(1)?.parse().ok()?,
-                started: words.get(3..8)?.join(" "),
-                command: words.get(8..)?.join(" "),
+                group: Some(words.get(2)?.parse().ok()?),
+                started: words.get(4..9)?.join(" "),
+                command: words.get(9..)?.join(" "),
             })
         })
         .collect();
@@ -213,6 +217,27 @@ pub fn seen(ps: &Path, pid: u32) -> Option<Process> {
     processes(ps)?
         .into_iter()
         .find(|process| process.pid == pid)
+}
+
+/// Those that run in the process group that `pid` leads, itself included; `None` when `ps` does not
+/// answer or show it, when it leads no group, when its command line is none of `commands`, or when the
+/// group is this process's own: then nothing says that the group is what somebody took it for.
+/// Pinned by `hw01::tests::service::should_not_know_a_jobs_processes_when_the_group_may_be_anothers`.
+pub fn led_by(ps: &Path, pid: i32, commands: &[String]) -> Option<Vec<Process>> {
+    let mut now = processes(ps)?;
+    let leader = now.iter().find(|process| process.pid == pid)?;
+    let proven = pid > 1
+        && leader.group == Some(pid)
+        && !with_this_run(leader)
+        && commands.contains(&leader.command);
+    now.retain(|process| process.group == Some(pid));
+    proven.then_some(now)
+}
+
+/// Whether `process` is in the process group of this process, as cargo and the owner's `make` or
+/// script may be. What a run starts to end it later has a group of its own.
+fn with_this_run(process: &Process) -> bool {
+    process.group == Some(rustix::process::getpgrp().as_raw_nonzero().get())
 }
 
 /// `pid`, what it started and what that started, of `all`.
@@ -252,14 +277,16 @@ pub fn alive(ps: &Path, before: &[Process]) -> Option<Vec<Process>> {
     Some(now)
 }
 
-/// Whether both are one process: number, start and command are the same.
+/// Whether both are one process: number, start and command are the same, and the group where both name
+/// theirs.
 pub fn same(a: &Process, b: &Process) -> bool {
     (a.pid, &a.started, &a.command) == (b.pid, &b.started, &b.command)
+        && (a.group.is_none() || b.group.is_none() || a.group == b.group)
 }
 
 /// Whether `process` holds a VM: a `tart run`, or the shim above it. A signal would cut the VM's
 /// power; `tart stop` ends all three.
-fn holds_a_vm(process: &Process) -> bool {
+pub fn holds_a_vm(process: &Process) -> bool {
     let words: Vec<&str> = process.command.split(' ').collect();
     let tart = |word: &str| {
         Path::new(word)
@@ -271,15 +298,19 @@ fn holds_a_vm(process: &Process) -> bool {
 
 /// Ends those of `ours` that still run and hold no VM: SIGTERM, and SIGKILL after `wait`. Each is
 /// looked for again right before its signal, and gets none when its number, start or command is
-/// another: only a process this run started is ever sent one. A number that is no process of a run,
-/// as a damaged record may hold, is left out first. Pinned by
+/// another: only a process this run started is ever sent one. None goes to a process in this
+/// process's own group either. A number that is no process of a run, as a damaged record may hold, is
+/// left out first. Pinned by
+/// `tests::should_send_no_signal_when_a_process_is_in_the_runs_own_group`,
 /// `tests::should_send_no_signal_when_the_start_or_the_command_is_another`,
 /// `tests::should_kill_a_process_when_it_ignores_the_first_signal` and
 /// `hw01::tests::should_clean_up_to_the_end_when_the_record_holds_impossible_numbers`.
 pub fn end(ps: &Path, ours: &[Process], wait: Duration) {
     let runs = |process: &Process| {
-        alive(ps, std::slice::from_ref(process))
-            .is_some_and(|now| now.iter().any(|now| same(now, process)))
+        alive(ps, std::slice::from_ref(process)).is_some_and(|now| {
+            now.iter()
+                .any(|now| same(now, process) && !with_this_run(now))
+        })
     };
     let mut left: Vec<&Process> = ours
         .iter()
@@ -671,9 +702,16 @@ mod tests {
         assert!(holds_a_vm(&shim));
     }
 
-    /// A child of this test, running `script`, and what `ps` shows of it once it has said a line.
+    /// A child of this test in a group of its own, running `script`, and what `ps` shows of it once it
+    /// has said a line.
     fn speaking(script: &str) -> (Child, Process) {
+        speaking_in(0, script)
+    }
+
+    /// As [`speaking`], in the process group `group`.
+    fn speaking_in(group: i32, script: &str) -> (Child, Process) {
         let mut child = Command::new("/bin/sh")
+            .process_group(group)
             .args(["-c", script])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -721,6 +759,27 @@ mod tests {
     }
 
     #[test]
+    fn should_send_no_signal_when_a_process_is_in_the_runs_own_group() {
+        // given
+        let own = rustix::process::getpgrp().as_raw_nonzero().get();
+        let (mut child, shown) = speaking_in(own, "echo; read x");
+
+        // when
+        end(
+            Path::new(PS),
+            std::slice::from_ref(&shown),
+            Duration::from_millis(100),
+        );
+        let spared = child.try_wait().expect("asked").is_none();
+
+        // then
+        child.kill().expect("it is ended");
+        child.wait().expect("it ended");
+        assert!(spared);
+        assert_eq!(shown.group, Some(own));
+    }
+
+    #[test]
     fn should_kill_a_process_when_it_ignores_the_first_signal() {
         // given
         let (mut child, shown) = speaking("trap '' TERM; echo; read x");
@@ -744,7 +803,7 @@ mod tests {
         // when
         let dir = tempfile::tempdir().expect("tempdir");
         let much = dir.path().join("ps");
-        let line = "7 1 S Thu Dec 25 10:00:00 2025 x";
+        let line = "7 1 7 S Thu Dec 25 10:00:00 2025 x";
         let script = format!("#!/bin/sh\nyes '{line}' | head -c {}\n", PS_PRINTS + 1);
         let made = Command::new("/bin/sh")
             .args(["-c", "printf %s \"$1\" > \"$0\" && chmod 755 \"$0\""])

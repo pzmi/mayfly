@@ -1,7 +1,7 @@
 //! The part `service` against a `launchctl` and a `mayfly` that are scripts: they keep the jobs that
 //! are loaded, and the files a service has, in the test's folder.
 
-use super::super::service::LABEL;
+use super::super::service::{Job, LABEL, afterwards, members, still_runs};
 use super::*;
 
 /// The files of a service, below the home folder.
@@ -25,7 +25,10 @@ case "$1" in
 print) [ ! -e "$ROOT/mute" ] || { echo 'mute' >&2; exit 1; }
   [ -e "$ROOT/job-$label" ] || { echo 'Could not find service' >&2; exit 113; }
   cat "$ROOT/job-$label"
-  [ -e "$ROOT/down" ] || [ -e "$ROOT/no-pid" ] || printf '\tpid = 4711\n' ;;
+  # of its surroundings, not of the job
+  printf '\t\tpid = 1\n'
+  [ -e "$ROOT/down" ] || [ -e "$ROOT/no-pid" ] ||
+    printf '\tpid = %s\n' "$(cat "$ROOT/pid-$label" 2>/dev/null || echo 4711)" ;;
 bootstrap) label=$(sed -n 's|^<key>Label</key><string>\(.*\)</string>$|\1|p' "$3")
   home=$(sed -n 's|^<key>TART_HOME</key><string>\(.*\)</string>$|\1|p' "$3")
   job=$(sed -n 's|^<string>\(.*\)</string></array>$|\1|p' "$3")
@@ -35,7 +38,7 @@ bootstrap) label=$(sed -n 's|^<key>Label</key><string>\(.*\)</string>$|\1|p' "$3
   [ ! -e "$ROOT/forgets" ] || rm "$ROOT/job-$label" ;;
 bootout) [ ! -e "$ROOT/holds" ] || { echo 'Boot-out failed: 5: Input/output error' >&2; exit 5; }
   # what is left in the job's process group
-  end "$label"
+  [ -e "$ROOT/drops" ] || end "$label"
   rm "$ROOT/job-$label" || exit 3 ;;
 kill) : > "$ROOT/down" ;;
 kickstart) rm "$ROOT/down" ;;
@@ -214,6 +217,8 @@ fn should_leave_nothing_of_the_service_when_the_part_ran() {
             "needs --service-user <user>".to_owned()
         )
     );
+    let of_vm = &evidence(&outcome.report, "vm-outlives-bootout")[0]["processes_of_the_job"];
+    assert_eq!(of_vm["gone"], true, "{of_vm:#}");
     assert_eq!(mac.jobs(), Vec::<String>::new());
     assert_eq!(mac.there(), Vec::<String>::new());
     let said = mac.world.said.borrow();
@@ -249,7 +254,10 @@ fn should_not_say_that_it_stays_stopped_when_it_was_not_seen_to_run() {
 
     // then
     let said = evidence(&outcome.report, "service-stays-stopped");
-    assert_eq!(status(&outcome.report, "service-stays-stopped").0, "fail");
+    let (told, why) = status(&outcome.report, "service-stays-stopped");
+    assert_eq!(told, "not_run", "no fault of mayfly's, and no pass");
+    assert!(why.contains("launchd's text was not understood"), "{why}");
+    assert_eq!(said[1]["launchd_said"], serde_json::json!(["\t\tpid = 1"]));
     assert_eq!(said[0]["stayed_down"], true, "{said:#}");
     assert_eq!(said[0]["before"]["launchd_named_its_process"], false);
     assert_eq!(status(&outcome.report, "service-uninstall").0, "pass");
@@ -310,6 +318,209 @@ fn should_not_say_that_a_vm_goes_on_when_its_shim_stayed_in_the_jobs_process_gro
         serde_json::Value::Null,
         "{said:#}"
     );
+    mac.world.assert_clean();
+}
+
+#[test]
+fn should_name_and_end_a_process_when_launchd_left_it_running() {
+    // given: a launchd that drops a job and ends nothing
+    let mac = Mac::new();
+    let env = mac.env(None);
+    std::fs::write(mac.world.root.join("drops"), "").expect("a mark");
+
+    // when
+    let outcome = execute(&env, &mac.world.only(&[Part::Service]));
+
+    // then: told, and no reason to say that the VM did not go on
+    let said = &evidence(&outcome.report, "vm-outlives-bootout")[0];
+    assert_eq!(status(&outcome.report, "vm-outlives-bootout").0, "pass");
+    assert_eq!(said["processes_of_the_job"]["gone"], false, "{said:#}");
+    let pid = std::fs::read_dir(&mac.world.root)
+        .expect("the root")
+        .map(|entry| entry.expect("an entry"))
+        .find(|entry| entry.file_name().to_string_lossy().starts_with("pid-"))
+        .map(|entry| std::fs::read_to_string(entry.path()).expect("the number"))
+        .expect("the job's process");
+    let pid = pid.trim();
+    let named = format!(
+        "process {pid} still runs after its job was unloaded: /bin/sleep 3600; the cleanup ends it"
+    );
+    assert!(
+        said["processes_of_the_job"]["still_run"][0]
+            .as_str()
+            .is_some_and(|text| text == named),
+        "{said:#}"
+    );
+    assert!(
+        mac.world
+            .said
+            .borrow()
+            .iter()
+            .any(|text| text.contains(&named))
+    );
+    let runs = child::seen(Path::new(child::PS), pid.parse().expect("a number"));
+    assert_eq!(runs, None);
+    mac.world.assert_clean();
+}
+
+#[test]
+fn should_not_know_a_jobs_processes_when_the_group_may_be_anothers() {
+    // given: what launchd prints and `ps` shows, the job's own first
+    let own = rustix::process::getpgrp().as_raw_nonzero().get();
+    let job = "/bin/sleep 3600";
+    let cases = [
+        ("\tpid = 700", "700 1 700", job, 2),
+        ("\tpid = 700", "700 1 700", "/bin/sh /run/svc/vm.sh", 2),
+        // the system's first, a number that names every process, and one of the job's surroundings
+        ("\tpid = 1", "1 0 1", job, 0),
+        ("\tpid = -1", "700 1 700", job, 0),
+        ("\t\tpid = 700", "700 1 700", job, 0),
+        // in somebody's group, another program, another run's script
+        ("\tpid = 700", "700 1 600", job, 0),
+        ("\tpid = 700", "700 1 700", "/bin/sleep 36000", 0),
+        ("\tpid = 700", "700 1 700", "/bin/sh /other/svc/vm.sh", 0),
+        // the group this run itself is in
+        (&format!("\tpid = {own}"), &format!("{own} 1 {own}"), job, 0),
+        // not there
+        ("\tpid = 701", "700 1 700", job, 0),
+    ];
+    let world = World::new();
+    let ps = world.root.join("bin/ps");
+
+    // when
+    let found = cases.each_ref().map(|(printed, leader, command, _)| {
+        let group = leader.rsplit(' ').next().expect("a group");
+        let since = "S Thu Dec 25 10:00:00 2025";
+        let listed = format!(
+            "{leader} {since} {command}\n702 700 {group} {since} below\n703 1 703 {since} another"
+        );
+        script(&ps, &format!("#!/bin/sh\ncat <<'EOF'\n{listed}\nEOF\n"));
+        let said = Job::Loaded(format!("gui/501/x = {{\n{printed}\n}}"));
+        members(&ps, &said, Path::new("/run/svc/vm.sh")).map_or(0, |all| all.len())
+    });
+
+    // then
+    assert_eq!(found, cases.map(|(.., wanted)| wanted));
+}
+
+#[test]
+fn should_say_what_ends_a_process_when_it_outlived_its_job() {
+    // given
+    let (mut child, seen) = super::waiting();
+    child.kill().expect("it is ended");
+    let _reaped = child.wait();
+    let mut vm = seen.clone();
+    "/x/tart run vm".clone_into(&mut vm.command);
+
+    // when
+    let said = [(&seen, true), (&seen, false), (&vm, true)]
+        .map(|(process, before)| still_runs(process, before));
+
+    // then
+    let ends = [
+        "; the cleanup ends it",
+        "you can end it if it is still the same one",
+        "; `tart stop` ends it",
+    ];
+    for (said, end) in said.iter().zip(ends) {
+        assert!(said.ends_with(end), "{said}");
+        assert!(!said.contains("kill"), "{said}");
+    }
+}
+
+#[test]
+fn should_name_a_process_at_the_end_when_it_left_the_jobs_group() {
+    // given: one that is in another group than before
+    let (mut child, seen) = super::waiting();
+    let world = World::new();
+    let env = world.env("", Identity::default(), None);
+    let pins = super::super::pins::load(&env.pins).expect("pins");
+    let mut session = Session::create(&env, pins, false).expect("a session");
+    let mut before = seen.clone();
+    before.group = Some(1);
+
+    // when
+    let told = afterwards(&mut session, Some(&[before]));
+    let record = std::fs::read_to_string(session.run_dir.join("record.jsonl")).expect("the record");
+    let left = session.cleanup(false);
+    let at_the_end = session.still_loose();
+    let spared = child.try_wait().expect("asked").is_none();
+    child.kill().expect("it is ended");
+    let _reaped = child.wait();
+    let once_ended = session.still_loose();
+    let page = Page::of(&env);
+    let outcome = super::super::Outcome {
+        code: 0,
+        report: serde_json::Value::Null,
+        written: None,
+        ran: Vec::new(),
+        leftovers: Vec::new(),
+        loose: at_the_end.clone(),
+    };
+    super::super::tell(&env, &outcome);
+
+    // then
+    assert!(spared, "{left:?}");
+    assert_eq!(record, "");
+    let look = format!("Look with `ps -p {}`", seen.pid);
+    assert!(at_the_end[0].contains(&look), "{at_the_end:?}");
+    assert_eq!(told["still_run"], serde_json::json!(at_the_end));
+    assert!(page.text().contains(&look), "{}", page.text());
+    assert_eq!(once_ended, Vec::<String>::new());
+}
+
+#[test]
+fn should_know_a_process_when_the_record_cannot_be_written() {
+    // given
+    let (mut child, seen) = super::waiting();
+    let world = World::new();
+    let env = world.env("", Identity::default(), None);
+    let pins = super::super::pins::load(&env.pins).expect("pins");
+    let mut session = Session::create(&env, pins, false).expect("a session");
+    let record = session.run_dir.join("record.jsonl");
+    std::fs::remove_file(&record).expect("the record goes");
+
+    // when
+    session.note_or_keep(Entry::Below { process: seen });
+    let left = session.cleanup(false);
+
+    // then
+    let ended = child.try_wait().expect("asked").is_some();
+    let _ended = child.kill();
+    let _reaped = child.wait();
+    assert!(ended, "{left:?}");
+}
+
+#[test]
+fn should_name_no_process_when_the_job_was_not_unloaded() {
+    // given: a launchd that lets no job go
+    let mac = Mac::new();
+    let env = mac.env(None);
+    let holds = mac.world.root.join("holds");
+    std::fs::write(&holds, "").expect("a mark");
+
+    // when
+    let outcome = execute(&env, &mac.world.only(&[Part::Service]));
+    let record = std::fs::read_to_string(mac.world.run_dirs()[0].join("record.jsonl"));
+    std::fs::remove_file(&holds).expect("it lets go");
+    let again = super::super::clean_up(&env, None);
+
+    // then
+    let said = &evidence(&outcome.report, "vm-outlives-bootout")[0];
+    assert_eq!(status(&outcome.report, "vm-outlives-bootout").0, "fail");
+    assert_eq!(
+        said["processes_of_the_job"],
+        "not known: launchd did not confirm that the job was unloaded",
+        "{said:#}"
+    );
+    let named = |text: &String| text.contains("still runs after its job");
+    assert!(!mac.world.said.borrow().iter().any(named));
+    let record = record.expect("the record is kept");
+    assert!(
+        !record.contains("Below") && !record.contains("below"),
+        "{record}"
+    );
+    assert_eq!((again, mac.jobs()), (0, Vec::new()));
     mac.world.assert_clean();
 }
 

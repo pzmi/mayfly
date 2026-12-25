@@ -174,6 +174,8 @@ pub struct Outcome {
     pub ran: Vec<Part>,
     /// What cleanup could not delete.
     pub leftovers: Vec<String>,
+    /// Processes that may be the run's, still run and were sent no signal.
+    pub loose: Vec<String>,
 }
 
 /// `hw01` drives real Tart and the Keychain: macOS only.
@@ -748,6 +750,7 @@ pub fn execute(env: &Env, options: &Options) -> Outcome {
             written: None,
             ran: Vec::new(),
             leftovers: Vec::new(),
+            loose: Vec::new(),
         }
     };
     let ready = match prepare(env, options) {
@@ -818,6 +821,7 @@ pub fn execute(env: &Env, options: &Options) -> Outcome {
         report,
         ran,
         leftovers,
+        loose: session.still_loose(),
     }
 }
 
@@ -850,6 +854,9 @@ fn tell(env: &Env, outcome: &Outcome) {
             "NOT deleted: "
         };
         env.tell(&format!("{not}{leftover}"));
+    }
+    for process in &outcome.loose {
+        env.tell(process);
     }
     if let Ok(Some(Last {
         run_dir,
