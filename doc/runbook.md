@@ -54,9 +54,6 @@ privacy grant can heal that), is retried every 30 s. That is how this release re
 **A `state_dir` on its own volume:** use a folder below the mount point. The mount point itself
 can look like a root-owned folder until the volume is mounted, and that stays stopped.
 
-**`mayflyd` started by hand** can be refused the state directory's lock if `service install`
-looks at it in the same instant: start it again.
-
 **Another configuration or program** (after moving either): run
 `mayfly --config <config> service install --replace`. The new `mayflyd` adopts the running VMs. If `state_dir` or `tart_home` change, also by
 an edit of the same file, it could not, so the command is refused while the old daemon has VMs

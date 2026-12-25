@@ -21,6 +21,7 @@ use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use rustix::fs::{FlockOperation, OFlags, flock};
 use rustix::io::Errno;
@@ -38,12 +39,25 @@ pub const DATA_LOCK_FILE_NAME: &str = "mayflyd-data.lock";
 const DIR_MODE: u32 = 0o700;
 /// The mode of the lock file.
 const FILE_MODE: u32 = 0o600;
+/// How often a held lock is asked for again, and the pause between: long enough for a child
+/// that was caught between its fork and its program when the holder ended.
+const LOCK_TRIES: u32 = 10;
+const LOCK_PAUSE: Duration = Duration::from_millis(20);
 
 /// The lock on a state dir, held until dropped (or the process ends).
 #[derive(Debug)]
 pub struct StateDirLock {
     state_dir: PathBuf,
-    _file: File,
+    file: File,
+}
+
+impl Drop for StateDirLock {
+    /// Unlocked by name: a child being started at this moment holds the file open until its
+    /// `exec`, which closing alone would leave locked. Pinned by
+    /// `tests::should_be_free_when_dropped_while_another_descriptor_is_open`.
+    fn drop(&mut self) {
+        let _ = flock(&self.file, FlockOperation::Unlock);
+    }
 }
 
 /// Why the state dir was refused.
@@ -216,6 +230,12 @@ impl StateDirLock {
     /// exists, must be a regular file of the daemon's user with no group or other access.
     /// The lock file is opened without following a symlink.
     ///
+    /// A lock found held is asked for again for a moment before it is refused: a process that
+    /// is killed cannot unlock by name, and a child it was starting holds the lock until its
+    /// `exec`. A service refused for that would stay stopped (ADR 0095). Pinned by
+    /// `tests::should_take_the_lock_when_its_holder_lets_go_during_the_retries` and
+    /// `tests::should_refuse_the_lock_when_it_stays_held_through_the_retries`.
+    ///
     /// # Errors
     ///
     /// [`StateDirError::Locked`] when another instance holds the lock (also when two
@@ -272,7 +292,7 @@ impl StateDirLock {
             return Err(refuse(&lock_path, fault, daemon, FILE_MODE));
         }
 
-        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        match lock_exclusive(&file, || std::thread::sleep(LOCK_PAUSE)) {
             Ok(()) => {}
             Err(Errno::WOULDBLOCK) => {
                 return Err(StateDirError::Locked {
@@ -287,15 +307,15 @@ impl StateDirLock {
         writeln!(file, "{}", std::process::id()).map_err(io("write", &lock_path))?;
         Ok(Self {
             state_dir: state_dir.to_path_buf(),
-            _file: file,
+            file,
         })
     }
 
     /// Whether a `mayflyd` holds a lock on `state_dir` now: asks for a shared lock on each
     /// lock file that is there, and writes and creates nothing. A directory or file it cannot
-    /// open answers `false`. While it asks, it holds the shared lock for an instant, and a
-    /// `mayflyd` started in that instant is refused the lock as if another held it
-    /// (`doc/runbook.md`). Pinned by
+    /// open answers `false`. While it asks, it holds the shared lock for an instant, which a
+    /// `mayflyd` started in that instant waits out with its retries.
+    /// Pinned by
     /// `tests/service.rs::should_refuse_to_install_when_a_mayflyd_holds_the_state_directory`.
     #[must_use]
     pub fn held(state_dir: &Path) -> bool {
@@ -315,6 +335,17 @@ impl StateDirLock {
     pub fn state_dir(&self) -> &Path {
         &self.state_dir
     }
+}
+
+/// Locks `file`, asking [`LOCK_TRIES`] times with `pause` between while it is held.
+fn lock_exclusive(file: &File, mut pause: impl FnMut()) -> Result<(), Errno> {
+    for _ in 1..LOCK_TRIES {
+        match flock(file, FlockOperation::NonBlockingLockExclusive) {
+            Err(Errno::WOULDBLOCK) => pause(),
+            answer => return answer,
+        }
+    }
+    flock(file, FlockOperation::NonBlockingLockExclusive)
 }
 
 fn prepare_dir(state_dir: &Path, daemon: u32) -> Result<(), StateDirError> {
@@ -355,9 +386,72 @@ fn read_holder(lock_path: &Path) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Fault, judge};
+    use std::fs::File;
+
+    use rustix::fs::{FlockOperation, flock};
+    use rustix::io::Errno;
+
+    use super::{Fault, LOCK_TRIES, StateDirLock, judge, lock_exclusive};
 
     const DAEMON: u32 = 501;
+
+    #[test]
+    fn should_be_free_when_dropped_while_another_descriptor_is_open() {
+        // given: the lock's open file shared, as with a child between its fork and its program
+        let dir = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
+        let lock = StateDirLock::acquire(dir.path()).expect("the lock");
+        let child = lock.file.try_clone().expect("a second descriptor");
+
+        // when
+        drop(lock);
+
+        // then
+        assert!(!StateDirLock::held(dir.path()));
+        drop(child);
+    }
+
+    /// Two descriptions of one file, the first holding it.
+    fn held_file() -> (tempfile::TempDir, File, File) {
+        let dir = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
+        let path = dir.path().join("lock");
+        let holder = File::create(&path).expect("the file");
+        flock(&holder, FlockOperation::NonBlockingLockExclusive).expect("held");
+        let other = File::open(&path).expect("another description");
+        (dir, holder, other)
+    }
+
+    #[test]
+    fn should_take_the_lock_when_its_holder_lets_go_during_the_retries() {
+        // given
+        let (_dir, holder, other) = held_file();
+        let mut holder = Some(holder);
+        let mut pauses = 0;
+
+        // when: the holder goes during the second pause
+        let taken = lock_exclusive(&other, || {
+            pauses += 1;
+            if pauses == 2 {
+                holder = None;
+            }
+        });
+
+        // then
+        assert_eq!((taken, pauses), (Ok(()), 2));
+    }
+
+    #[test]
+    fn should_refuse_the_lock_when_it_stays_held_through_the_retries() {
+        // given
+        let (_dir, holder, other) = held_file();
+        let mut pauses = 0;
+
+        // when
+        let taken = lock_exclusive(&other, || pauses += 1);
+
+        // then
+        assert_eq!((taken, pauses), (Err(Errno::WOULDBLOCK), LOCK_TRIES - 1));
+        drop(holder);
+    }
 
     #[test]
     fn should_accept_a_path_when_owner_and_mode_are_exact() {
