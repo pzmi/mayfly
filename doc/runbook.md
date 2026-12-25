@@ -492,6 +492,11 @@ does: `TART_HOME='<tart_home>' tart list --source oci`, then
 
 ## An image's placement is `failed`
 
+<!-- A base left behind by a build:
+  removed at the next start: crates/mayfly-adapter-tart/tests/tart/images.rs::should_settle_a_retiring_base_when_it_is_observed_gone_or_still_proven
+  the build unanswered until then: crates/mayfly-control/tests/store/placement.rs::should_resolve_nothing_when_the_listed_base_is_not_ready
+  kept when it is not proven: crates/mayfly-adapter-tart/tests/tart/images.rs::should_preserve_and_quarantine_when_a_crash_left_a_clone_without_its_mac -->
+
 `mayfly status` does not say why yet; the log of the data plane does, in one line for each try
 (`crates/mayfly-adapter-tart/tests/tart/images/hangs.rs`). `timed_out=true` means a time limit ran out
 in that step, `false` that it was refused.
@@ -510,7 +515,9 @@ in that step, `false` that it was refused.
   `boot`, `launcher` (`base_launcher_refused`, right before it, says more), `install_runner`, `stop`,
   `record`, `look_again` or `fingerprint`. With `cleanup_step` the half-made base could not be shown to
   be gone either, so it may still be there (with `check`, one that an earlier try left), and mayfly
-  keeps its record; the next build of the same base, or the next start, tries to remove it again.
+  keeps its record. In this release only a restart of `mayflyd` removes it: until then the build counts
+  as unanswered, nothing asks for that base again, and no pool gets the image on that host. A restart
+  keeps a base that mayfly cannot prove to be its own: see the quarantined entries, above.
   `cleanup_step` is where that stopped: `list`, `get`, `stop`, `delete` or `list_again` (Tart failed;
   `cleanup_timed_out` says whether it ran out of time), `identity` (the VM is not the one that was
   made), `clones` (a VM made from it is still there), `folder` (Tart's folder, or mayfly's epoch floor
