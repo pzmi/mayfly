@@ -113,6 +113,24 @@ behind whatever VMs run (and their runner registrations), which nothing manages 
 `mayflyd` runs again with the same state directory. Without a drain, a job may take a VM between
 the check and the unload.
 
+## `mayflyd` ends with `the record of the images in ... could not be made that of this Tart folder`
+
+<!-- Pinned by crates/mayfly-composition/tests/daemon.rs
+     should_name_the_registry_folder_when_this_homes_record_does_not_parse. No test fills a
+     disk. -->
+
+The folder it names (`<state_dir>/images`) holds `bases.json`, the record of the bases of the Tart
+folder in use, and one `bases.<id>.json` for every other folder a service has run in; `<id>` is
+what that folder's `mayfly-home-id` holds. A start on another folder moves one aside and the other
+back, and stops if it cannot: going on would forget the other folder's bases. Nothing was lost.
+
+1. Make sure the disk is not full and each file is `mayflyd`'s user's, mode `0600`. The service
+   tries again by itself.
+2. If a file does not parse, keep a copy and restore it from a backup.
+3. Only without one, move it aside. **This costs that folder's bases:** mayfly then knows nothing
+   of them, so it neither uses them nor builds new ones under their names until you delete its
+   `mfb-*` VMs with `TART_HOME='<that folder>' tart delete <name>`.
+
 ## Moving the Tart folder (`tart_home`)
 
 **In this release, a `mayflyd` whose `tart_home` was edited does not start on a host that has
@@ -160,12 +178,18 @@ a service stays stopped, with its VMs unmanaged.
      should_refuse_to_move_the_tart_home_when_a_base_is_being_built and
      should_install_for_a_renamed_tart_home_when_the_service_was_uninstalled_first. No test runs a
      move under launchd or copies the floor under a running daemon, and the loss of a VM left in
-     the old folder is not tested. -->
+     the old folder is not tested. The record kept for each folder:
+     crates/mayfly-composition/tests/daemon.rs
+     should_keep_each_homes_bases_when_the_tart_home_is_changed_and_changed_back. No test clones
+     from a base after a move back. -->
 
 **To another folder** (the base and image are pulled and built again, so both folders hold a
 copy until you delete the old one). `<new>` must be a new, empty folder. To go back to a folder
-used before, first delete its `mfb-*` VMs with `TART_HOME='<that folder>' tart delete <name>`,
-and copy the newer floor over the one there.
+used before, copy the newer floor over the one there. `mayflyd` keeps a record of the bases for
+each folder that a service has run in (the file `mayfly-home-id` in it): the current one in
+`<state_dir>/images/bases.json`, the others beside it in `bases.<id>.json`. Do not remove those.
+For a folder with no `mayfly-home-id`, or one you left before upgrading to this version, first
+delete its `mfb-*` VMs with `TART_HOME='<that folder>' tart delete <name>`.
 
 1. Drain and wait, as above.
 2. With `mayflyd` run from a terminal, stop it. A service stays running.

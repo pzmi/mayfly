@@ -60,6 +60,8 @@ jobs:
             timeout: 300
           - model: image_store
             timeout: 30
+          - model: image_homes
+            timeout: 75
           - model: breaker
             timeout: 150
           - model: quarantine

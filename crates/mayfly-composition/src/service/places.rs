@@ -373,6 +373,11 @@ fn found(tart_home: &Path, uid: u32) -> Result<Option<HomeId>, HistoryError> {
     }))
 }
 
+/// The id of the `TART_HOME` at `tart_home`, `None` when the folder has none that reads.
+pub(crate) fn home_id(tart_home: &Path, uid: u32) -> Option<String> {
+    found(tart_home, uid).ok().flatten().map(|home| home.id)
+}
+
 /// Gives the `TART_HOME` at `tart_home` a new id.
 fn mint(tart_home: &Path) -> Result<(), HistoryError> {
     use std::fmt::Write as _;

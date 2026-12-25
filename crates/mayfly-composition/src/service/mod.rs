@@ -1073,7 +1073,7 @@ fn has_floor(new: &Whereabouts, old: Option<&Record>) -> Result<(), ServiceError
         Err(error) => return Err(ServiceError::FloorUnreadable(error)),
     }
     let bases = BaseRecords::open(new.state_dir.join("images").join("bases.json"));
-    let Some(evidence) = daemon::recorded_bases(&bases) else {
+    let Some(evidence) = daemon::recorded_bases(&bases, &new.tart_home) else {
         return Ok(());
     };
     Err(ServiceError::NoFloor {

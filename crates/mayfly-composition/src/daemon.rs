@@ -410,6 +410,8 @@ pub enum DaemonError {
     Images(mayfly_adapter_tart::ConfigError),
     /// Something the daemon needs at start could not be had, by name.
     Start(&'static str),
+    /// The base registry, in this folder, could not be made that of the `TART_HOME` in use.
+    BaseRegistry(PathBuf),
     /// A run's start-up failed.
     Startup(StartupError),
     /// The data plane did not enter the session the control plane opened.
@@ -468,6 +470,7 @@ impl DaemonError {
             | Self::Launchers(_)
             | Self::Images(_)
             | Self::Start(_)
+            | Self::BaseRegistry(_)
             | Self::Startup(_)
             | Self::Session(_)
             | Self::SessionLost => exit_code::FAILED,
@@ -505,6 +508,7 @@ impl DaemonError {
             },
             Self::FloorMissing { .. }
             | Self::Start(_)
+            | Self::BaseRegistry(_)
             | Self::Startup(_)
             | Self::Session(_)
             | Self::SessionLost
@@ -564,6 +568,11 @@ impl std::fmt::Display for DaemonError {
             ),
             Self::Images(e) => write!(f, "the image store refused to start: {e:?}"),
             Self::Start(what) => write!(f, "cannot start: {what}"),
+            Self::BaseRegistry(dir) => write!(
+                f,
+                "cannot start: the record of the images in {} could not be made that of this Tart folder. Check that bases.json and each bases.<id>.json there can be read and written and that the disk is not full; move aside one that does not parse; mayfly then knows nothing of the bases it recorded, and neither uses nor rebuilds them until you delete their mfb-* VMs by hand",
+                dir.display()
+            ),
             Self::Startup(e) => write!(f, "start-up failed: {e}"),
             Self::Session(why) => write!(f, "the data plane did not enter the session: {why}"),
             Self::Socket(e) => e.fmt(f),
@@ -810,15 +819,31 @@ fn vm_shape(config: &Config) -> VmShape {
     }
 }
 
-/// What the base registry holds that a floor must go with, if anything: what `ours_without_floor`
-/// and `service install` both refuse on.
-pub(crate) fn recorded_bases(bases: &BaseRecords) -> Option<String> {
-    match bases.read() {
-        Err(_) => Some("the base registry does not read".to_owned()),
-        Ok(record) if !record.bases.is_empty() => {
-            Some(format!("{} recorded base(s)", record.bases.len()))
-        }
-        Ok(_) => None,
+/// What the base registry holds that a floor in the `TART_HOME` at `tart_home` must go with,
+/// if anything: what `ours_without_floor` and `service install` both refuse on. It is the record
+/// in use, whatever folder it names, and the one set aside for this folder, which a move away
+/// and back leaves there. Other folders' records set aside say nothing of this one. Pinned by
+/// `tests/daemon.rs::should_refuse_a_former_folder_without_its_floor_when_its_own_record_has_bases`
+/// and `should_start_in_an_empty_folder_when_only_another_homes_record_has_bases`.
+pub(crate) fn recorded_bases(bases: &BaseRecords, tart_home: &Path) -> Option<String> {
+    let own = places::home_id(tart_home, crate::trusted_file::effective_uid())
+        .map_or(Ok(None), |id| bases.set_aside(&id));
+    let (Ok(used), Ok(own)) = (bases.read(), own) else {
+        return Some("the base registry does not read".to_owned());
+    };
+    let recorded = used.bases.len() + own.map_or(0, |record| record.bases.len());
+    (recorded > 0).then(|| format!("{recorded} recorded base(s)"))
+}
+
+/// Makes the base registry that of the `TART_HOME` in use, before anything reads it. A registry
+/// that does not read is left to the image store, which fails closed on it; any other failure
+/// stops the start, since this run's listing would forget another home's records. Pinned by
+/// `tests/daemon.rs::should_keep_each_homes_bases_when_the_tart_home_is_changed_and_changed_back`.
+fn use_bases_of(bases: &BaseRecords, tart_home: &Path) -> Result<(), DaemonError> {
+    let id = places::home_id(tart_home, crate::trusted_file::effective_uid());
+    match bases.use_home(id.as_deref(), tart_home) {
+        Err(_) if bases.read().is_ok() => Err(DaemonError::BaseRegistry(bases.dir().to_path_buf())),
+        _ => Ok(()),
     }
 }
 
@@ -1018,8 +1043,12 @@ impl FloorStore for NotedFloor {
 /// Pinned by
 /// `tests/daemon.rs::should_refuse_to_start_when_the_floor_is_missing_beside_our_vms` and
 /// `tests/daemon.rs::should_start_and_report_nothing_when_a_leftover_vm_vanishes_between_list_and_get`.
-async fn ours_without_floor(bases: &BaseRecords, provider: &TartProvider) -> Option<String> {
-    if let Some(evidence) = recorded_bases(bases) {
+async fn ours_without_floor(
+    bases: &BaseRecords,
+    tart_home: &Path,
+    provider: &TartProvider,
+) -> Option<String> {
+    if let Some(evidence) = recorded_bases(bases, tart_home) {
         return Some(evidence);
     }
     match mayfly_data::VmProvider::inventory(provider).await {
@@ -1153,7 +1182,7 @@ pub(crate) async fn data_plane(
     let floor_epoch = match floor.stored().map_err(DaemonError::Floor)? {
         Some(epoch) => epoch,
         None => {
-            if let Some(evidence) = ours_without_floor(&bases, &view.0).await {
+            if let Some(evidence) = ours_without_floor(&bases, &tart.tart_home, &view.0).await {
                 let (held, before) = floor_history(options, state_dir, &tart.tart_home);
                 return Err(DaemonError::FloorMissing {
                     path: floor.path().to_path_buf(),
@@ -1166,6 +1195,7 @@ pub(crate) async fn data_plane(
         }
     };
     let floor_epoch = floor_epoch.max(noted_floor(options, state_dir, host)?);
+    use_bases_of(&bases, &tart.tart_home)?;
     let manifests = RegistryManifests::with_realm_hosts(images.realm_hosts.clone())
         .map_err(|_| DaemonError::Start("the registry client's TLS setup"))?;
     let store = TartImageStore::new(

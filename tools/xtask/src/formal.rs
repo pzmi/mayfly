@@ -89,6 +89,10 @@ pub const MODELS: &[Model] = &[
         steps: &["step", "lossStep"],
     },
     Model {
+        file: "image_homes.qnt",
+        steps: &["step"],
+    },
+    Model {
         file: "breaker.qnt",
         steps: &["step", "exitStep"],
     },

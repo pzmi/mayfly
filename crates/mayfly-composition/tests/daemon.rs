@@ -1399,6 +1399,183 @@ fn should_not_name_an_older_folder_when_this_one_held_a_floor() {
 }
 
 #[test]
+fn should_keep_each_homes_bases_when_the_tart_home_is_changed_and_changed_back() {
+    // given: a base recorded in the home the service ran in, then the service installed for
+    // another, which has the floor
+    let world = World::new(true);
+    served_until_noted(&world, installed_at(&world, world.tart_home()));
+    let images = world.state().join("images");
+    let path = images.join("bases.json");
+    let old = home_id_of(&world.tart_home());
+    record_a_base(&world, &world.tart_home(), "quarantined");
+    let new = edit_tart_home(&world);
+    std::fs::create_dir(&new).expect("the new folder");
+    set_mode(&new, 0o700);
+    let floor = "mayfly-epoch-floor.json";
+    std::fs::copy(world.tart_home().join(floor), new.join(floor)).expect("the floor copied");
+    let read = |file: &Path| -> Value {
+        serde_json::from_str(&std::fs::read_to_string(file).expect("a registry")).expect("reads")
+    };
+
+    // when: a session in the new home, then one back in the old
+    served_until_noted(&world, installed_at(&world, new.clone()));
+    let in_new = read(&path);
+    let aside = images.join(format!("bases.{old}.json"));
+    let set_aside = read(&aside);
+    std::fs::write(
+        world.config(),
+        std::fs::read_to_string(world.config())
+            .expect("the config")
+            .replace(
+                &new.display().to_string(),
+                &world.tart_home().display().to_string(),
+            ),
+    )
+    .expect("the config back");
+    served_until_noted(&world, installed_at(&world, world.tart_home()));
+    let back = read(&path);
+
+    // then
+    assert_eq!(in_new["home"], home_id_of(&new).as_str());
+    assert_eq!(in_new["bases"], serde_json::json!({}));
+    assert_eq!(set_aside["bases"]["mfb-x"]["state"], "quarantined");
+    assert_eq!(back["home"], old.as_str());
+    assert_eq!(back["bases"]["mfb-x"]["state"], "quarantined");
+    assert!(!aside.exists(), "{}", aside.display());
+}
+
+#[test]
+fn should_start_in_an_empty_folder_when_only_another_homes_record_has_bases() {
+    // given: a base being evicted recorded in the first home, then a session in a second that has
+    // the floor, where recovery forgot it before homes kept their own records, then the service
+    // installed for a third, empty one
+    let world = World::new(true);
+    served_until_noted(&world, installed_at(&world, world.tart_home()));
+    record_a_base(&world, &world.tart_home(), "retiring");
+    let second = edit_tart_home(&world);
+    std::fs::create_dir(&second).expect("the second folder");
+    set_mode(&second, 0o700);
+    let floor = "mayfly-epoch-floor.json";
+    std::fs::copy(world.tart_home().join(floor), second.join(floor)).expect("the floor copied");
+    served_until_noted(&world, installed_at(&world, second.clone()));
+    let third = world.state().join("tart-third");
+    let config = std::fs::read_to_string(world.config()).expect("the config");
+    let config = config.replace(&second.display().to_string(), &third.display().to_string());
+    std::fs::write(world.config(), config).expect("the config");
+
+    // when
+    served_until_noted(&world, installed_at(&world, third.clone()));
+
+    // then: it started, and made the folder's floor
+    assert!(third.join(floor).exists());
+}
+
+#[test]
+fn should_refuse_a_former_folder_without_its_floor_when_its_own_record_has_bases() {
+    // given: a base recorded in the first home, a session in a second that has the floor, then
+    // the first home's floor lost and the service installed for it again
+    let world = World::new(true);
+    served_until_noted(&world, installed_at(&world, world.tart_home()));
+    record_a_base(&world, &world.tart_home(), "ready");
+    let second = edit_tart_home(&world);
+    std::fs::create_dir(&second).expect("the second folder");
+    set_mode(&second, 0o700);
+    let floor = "mayfly-epoch-floor.json";
+    std::fs::copy(world.tart_home().join(floor), second.join(floor)).expect("the floor copied");
+    served_until_noted(&world, installed_at(&world, second.clone()));
+    std::fs::remove_file(world.tart_home().join(floor)).expect("the floor lost");
+    let config = std::fs::read_to_string(world.config()).expect("the config");
+    let config = config.replace(
+        &second.display().to_string(),
+        &world.tart_home().display().to_string(),
+    );
+    std::fs::write(world.config(), config).expect("the config back");
+    let shutdown = Shutdown::new();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // when
+    let ran = in_process_installed(
+        &world,
+        Some(installed_at(&world, world.tart_home())),
+        &Seams::default(),
+        &shutdown,
+        async {},
+        tx,
+    );
+
+    // then
+    let why = ran.expect_err("a refusal").to_string();
+    assert!(why.contains("1 recorded base(s)"), "{why}");
+}
+
+#[test]
+fn should_name_the_registry_folder_when_this_homes_record_does_not_parse() {
+    // given: the working record names another home, and the one set aside for this home is
+    // damaged
+    let world = World::new(true);
+    served_until_noted(&world, installed_at(&world, world.tart_home()));
+    record_a_base(&world, &world.tart_home(), "ready");
+    let images = world.state().join("images");
+    let path = images.join("bases.json");
+    let id = home_id_of(&world.tart_home());
+    let other = std::fs::read_to_string(&path)
+        .expect("the registry")
+        .replace(&id, &"0".repeat(32));
+    std::fs::write(&path, &other).expect("another home's");
+    let aside = images.join(format!("bases.{id}.json"));
+    std::fs::write(&aside, "no registry").expect("the damaged record");
+    let shutdown = Shutdown::new();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // when
+    let ran = in_process_installed(
+        &world,
+        Some(installed_at(&world, world.tart_home())),
+        &Seams::default(),
+        &shutdown,
+        async {},
+        tx,
+    );
+
+    // then
+    let why = ran.expect_err("a refusal").to_string();
+    assert!(why.contains(&images.display().to_string()), "{why}");
+    assert_eq!(std::fs::read_to_string(&path).expect("unchanged"), other);
+    assert_eq!(
+        std::fs::read_to_string(&aside).expect("unchanged"),
+        "no registry"
+    );
+}
+
+/// The id the service gave the Tart folder at `home`.
+fn home_id_of(home: &Path) -> String {
+    let id = std::fs::read_to_string(home.join(places::HOME_ID_FILE)).expect("the id");
+    id.trim_end().to_owned()
+}
+
+/// Writes the base registry as `home`'s, with one base in `state`.
+fn record_a_base(world: &World, home: &Path, state: &str) {
+    let images = world.state().join("images");
+    std::fs::create_dir_all(&images).expect("the images folder");
+    set_mode(&images, 0o700);
+    let base = serde_json::json!({
+        "base_id": "00".repeat(16),
+        "deployment_id": "deployment",
+        "source_ref": "registry.example/a",
+        "source_digest": format!("sha256:{}", "a".repeat(64)),
+        "tart_version": "2.41.1",
+        "runner_version": "2.330.0",
+        "runner_sha256": "5a".repeat(32),
+        "build_recipe_version": 2,
+        "state": state,
+        "signature": { "policy": "digest_only", "result": "not_checked" },
+    });
+    let registry =
+        serde_json::json!({ "v": 1, "home": home_id_of(home), "bases": { "mfb-x": base } });
+    std::fs::write(images.join("bases.json"), registry.to_string()).expect("the registry");
+}
+
+#[test]
 fn should_start_at_the_noted_floor_when_the_floor_file_is_behind_it() {
     // given: the service ran one session, and its records hold a later floor than the file does,
     // as after the file was restored from a backup

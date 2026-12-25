@@ -434,20 +434,14 @@ impl<M: ManifestSource> TartImageStore<M> {
         Arc::clone(flights.entry(digest.clone()).or_default())
     }
 
-    /// Tart's OCI cache entry for `digest`: `cache/OCIs/<repository>/<digest>`.
+    /// Tart's OCI cache entry for `digest`.
     fn cache_dir(&self, digest: &ImageDigest) -> PathBuf {
-        let mut path = self.home().join("cache").join("OCIs");
-        for part in self.images.repository.split('/') {
-            path.push(part);
-        }
-        path.push(digest.as_str());
-        path
+        verify::cache_dir(self.home(), &self.images.repository, digest)
     }
 
-    /// The stamps of a cache entry's files, never through a symlinked entry.
+    /// The stamps of a cache entry's files.
     fn cache_files(&self, digest: &ImageDigest) -> Option<[FileStamp; 3]> {
-        let print = verify::fingerprint(&self.cache_dir(digest))?;
-        Some([print.config, print.nvram, print.disk])
+        verify::cache_stamps(self.home(), &self.images.repository, digest)
     }
 
     /// The disk of `digest` by the manifest kept at its pull, when it still hashes to the digest

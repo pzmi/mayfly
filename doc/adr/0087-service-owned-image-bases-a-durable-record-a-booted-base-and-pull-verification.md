@@ -9,7 +9,8 @@ independent reviews of its implementation. Amended 2026-11-12 (owner, DP-07F): a
 the way to `TART_HOME` is followed when trusted; see the amendment below. Amendment proposed
 2026-12-24 (planner, IMG-01): the launcher is installed into the base. Amendment proposed
 2026-12-24 (planner, OPS-01C): a Ready base whose VM is gone is built again. Amendment proposed
-2026-12-25 (planner, IMG-01): the registry's client uses no proxy, and `image init` follows one redirect.
+2026-12-25 (planner, IMG-01): the registry's client uses no proxy, and `image init` follows one redirect. Amendment proposed
+2026-12-25 (orchestrator, OPS-01C): the registry is one record per Tart home.
 
 ## Context
 
@@ -281,6 +282,32 @@ image therefore fails, whatever Tart's own pull does there (HW-01 looks whether 
 macOS's settings). A proxy that the configuration names is planned (IMG-10). Pinned by
 `oci::tests::should_name_the_address_when_the_token_or_the_blob_is_at_one_that_is_not_public` and
 `oci::tests::should_follow_one_redirect_without_the_token_when_a_blob_is_kept_elsewhere`.
+
+## Amended 2026-12-25 (orchestrator, OPS-01C): one record per Tart home (proposed)
+
+The orchestrator's and its advisor's choice, not the owner's. Decision 2's one JSON file becomes one
+record for each `TART_HOME`, so that a changed `tart_home` forgets nothing. `bases.json` is the
+record of the home in use and names it in an optional `home` field, the id in that folder's
+`mayfly-home-id`; every other home's waits beside it in `bases.<id>.json`. At each start, before
+anything reads the registry, the record at hand is set aside for its home, `bases.json` is written
+with this home's, and this home's file aside is removed; the field alone says after a crash whose
+the working file is (`formal/image_homes.qnt`). A start stops when the record reads and cannot be
+switched; a registry that does not read fails closed as before.
+
+A record naming no home is this home's: of an older build, or of a run in a folder with no id. What
+was set aside for this home is added to it. The same `base_id`: the working entry, with the clones
+of both, quarantined if either is. Two bases under one name: the one whose recorded file identity
+the folder holds, else the set-aside one; a wrong guess fails the proof before a clone or delete
+and quarantines the base.
+
+A start in a folder with no epoch floor is refused while the record in use, or the one set aside
+for that folder, has a base; records set aside for other folders are no evidence (ADR 0026).
+
+An older build ignores `home` and the files beside and drops the field. Going back to a former
+home on an older build forgets the newer home's records; its bases stay on disk unrecorded.
+
+This replaces the first limit of the 2026-12-24 OPS-01C amendment: a base left in another home is found again
+when that home is used again, if a service has run there with this version.
 
 ## Upstream Tart proposals (listed, not filed)
 

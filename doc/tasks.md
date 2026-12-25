@@ -5164,6 +5164,18 @@ Eight commits, each safe alone:
    `service install`'s `has_floor` and `BaseBeingBuilt`, `FloorMissing`, and the runbook's "Moving
    the Tart folder", change with this commit. Keep the refusal where the history says the folder
    once held a floor.
+   **Added with 5b (the orchestrator's, 2026-12-25).** When the refusal is lifted, only this
+   home's own record is evidence against a start without a floor file; other homes' records count
+   only when the history holds no floor for this journal and host; the refusal stays when the
+   history says this folder once held a floor. That commit needs a test of the start in an empty
+   home while the old one has bases. Once old homes are managed in the same process, a base
+   record that cannot be switched holds as a registry that does not read does (the image listing
+   fails, recovery waits, finished VMs are still deleted, `doctor` names it, the switch is
+   retried) instead of stopping the start. Not taken from the advisor's design, decided by the
+   orchestrator: a `vms` on another device stays trusted (a working link would be refused), and a
+   missing `vms` still lists as no VM after one was seen (a removed `vms` has its base built
+   again, as tested). The gap that stays: a `vms` folder that vanishes some other way counts as
+   empty.
 7. Lift it for a `state_dir` change by adopting the state: both old locks, `VACUUM INTO` a copy of
    the journal, copy `images/`, `host-id` renamed in last, a `moved-to` tombstone in the old
    directory; shims stay where they are and are searched. A target holding another host's journal

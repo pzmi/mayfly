@@ -12,6 +12,12 @@
 //! is an empty one: nothing is owned, so nothing is cloned from or deleted, and a base on disk is
 //! never rediscovered by its name.
 //!
+//! **One home at a time** (OPS-01C). The working file speaks of one `TART_HOME`, named in `home`
+//! by that folder's id; the record of every other home waits beside it in `bases.<id>.json`, so a
+//! move forgets nothing and a move back restores it ([`BaseRecords::use_home`], modelled in
+//! `formal/image_homes.qnt`). An older build ignores `home` and the files beside, and drops the
+//! field on its next write: it reads and writes the working file as it did.
+//!
 //! **Write-ahead.** A base's entry moves through [`BaseState`], each state written before the
 //! step it permits; a job clone's name is written as an unresolved intent before `tart clone`.
 //! A crash leaves the record naming more than exists, never less, and recovery reads what exists
@@ -36,7 +42,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use crate::oci::matches;
-use crate::verify::{FileStamp, Fingerprint, Identity, MANIFEST_LIMIT};
+use crate::proof::vm_dir;
+use crate::verify::{FileStamp, Fingerprint, Identity, MANIFEST_LIMIT, identity};
 
 /// The record's schema version.
 pub const VERSION: u32 = 1;
@@ -215,11 +222,25 @@ pub struct ImageEntry {
     pub signature: Signature,
 }
 
+impl ImageEntry {
+    /// Whether `home`'s cache entry for `digest` still has the stamps verified.
+    fn verifies(&self, home: &Path, digest: &ImageDigest) -> bool {
+        self.source_ref
+            .strip_suffix(&format!("@{digest}"))
+            .and_then(|repository| crate::verify::cache_stamps(home, repository, digest))
+            .is_some_and(|stamps| stamps == self.files)
+    }
+}
+
 /// The whole record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
     /// Schema version, [`VERSION`].
     pub v: u32,
+    /// The id of the `TART_HOME` this record speaks of; `None` when no run knew it: a record of
+    /// an older build, or of a home with no id file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<String>,
     /// The bases, by name.
     pub bases: BTreeMap<String, BaseEntry>,
     /// The verified images, by digest.
@@ -235,6 +256,7 @@ impl Default for Record {
     fn default() -> Self {
         Self {
             v: VERSION,
+            home: None,
             bases: BTreeMap::new(),
             images: BTreeMap::new(),
             former_clone_disks: BTreeMap::new(),
@@ -242,9 +264,104 @@ impl Default for Record {
     }
 }
 
+impl Record {
+    /// Adds what was set aside for this home to a record that names no home, which a run without
+    /// an id or of an older build has gone on writing since. Base names are the same in every
+    /// home, so an entry is told apart by its `base_id`:
+    ///
+    /// - the same base: this record's entry, which is the newer, with the clones the set-aside one
+    ///   names too, and quarantined if either is;
+    /// - another base: the one whose recorded files are what `home` holds under the name; the
+    ///   set-aside one when that tells neither from the other, as the proof before a clone or a
+    ///   delete then quarantines a wrong guess.
+    ///
+    /// Of two entries for one image digest, this record's is kept unless only the set-aside
+    /// one's stamps are those of `home`'s cache entry: keeping a stale one would pull the image
+    /// again. Pinned by `tests::should_keep_the_image_entry_the_cache_matches_when_both_name_it`.
+    ///
+    /// Pinned by `tests::should_keep_the_newer_entry_and_every_clone_when_the_base_is_the_same`,
+    /// `should_keep_the_base_the_home_holds_when_two_bases_share_a_name` and
+    /// `should_keep_the_set_aside_base_when_the_home_holds_neither`.
+    fn restore(&mut self, aside: Record, home: &Path) {
+        let holds = |name: &str, entry: &BaseEntry| {
+            entry.vm_file_identity.is_some()
+                && identity(&vm_dir(home, name)) == entry.vm_file_identity
+        };
+        for (name, mut kept) in aside.bases {
+            let Some(entry) = self.bases.get_mut(&name) else {
+                self.bases.insert(name, kept);
+                continue;
+            };
+            if entry.base_id == kept.base_id {
+                for (clone, instance) in kept.clones {
+                    let slot = entry.clones.entry(clone).or_default();
+                    if slot.is_none() {
+                        *slot = instance;
+                    }
+                }
+                for (clone, disk) in kept.clone_disks {
+                    entry.clone_disks.entry(clone).or_insert(disk);
+                }
+                if kept.state == BaseState::Quarantined {
+                    entry.state = BaseState::Quarantined;
+                    entry.quarantine = kept.quarantine;
+                }
+            } else if holds(&name, entry) && !holds(&name, &kept) {
+                self.former_clone_disks.append(&mut kept.clone_disks);
+            } else {
+                self.former_clone_disks.append(&mut entry.clone_disks);
+                *entry = kept;
+            }
+        }
+        for (digest, entry) in aside.images {
+            let preferred = self
+                .images
+                .get(&digest)
+                .is_none_or(|kept| !kept.verifies(home, &digest) && entry.verifies(home, &digest));
+            if preferred {
+                self.images.insert(digest, entry);
+            }
+        }
+        self.former_clone_disks.extend(aside.former_clone_disks);
+    }
+}
+
+/// Whether `id` is a home id: 32 hex digits, and so safe in a file name.
+fn home_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// The record could not be read or written: callers refuse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unreadable;
+
+/// The record at `path`; `None` when there is none.
+fn read_at(path: &Path) -> Result<Option<Record>, Unreadable> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(Unreadable),
+    };
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Unreadable)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > LIMIT {
+        return Err(Unreadable);
+    }
+    let record: Record = serde_json::from_slice(&bytes).map_err(|_| Unreadable)?;
+    if record.v == VERSION {
+        Ok(Some(record))
+    } else {
+        Err(Unreadable)
+    }
+}
+
+/// Writes `record` to `path` durably.
+fn write_record(path: &Path, record: &Record) -> Result<(), Unreadable> {
+    let bytes = serde_json::to_vec_pretty(record).map_err(|_| Unreadable)?;
+    write_durably(path, &bytes).map_err(|_| Unreadable)
+}
 
 /// The record file and the locks around it, shared by the provider and the image store.
 #[derive(Debug)]
@@ -309,24 +426,77 @@ impl BaseRecords {
     /// # Errors
     /// [`Unreadable`]: it cannot be read, is too large, does not parse or is of another version.
     pub fn read(&self) -> Result<Record, Unreadable> {
-        let file = match File::open(&self.path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Record::default()),
-            Err(_) => return Err(Unreadable),
+        Ok(read_at(&self.path)?.unwrap_or_default())
+    }
+
+    /// The record set aside for the home `id`.
+    fn aside(&self, id: &str) -> Result<PathBuf, Unreadable> {
+        let stem = self.path.file_stem().and_then(|s| s.to_str());
+        match stem {
+            Some(stem) if home_id(id) => Ok(self.dir().join(format!("{stem}.{id}.json"))),
+            _ => Err(Unreadable),
+        }
+    }
+
+    /// Makes the working record that of the `TART_HOME` at `tart_home`, whose id is `home`,
+    /// `None` when the folder has no id. Run at every start, before anything reads the record. In three durable
+    /// steps, after any of which a crash loses nothing: the record at hand is set aside for its
+    /// own home, the working file is written with this home's, and this home's file aside is
+    /// removed. The `home` field alone says whose the working file is.
+    ///
+    /// A record naming no home is this home's, with what was set aside for it
+    /// (`Record::restore`). Without an id, a
+    /// record that names a home is set aside and then goes on unnamed, as before this field: what
+    /// the folder does not list is forgotten from the working file, and the file aside restores
+    /// it. Pinned by `tests::should_restore_a_homes_record_when_the_home_is_configured_again`,
+    /// `should_lose_nothing_when_a_start_on_another_home_is_cut_at_any_step` and
+    /// `should_keep_a_named_homes_record_when_a_run_cannot_tell_its_home`.
+    ///
+    /// # Errors
+    /// [`Unreadable`]: a record could not be read or written, or names a home by something that
+    /// is no id.
+    pub fn use_home(&self, home: Option<&str>, tart_home: &Path) -> Result<(), Unreadable> {
+        let _writer = lock(&self.write);
+        let mut record = self.read()?;
+        let other = record
+            .home
+            .clone()
+            .filter(|named| Some(named.as_str()) != home);
+        if let Some(other) = &other {
+            write_record(&self.aside(other)?, &record)?;
+        }
+        let Some(home) = home else {
+            if record.home.take().is_some() {
+                write_record(&self.path, &record)?;
+            }
+            return Ok(());
         };
-        let mut bytes = Vec::new();
-        file.take(LIMIT + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| Unreadable)?;
-        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > LIMIT {
-            return Err(Unreadable);
+        let aside = self.aside(home)?;
+        if record.home.as_deref() != Some(home) {
+            let kept = read_at(&aside)?;
+            if other.is_some() {
+                record = kept.unwrap_or_default();
+            } else if let Some(kept) = kept {
+                record.restore(kept, tart_home);
+            }
+            record.home = Some(home.to_owned());
+            write_record(&self.path, &record)?;
         }
-        let record: Record = serde_json::from_slice(&bytes).map_err(|_| Unreadable)?;
-        if record.v == VERSION {
-            Ok(record)
-        } else {
-            Err(Unreadable)
+        match fs::remove_file(&aside) {
+            Ok(()) => File::open(self.dir())
+                .and_then(|dir| dir.sync_all())
+                .map_err(|_| Unreadable),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(Unreadable),
         }
+    }
+
+    /// The record set aside for the home whose id is `home`; `None` when there is none.
+    ///
+    /// # Errors
+    /// [`Unreadable`]: it cannot be read, or `home` is no id.
+    pub fn set_aside(&self, home: &str) -> Result<Option<Record>, Unreadable> {
+        read_at(&self.aside(home)?)
     }
 
     /// Reads the record, applies `change` and writes it back durably, one writer at a time.
@@ -337,8 +507,7 @@ impl BaseRecords {
         let _writer = lock(&self.write);
         let mut record = self.read()?;
         let out = change(&mut record);
-        let bytes = serde_json::to_vec_pretty(&record).map_err(|_| Unreadable)?;
-        write_durably(&self.path, &bytes).map_err(|_| Unreadable)?;
+        write_record(&self.path, &record)?;
         Ok(out)
     }
 
@@ -446,6 +615,7 @@ mod tests {
         assert_eq!(written, Ok(None));
         let expected = Record {
             v: VERSION,
+            home: None,
             bases: BTreeMap::from([("mfb-a".to_owned(), entry())]),
             images: BTreeMap::new(),
             former_clone_disks: BTreeMap::new(),
@@ -473,6 +643,292 @@ mod tests {
             assert_eq!(updated, Err(Unreadable));
             assert_eq!(fs::read(&path).expect("unchanged"), body);
         }
+    }
+
+    const A: &str = "0000000000000000000000000000000a";
+    const B: &str = "0000000000000000000000000000000b";
+    /// A Tart folder that holds no VM.
+    fn nowhere() -> &'static Path {
+        Path::new("/nowhere")
+    }
+
+    fn names(records: &BaseRecords) -> Vec<String> {
+        records.read().expect("read").bases.into_keys().collect()
+    }
+
+    fn add(records: &BaseRecords, name: &str) {
+        records
+            .update(|r| r.put_base(name, entry()))
+            .expect("write");
+    }
+
+    #[test]
+    fn should_restore_a_homes_record_when_the_home_is_configured_again() {
+        // given: a record of an earlier build, then used in home A
+        let dir = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
+        let records = BaseRecords::open(dir.path().join("bases.json"));
+        add(&records, "mfb-a");
+        records.use_home(Some(A), nowhere()).expect("A");
+
+        // when
+        records.use_home(Some(B), nowhere()).expect("B");
+        let in_b = names(&records);
+        add(&records, "mfb-b");
+        records.use_home(Some(A), nowhere()).expect("A again");
+
+        // then
+        assert!(in_b.is_empty(), "{in_b:?}");
+        assert_eq!(names(&records), ["mfb-a"]);
+        assert!(!records.aside(A).expect("a path").exists());
+        assert!(records.aside(B).expect("a path").exists());
+    }
+
+    #[test]
+    fn should_lose_nothing_when_a_start_on_another_home_is_cut_at_any_step() {
+        // given: home B's record aside, the working file home A's
+        let dir = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
+        let records = BaseRecords::open(dir.path().join("bases.json"));
+        records.use_home(Some(B), nowhere()).expect("B");
+        add(&records, "mfb-b");
+        records.use_home(Some(A), nowhere()).expect("A");
+        add(&records, "mfb-a");
+        let of_a = records.read().expect("A's");
+        let of_b = read_at(&records.aside(B).expect("a path"))
+            .expect("read")
+            .expect("B's");
+        // what a start on B leaves when it ends after its first and after its second write
+        let cut = |working: &Record| {
+            write_record(records.path(), working).expect("working");
+            write_record(&records.aside(A).expect("a path"), &of_a).expect("A aside");
+            write_record(&records.aside(B).expect("a path"), &of_b).expect("B aside");
+        };
+
+        for working in [&of_a, &of_b] {
+            // when: the next start is on either home
+            cut(working);
+            records.use_home(Some(B), nowhere()).expect("B");
+            let on_b = names(&records);
+            records.use_home(Some(A), nowhere()).expect("A");
+            let back_on_a = names(&records);
+
+            // then
+            assert_eq!(
+                (on_b, back_on_a),
+                (vec!["mfb-b".to_owned()], vec!["mfb-a".to_owned()])
+            );
+        }
+    }
+
+    #[test]
+    fn should_keep_a_named_homes_record_when_a_run_cannot_tell_its_home() {
+        // given
+        let dir = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
+        let records = BaseRecords::open(dir.path().join("bases.json"));
+        records.use_home(Some(A), nowhere()).expect("A");
+        add(&records, "mfb-a");
+
+        // when: a run in a folder with no id forgets what it does not list, then A again
+        records.use_home(None, nowhere()).expect("no id");
+        let unnamed = records.read().expect("read");
+        records.update(|r| r.forget_base("mfb-a")).expect("write");
+        records.use_home(Some(A), nowhere()).expect("A again");
+
+        // then: the working file went on as it was, unnamed; A's record came back
+        assert_eq!(unnamed.home, None);
+        assert_eq!(unnamed.bases.len(), 1);
+        assert_eq!(names(&records), ["mfb-a"]);
+    }
+
+    /// A record of home A set aside holding `aside`, and a working file naming no home that
+    /// holds `working`, then home A again with the Tart folder `home`.
+    fn restored(
+        records: &BaseRecords,
+        aside: BaseEntry,
+        working: BaseEntry,
+        home: &Path,
+    ) -> Record {
+        records.use_home(Some(A), home).expect("A");
+        records
+            .update(|r| r.put_base("mfb-a", aside))
+            .expect("write");
+        records.use_home(None, home).expect("no id");
+        records
+            .update(|r| r.bases.insert("mfb-a".to_owned(), working))
+            .expect("write");
+        records.use_home(Some(A), home).expect("A again");
+        records.read().expect("read")
+    }
+
+    /// A VM directory `mfb-a` in `home`, and the entry that records it.
+    fn base_in(home: &Path, base_id: &str) -> BaseEntry {
+        let vm = vm_dir(home, "mfb-a");
+        fs::create_dir_all(&vm).expect("the VM");
+        fs::write(vm.join(crate::verify::DISK_FILE), "disk").expect("the disk");
+        BaseEntry {
+            base_id: base_id.to_owned(),
+            vm_file_identity: identity(&vm),
+            ..entry()
+        }
+    }
+
+    #[test]
+    fn should_keep_the_newer_entry_and_every_clone_when_the_base_is_the_same() {
+        // given: set aside while being built with one clone, then finished, given another clone
+        // and quarantined by a run that could not tell the home
+        let dir = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
+        let records = BaseRecords::open(dir.path().join("bases.json"));
+        let clones = |name: &str| BTreeMap::from([(name.to_owned(), None)]);
+        let aside = BaseEntry {
+            state: BaseState::Customizing,
+            clones: clones("mf-a"),
+            ..entry()
+        };
+        let working = BaseEntry {
+            state: BaseState::Quarantined,
+            clones: clones("mf-b"),
+            ..entry()
+        };
+
+        // when
+        let record = restored(&records, aside, working, nowhere());
+
+        // then
+        let base = &record.bases["mfb-a"];
+        assert_eq!(base.state, BaseState::Quarantined);
+        assert_eq!(base.clones.keys().collect::<Vec<_>>(), ["mf-a", "mf-b"]);
+    }
+
+    #[test]
+    fn should_keep_the_base_the_home_holds_when_two_bases_share_a_name() {
+        // given: the home holds the base the working file records, then the one set aside
+        for held_is_working in [true, false] {
+            let dir = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
+            let records = BaseRecords::open(dir.path().join("bases.json"));
+            let held = base_in(dir.path(), "held");
+            let gone = BaseEntry {
+                base_id: "gone".to_owned(),
+                state: BaseState::Quarantined,
+                ..entry()
+            };
+            let (aside, working) = if held_is_working {
+                (gone, held)
+            } else {
+                (held, gone)
+            };
+
+            // when
+            let record = restored(&records, aside, working, dir.path());
+
+            // then
+            let base = &record.bases["mfb-a"];
+            assert_eq!(
+                (base.base_id.as_str(), base.state),
+                ("held", BaseState::Ready),
+                "held is working: {held_is_working}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_keep_the_image_entry_the_cache_matches_when_both_name_it() {
+        // given: a cache entry, the stamps that are its own and two that are not
+        let dir = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
+        let home = dir.path().join("tart");
+        let digest = ImageDigest::sample();
+        let cache = crate::verify::cache_dir(&home, "registry.example/a", &digest);
+        fs::create_dir_all(&cache).expect("the cache entry");
+        for file in ["config.json", "nvram.bin", crate::verify::DISK_FILE] {
+            fs::write(cache.join(file), file).expect("a cache file");
+        }
+        let current =
+            crate::verify::cache_stamps(&home, "registry.example/a", &digest).expect("the stamps");
+        let stale = |size: u64| {
+            let mut files = current;
+            files[0].size = size;
+            files
+        };
+        let image = |files| ImageEntry {
+            source_ref: format!("registry.example/a@{digest}"),
+            files,
+            signature: Signature {
+                policy: SignaturePolicy::DigestOnly,
+                result: SignatureResult::NotChecked,
+            },
+        };
+
+        for (aside, working, expected) in [
+            (current, stale(1), current),
+            (stale(1), current, current),
+            (stale(1), stale(2), stale(2)),
+        ] {
+            let mut record = Record::default();
+            record.images.insert(digest.clone(), image(working));
+            let mut set_aside = Record::default();
+            set_aside.images.insert(digest.clone(), image(aside));
+
+            // when
+            record.restore(set_aside, &home);
+
+            // then
+            assert_eq!(record.images[&digest].files, expected);
+        }
+    }
+
+    #[test]
+    fn should_keep_the_set_aside_base_when_the_home_holds_neither() {
+        // given
+        let dir = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
+        let records = BaseRecords::open(dir.path().join("bases.json"));
+        let named = |base_id: &str| BaseEntry {
+            base_id: base_id.to_owned(),
+            ..entry()
+        };
+
+        // when
+        let record = restored(&records, named("aside"), named("working"), nowhere());
+
+        // then
+        assert_eq!(record.bases["mfb-a"].base_id, "aside");
+    }
+
+    #[test]
+    fn should_take_an_earlier_builds_record_as_this_homes_when_it_names_no_home() {
+        // given: the file as a build before the field left it
+        let dir = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
+        let path = dir.path().join("bases.json");
+        let body = format!(
+            r#"{{"v":1,"bases":{{"mfb-a":{{"base_id":"00","deployment_id":"d",
+            "source_ref":"registry.example/a","source_digest":"{}","tart_version":"2.41.1",
+            "runner_version":"2.330.0","runner_sha256":"5a","build_recipe_version":2,
+            "state":"ready","signature":{{"policy":"digest_only","result":"not_checked"}}}}}}}}"#,
+            ImageDigest::sample()
+        );
+        fs::write(&path, body).expect("write");
+        let records = BaseRecords::open(path);
+
+        // when
+        records.use_home(Some(A), nowhere()).expect("A");
+
+        // then
+        assert_eq!(records.read().expect("read").home.as_deref(), Some(A));
+        assert_eq!(names(&records), ["mfb-a"]);
+    }
+
+    #[test]
+    fn should_refuse_a_record_when_its_home_is_no_id() {
+        // given
+        let dir = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
+        let path = dir.path().join("bases.json");
+        let body: &[u8] = br#"{"v":1,"home":"../elsewhere","bases":{}}"#;
+        fs::write(&path, body).expect("write");
+        let records = BaseRecords::open(path.clone());
+
+        // when
+        let used = records.use_home(Some(A), nowhere());
+
+        // then
+        assert_eq!(used, Err(Unreadable));
+        assert_eq!(fs::read(&path).expect("unchanged"), body);
     }
 
     #[test]

@@ -18,6 +18,7 @@ use std::io::{ErrorKind, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
+use mayfly_domain::ImageDigest;
 use rustix::fs::{Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -400,6 +401,24 @@ fn stamp(path: &Path) -> Option<FileStamp> {
 fn dir_id(dir: &Path) -> Option<FileId> {
     let meta = fs::symlink_metadata(dir).ok()?;
     meta.file_type().is_dir().then(|| file_id(&meta))
+}
+
+/// Tart's OCI cache entry for `digest` under `home`: `cache/OCIs/<repository>/<digest>`.
+#[must_use]
+pub fn cache_dir(home: &Path, repository: &str, digest: &ImageDigest) -> PathBuf {
+    let mut path = home.join("cache").join("OCIs");
+    for part in repository.split('/') {
+        path.push(part);
+    }
+    path.push(digest.as_str());
+    path
+}
+
+/// The stamps of a cache entry's files, never through a symlinked entry.
+#[must_use]
+pub fn cache_stamps(home: &Path, repository: &str, digest: &ImageDigest) -> Option<[FileStamp; 3]> {
+    let print = fingerprint(&cache_dir(home, repository, digest))?;
+    Some([print.config, print.nvram, print.disk])
 }
 
 /// The fingerprint of the VM directory `dir`; `None` when it or a file is missing or a symlink.

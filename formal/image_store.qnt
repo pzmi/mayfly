@@ -87,7 +87,7 @@
  * Not modelled: the disks recorded for a gone base's clones (the adapter's tests alone cover
  * them). Old clones stay listed here after a move, where the data plane of one home would not
  * see them, so the model's eviction is stricter than the code. A move back to a home that has
- * its base is not covered either: the record there was replaced, so the code quarantines it.
+ * its base is not covered here either: each home keeps its own record (`image_homes.qnt`).
  */
 module image_store {
   // ---- constants ----------------------------------------------------------------------------
