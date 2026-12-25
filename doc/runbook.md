@@ -508,7 +508,13 @@ in that step, `false` that it was refused.
 - **`base_not_made`**: `step` is `check` (refused before anything was made: a name, a pin or the pulled
   image does not fit), `look` (Tart did not answer), `clone`, `prove` (the clone's own MAC), `content`,
   `boot`, `launcher` (`base_launcher_refused`, right before it, says more), `install_runner`, `stop`,
-  `record`, `look_again` or `fingerprint`.
+  `record`, `look_again` or `fingerprint`. With `cleanup_step` the half-made base could not be shown to
+  be gone either, so it may still be there (with `check`, one that an earlier try left), and mayfly
+  keeps its record; the next build of the same base, or the next start, tries to remove it again.
+  `cleanup_step` is where that stopped: `list`, `get`, `stop`, `delete` or `list_again` (Tart failed;
+  `cleanup_timed_out` says whether it ran out of time), `identity` (the VM is not the one that was
+  made), `clones` (a VM made from it is still there), `folder` (Tart's folder, or mayfly's epoch floor
+  file in it, does not read) or `record` (mayfly's own list could not be read or written).
 
 ## The log says `image_bases_stale`
 

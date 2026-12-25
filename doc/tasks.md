@@ -444,6 +444,9 @@ ran out nothing said, since the store logged a reason for the launcher alone.
 Accept: a world of real programs has limits no passing test reaches, and the limits of production are
 unchanged; `base_not_made` and `image_not_pulled` name the step and whether a limit ran out; a test
 hangs each step and shows that `Definite` is answered only when the base was seen to be gone.
+As built later (2026-12-25): the same limits ran out in a test over the fake `tart` alone, so every
+world has the patient ones but a test that makes a call hang; `base_not_made` also names the step at
+which the removal of the half-made base stopped (`cleanup_step`, `cleanup_timed_out`).
 
 #### FND-06 Formal toolchain
 Cites: ver §6, D10, D15. `formal/package.json` + lockfile pinning Quint; Apalache pinned with

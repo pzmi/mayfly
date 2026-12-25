@@ -67,10 +67,15 @@ fn should_say_that_no_base_is_there_only_when_that_was_seen() {
         let (world, base, answer, said) = build(&rules);
 
         // then
+        let clean_up = if rules.contains("\"delete\"") {
+            " cleanup_step=delete cleanup_timed_out=true"
+        } else {
+            ""
+        };
         assert_eq!(answer, Err(expected), "{step}: {rules}");
         assert_eq!(
             said,
-            format!("base_not_made base={base} step={step} timed_out=true")
+            format!("base_not_made base={base} step={step} timed_out=true{clean_up}")
         );
         if expected == VmError::Definite {
             assert_eq!(world.exists(base.as_str()), None, "{step}");

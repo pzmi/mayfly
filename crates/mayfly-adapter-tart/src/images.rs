@@ -118,6 +118,34 @@ struct Failed {
     step: &'static str,
     err: VmError,
     timed_out: bool,
+    /// Why what was made could not be shown to be gone, when that failed too.
+    clean_up: Option<NotGone>,
+}
+
+/// The step at which a base's removal stopped, and whether a limit ran out there. The base may
+/// still be there, and its record is kept.
+#[derive(Clone, Copy)]
+struct NotGone {
+    step: &'static str,
+    timed_out: bool,
+}
+
+impl NotGone {
+    /// The removal stopped at `step`, and no limit ran out.
+    const fn at(step: &'static str) -> Self {
+        Self {
+            step,
+            timed_out: false,
+        }
+    }
+
+    /// Tart's call at `step` failed.
+    fn call(step: &'static str, err: &CallError) -> Self {
+        Self {
+            step,
+            timed_out: matches!(err, CallError::TimedOut),
+        }
+    }
 }
 
 impl Failed {
@@ -127,6 +155,7 @@ impl Failed {
             step,
             err,
             timed_out: err == VmError::Ambiguous(Ambiguity::Deadline),
+            clean_up: None,
         }
     }
 
@@ -136,6 +165,21 @@ impl Failed {
             step: "look",
             err: before_effect(err),
             timed_out: matches!(err, CallError::TimedOut),
+            clean_up: None,
+        }
+    }
+
+    /// What was made may still be there: the answer is ambiguous, however definite the failure of
+    /// the step was.
+    fn left(self, clean_up: NotGone) -> Self {
+        let err = match self.err {
+            VmError::Ambiguous(_) => self.err,
+            _ => VmError::Ambiguous(Ambiguity::ProcessLost),
+        };
+        Self {
+            err,
+            clean_up: Some(clean_up),
+            ..self
         }
     }
 }
@@ -461,17 +505,18 @@ impl<M: ManifestSource> TartImageStore<M> {
 
     /// The names Tart lists locally, or `Definite` when the listing is not complete.
     async fn local_names(&self) -> Result<BTreeSet<String>, VmError> {
-        self.tart
-            .list()
-            .await
-            .map(|entries| entries.into_iter().map(|e| e.name).collect())
-            .map_err(|_| VmError::Definite)
+        self.names().await.map_err(|_| VmError::Definite)
+    }
+
+    /// The names Tart lists locally.
+    async fn names(&self) -> Result<BTreeSet<String>, CallError> {
+        let listed = self.tart.list().await?;
+        Ok(listed.into_iter().map(|entry| entry.name).collect())
     }
 
     /// [`Self::local_names`], and whether the listing ran out of time.
     async fn names_read(&self) -> Result<BTreeSet<String>, Failed> {
-        let listed = self.tart.list().await.map_err(|err| Failed::read(&err))?;
-        Ok(listed.into_iter().map(|entry| entry.name).collect())
+        self.names().await.map_err(|err| Failed::read(&err))
     }
 
     /// Whether the record of a base whose VM is not listed may be dropped: the home's epoch
@@ -679,6 +724,7 @@ impl<M: ManifestSource> TartImageStore<M> {
                         step: "launcher",
                         err,
                         timed_out,
+                        clean_up: None,
                     })
             }
             None => Ok(()),
@@ -913,72 +959,75 @@ impl<M: ManifestSource> TartImageStore<M> {
             .await
         {
             Ok(()) => Ok(()),
-            Err(failed) => {
-                let err = if self.retire(name).await {
-                    // a complete listing no longer names it: that it is gone was seen
-                    VmError::Definite
-                } else if matches!(failed.err, VmError::Ambiguous(_)) {
-                    failed.err
-                } else {
-                    VmError::Ambiguous(Ambiguity::ProcessLost)
-                };
-                Err(Failed { err, ..failed })
-            }
+            // a complete listing no longer names it: that it is gone was seen
+            Err(failed) => Err(match self.retire(name).await {
+                Ok(()) => Failed {
+                    err: VmError::Definite,
+                    ..failed
+                },
+                Err(not_gone) => failed.left(not_gone),
+            }),
         }
     }
 
     /// Deletes `name` when its recorded identity holds (stopping it first) and drops its entry,
-    /// or only the entry when Tart no longer lists it. Whether nothing of it is left.
-    async fn retire(&self, name: &str) -> bool {
-        let Some(entry) = self
-            .bases
-            .read()
-            .ok()
-            .and_then(|r| r.bases.get(name).cloned())
-        else {
-            return false;
-        };
-        let Ok(names) = self.local_names().await else {
-            return false;
-        };
+    /// or only the entry when Tart no longer lists it.
+    ///
+    /// # Errors
+    /// Where it stopped: nothing showed that the base is gone.
+    async fn retire(&self, name: &str) -> Result<(), NotGone> {
+        let record = self.bases.read().map_err(|_| NotGone::at("record"))?;
+        let entry = record.bases.get(name).ok_or(NotGone::at("record"))?;
+        let names = self.names().await.map_err(|e| NotGone::call("list", &e))?;
         if names.contains(name) {
             // DeleteAllowed needs no dependents: a recorded clone or unresolved intent Tart still
             // lists keeps the base. Only a Ready base can be cloned from, so a base retired
             // during recovery has none by construction; the check holds the rule here too.
             if entry.clones.keys().any(|clone| names.contains(clone)) {
-                return false;
+                return Err(NotGone::at("clones"));
             }
             let info = match self.tart.get(name).await {
-                Ok(Some(info)) if identity_holds(&entry, &info, self.home(), name) => info,
-                _ => return false,
+                Ok(Some(info)) if identity_holds(entry, &info, self.home(), name) => info,
+                Ok(_) => return Err(NotGone::at("identity")),
+                Err(err) => return Err(NotGone::call("get", &err)),
             };
-            if self
-                .set_state(name, |entry| entry.state = BaseState::Retiring)
-                .is_err()
-            {
-                return false;
-            }
-            if info.running {
-                let _stopped = self.tart.stop(name, self.images.deadlines.halt).await;
-            }
-            let _deleted = self.tart.delete(name).await;
-            let gone = matches!(self.local_names().await, Ok(names) if !names.contains(name));
-            if !gone {
-                return false;
+            self.set_state(name, |entry| entry.state = BaseState::Retiring)
+                .map_err(|_| NotGone::at("record"))?;
+            let stopped = if info.running {
+                self.tart.stop(name, self.images.deadlines.halt).await
+            } else {
+                Ok(())
+            };
+            let deleted = self.tart.delete(name).await;
+            // whatever those two answered, the listing says whether it is gone
+            let names = self
+                .names()
+                .await
+                .map_err(|e| NotGone::call("list_again", &e))?;
+            if names.contains(name) {
+                return Err(match (&stopped, &deleted) {
+                    // Tart then refuses to delete a VM that still runs
+                    (Err(err @ CallError::TimedOut), _) => NotGone::call("stop", err),
+                    (_, Err(err)) => NotGone::call("delete", err),
+                    (_, Ok(())) => NotGone::at("delete"),
+                });
             }
         } else if !self.may_forget().await {
             // nothing was deleted here: a disk lost mid-build lists nothing either, and the
             // half-built VM it holds must keep its record. Pinned by
             // `tests/tart/images.rs::should_keep_a_half_built_bases_record_when_it_vanishes_without_a_floor_file`.
-            return false;
+            return Err(NotGone::at("folder"));
         }
         self.booter.forget_shim(name);
-        self.bases.update(|record| record.forget_base(name)).is_ok()
+        self.bases
+            .update(|record| record.forget_base(name))
+            .map(drop)
+            .map_err(|_| NotGone::at("record"))
     }
 
     /// Recovery by observation of the base `name` from whatever state a crash left it in (ADR
     /// 0087's crash table); the caller holds the base.
-    async fn settle(&self, name: &str) -> Result<(), VmError> {
+    async fn settle(&self, name: &str) -> Result<(), Failed> {
         let record = self.bases.read().map_err(|_| VmError::Definite)?;
         let Some(entry) = record.bases.get(name) else {
             return Ok(());
@@ -1002,15 +1051,15 @@ impl<M: ManifestSource> TartImageStore<M> {
             BaseState::Customizing | BaseState::Verifying | BaseState::Retiring => {
                 if !self.local_names().await?.contains(name) {
                     if !self.may_forget().await {
-                        return Err(VmError::Definite);
+                        return Err(VmError::Definite.into());
                     }
                     let _forgotten = self.bases.update(|record| record.forget_base(name));
                     return Ok(());
                 }
                 let info = match self.tart.get(name).await {
                     Ok(Some(info)) => info,
-                    Ok(None) => return Err(VmError::Definite),
-                    Err(err) => return Err(before_effect(&err)),
+                    Ok(None) => return Err(VmError::Definite.into()),
+                    Err(err) => return Err(before_effect(&err).into()),
                 };
                 if !identity_holds(entry, &info, self.home(), name) {
                     proof::quarantine(&self.bases, name, "identity_changed");
@@ -1018,11 +1067,8 @@ impl<M: ManifestSource> TartImageStore<M> {
                 }
                 // A crash while it was booted leaves it running: `retire` stops it with
                 // `tart stop` (ADR 0037) before it deletes it.
-                if self.retire(name).await {
-                    Ok(())
-                } else {
-                    Err(VmError::Ambiguous(Ambiguity::ProcessLost))
-                }
+                let retired = self.retire(name).await;
+                retired.map_err(|not_gone| Failed::from(VmError::Definite).left(not_gone))
             }
         }
     }
@@ -1044,7 +1090,7 @@ impl<M: ManifestSource> TartImageStore<M> {
         let mut first = Ok(());
         for name in names {
             let _held = self.bases.hold(&name).await;
-            let settled = self.settle(&name).await;
+            let settled = self.settle(&name).await.map_err(|failed| failed.err);
             if first.is_ok() {
                 first = settled;
             }
@@ -1159,6 +1205,8 @@ impl<M: ManifestSource> ImageStore for TartImageStore<M> {
                 base = base.as_str(),
                 step = failed.step,
                 timed_out = failed.timed_out,
+                cleanup_step = failed.clean_up.map(|not_gone| not_gone.step),
+                cleanup_timed_out = failed.clean_up.map(|not_gone| not_gone.timed_out),
                 "base_not_made"
             );
             failed.err
@@ -1169,7 +1217,7 @@ impl<M: ManifestSource> ImageStore for TartImageStore<M> {
         let name = base.as_str();
         let _held = self.bases.hold(name).await;
         let _admitted = self.bases.admit().await;
-        self.settle(name).await?;
+        self.settle(name).await.map_err(|failed| failed.err)?;
         let record = self.bases.read().map_err(|_| VmError::Definite)?;
         let names = self.local_names().await?;
         let Some(entry) = record.bases.get(name) else {
