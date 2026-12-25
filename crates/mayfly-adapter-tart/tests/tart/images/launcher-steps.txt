@@ -1,0 +1,11 @@
+/usr/bin/id -u
+/usr/bin/id -g
+{unless root}/usr/bin/id -u
+{sudo}/bin/mkdir -p /usr/local/libexec/mayfly
+{sudo}{test} ! -d /usr/local/libexec/mayfly/launcher
+{sudo}/bin/rm -f /usr/local/libexec/mayfly/launcher.new
+-i {sudo}/bin/dd of=/usr/local/libexec/mayfly/launcher.new
+{sudo}{chown} 0:0 /usr/local/libexec/mayfly /usr/local/libexec/mayfly/launcher.new
+{sudo}/bin/chmod 0755 /usr/local/libexec/mayfly /usr/local/libexec/mayfly/launcher.new
+{sudo}/bin/mv -f /usr/local/libexec/mayfly/launcher.new /usr/local/libexec/mayfly/launcher
+{sudo}/usr/local/libexec/mayfly/launcher setup {uid} {gid}

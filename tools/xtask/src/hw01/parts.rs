@@ -107,8 +107,10 @@ impl Part {
             },
             Self::Linux => About {
                 does: "pulls the Linux image, clones, starts, stops and deletes VMs of it, runs \
-                       commands in them, and pushes one to a registry on 127.0.0.1",
-                makes: "VMs, images and the registry's files in the run's folder",
+                       commands in them, puts mayfly's launcher into one, and pushes one to a \
+                       registry on 127.0.0.1",
+                makes: "VMs, images, the launchers and the registry's files in the run's folder; \
+                        builds the launchers in this checkout's target/",
                 images: (true, false),
                 also: RUNNER,
                 asks: NOTHING,
@@ -132,9 +134,10 @@ impl Part {
                 measured: None,
             },
             Self::Macos => About {
-                does: "pulls the macOS image, starts up to three VMs of it at once and installs a \
-                       runner in one",
-                makes: "VMs and the image in the run's folder",
+                does: "pulls the macOS image, starts up to three VMs of it at once and puts \
+                       mayfly's launcher and a runner into one",
+                makes: "VMs, the image and the launchers in the run's folder; builds the launchers \
+                        in this checkout's target/",
                 images: (false, true),
                 also: RUNNER,
                 asks: NOTHING,
@@ -151,6 +154,11 @@ impl Part {
                 measured: None,
             },
         }
+    }
+
+    /// Whether it puts mayfly's launcher into a guest, and so builds it first.
+    pub fn builds_launchers(self) -> bool {
+        matches!(self, Self::Linux | Self::Contracts | Self::Macos)
     }
 
     /// The images it pulls: Linux, macOS.
@@ -291,6 +299,14 @@ pub fn plan(
             gigabytes(bytes)
         );
     }
+    let least = least_bytes(parts, pins, kept);
+    if least > 0 {
+        let _infallible = writeln!(
+            out,
+            "They need more than {} of disk while they run; how much more is not measured.",
+            gigabytes(least)
+        );
+    }
     if let Some(folder) = keep_in.or(kept.map(|kept| kept.folder.as_path())) {
         let _infallible = writeln!(
             out,
@@ -303,6 +319,12 @@ pub fn plan(
              `--keep-downloads` keeps them, in a folder of their own in your home folder.\n",
         );
     }
+    let _infallible = writeln!(
+        out,
+        "The run stops and cleans up when less than {} of disk would stay free.\nThis Mac is kept \
+         awake until the run ends (`caffeinate`).",
+        gigabytes(super::disk::RESERVE)
+    );
     out.push_str(
         "Everything else these parts make is deleted at the end, or after Ctrl-C. Your own Tart \
          folder is not used.\nNothing is sent anywhere: the run ends in one report file, which you \
@@ -311,19 +333,41 @@ pub fn plan(
     out
 }
 
-/// Why `parts` cannot fit in `free` bytes: less than their images' download alone, the one size
-/// known beforehand.
+/// The least disk `parts` take at once: each image as pulled, once more in the run's registry, and
+/// once more in the home of a contract's world, each counted as large as its download, the one size
+/// known beforehand. Unpacked an image is larger, how much is not measured.
+fn least_bytes(parts: &[Part], pins: &Pins, kept: Option<&Kept>) -> u64 {
+    let has = |part| parts.contains(&part);
+    let copies = |pushed: bool| u64::from(pushed) + u64::from(has(Part::Contracts) && pushed);
+    let linux = copies(has(Part::Linux) || has(Part::Contracts));
+    let macos = copies(has(Part::Macos) && has(Part::Contracts));
+    download_bytes(parts, pins, kept)
+        .saturating_add(pins.linux.size_bytes.saturating_mul(linux))
+        .saturating_add(pins.macos.size_bytes.saturating_mul(macos))
+}
+
+/// Why `parts` cannot fit in `free` bytes: less than the least they take and the `reserve` that stays
+/// free. Pinned by
+/// `tests::should_refuse_to_start_when_the_images_do_not_fit`.
 ///
 /// # Errors
 /// They cannot.
-pub fn fits(parts: &[Part], pins: &Pins, free: u64, kept: Option<&Kept>) -> Result<(), String> {
-    let bytes = download_bytes(parts, pins, kept);
-    if bytes == 0 || bytes < free {
+pub fn fits(
+    parts: &[Part],
+    pins: &Pins,
+    free: u64,
+    reserve: u64,
+    kept: Option<&Kept>,
+) -> Result<(), String> {
+    let bytes = least_bytes(parts, pins, kept);
+    if bytes.saturating_add(reserve) <= free {
         return Ok(());
     }
     Err(format!(
-        "these parts download {} and {} are free: make room and start again",
+        "these parts need at least {} of disk, beside {} that stay free, and {} are free: make room \
+         and start again",
         gigabytes(bytes),
+        gigabytes(reserve),
         gigabytes(free)
     ))
 }
@@ -354,6 +398,7 @@ pub fn confirmed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hw01::disk::RESERVE;
     use crate::hw01::pins::Runner;
 
     fn pins() -> Pins {
@@ -413,6 +458,11 @@ mod tests {
         assert!(short.contains("asks for   macOS may ask"), "{short}");
         assert!(!short.contains("the Linux image"), "{short}");
         assert!(short.contains("Free disk space: 100.0 GB."), "{short}");
+        assert!(short.contains("This Mac is kept awake until"), "{short}");
+        assert!(
+            short.contains("stops and cleans up when less than 10.0 GB"),
+            "{short}"
+        );
         assert!(long.contains("the Linux image, 3.1 GB"), "{long}");
         assert!(
             long.contains("download 28.5 GB of images, once for all"),
@@ -441,14 +491,39 @@ mod tests {
         let free = 4_000_000_000;
 
         // when
-        let linux = fits(&[Part::Linux, Part::Contracts], &pins(), free, None);
-        let macos = fits(&[Part::Macos], &pins(), free, None);
-        let nothing = fits(&[Part::Host], &pins(), 0, None);
+        let service = fits(&[Part::Service], &pins(), free, 0, None);
+        // pulled, in the registry and in a world's home
+        let linux = fits(
+            &[Part::Linux, Part::Contracts],
+            &pins(),
+            19_200_000_000,
+            RESERVE,
+            None,
+        );
+        let tight = fits(
+            &[Part::Linux, Part::Contracts],
+            &pins(),
+            19_100_000_000,
+            RESERVE,
+            None,
+        );
+        let macos = fits(&[Part::Macos], &pins(), free, 0, None);
+        let both = fits(
+            &[Part::Contracts, Part::Macos],
+            &pins(),
+            85_000_000_000,
+            0,
+            None,
+        );
+        let host =
+            [RESERVE, RESERVE - 1].map(|free| fits(&[Part::Host], &pins(), free, RESERVE, None));
 
         // then
-        assert_eq!(linux, Ok(()));
+        assert_eq!((service, linux), (Ok(()), Ok(())));
+        assert!(tight.is_err_and(|e| e.contains("at least 9.2 GB")));
+        assert!(both.is_err_and(|e| e.contains("at least 85.5 GB")));
         assert!(macos.is_err_and(|e| e.contains("25.5 GB") && e.contains("4.0 GB")));
-        assert_eq!(nothing, Ok(()));
+        assert_eq!(host.map(|fits| fits.is_ok()), [true, false]);
     }
 
     #[test]

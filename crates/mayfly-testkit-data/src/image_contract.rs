@@ -12,7 +12,7 @@
 //! or given a new instance id behind the store's back, and a restart over the same host.
 //!
 //! **No case relies on time.** A slow fetch is the world's to make (a delay fault, a yield); the
-//! suite only bounds a whole case ([`CASE_BOUND`]). [`check_image_store_contract`] returns a
+//! suite only bounds a whole case ([`ImageWorld::case_bound`]). [`check_image_store_contract`] returns a
 //! report of failed cases: the suite's own tests show the broken stores of ver §5 failing exactly
 //! the cases that exist to catch them (`TagPullStore`: IC-01, IC-02; `BaseEvictingStore`: IC-10;
 //! `NameEvictingStore`: IC-11, IC-12; `GuessingSizeStore` and
@@ -33,7 +33,7 @@ use mayfly_testkit_shared::poll::within;
 use crate::images::{MemoryImages, REPOSITORY, RUNNER, base_for, digest_of, disk_bytes};
 use crate::provider_contract::vm;
 
-/// The longest a whole case may take before it is reported as hung.
+/// The longest a whole case may take before it is reported as hung, over a fake.
 pub const CASE_BOUND: Duration = Duration::from_secs(120);
 
 /// A store and what a case needs around it.
@@ -43,6 +43,13 @@ pub trait ImageWorld {
 
     /// The store as it is now.
     fn store(&self) -> &Self::Store;
+
+    /// The longest one case may take before it is reported as hung: [`CASE_BOUND`], unless the world
+    /// needs longer, as one on real VMs does. Pinned by
+    /// `should_end_a_case_at_the_worlds_own_bound_when_a_store_never_answers`.
+    fn case_bound(&self) -> Duration {
+        CASE_BOUND
+    }
 
     /// Replaces the store (and the provider beside it) with new ones over the same host and
     /// record, nothing remembered in memory, as a restarted daemon builds them.
@@ -298,9 +305,10 @@ pub fn check_case<W: ImageWorld>(make: &dyn Fn() -> W, case: ImageCase) -> Check
         .build()
         .map_err(|e| format!("the case's runtime did not build: {e}"))?;
     let mut world = make();
+    let bound = world.case_bound();
     runtime.block_on(async {
         within(
-            CASE_BOUND,
+            bound,
             "the case: a store future never completed",
             Box::pin(run_case(&mut world, case)),
         )
@@ -745,6 +753,7 @@ pub struct MemoryWorld<S = MemoryImages> {
     images: MemoryImages,
     store: S,
     wrap: fn(MemoryImages) -> S,
+    bound: Duration,
 }
 
 impl MemoryWorld {
@@ -770,7 +779,14 @@ impl<S> MemoryWorld<S> {
             store: wrap(images.clone()),
             images,
             wrap,
+            bound: CASE_BOUND,
         }
+    }
+
+    /// The same world, its cases ended after `bound`.
+    #[must_use]
+    pub fn bounded(self, bound: Duration) -> Self {
+        Self { bound, ..self }
     }
 }
 
@@ -779,6 +795,10 @@ impl<S: ImageStore> ImageWorld for MemoryWorld<S> {
 
     fn store(&self) -> &S {
         &self.store
+    }
+
+    fn case_bound(&self) -> Duration {
+        self.bound
     }
 
     fn restart(&mut self) {

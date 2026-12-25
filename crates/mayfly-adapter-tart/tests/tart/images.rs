@@ -11,6 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use mayfly_adapter_tart::bases::{BaseEntry, BaseState, RECIPE_VERSION};
@@ -22,8 +23,8 @@ use mayfly_adapter_tart::verify::{
     UNCOMPRESSED_SIZE, UnsafeLayout, sha256_hex,
 };
 use mayfly_adapter_tart::{
-    ConfigError, FetchError, GuestLauncher, ImageConfig, ImageDeadlines, ManifestSource,
-    RunnerPlatform, TartImageStore, TartProvider,
+    BaseRecords, ConfigError, FetchError, GuestLauncher, ImageConfig, ImageDeadlines,
+    ManifestSource, RunnerPlatform, TartConfig, TartImageStore, TartProvider,
 };
 use mayfly_data::{BaseName, GuestOs, ImageStore, VmError, VmProvider};
 use mayfly_domain::{ImageDigest, OwnedVmName};
@@ -37,6 +38,7 @@ use crate::support::{Fake, LinkedDir};
 mod inject;
 #[cfg(target_os = "linux")]
 pub mod real;
+mod witness;
 
 /// The pinned checksum of [`RUNNER`]'s linux-arm64 package (synthetic); [`RUNNER_SHA256`] is
 /// its osx-arm64 one.
@@ -172,10 +174,19 @@ impl ImageTartWorld {
 
     fn build_with(fake: &Fake, images: ImageConfig) -> (Store, TartProvider) {
         let records = fake.records();
+        Self::build_over(&fake.config(), records, fake, images)
+    }
+
+    fn build_over(
+        config: &TartConfig,
+        records: Arc<BaseRecords>,
+        fake: &Fake,
+        images: ImageConfig,
+    ) -> (Store, TartProvider) {
         let source = RegistryDir { home: fake.home() };
-        let store = TartImageStore::new(fake.config(), images, records.clone(), source)
+        let store = TartImageStore::new(config.clone(), images, records.clone(), source)
             .expect("a valid image configuration");
-        let provider = TartProvider::new(fake.config(), records);
+        let provider = TartProvider::new(config.clone(), records);
         (store, provider)
     }
 

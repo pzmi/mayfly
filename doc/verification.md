@@ -64,9 +64,12 @@ Rules across levels:
    production functions. A fake is never looser than production (§5).
 3. **Isolation.** Tempdirs per test, port 0, a fresh SQLite file per test, a fresh fake-tart state
    directory per test. No test reads another's state or a fixed path.
-4. **nextest.** Profiles `default`, `ci` (no fail-fast, JUnit) and `serial`; `retries = 0` in
-   every profile; slow-timeout 30 s, terminated after four periods. Tests that start the daemon or
-   fake binaries share a test group (`processes`) bounded to the lane's parallelism, two.
+4. **nextest.** Profiles `default`, `ci` (no fail-fast, JUnit), `serial` and `hardware`;
+   `retries = 0` in every profile. A test is reported slow after 30 s and terminated after four such
+   periods, 120 s, in the first three. `hardware` is only for the suites on real Tart and a real
+   Mac's Keychain, one test each for a whole contract: they end after seven hours, and each of
+   their cases at a bound its world gives. Tests that start the daemon or fake binaries share a test
+   group (`processes`) bounded to the lane's parallelism, two.
 5. **Nothing skips.** A test that cannot run its environment fails. The real-Tart and live-GitHub
    tests live in their own test binaries selected only by the hardware lane; run without their
    environment they fail, never pass empty.

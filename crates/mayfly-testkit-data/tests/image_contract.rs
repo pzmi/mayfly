@@ -2,8 +2,14 @@
 //! each deliberately broken store of ver §5 fails exactly the cases that exist to catch it.
 
 use std::collections::BTreeSet;
+use std::future::pending;
+use std::time::Duration;
 
-use mayfly_testkit_data::image_contract::{ImageCase, MemoryWorld, check_image_store_contract};
+use mayfly_data::{BaseName, ImageListing, ImageStore, VmError};
+use mayfly_domain::ImageDigest;
+use mayfly_testkit_data::image_contract::{
+    ImageCase, MemoryWorld, check_case, check_image_store_contract,
+};
 use mayfly_testkit_data::{
     BaseEvictingStore, GuessingSizeStore, InPlaceStore, NameEvictingStore, NoLauncherStore,
     StickyBaseStore, TagPullStore, TrustingMeasureStore,
@@ -150,4 +156,46 @@ fn should_fail_the_upgrade_case_when_a_store_rebuilds_a_stale_base_in_place() {
         BTreeSet::from([ImageCase::OlderLauncherStillServes]),
         "{report}"
     );
+}
+
+/// Never answers.
+struct SilentStore;
+
+impl ImageStore for SilentStore {
+    async fn list(&self) -> Result<ImageListing, VmError> {
+        pending().await
+    }
+
+    async fn measure(&self, _digest: &ImageDigest) -> Result<u64, VmError> {
+        pending().await
+    }
+
+    async fn pull(&self, _digest: &ImageDigest) -> Result<(), VmError> {
+        pending().await
+    }
+
+    async fn materialise(
+        &self,
+        _digest: &ImageDigest,
+        _base: &BaseName,
+        _runner: &str,
+    ) -> Result<(), VmError> {
+        pending().await
+    }
+
+    async fn evict(&self, _base: &BaseName) -> Result<(), VmError> {
+        pending().await
+    }
+}
+
+#[test]
+fn should_end_a_case_at_the_worlds_own_bound_when_a_store_never_answers() {
+    // given
+    let make = || MemoryWorld::wrapped(|_| SilentStore).bounded(Duration::from_millis(3));
+
+    // when
+    let outcome = check_case(&make, ImageCase::PullByDigest);
+
+    // then
+    assert!(outcome.is_err_and(|why| why.contains("timed out after 3ms")));
 }

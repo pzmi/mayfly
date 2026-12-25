@@ -9,12 +9,17 @@
 //! environments (VP-16) are the fake-tart run's: real Tart cannot be made to hang on cue, and it
 //! keeps no record of its environment. Signals to `tart run` are read from the shims' `exit.json`
 //! (a run a signal ended says which).
+//!
+//! A case that fails, or whose world panics, prints a line `hw01-case <id> fail <JSON array>` that
+//! says why (`witness::case`), and the others go on. Every call of Tart ends: the adapter's at its own
+//! deadlines, this file's at [`CALL`]; a case at [`CASE`], the suite at the `hardware` profile's limit
+//! (`.config/nextest.toml`). None of them has been measured on a Mac.
 
 #![cfg(all(target_os = "macos", feature = "real-tart"))]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,6 +36,16 @@ use mayfly_testkit_data::Op;
 use mayfly_testkit_data::provider_contract::{
     ListingFault, ProviderCase, ProviderWorld, check_case,
 };
+
+#[path = "tart/witness.rs"]
+mod witness;
+
+/// How long one call of Tart by this file may take.
+const CALL: Duration = Duration::from_secs(600);
+
+/// How long one case may take: longer than all its steps' own deadlines, so that those say which
+/// step it was.
+const CASE: Duration = Duration::from_secs(3600);
 
 fn home() -> PathBuf {
     let home = std::env::var_os("MAYFLY_REAL_TART_HOME")
@@ -61,25 +76,28 @@ fn sibling(name: &str) -> PathBuf {
 
 struct RealTart {
     shims: tempfile::TempDir,
+    /// The wrapper that logs what the adapter asks of Tart.
+    tart: PathBuf,
     records: Arc<BaseRecords>,
     provider: TartProvider,
 }
 
 impl RealTart {
-    fn new() -> Self {
+    fn new(tart: &Path) -> Self {
         let shims = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
         let records = Arc::new(BaseRecords::open(shims.path().join("state/bases.json")));
-        let provider = TartProvider::new(Self::config(shims.path()), Arc::clone(&records));
+        let provider = TartProvider::new(Self::config(tart, shims.path()), Arc::clone(&records));
         Self {
             shims,
+            tart: tart.to_owned(),
             records,
             provider,
         }
     }
 
-    fn config(shims: &Path) -> TartConfig {
+    fn config(tart: &Path, shims: &Path) -> TartConfig {
         TartConfig {
-            tart: on_path("tart"),
+            tart: tart.to_owned(),
             tart_home: home(),
             shims: shims.to_path_buf(),
             shim: ShimProgram {
@@ -95,31 +113,41 @@ impl RealTart {
         }
     }
 
-    fn tart(&self, args: &[&str]) -> std::process::Output {
-        Command::new(on_path("tart"))
+    /// Real Tart, without the wrapper's log.
+    fn ask(&self, args: &[&str]) -> Result<Output, String> {
+        let mut command = Command::new(on_path("tart"));
+        command
             .env_clear()
             .env("TART_HOME", home())
             .env("TART_NO_AUTO_PRUNE", "1")
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .expect("run tart")
+            .args(args);
+        witness::output(&mut command, CALL).map_err(|e| format!("tart {}: {e}", args.join(" ")))
+    }
+
+    /// The same.
+    ///
+    /// # Panics
+    /// It did not end.
+    fn tart(&self, args: &[&str]) -> Output {
+        self.ask(args).unwrap_or_else(|e| panic!("{e}"))
     }
 }
 
 impl Drop for RealTart {
     fn drop(&mut self) {
-        let listed = self.tart(&["list", "--format", "json", "--source", "local"]);
-        let entries: Vec<serde_json::Value> =
-            serde_json::from_slice(&listed.stdout).unwrap_or_default();
+        let listed = self.ask(&["list", "--format", "json", "--source", "local"]);
+        let entries: Vec<serde_json::Value> = listed
+            .ok()
+            .and_then(|listed| serde_json::from_slice(&listed.stdout).ok())
+            .unwrap_or_default();
         for name in entries.iter().filter_map(|e| e["Name"].as_str()) {
             if name.starts_with("mf-")
                 || name.ends_with("-copy")
                 || name == "foreign-vm"
                 || name == "mfb-stray"
             {
-                let _stopped = self.tart(&["stop", name, "--timeout", "30"]);
-                let _deleted = self.tart(&["delete", name]);
+                let _stopped = self.ask(&["stop", name, "--timeout", "30"]);
+                let _deleted = self.ask(&["delete", name]);
             }
         }
     }
@@ -132,16 +160,21 @@ impl ProviderWorld for RealTart {
         &self.provider
     }
 
+    fn case_bound(&self) -> Duration {
+        CASE
+    }
+
     fn restart(&mut self) {
-        self.provider =
-            TartProvider::new(Self::config(self.shims.path()), Arc::clone(&self.records));
+        let config = Self::config(&self.tart, self.shims.path());
+        self.provider = TartProvider::new(config, Arc::clone(&self.records));
     }
 
     fn seed_base(&self, base: &BaseName) {
         let got = self.tart(&["get", base.as_str(), "--format", "json"]);
         assert!(
             got.status.success(),
-            "the hardware lane prepares the base {base}"
+            "the hardware lane prepares the base {base}: {}",
+            witness::told(&got)
         );
         let info: serde_json::Value = serde_json::from_slice(&got.stdout).expect("get json");
         let mac = info["MACAddress"]
@@ -178,7 +211,12 @@ impl ProviderWorld for RealTart {
     }
 
     fn seed_foreign(&self, name: &str) {
-        assert!(self.tart(&["clone", "mfb-contract", name]).status.success());
+        let made = self.tart(&["clone", "mfb-contract", name]);
+        assert!(
+            made.status.success(),
+            "tart clone {name}: {}",
+            witness::told(&made)
+        );
     }
 
     fn exists(&self, name: &str) -> Option<bool> {
@@ -234,17 +272,19 @@ const ON_REAL_TART: [ProviderCase; 14] = [
 #[test]
 fn should_pass_the_vm_provider_contract_when_tart_is_real() {
     // given
-    let make = RealTart::new;
+    let dir = mayfly_testkit_shared::world::private_tempdir().expect("tempdir");
 
     // when
-    let failures: Vec<String> = ON_REAL_TART
-        .iter()
-        .filter_map(|case| {
-            check_case(&make, *case)
-                .err()
-                .map(|why| format!("{case}: {why}"))
-        })
-        .collect();
+    let mut failures = Vec::new();
+    for case in ON_REAL_TART {
+        let log = dir.path().join(format!("{}.log", case.id()));
+        let tart = dir.path().join(format!("{}-tart", case.id()));
+        witness::tart(&tart, &on_path("tart"), &log);
+        if let Err(said) = witness::case(&log, || check_case(&|| RealTart::new(&tart), case)) {
+            witness::verdict(case.id(), "fail", &said);
+            failures.push(format!("{case}: {}", said[0]));
+        }
+    }
 
     // then
     assert!(failures.is_empty(), "{failures:#?}");

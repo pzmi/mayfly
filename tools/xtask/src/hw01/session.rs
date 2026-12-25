@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::child::{self, Call, Finished};
+use crate::child::{self, Call, Finished, Process};
 
 use super::Env;
 use super::disk;
@@ -61,8 +61,17 @@ pub enum Entry {
     Image { reference: String },
     /// A process about to be started.
     Process { id: u32, what: String },
-    /// The pid of a started process.
-    ProcessPid { id: u32, pid: u32 },
+    /// The pid of a started process, and what `ps` showed of it, if it answered.
+    ProcessPid {
+        id: u32,
+        pid: u32,
+        #[serde(default)]
+        seen: Option<Process>,
+    },
+    /// A contract suite about to be ended, or a process below it.
+    Below { process: Process },
+    /// A suite about to be ended, of which `ps` did not say what runs below it.
+    BelowUnknown,
     /// A keychain file about to be created.
     Keychain { path: String },
     /// The user's keychain search list before the run added `added` (its test keychain).
@@ -292,6 +301,9 @@ fn own_homes(run_dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
         })
 }
 
+/// How long the programs of a stopped VM have to end.
+const STOPPED: Duration = Duration::from_secs(5);
+
 /// The file of the keychain a run makes, in its directory.
 pub const KEYCHAIN: &str = "hw01.keychain-db";
 
@@ -330,11 +342,12 @@ fn id_of(run_dir: &Path) -> Result<String, String> {
 }
 
 /// What a run puts into its directory; `security` and Finder add the names after them.
-const CONTENTS: [&str; 11] = [
+const CONTENTS: [&str; 12] = [
     "home",
     "homes",
     "ic",
     "journal",
+    "launchers",
     LOCK,
     "logs",
     "record.jsonl",
@@ -675,7 +688,7 @@ impl<'e> Session<'e> {
         self.current = Some(Current {
             part,
             started: Instant::now(),
-            disk: disk::Watch::start(&self.run_dir),
+            disk: disk::Watch::start(&self.run_dir, Some(self.env.floor.clone())),
         });
         self.save();
     }
@@ -750,6 +763,42 @@ impl<'e> Session<'e> {
     /// runs to its end).
     pub fn interrupted(&self) -> bool {
         !self.cleaning && self.env.interrupt.load(Ordering::SeqCst)
+    }
+
+    /// Why the run ends early.
+    pub fn stopped_by(&self) -> String {
+        self.full_disk()
+            .unwrap_or_else(|| "the run was interrupted".to_owned())
+    }
+
+    /// Says so when the run was ended for the disk's sake.
+    pub fn full_disk(&self) -> Option<String> {
+        let why = self.env.floor.why.get();
+        why.map(|why| format!("the run stopped: {why}"))
+    }
+
+    /// Whether a large step may start that writes at least `bytes`: with the disk's reserve left, or
+    /// the run ends here. Pinned by
+    /// `hw01::tests::should_stop_and_clean_up_when_the_disk_would_get_full`.
+    ///
+    /// # Errors
+    /// Why the run ends.
+    pub fn room(&self, bytes: u64) -> Result<(), String> {
+        if self.env.floor.stops_at(disk::free(&self.run_dir), bytes) {
+            return Err(self.stopped_by());
+        }
+        Ok(())
+    }
+
+    /// As [`Self::room`], for a step that begins without a check of its own.
+    ///
+    /// # Errors
+    /// Why the run ends, or that it does already.
+    pub fn may_run(&self, bytes: u64) -> Result<(), String> {
+        if self.interrupted() {
+            return Err(self.stopped_by());
+        }
+        self.room(bytes)
     }
 
     /// The flag a child's call is cut short by.
@@ -971,6 +1020,13 @@ impl<'e> Session<'e> {
     /// # Errors
     /// The record failed or Tart could not start.
     pub fn pull(&mut self, reference: &str, insecure: bool) -> Result<Finished, String> {
+        let pinned = [&self.pins.linux, &self.pins.macos];
+        // one that an earlier run kept is not downloaded again
+        let size = pinned
+            .iter()
+            .find(|image| image.reference() == reference)
+            .filter(|_| !self.images().contains(&reference.to_owned()));
+        self.room(size.map_or(0, |image| image.size_bytes))?;
         self.note(Entry::Image {
             reference: reference.to_owned(),
         })?;
@@ -1004,7 +1060,8 @@ impl<'e> Session<'e> {
         .map_err(|e| format!("cannot start tart run: {e}"))?;
         let pid = child.id();
         self.children.insert(id, child);
-        self.note(Entry::ProcessPid { id, pid })?;
+        let seen = child::seen(&self.env.ps, pid);
+        self.note(Entry::ProcessPid { id, pid, seen })?;
         let started = Instant::now();
         loop {
             if let Ok(Some((_, true))) = self.inspect(name) {
@@ -1113,13 +1170,62 @@ impl<'e> Session<'e> {
     /// # Errors
     /// The program could not start.
     pub fn run(&self, call: &Call) -> Result<Finished, String> {
+        if !self.cleaning {
+            self.room(0)?;
+        }
         child::run(call, self.flag())
             .map_err(|e| format!("cannot run {}: {e}", call.program.display()))
     }
 
+    /// As [`Self::run`], for a contract suite: before it is asked to end, the record gets every
+    /// process below it, so that a later cleanup knows them, also when a second Ctrl-C ends this
+    /// program meanwhile. Pinned by
+    /// `hw01::tests::should_finish_the_job_when_a_second_ctrl_c_ended_the_run_that_ended_a_suite`.
+    ///
+    /// # Errors
+    /// The program could not start.
+    pub fn run_suite(&mut self, call: &Call) -> Result<Finished, String> {
+        self.room(0)?;
+        let env = self.env;
+        let mut call = call.clone();
+        call.ps.clone_from(&env.ps);
+        let done = child::run_noting(&call, &env.interrupt, &mut |below| self.note_below(below))
+            .map_err(|e| format!("cannot run {}: {e}", call.program.display()))?;
+        for process in &done.survivors {
+            self.env.tell(&format!(
+                "process {} did not end with it, the cleanup looks again: {}",
+                process.pid, process.command
+            ));
+        }
+        Ok(done)
+    }
+
+    fn note_below(&mut self, below: Option<&[Process]>) {
+        let entries = below.map_or_else(
+            || vec![Entry::BelowUnknown],
+            |below| {
+                let entry = |process: &Process| Entry::Below {
+                    process: process.clone(),
+                };
+                below.iter().map(entry).collect()
+            },
+        );
+        for entry in entries {
+            if let Err(why) = self.note(entry.clone()) {
+                self.env.tell(&why);
+                // this run's own cleanup still knows it
+                self.record.push(entry);
+            }
+        }
+        self.step("end-suite");
+    }
+
     /// The local VMs Tart lists in `home` (the run's own, or one of its contract worlds'), by
     /// name, and whether each runs.
-    fn listed_in(&self, home: &Path) -> Vec<(String, bool)> {
+    ///
+    /// # Errors
+    /// Tart did not say.
+    fn listed_in(&self, home: &Path) -> Result<Vec<(String, bool)>, String> {
         let mut call = Call::new(
             &self.env.tart,
             &["list", "--format", "json", "--source", "local"],
@@ -1127,19 +1233,82 @@ impl<'e> Session<'e> {
             SHORT,
         );
         call.cwd = Some(self.tart_dir());
-        child::run(&call, self.flag())
-            .ok()
-            .and_then(|d| json(&d))
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|e| {
-                Some((
-                    e["Name"].as_str()?.to_owned(),
-                    e["Running"] == Value::Bool(true),
-                ))
+        let done = child::run(&call, self.flag()).map_err(|e| e.to_string())?;
+        let listed = done.ok().then(|| json(&done)).flatten();
+        let listed = listed.as_ref().and_then(Value::as_array);
+        listed
+            .and_then(|vms| {
+                vms.iter()
+                    .map(|vm| Some((vm["Name"].as_str()?.to_owned(), vm["Running"].as_bool()?)))
+                    .collect()
             })
-            .collect()
+            .ok_or_else(|| format!("tart list: {}", done.summary()))
+    }
+
+    /// `path` as the report names it.
+    fn in_the_run(&self, path: &Path) -> String {
+        let below = path.strip_prefix(&self.run_dir).unwrap_or(path);
+        format!("$RUN/{}", below.display())
+    }
+
+    /// Why the run's folder stays although everything was tried: a VM or a program of the run runs on
+    /// in it, or Tart did not say whether one does. A folder that is deleted under a VM leaves it
+    /// running where nobody finds it. Pinned by
+    /// `hw01::tests::should_keep_the_folder_when_a_home_cannot_be_listed` and
+    /// `hw01::tests::should_know_a_survivor_by_its_start_when_the_record_names_it`.
+    fn still_used(&self, homes: &[PathBuf]) -> Vec<String> {
+        let mut why = Vec::new();
+        for home in homes {
+            let (place, of) = (self.in_the_run(home), home.display());
+            match self.listed_in(home) {
+                Ok(vms) => why.extend(vms.iter().filter(|(_, running)| *running).map(|(vm, _)| {
+                    format!("vm {vm} in {place} still runs: `TART_HOME='{of}' tart stop {vm}`")
+                })),
+                Err(said) => why.push(format!(
+                    "the VMs in {place} could not be listed ({said}): see whether one runs with \
+                     `TART_HOME='{of}' tart list`, and stop it"
+                )),
+            }
+        }
+        let ours: Vec<Process> = (self.record.iter())
+            .filter_map(|entry| match entry {
+                Entry::Below { process } => Some(process.clone()),
+                Entry::ProcessPid { seen, .. } => seen.clone(),
+                _ => None,
+            })
+            .collect();
+        // a program whose VM was just stopped has a moment to end
+        let asked = Instant::now();
+        let mut alive = child::alive(&self.env.ps, &ours);
+        while alive.as_ref().is_some_and(|alive| !alive.is_empty()) && asked.elapsed() < STOPPED {
+            thread::sleep(Duration::from_millis(100));
+            alive = child::alive(&self.env.ps, &ours);
+        }
+        match alive {
+            Some(alive) => why.extend(alive.iter().map(|process| {
+                let (pid, command) = (process.pid, &process.command);
+                if ours.iter().any(|started| child::same(started, process)) {
+                    format!("process {pid} still runs: {command}. End it: `kill {pid}`")
+                } else {
+                    format!(
+                        "process {pid} has the number and the start of one this run started, and is \
+                         now: {command}. It was sent no signal; see whether it is the run's"
+                    )
+                }
+            })),
+            None => why.push(
+                "`ps` does not answer, so whether a program of this run still runs is not known"
+                    .to_owned(),
+            ),
+        }
+        if self.record.contains(&Entry::BelowUnknown) {
+            why.push(
+                "`ps` did not say what a contract suite had started when it was ended: see whether \
+                 a `tart` of it still runs"
+                    .to_owned(),
+            );
+        }
+        why
     }
 
     /// `tart args…` against `home`, one of the run's own homes.
@@ -1205,6 +1374,15 @@ impl<'e> Session<'e> {
                 _ => None,
             })
             .collect();
+        // What outlived a suite may still write into the run's folder.
+        let below: Vec<Process> = entries
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Below { process } => Some(process.clone()),
+                _ => None,
+            })
+            .collect();
+        child::end(&self.env.ps, &below, child::END);
         // Stop each recorded VM that runs, then wait for this run's `tart run` children.
         for name in &vms {
             if let Ok(Some((mac, true))) = self.inspect(name)
@@ -1218,17 +1396,17 @@ impl<'e> Session<'e> {
             self.reap(id, Duration::from_secs(30));
         }
         for entry in &entries {
-            if let Entry::ProcessPid { pid, .. } = entry {
-                let alive = i32::try_from(*pid)
-                    .ok()
-                    .and_then(rustix::process::Pid::from_raw)
-                    .is_some_and(|p| rustix::process::test_kill_process(p).is_ok());
-                if alive {
-                    leftovers.push(format!(
-                        "process {pid}: started by an earlier run of hw01 and still alive; it is \
-                         never killed by pid once that run has ended"
-                    ));
-                }
+            // one that `ps` showed is looked for by more than its number, below
+            if let Entry::ProcessPid {
+                pid, seen: None, ..
+            } = entry
+                && let Some(now) = child::seen(&self.env.ps, *pid)
+            {
+                leftovers.push(format!(
+                    "process {pid} runs: {}. This run started one of that number; whether it is still \
+                     that one is not known",
+                    now.command
+                ));
             }
         }
         for name in &vms {
@@ -1333,6 +1511,7 @@ impl<'e> Session<'e> {
         }
         // What a contract suite left in the run's own homes: the record cannot name it, the
         // home is the run's, so it is stopped and deleted, and reported.
+        let mut homes = Vec::new();
         if self.checked_home().is_ok() {
             let (worlds, foreign) = own_homes(&self.run_dir);
             leftovers.extend(foreign.iter().map(|place| {
@@ -1341,20 +1520,22 @@ impl<'e> Session<'e> {
                     place.display()
                 )
             }));
-            for home in std::iter::once(self.home.clone()).chain(worlds) {
-                for (name, running) in self.listed_in(&home) {
+            homes.extend(std::iter::once(self.home.clone()).chain(worlds));
+            for home in &homes {
+                // a home that is not listed is said below
+                for (name, running) in self.listed_in(home).unwrap_or_default() {
                     if running {
-                        let _stopped = self.tart_in(&home, &["stop", &name, "--timeout", "30"]);
+                        let _stopped = self.tart_in(home, &["stop", &name, "--timeout", "30"]);
                     }
-                    let deleted = self.tart_in(&home, &["delete", &name]);
-                    let place = home
-                        .strip_prefix(&self.run_dir)
-                        .unwrap_or(&home)
-                        .display()
-                        .to_string();
+                    let deleted = self.tart_in(home, &["delete", &name]);
+                    let place = self.in_the_run(home);
                     leftovers.push(format!(
-                        "vm {name} in $RUN/{place}: not in the record (a contract suite left it); {}",
-                        if deleted { "stopped and deleted" } else { "could not be deleted" }
+                        "vm {name} in {place}: not in the record (a contract suite left it); {}",
+                        if deleted {
+                            "stopped and deleted"
+                        } else {
+                            "could not be deleted"
+                        }
                     ));
                 }
             }
@@ -1364,6 +1545,27 @@ impl<'e> Session<'e> {
         if attached {
             leftovers.push(format!(
                 "run directory {}: it stays while its disk image is attached",
+                self.run_dir.display()
+            ));
+            return leftovers;
+        }
+        let used = self.still_used(&homes);
+        if !used.is_empty() {
+            leftovers.extend(used);
+            // a service that is still there would start its VM again
+            let service = |e: &Entry| matches!(e, Entry::LaunchDaemon { plist, .. } if Path::new(plist).exists());
+            let way_out = if entries.iter().any(service) {
+                String::new()
+            } else {
+                format!(
+                    ". If that still does not work after a restart of the Mac, nothing of this run \
+                     runs any more: delete the folder {}",
+                    quoted(&self.run_dir)
+                )
+            };
+            leftovers.push(format!(
+                "run directory {}: it stays until that is done; then `cargo xtask hw01 --cleanup`\
+                 {way_out}",
                 self.run_dir.display()
             ));
             return leftovers;
@@ -1382,21 +1584,23 @@ impl<'e> Session<'e> {
         leftovers
     }
 
+    /// The images Tart lists in the run's home; none when it does not answer.
+    fn images(&self) -> Vec<String> {
+        let listed = self.tart(&["list", "--source", "oci", "--format", "json"], SHORT);
+        let listed = listed.ok().and_then(|done| json(&done));
+        let images = listed.as_ref().and_then(Value::as_array);
+        let names = images.into_iter().flatten().map(|image| &image["Name"]);
+        names.filter_map(Value::as_str).map(str::to_owned).collect()
+    }
+
     /// The record's entries of the images `images.toml` pins, each once, as far as Tart still lists
     /// them.
     fn pinned_images(&self) -> Vec<Entry> {
-        let listed = self
-            .tart(&["list", "--source", "oci", "--format", "json"], SHORT)
-            .ok()
-            .and_then(|done| json(&done))
-            .unwrap_or(Value::Null);
-        let has = |reference: &str| {
-            (listed.as_array().into_iter().flatten()).any(|image| image["Name"] == reference)
-        };
+        let listed = self.images();
         [&self.pins.linux, &self.pins.macos]
             .map(super::pins::Image::reference)
             .into_iter()
-            .filter(|reference| has(reference))
+            .filter(|reference| listed.contains(reference))
             .map(|reference| Entry::Image { reference })
             .filter(|entry| self.record.contains(entry))
             .collect()
@@ -1457,6 +1661,7 @@ mod tests {
             stderr: stderr.as_bytes().to_vec(),
             timed_out: false,
             interrupted: false,
+            survivors: Vec::new(),
         }
     }
 

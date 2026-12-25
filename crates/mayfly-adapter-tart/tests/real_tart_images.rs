@@ -1,7 +1,7 @@
 //! The `ImageStore` contract (IC-01..IC-18) against real Tart (DP-07, HW-01): macOS only, with
-//! the `real-tart` feature, run by `cargo xtask hw01` after it has built the contract image (the
-//! pinned Linux image with the test launcher, `tools/hw01/launcher`) and pushed it to the
-//! loopback registry it serves for the run. It names, through the environment:
+//! the `real-tart` feature, run by `cargo xtask hw01` after it has pushed the contract image (the
+//! pinned Linux image, unchanged) to the loopback registry it serves for the run, and built the
+//! launchers the store puts into its bases (ADR 0097). It names, through the environment:
 //!
 //! - `MAYFLY_HW01_IC_ROOT`: a `0700` directory where each case's world makes its own `TART_HOME`,
 //!   shims and record, removed when the world is dropped;
@@ -14,7 +14,9 @@
 //! - `MAYFLY_HW01_RUNNER`, `MAYFLY_HW01_RUNNER_SHA256_LINUX_ARM64`,
 //!   `MAYFLY_HW01_RUNNER_SHA256_OSX_ARM64`: the pinned runner and its packages' checksums, one
 //!   per platform (the osx-arm64 one may be empty);
-//! - `MAYFLY_HW01_PUBLIC_IMAGE`: the pinned public Linux image, `<repository>@<digest>`.
+//! - `MAYFLY_HW01_PUBLIC_IMAGE`: the pinned public Linux image, `<repository>@<digest>`;
+//! - `MAYFLY_HW01_LAUNCHERS` and `MAYFLY_HW01_LAUNCHER_REVISION`: the folder of this checkout's
+//!   launchers, `<platform>/launcher`, and which revision they are.
 //!
 //! **Publishing.** Each `publish(content)` is the contract image with its Tart config's
 //! `memorySize` moved by an amount derived from `content`: a new config blob, a new manifest and
@@ -25,40 +27,104 @@
 //! them. The base's guest selects the runner pin (`ImageConfig::runners`, per platform).
 //!
 //! **What the store fetched** and **what was installed** are read from a log a wrapper around
-//! `tart` keeps (each call's arguments, before it runs Tart); the wrapper also adds `--insecure`
-//! to a pull, because the loopback registry speaks plain HTTP. The store's own manifest source
+//! `tart` keeps (`witness::tart`), which also adds `--insecure` to a pull, because the loopback
+//! registry speaks plain HTTP. The store's own manifest source
 //! reads the registry's directory: `RegistryManifests` speaks HTTPS only, so it is checked
 //! against the public registry instead (`public-manifest-fetch`).
 //!
-//! IC-17 and IC-18 need the launchers mayfly ships, which no build of this test has yet (IMG-01):
-//! they are reported `not_run`.
+//! **The launcher in a base** (IC-17, IC-18) is read without the store: in a clone under a name of
+//! its own, booted, by the guest's checksum program, and deleted. The base itself is never started.
+//! The "other launcher" of IC-18 is the same program with one more byte, under the next revision; no
+//! guest runs it, since the store must leave the base as it is.
 //!
-//! The test prints one line per case, `hw01-case <id> <pass|fail|not_run> <detail>`, which
-//! `hw01` turns into its report, and fails unless every case it ran passed.
+//! The test prints one line per case, `hw01-case <id> <pass|fail|not_run> <JSON array>`, which
+//! `hw01` turns into its report, and fails unless every case it ran passed. A case that fails, or
+//! whose world panics, says why with what the adapter warned of and the last calls of Tart
+//! (`witness::case`), and the others go on.
+//!
+//! **Time.** Every call of Tart ends: the adapter's at its own deadlines, this file's at [`CALL`] or
+//! [`PROBE`]. A case ends at [`CASE`] at the latest, the suite at the `hardware` profile's limit
+//! (`.config/nextest.toml`). None of them has been measured on a Mac.
 
 #![cfg(all(target_os = "macos", feature = "real-tart"))]
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use mayfly_adapter_tart::bases::SignaturePolicy;
+use mayfly_adapter_tart::guest::LAUNCHER;
 use mayfly_adapter_tart::verify::{self, CONFIG_LAYER, sha256_hex};
 use mayfly_adapter_tart::{
-    BaseRecords, Deadlines, FetchError, ImageConfig, ImageDeadlines, ManifestSource,
+    BaseRecords, Deadlines, FetchError, GuestLauncher, ImageConfig, ImageDeadlines, ManifestSource,
     RegistryManifests, RunnerPlatform, ShimProgram, TartConfig, TartImageStore, TartProvider,
 };
 use mayfly_data::{BaseName, GuestOs, VmError, VmProvider};
 use mayfly_domain::{ImageDigest, OwnedVmName};
 use mayfly_testkit_data::image_contract::{ImageCase, ImageWorld, check_case};
+use mayfly_testkit_shared::poll::try_wait_until;
 use serde_json::Value;
+
+#[path = "tart/witness.rs"]
+mod witness;
+#[path = "tart/world.rs"]
+mod world;
 
 /// The repository path of the contract image on the loopback registry.
 const CONTRACT_PATH: &str = "mayfly-contract";
+
+/// The clone a base's launcher is read in.
+const LOOK: &str = "hw01-look";
+
+/// How long a guest may take to boot until its agent answers.
+const BOOT: Duration = Duration::from_secs(600);
+
+/// How long one call of Tart by this file may take: a clone, a `stop` that waits a minute.
+const CALL: Duration = Duration::from_secs(600);
+
+/// How long one try to reach a guest's agent may take: it can hang while the guest boots.
+const PROBE: Duration = Duration::from_secs(30);
+
+/// How long one case may take: longer than the deadlines of IC-18's steps together, the longest: a
+/// base made (a pull of an hour, a launcher, a runner), and its launcher looked at twice, each time
+/// in a clone that is booted, stopped and deleted. So a step's own deadline says which one hung.
+const CASE: Duration = Duration::from_secs(5 * 3600);
+
+/// The launchers of the run, one per platform it built one for. `another` gives other ones, of the
+/// next revision.
+fn launchers(another: bool) -> BTreeMap<RunnerPlatform, GuestLauncher> {
+    let folder = PathBuf::from(var("MAYFLY_HW01_LAUNCHERS"));
+    let revision: u32 = var("MAYFLY_HW01_LAUNCHER_REVISION")
+        .parse()
+        .expect("a revision");
+    [RunnerPlatform::LinuxArm64, RunnerPlatform::OsxArm64]
+        .into_iter()
+        .filter_map(|platform| {
+            let file = folder.join(platform.as_str()).join("launcher");
+            let mut bytes = std::fs::read(file).ok()?;
+            if another {
+                bytes.push(0);
+            }
+            let revision = revision + u32::from(another);
+            Some((platform, GuestLauncher::new(revision, &bytes)))
+        })
+        .collect()
+}
+
+/// A `tart run` of this test, which ends when its VM was stopped; killed only where that failed, and
+/// always reaped.
+struct Running(std::process::Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ended = self.0.kill();
+        let _reaped = self.0.wait();
+    }
+}
 
 /// The runner's pins, one per platform the run has a checksum for.
 fn runner_pins() -> BTreeMap<RunnerPlatform, String> {
@@ -170,37 +236,28 @@ static WORLDS: AtomicU32 = AtomicU32::new(0);
 struct RealImageWorld {
     dir: PathBuf,
     tart: PathBuf,
+    /// What the wrapper logs; beside the world's folder, so that it outlives it.
     log: PathBuf,
     registry: RegistryDir,
     contract: Vec<u8>,
     contract_macos: Option<Vec<u8>>,
     slow: Arc<AtomicBool>,
+    /// Whether mayfly was upgraded to another launcher.
+    upgraded: bool,
     store: TartImageStore<Manifests>,
     provider: TartProvider,
 }
 
 impl RealImageWorld {
-    fn new() -> Self {
+    fn new(log: &Path) -> Self {
         let n = WORLDS.fetch_add(1, Ordering::SeqCst);
         let dir = PathBuf::from(var("MAYFLY_HW01_IC_ROOT")).join(format!("world-{n}"));
         private_dir(&dir);
         for sub in ["home", "shims", "state", "bin"] {
             private_dir(&dir.join(sub));
         }
-        let log = dir.join("tart-calls.log");
         let tart = dir.join("bin").join("tart");
-        let real = on_path("tart");
-        std::fs::write(
-            &tart,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = pull ]; then exec '{}' \"$@\" --insecure; fi\nexec '{}' \"$@\"\n",
-                log.display(),
-                real.display(),
-                real.display()
-            ),
-        )
-        .expect("write the tart wrapper");
-        std::fs::set_permissions(&tart, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        witness::tart(&tart, &on_path("tart"), log);
         let registry = RegistryDir(PathBuf::from(var("MAYFLY_HW01_REGISTRY_DIR")));
         let contract_digest = var("MAYFLY_HW01_CONTRACT")
             .rsplit_once('@')
@@ -212,15 +269,16 @@ impl RealImageWorld {
             std::fs::read(registry.manifest(&digest)).expect("the macOS contract manifest")
         });
         let slow = Arc::new(AtomicBool::new(false));
-        let (store, provider) = Self::build(&dir, &tart, &registry, &slow);
+        let (store, provider) = Self::build(&dir, &tart, &registry, &slow, false);
         Self {
             dir,
             tart,
-            log,
+            log: log.to_owned(),
             registry,
             contract,
             contract_macos,
             slow,
+            upgraded: false,
             store,
             provider,
         }
@@ -249,13 +307,13 @@ impl RealImageWorld {
         tart: &Path,
         registry: &RegistryDir,
         slow: &Arc<AtomicBool>,
+        upgraded: bool,
     ) -> (TartImageStore<Manifests>, TartProvider) {
         let records = Arc::new(BaseRecords::open(dir.join("state").join("bases.json")));
         let images = ImageConfig {
             repository: format!("{}/{CONTRACT_PATH}", var("MAYFLY_HW01_REGISTRY")),
             runners: BTreeMap::from([(var("MAYFLY_HW01_RUNNER"), runner_pins())]),
-            // The contract image brings the test launcher.
-            launchers: BTreeMap::new(),
+            launchers: launchers(upgraded),
             agent_poll: Duration::from_secs(1),
             deployment_id: "hw01-contract".to_owned(),
             signature: SignaturePolicy::DigestOnly,
@@ -282,15 +340,89 @@ impl RealImageWorld {
     }
 
     /// Real Tart against this world's home, without the wrapper's log.
-    fn tart(&self, args: &[&str]) -> std::process::Output {
-        Command::new(on_path("tart"))
+    fn tart_command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(on_path("tart"));
+        command
             .env_clear()
             .env("TART_HOME", self.dir.join("home"))
             .env("TART_NO_AUTO_PRUNE", "1")
-            .args(args)
+            .args(args);
+        command
+    }
+
+    fn tart(&self, args: &[&str]) -> Result<Output, String> {
+        witness::output(&mut self.tart_command(args), CALL)
+            .map_err(|e| format!("tart {}: {e}", args.join(" ")))
+    }
+
+    /// Runs Tart, which must succeed.
+    ///
+    /// # Panics
+    /// With Tart's words, when it does not.
+    fn must(&self, args: &[&str]) {
+        let done = self.tart(args).unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            done.status.success(),
+            "tart {}: {}",
+            args.join(" "),
+            witness::told(&done)
+        );
+    }
+
+    /// The platform of the guest the cases publish: they name a macOS one.
+    fn platform(&self) -> RunnerPlatform {
+        if self.contract_macos.is_some() {
+            RunnerPlatform::OsxArm64
+        } else {
+            RunnerPlatform::LinuxArm64
+        }
+    }
+
+    /// The SHA-256 of the launcher in `vm`, booted for it, as the guest's own program says it.
+    ///
+    /// # Errors
+    /// What Tart said, when a call failed or the guest named no sum.
+    fn launcher_sum(&self, vm: &str) -> Result<String, String> {
+        let mut running = self
+            .tart_command(&["run", vm, "--no-graphics"])
             .stdin(Stdio::null())
-            .output()
-            .expect("run tart")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(Running)
+            .map_err(|e| format!("tart run: {e}"))?;
+        // a guest says that it is up only by answering
+        let up = try_wait_until(BOOT, "the guest's agent answers", || {
+            witness::output(&mut self.tart_command(&["exec", vm, "true"]), PROBE)
+                .is_ok_and(|done| done.status.success())
+        });
+        let sum: &[&str] = match self.platform() {
+            RunnerPlatform::OsxArm64 => &["/usr/bin/shasum", "-a", "256"],
+            RunnerPlatform::LinuxArm64 => &["/usr/bin/sha256sum"],
+        };
+        let said = up
+            .map_err(|e| e.to_string())
+            .and_then(|()| self.tart(&[&["exec", vm], sum, &[LAUNCHER]].concat()));
+        // the VM ends with its `tart run`, which `running` ends where `stop` could not
+        let stopped = self.tart(&["stop", vm, "--timeout", "60"])?;
+        if !stopped.status.success() {
+            return Err(format!("tart stop: {}", witness::told(&stopped)));
+        }
+        let _ended = try_wait_until(CALL, "tart run ends after tart stop", || {
+            running.0.try_wait().is_ok_and(|ended| ended.is_some())
+        });
+        let said = said?;
+        String::from_utf8_lossy(&said.stdout)
+            .split_whitespace()
+            .next()
+            .filter(|_| said.status.success())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                format!(
+                    "the checksum of {LAUNCHER} in the guest: {}",
+                    witness::told(&said)
+                )
+            })
     }
 
     fn calls(&self) -> Vec<Vec<String>> {
@@ -339,15 +471,10 @@ impl RealImageWorld {
 
 impl Drop for RealImageWorld {
     fn drop(&mut self) {
-        // Only this world's own home: stop what runs there, then remove the whole directory.
-        let listed = self.tart(&["list", "--format", "json", "--source", "local"]);
-        let entries: Vec<Value> = serde_json::from_slice(&listed.stdout).unwrap_or_default();
-        for entry in entries.iter().filter(|e| e["Running"] == Value::Bool(true)) {
-            if let Some(name) = entry["Name"].as_str() {
-                let _stopped = self.tart(&["stop", name, "--timeout", "30"]);
-            }
+        // Only this world's own home. A folder that stays is swept, and named, by `hw01`'s cleanup.
+        if let Err(why) = world::remove(&self.dir, |args| self.tart(args)) {
+            eprintln!("{} stays: {why}", self.dir.display());
         }
-        let _removed = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -358,9 +485,18 @@ impl ImageWorld for RealImageWorld {
         &self.store
     }
 
+    fn case_bound(&self) -> Duration {
+        CASE
+    }
+
     fn restart(&mut self) {
-        (self.store, self.provider) =
-            Self::build(&self.dir, &self.tart, &self.registry, &self.slow);
+        (self.store, self.provider) = Self::build(
+            &self.dir,
+            &self.tart,
+            &self.registry,
+            &self.slow,
+            self.upgraded,
+        );
     }
 
     fn repository(&self) -> String {
@@ -419,19 +555,30 @@ impl ImageWorld for RealImageWorld {
             .collect()
     }
 
-    // IC-17 and IC-18 are `not_run` here, so nothing asks these.
     fn shipped_launcher(&self) -> String {
-        String::new()
+        launchers(self.upgraded)[&self.platform()]
+            .sha256()
+            .to_owned()
     }
 
-    fn launcher_in(&self, _base: &BaseName) -> Option<String> {
-        None
+    fn launcher_in(&self, base: &BaseName) -> Option<String> {
+        self.must(&["clone", base.as_str(), LOOK]);
+        let sum = self.launcher_sum(LOOK);
+        if sum.is_ok() {
+            self.remove(LOOK);
+        }
+        Some(sum.unwrap_or_else(|why| panic!("read the launcher of {base} in a clone: {why}")))
     }
 
-    fn ship_another_launcher(&mut self) {}
+    fn ship_another_launcher(&mut self) {
+        self.upgraded = true;
+        self.restart();
+    }
 
     fn exists(&self, name: &str) -> Option<bool> {
-        let out = self.tart(&["get", name, "--format", "json"]);
+        let out = self
+            .tart(&["get", name, "--format", "json"])
+            .unwrap_or_else(|e| panic!("{e}"));
         out.status.success().then(|| {
             serde_json::from_slice::<Value>(&out.stdout)
                 .ok()
@@ -441,8 +588,7 @@ impl ImageWorld for RealImageWorld {
     }
 
     fn seed_foreign(&self, name: &str) {
-        let made = self.tart(&["create", name, "--linux", "--disk-size", "1"]);
-        assert!(made.status.success(), "tart create {name}: {made:?}");
+        self.must(&["create", name, "--linux", "--disk-size", "1"]);
     }
 
     async fn clone_from(&self, base: &BaseName, vm: &OwnedVmName) -> Result<(), VmError> {
@@ -453,54 +599,34 @@ impl ImageWorld for RealImageWorld {
         if self.exists(name) == Some(true) {
             let _stopped = self.tart(&["stop", name, "--timeout", "30"]);
         }
-        assert!(self.tart(&["delete", name]).status.success());
+        self.must(&["delete", name]);
     }
 
     fn change_identity(&self, name: &str) {
-        assert!(self.tart(&["set", name, "--random-mac"]).status.success());
+        self.must(&["set", name, "--random-mac"]);
     }
-}
-
-fn verdict(id: &str, status: &str, detail: &str) {
-    println!(
-        "hw01-case {id} {status} {}",
-        detail.replace(['\n', '\r'], " ")
-    );
 }
 
 #[test]
 fn should_pass_the_image_store_contract_when_tart_is_real() {
     // given
-    let make = RealImageWorld::new;
+    let root = PathBuf::from(var("MAYFLY_HW01_IC_ROOT"));
 
     // when
     let mut failed = Vec::new();
     for case in ImageCase::ALL {
         if case == ImageCase::LinuxBaseListedAsLinux && macos_contract().is_none() {
-            verdict(
-                case.id(),
-                "not_run",
-                "needs the parts contracts and macos together (a macOS contract image beside the Linux one) and the osx-arm64 \
-                 runner pin",
-            );
+            let why = "needs the parts contracts and macos together (a macOS contract image beside \
+                       the Linux one) and the osx-arm64 runner pin";
+            witness::verdict(case.id(), "not_run", &[why.to_owned()]);
             continue;
         }
-        if matches!(
-            case,
-            ImageCase::HoldsShippedLauncher | ImageCase::OlderLauncherStillServes
-        ) {
-            verdict(
-                case.id(),
-                "not_run",
-                "needs the launchers mayfly ships; the contract image brings a test launcher",
-            );
-            continue;
-        }
-        match check_case(&make, case) {
-            Ok(()) => verdict(case.id(), "pass", &case.to_string()),
-            Err(why) => {
-                verdict(case.id(), "fail", &why);
-                failed.push(format!("{case}: {why}"));
+        let log = root.join(format!("{}.log", case.id()));
+        match witness::case(&log, || check_case(&|| RealImageWorld::new(&log), case)) {
+            Ok(()) => witness::verdict(case.id(), "pass", &[case.to_string()]),
+            Err(said) => {
+                witness::verdict(case.id(), "fail", &said);
+                failed.push(format!("{case}: {}", said[0]));
             }
         }
     }
@@ -526,13 +652,11 @@ fn should_fetch_the_pinned_manifest_when_the_registry_is_public() {
 
     // then
     let held = fetched.as_ref().is_ok_and(|raw| digest_of(raw) == digest);
-    verdict(
-        "public-manifest-fetch",
-        if held { "pass" } else { "fail" },
-        &match &fetched {
-            Ok(raw) => format!("{} bytes, hash matches: {held}", raw.len()),
-            Err(err) => format!("{err:?}"),
-        },
-    );
+    let said = match &fetched {
+        Ok(raw) => format!("{} bytes, hash matches: {held}", raw.len()),
+        Err(err) => format!("{err:?}"),
+    };
+    let status = if held { "pass" } else { "fail" };
+    witness::verdict("public-manifest-fetch", status, &[said]);
     assert!(held, "{fetched:?}");
 }

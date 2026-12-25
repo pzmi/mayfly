@@ -3,7 +3,7 @@
 //! interruption, a caller's home and VM left alone, redaction of planted host facts, and the
 //! `ImageStore` contract `not_run` when its image cannot be built.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -17,7 +17,9 @@ use super::last::{self, Last};
 use super::parts::Part;
 use super::redact::Identity;
 use super::session::Entry;
+use super::session::Session;
 use super::{Env, Hooks, Options, execute, supported};
+use crate::child::{self, Call, Process};
 
 const RUNNER_SHA: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
 
@@ -98,7 +100,13 @@ esac
 case "$TART_HOME" in
 *..*) ;;
 "$ROOT"/tmp/mayfly-hw01-*/* | "$ROOT"/mayfly-hw01-images/mayfly-hw01-*/* | \
-"$ROOT"/volumes/mayfly-hw01-*/*) exec "$FAKE" "$@" ;;
+"$ROOT"/volumes/mayfly-hw01-*/*)
+  [ "$1" = push ] || exec "$FAKE" "$@"
+  # which the fake has not: only the manifest reaches the registry's folder
+  [ ! -e "$ROOT/push-refused" ] || { echo "Error: the registry refused" >&2; exit 1; }
+  for to; do :; done
+  dir="${TART_HOME%/home}/registry/manifests/mayfly-contract"
+  mkdir -p "$dir" && printf '{"layers":[]}' > "$dir/${to##*:}"; exit ;;
 esac
 echo "TART_HOME=$TART_HOME tart $*" >> "$ROOT/strays"
 exit 97"#,
@@ -140,6 +148,7 @@ esac"#,
             "pmset",
             "printf 'Battery Power:\n sleep 1 (sleep prevented by powerd)\nAC Power:\n sleep 0\n'",
         ),
+        ("caffeinate", r#"echo "$*" > "$ROOT/awake""#),
         ("launchctl", "echo 'Could not find service' >&2; exit 113"),
         (
             "mayfly",
@@ -150,7 +159,21 @@ exit 1"#,
         // `cargo test` prints what the journal's test prints; a build and a suite only succeed
         (
             "cargo",
-            r#"[ -n "$MAYFLY_HW01_JOURNAL_DIR" ] || exit 0
+            r#"if [ "$1 $2 $3" = "xtask guest-launchers --out" ]; then
+  mkdir -p "$4/linux-arm64" "$4/osx-arm64" || exit 1
+  printf 'a launcher for Linux' > "$4/linux-arm64/launcher"
+  printf 'a launcher for macOS' > "$4/osx-arm64/launcher"
+  { printf 'schema = 1\nrevision = 1\n\n[sha256]\n'
+    for platform in linux-arm64 osx-arm64; do
+      sum=$(sha256sum "$4/$platform/launcher"); echo "$platform = \"${sum%% *}\""
+    done; } > "$4/launchers.toml"
+  exit 0
+fi
+if [ -n "$MAYFLY_HW01_LAUNCHERS" ]; then
+  echo "$MAYFLY_HW01_LAUNCHER_REVISION $(cat "$MAYFLY_HW01_LAUNCHERS/linux-arm64/launcher")" \
+    > "$ROOT/suite-launcher"
+fi
+[ -n "$MAYFLY_HW01_JOURNAL_DIR" ] || exit 0
 [ -d "$MAYFLY_HW01_JOURNAL_DIR" ] || exit 1
 echo 'test append::tests::x ... hw01-case journal-commit-cost pass {"commits_each":500}'"#,
         ),
@@ -187,6 +210,8 @@ struct World {
     caller_home: PathBuf,
     captured: Rc<RefCell<Captured>>,
     interrupt: Arc<AtomicBool>,
+    /// Who the guests' agent runs as, user and group alike.
+    agent: Cell<u32>,
 }
 
 impl World {
@@ -213,6 +238,7 @@ impl World {
             caller_home,
             captured: Rc::new(RefCell::new(Captured::default())),
             interrupt: Arc::new(AtomicBool::new(false)),
+            agent: Cell::new(1000),
         }
     }
 
@@ -240,6 +266,7 @@ impl World {
                     .collect();
             }
         };
+        let agent = self.agent.get();
         let on_home = move |home: &Path| {
             // A VM this run did not make, in its own home.
             assert!(
@@ -247,6 +274,9 @@ impl World {
                     .status
                     .success()
             );
+            // a guest as an image has it: no launcher, and mostly an agent that is not root
+            let guest = format!("launcher = \"absent\"\nuid = {agent}\ngid = {agent}\n");
+            std::fs::write(home.join("guest.toml"), guest).expect("guest.toml");
             if !faults.is_empty() {
                 std::fs::write(home.join("faults.toml"), &faults).expect("faults");
             }
@@ -258,6 +288,7 @@ impl World {
             cargo: bin.join("cargo"),
             mayfly: bin.join("mayfly"),
             pmset: Some(bin.join("pmset")),
+            caffeinate: Some(bin.join("caffeinate")),
             launchctl: Some(bin.join("launchctl")),
             hdiutil: Some(bin.join("hdiutil")),
             volumes: self.root.join("volumes"),
@@ -268,12 +299,20 @@ impl World {
             last: self.last(),
             temp_parent: self.dir.path().join("tmp"),
             keep_parent: self.root.join("mayfly-hw01-images"),
+            no_launchers: None,
             out: RefCell::new(Box::new(std::io::sink())),
             pause: std::time::Duration::ZERO,
             caller_homes: vec![self.caller_home.clone()],
             identity,
             user_env: vec![("PATH".into(), "/usr/bin:/bin".into())],
             interrupt: Arc::clone(&self.interrupt),
+            // whatever this machine has free
+            ps: PathBuf::from(child::PS),
+            floor: super::disk::Floor {
+                bytes: Arc::default(),
+                why: Arc::default(),
+                interrupt: Arc::clone(&self.interrupt),
+            },
             run_id: "0a1b2c3d".to_owned(),
             hooks: Hooks {
                 on_home: Some(Box::new(on_home)),
@@ -503,13 +542,299 @@ fn should_clean_up_and_stop_its_vm_when_the_run_is_interrupted() {
     world.assert_clean();
 }
 
+/// The run's environment, where from `step` on no disk is free enough.
+fn full_from(world: &World, step: &'static str) -> Env {
+    let mut env = world.env("", Identity::default(), None);
+    let (bytes, before) = (Arc::clone(&env.floor.bytes), env.hooks.on_step.take());
+    env.hooks.on_step = Some(Box::new(move |now, home| {
+        if now == step {
+            bytes.store(u64::MAX, Ordering::SeqCst);
+        }
+        if let Some(before) = &before {
+            before(now, home);
+        }
+    }));
+    env
+}
+
+#[test]
+fn should_stop_and_clean_up_when_the_disk_would_get_full() {
+    for (step, at) in [
+        ("pull-by-digest", "pull-by-digest"),
+        ("image-store-contract", "public-manifest-fetch"),
+    ] {
+        // given
+        let world = World::new();
+        let env = full_from(&world, step);
+        let page = Page::of(&env);
+
+        // when
+        let outcome = execute(&env, &world.options());
+
+        // then: the step did not begin, the reason is said, and nothing stays
+        assert_eq!(outcome.code, 1, "{step}");
+        let (_, reason) = status(&outcome.report, at);
+        let evidence = evidence(&outcome.report, at).to_string();
+        let why = "have to stay free. Make room";
+        assert!(
+            reason.contains(why) || evidence.contains(why),
+            "{step}: {reason} {evidence}"
+        );
+        assert!(page.text().contains("the run stopped: "), "{step}");
+        assert!(!world.root.join("suite-launcher").exists(), "{step}");
+        world.assert_clean();
+    }
+}
+
+#[test]
+fn should_keep_the_folder_when_a_home_cannot_be_listed() {
+    // given: a home whose VMs Tart does not say
+    let world = World::new();
+    let mut env = world.env("", Identity::default(), None);
+    let run_dir = crashed(&world, Some(""));
+    let good = std::mem::replace(
+        &mut env.tart,
+        odd_tart(
+            &world,
+            "\"list \"*) echo 'the home is locked' >&2; exit 3 ;;",
+        ),
+    );
+    let page = Page::of(&env);
+    let part = world.only(&[Part::Keychain]);
+
+    // when
+    let code = super::clean_up(&env, None);
+    let kept = run_dir.join("home").is_dir();
+    let refused = super::prepare(&env, &part).is_err();
+    let spare = world.root.join("spare");
+    std::fs::rename(&run_dir, &spare).expect("the folder gone, as by hand");
+    let next = super::prepare(&env, &part).map(|_| ());
+    std::fs::rename(&spare, &run_dir).expect("the folder back");
+    env.tart = good;
+    let again = super::clean_up(&env, None);
+
+    // then: said with Tart's words and the way out, and a later cleanup ends it
+    let text = page.text();
+    assert_eq!((code, kept), (1, true), "{text}");
+    assert!(
+        text.contains("the VMs in $RUN/home could not be listed"),
+        "{text}"
+    );
+    assert!(text.contains("the home is locked"), "{text}");
+    let way_out = format!(
+        "after a restart of the Mac, nothing of this run runs any more: delete the folder '{}'",
+        run_dir.display()
+    );
+    assert!(text.contains(&way_out), "{text}");
+    assert_eq!((refused, next), (true, Ok(())));
+    assert_eq!((again, run_dir.exists()), (0, false), "{}", page.text());
+}
+
+/// A process that waits for good, in a group of its own, and what `ps` shows of it.
+fn waiting() -> (std::process::Child, Process) {
+    let mut command = Command::new("/bin/sh");
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = command
+        .args(["-c", "echo; read x"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("it starts");
+    let mut said = [0u8; 1];
+    let out = child.stdout.as_mut().expect("its stdout");
+    std::io::Read::read_exact(out, &mut said).expect("it speaks");
+    let seen = child::seen(Path::new(child::PS), child.id()).expect("it runs");
+    (child, seen)
+}
+
+#[test]
+fn should_know_a_survivor_by_its_start_when_the_record_names_it() {
+    // given: a process of an earlier run that still runs, one whose number is another's by now, and a
+    // `ps` that says nothing
+    let (mut child, seen) = waiting();
+    let mut earlier = seen.clone();
+    "Thu Dec 25 10:00:00 2025".clone_into(&mut earlier.started);
+    let cleaned = |seen: &Process, ps: &str| {
+        let world = World::new();
+        let mut env = world.env("", Identity::default(), None);
+        env.ps = PathBuf::from(ps);
+        let entry = Entry::ProcessPid {
+            id: 0,
+            pid: child.id(),
+            seen: Some(seen.clone()),
+        };
+        let record = serde_json::to_string(&entry).expect("an entry") + "\n";
+        let run_dir = crashed(&world, Some(&record));
+        let page = Page::of(&env);
+        let code = super::clean_up(&env, None);
+        (code, run_dir.is_dir(), page.text())
+    };
+
+    // when
+    let (code, kept, text) = cleaned(&seen, child::PS);
+    let (other_code, other_kept, other_text) = cleaned(&earlier, child::PS);
+    let (_, silent_kept, silent) = cleaned(&seen, "/bin/false");
+    let untouched = child.try_wait().expect("asked").is_none();
+    child.kill().expect("it is ended");
+    let _reaped = child.wait();
+
+    // then
+    assert_eq!((code, kept), (1, true), "{text}");
+    let named = format!("process {} still runs: {}", seen.pid, seen.command);
+    assert!(text.contains(&named), "{text}");
+    assert_eq!((other_code, other_kept), (0, false), "{other_text}");
+    assert!(
+        silent_kept && silent.contains("`ps` does not answer"),
+        "{silent}"
+    );
+    assert!(untouched);
+}
+
+#[test]
+fn should_keep_the_folder_when_ps_never_ends() {
+    // given
+    let (mut child, seen) = waiting();
+    let world = World::new();
+    let mut env = world.env("", Identity::default(), None);
+    env.ps = world.root.join("bin/ps");
+    script(&env.ps, "#!/bin/sh\nexec tail -f /dev/null\n");
+    let entry = Entry::ProcessPid {
+        id: 0,
+        pid: child.id(),
+        seen: Some(seen),
+    };
+    let record = serde_json::to_string(&entry).expect("an entry") + "\n";
+    let run_dir = crashed(&world, Some(&record));
+    let page = Page::of(&env);
+
+    // when: it returns at all
+    let code = super::clean_up(&env, None);
+    child.kill().expect("it is ended");
+    let _reaped = child.wait();
+
+    // then
+    let text = page.text();
+    assert_eq!((code, run_dir.is_dir()), (1, true), "{text}");
+    assert!(text.contains("`ps` does not answer"), "{text}");
+}
+
+#[test]
+fn should_clean_up_to_the_end_when_the_record_holds_impossible_numbers() {
+    // given
+    let (mut child, seen) = waiting();
+    let world = World::new();
+    let env = world.env("", Identity::default(), None);
+    let lines = [-5, 0, 1].map(|pid| {
+        let mut process = seen.clone();
+        process.pid = pid;
+        serde_json::to_string(&Entry::Below { process }).expect("an entry") + "\n"
+    });
+    let run_dir = crashed(&world, Some(&lines.concat()));
+    let page = Page::of(&env);
+
+    // when
+    let code = super::clean_up(&env, None);
+    let untouched = child.try_wait().expect("asked").is_none();
+    child.kill().expect("it is ended");
+    let _reaped = child.wait();
+
+    // then
+    assert_eq!((code, run_dir.exists()), (0, false), "{}", page.text());
+    assert!(untouched);
+}
+
+#[test]
+fn should_finish_the_job_when_a_second_ctrl_c_ended_the_run_that_ended_a_suite() {
+    // given: a suite with a call in a group of its own, and a run that ends without a cleanup, as at
+    // a second Ctrl-C, while the suite is asked to end
+    let world = World::new();
+    let mut env = world.env("", Identity::default(), None);
+    env.hooks.on_step = Some(Box::new(|step, _| {
+        assert_ne!(step, "end-suite", "the second Ctrl-C");
+    }));
+    let pins = super::pins::load(&env.pins).expect("pins");
+    let mut session = Session::create(&env, pins, false).expect("a session");
+    let run_dir = session.run_dir.clone();
+    let ready = world.root.join("ready");
+    let never = world.root.join("never");
+    for fifo in [&ready, &never] {
+        let made = Command::new("mkfifo").arg(fifo).status().expect("mkfifo");
+        assert!(made.success());
+    }
+    let body = format!(
+        "setsid /bin/sh -c 'echo $$ > \"$0\"; read x < \"$1\"' '{}' '{}' &\nwait",
+        ready.display(),
+        never.display()
+    );
+    let mut call = Call::new(
+        Path::new("/bin/sh"),
+        &["-c", &body],
+        &[],
+        std::time::Duration::from_secs(60),
+    );
+    call.grace = std::time::Duration::from_secs(30);
+    let interrupt = Arc::clone(&world.interrupt);
+    let waits = std::thread::spawn(move || {
+        let pid = std::fs::read_to_string(&ready).expect("the number");
+        interrupt.store(true, Ordering::SeqCst);
+        pid
+    });
+    let cut = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.run_suite(&call)));
+    drop(session);
+    let pid = waits.join().expect("a number").trim().to_owned();
+    let runs = || {
+        let pid = pid.parse().expect("a number");
+        child::seen(Path::new(child::PS), pid).is_some()
+    };
+    let before = (cut.is_err(), runs(), run_dir.is_dir());
+    let env = world.env("", Identity::default(), None);
+    let page = Page::of(&env);
+
+    // when
+    let code = super::clean_up(&env, None);
+
+    // then
+    assert_eq!(before, (true, true, true));
+    assert!(!runs(), "{}", page.text());
+    assert!(!run_dir.exists(), "{}", page.text());
+    assert_eq!(code, 0, "{}", page.text());
+}
+
+#[test]
+fn should_not_count_a_kept_image_as_a_download_when_a_part_runs_again() {
+    // given: a kept image, then no room for another one like it
+    let world = World::new();
+    let env = world.env("", Identity::default(), None);
+    let first = execute(
+        &env,
+        &Options {
+            keep_downloads: true,
+            ..world.only(&[Part::Macos])
+        },
+    );
+    let env = world.env("", Identity::default(), None);
+    let pins = std::fs::read_to_string(&env.pins).expect("pins");
+    let large = pins.replace("size_bytes = 1\n", "size_bytes = 1000000000000000000\n");
+    std::fs::write(&env.pins, large).expect("pins");
+
+    // when
+    let again = execute(&env, &world.only(&[Part::Macos]));
+
+    // then
+    let id = "macos-pull";
+    assert_eq!(status(&first.report, id), status(&again.report, id));
+    assert_eq!(status(&again.report, id).0, "pass");
+    assert_eq!(env.floor.why.get(), None);
+    let _cleaned = super::clean_up(&env, None);
+    world.assert_clean();
+}
+
 #[test]
 fn should_report_the_image_store_contract_not_run_when_its_image_cannot_be_built() {
-    // given: installing the test launcher into the contract source fails
+    // given
     let world = World::new();
-    let faults = "[[rule]]\ncommand = \"exec\"\nvm = \"hw01-0a1b2c3d-contract\"\narg0 = \"sudo\"\n\
-                  action = \"fail_before_effect\"\n";
-    let env = world.env(faults, Identity::default(), None);
+    std::fs::write(world.root.join("push-refused"), "").expect("a mark");
+    let env = world.env("", Identity::default(), None);
 
     // when
     let outcome = execute(&env, &world.options());
@@ -518,11 +843,87 @@ fn should_report_the_image_store_contract_not_run_when_its_image_cannot_be_built
     for id in super::checks::IC_CASES {
         let (status, reason) = status(&outcome.report, id);
         assert_eq!(status, "not_run", "{id}");
-        assert!(reason.contains("install the launcher"), "{id}: {reason}");
+        assert!(reason.contains("not built: push: "), "{id}: {reason}");
     }
-    assert_eq!(status(&outcome.report, "launcher-verify").0, "fail");
-    assert_eq!(status(&outcome.report, "contract-image").0, "not_run");
+    assert_eq!(status(&outcome.report, "contract-image").0, "fail");
+    assert_eq!(status(&outcome.report, "launcher-verify").0, "pass");
     world.assert_clean();
+}
+
+#[test]
+fn should_put_mayflys_own_launcher_into_the_guest_when_the_linux_part_runs() {
+    // given: guests without a launcher, whose agent is not root
+    let world = World::new();
+    let env = world.env("", Identity::default(), None);
+
+    // when
+    let outcome = execute(&env, &world.only(&[Part::Linux, Part::Contracts]));
+
+    // then: the one this checkout builds, which then installs the runner
+    let report = &outcome.report;
+    for id in [
+        "guest-launchers",
+        "launcher-verify",
+        "install-runner-linux",
+        "contract-image",
+    ] {
+        assert_eq!(
+            status(report, id).0,
+            "pass",
+            "{id}: {:#}",
+            evidence(report, id)
+        );
+    }
+    let installed = &evidence(report, "launcher-verify")[0];
+    assert_eq!(installed["agent_uid"], "1000", "{installed}");
+    assert_eq!(installed["same_file"], true, "{installed}");
+    let suite = std::fs::read_to_string(world.root.join("suite-launcher")).expect("it ran");
+    assert_eq!(
+        suite, "1 a launcher for Linux\n",
+        "the contract gets the same"
+    );
+    world.assert_clean();
+}
+
+#[test]
+fn should_go_on_without_the_launcher_when_it_cannot_be_put_into_the_guest() {
+    // given
+    let world = World::new();
+    let faults = "[[rule]]\ncommand = \"exec\"\nvm = \"hw01-0a1b2c3d-launcher\"\narg0 = \"/usr/bin/sudo\"\n\
+                  action = \"fail_before_effect\"\nstderr = \"no such user\"\n";
+    let env = world.env(faults, Identity::default(), None);
+
+    // when
+    let outcome = execute(&env, &world.only(&[Part::Linux]));
+
+    // then
+    assert_eq!(status(&outcome.report, "launcher-verify").0, "fail");
+    let said = evidence(&outcome.report, "launcher-verify").to_string();
+    assert!(said.contains("install the launcher"), "{said}");
+    let (runner, why) = status(&outcome.report, "install-runner-linux");
+    assert_eq!(runner, "not_run");
+    assert!(why.contains("no guest holds the launcher"), "{why}");
+    assert_eq!(status(&outcome.report, "contract-image").0, "pass");
+    world.assert_clean();
+}
+
+#[test]
+fn should_download_nothing_when_the_launchers_cannot_be_built() {
+    // given
+    let world = World::new();
+    let mut env = world.env("", Identity::default(), None);
+    env.no_launchers = Some("target x missing: run 'rustup target add x'".to_owned());
+
+    // when
+    let refused = [Part::Linux, Part::Contracts, Part::Macos]
+        .map(|part| super::prepare(&env, &world.only(&[part])).map(|_| ()));
+    let without = super::prepare(&env, &world.only(&[Part::Host, Part::Homes])).map(|_| ());
+
+    // then: said before anything starts, with what to do
+    for why in refused {
+        assert!(why.is_err_and(|why| why.contains("run 'rustup target add x'")));
+    }
+    assert_eq!(without, Ok(()));
 }
 
 #[test]
@@ -1513,4 +1914,119 @@ fn should_never_say_to_delete_a_folder_when_it_may_not_be_a_runs() {
         assert!(!text.contains("delete"), "{text}");
     }
     assert!(!named.join("lock").exists(), "nothing was made in it");
+}
+
+/// The commands `mayfly-adapter-tart` puts a launcher into a guest with, which that crate's own test
+/// `should_run_exactly_these_commands_when_the_agent_runs_as_root_or_not` holds it to.
+const STEPS: &str = "crates/mayfly-adapter-tart/tests/tart/images/launcher-steps.txt";
+
+#[test]
+fn should_run_the_adapters_commands_when_a_launcher_is_put_into_a_guest() {
+    let steps = std::fs::read_to_string(crate::repo::root().join(STEPS)).expect("the steps");
+    for (agent, sudo) in [(1000, "/usr/bin/sudo -n "), (0, "")] {
+        // given
+        let world = World::new();
+        world.agent.set(agent);
+        let env = world.env("", Identity::default(), None);
+
+        // when
+        let outcome = execute(&env, &world.only(&[Part::Linux]));
+
+        // then
+        assert_eq!(status(&outcome.report, "launcher-verify").0, "pass");
+        let expected: Vec<String> = steps
+            .lines()
+            .filter(|line| !sudo.is_empty() || !line.starts_with("{unless root}"))
+            .map(|line| {
+                line.replace("{unless root}", sudo)
+                    .replace("{sudo}", sudo)
+                    .replace("{chown}", "/bin/chown")
+                    .replace("{test}", "/usr/bin/test")
+                    .replace("{uid}", &agent.to_string())
+                    .replace("{gid}", &agent.to_string())
+            })
+            .collect();
+        let captured = world.captured.borrow();
+        let ran: Vec<String> = captured
+            .invocations
+            .iter()
+            .filter(|record| record["event"] == "invoke")
+            .filter_map(|record| {
+                let argv: Vec<&str> = record["argv"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+                Some(
+                    argv.join(" ")
+                        .strip_prefix("exec ")?
+                        .replace("hw01-0a1b2c3d-launcher ", ""),
+                )
+            })
+            .collect();
+        let from = ran
+            .windows(expected.len())
+            .position(|some| some == expected);
+        assert!(from.is_some(), "{expected:#?}\nare not in\n{ran:#?}");
+    }
+}
+
+#[test]
+fn should_build_the_launchers_before_any_download_when_a_part_needs_both() {
+    for (parts, pull) in [
+        (&[Part::Linux][..], "pull-by-digest"),
+        (&[Part::Contracts], "pull-by-digest"),
+        (&[Part::Macos], "macos-pull"),
+    ] {
+        // given
+        let world = World::new();
+        let env = world.env("", Identity::default(), None);
+
+        // when
+        let outcome = execute(&env, &world.only(parts));
+
+        // then
+        let ids: Vec<&str> = outcome.report["parts"]
+            .as_object()
+            .expect("parts")
+            .values()
+            .flat_map(|part| part["checks"].as_array().expect("checks"))
+            .filter_map(|check| check["id"].as_str())
+            .collect();
+        let at = |id: &str| ids.iter().position(|other| *other == id);
+        assert!(
+            at("guest-launchers").is_some() && at(pull).is_some(),
+            "{ids:?}"
+        );
+        assert!(at("guest-launchers") < at(pull), "{ids:?}");
+    }
+}
+
+#[test]
+fn should_keep_the_mac_awake_when_a_run_starts() {
+    // given
+    let world = World::new();
+    let mut env = world.env("", Identity::default(), None);
+    let page = Page::of(&env);
+
+    // when
+    let mut awake = super::stay_awake(&env).expect("it started");
+    let ended = awake.0.wait().expect("the script ends");
+    let asked = std::fs::read_to_string(world.root.join("awake")).expect("what it was asked");
+    let ran = execute(&env, &world.only(&[Part::Host]));
+    env.caffeinate = Some(world.root.join("not-there"));
+    let without = execute(&env, &world.only(&[Part::Host]));
+
+    // then: until this process ends, whatever becomes of the run
+    assert!(ended.success());
+    assert_eq!(asked, format!("-i -w {}\n", std::process::id()));
+    // 1: every world holds a VM the run did not make
+    assert_eq!((ran.code, without.code), (1, 1));
+    let said = page.text();
+    let times = |words| said.matches(words).count();
+    assert_eq!(
+        (times("stays awake"), times("may fall asleep")),
+        (2, 1),
+        "{said}"
+    );
 }

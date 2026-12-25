@@ -114,13 +114,18 @@ fn platform_stage(developer_cases: Option<&str>) -> Stage {
     nextest_stage("platform-tests", None, developer_cases, &["xtask"])
 }
 
+/// The nextest profile of what runs on real Tart or a real Mac's Keychain: one test at a time, since
+/// real VMs share the host, and none of the 120 s that bound a test over a fake. Pinned by
+/// `should_end_a_hardware_suite_before_its_caller_gives_up_when_nextest_config_is_read`.
+pub const HARDWARE: &str = "hardware";
+
 /// The variable the `real-tart` stage hands the hardware test its `TART_HOME` through; set only
 /// here, never typed as a command prefix.
 pub const REAL_TART_HOME: &str = "MAYFLY_REAL_TART_HOME";
 
 /// The `real-tart` stage (DP-04, HW-01): the `VmProvider` contract against real Tart, in the
 /// dedicated `home`, through the `real-tart` feature of `mayfly-adapter-tart` (whose test target
-/// exists only on macOS with the feature on). Serial: real VMs share the host. Not part of
+/// exists only on macOS with the feature on), under the profile [`HARDWARE`]. Not part of
 /// [`stages`] or `check`; reached only as `cargo xtask test --only real-tart --real-tart-home
 /// <DIR>` by the hardware workflow. Pinned by
 /// `should_hand_the_home_to_the_real_tart_stage_when_given`.
@@ -134,7 +139,7 @@ fn real_tart_stage(home: &std::path::Path) -> Stage {
             "--workspace",
             "--locked",
             "--profile",
-            "serial",
+            HARDWARE,
             "--features",
             "mayfly-adapter-tart/real-tart",
             "-E",
@@ -210,6 +215,7 @@ mod tests {
                 .any(|(name, value)| name == REAL_TART_HOME && value == "/Users/runner/tart-home")
         );
         assert!(args.iter().any(|a| a == "mayfly-adapter-tart/real-tart"));
+        assert!(args.windows(2).any(|a| a == ["--profile", HARDWARE]));
         assert!(catalog::all_rows().iter().any(|row| row.id == "real-tart"));
     }
 
@@ -299,7 +305,7 @@ mod tests {
     }
 
     #[test]
-    fn should_pin_zero_retries_and_the_three_profiles_when_nextest_config_is_read() {
+    fn should_pin_zero_retries_and_the_profiles_when_nextest_config_is_read() {
         // given
         let text = std::fs::read_to_string(crate::repo::root().join(".config/nextest.toml"))
             .expect("the nextest configuration");
@@ -311,7 +317,7 @@ mod tests {
         // then
         let mut names: Vec<_> = profiles.keys().map(String::as_str).collect();
         names.sort_unstable();
-        assert_eq!(names, ["ci", "default", "serial"]);
+        assert_eq!(names, ["ci", "default", "hardware", "serial"]);
         for (name, profile) in profiles {
             assert_eq!(
                 profile["retries"].as_integer(),
@@ -323,6 +329,28 @@ mod tests {
         assert_eq!(profiles["ci"]["fail-fast"].as_bool(), Some(false));
         assert!(profiles["ci"].get("junit").is_some());
         assert_eq!(profiles["serial"]["test-threads"].as_integer(), Some(1));
+        assert_eq!(profiles["hardware"]["test-threads"].as_integer(), Some(1));
+    }
+
+    #[test]
+    fn should_end_a_hardware_suite_before_its_caller_gives_up_when_nextest_config_is_read() {
+        // given
+        let text = std::fs::read_to_string(crate::repo::root().join(".config/nextest.toml"))
+            .expect("the nextest configuration");
+        let config: toml::Table = text.parse().expect("parse nextest.toml");
+
+        // when: the time after which nextest ends a test
+        let limit = |profile: &str| {
+            let slow = &config["profile"][profile]["slow-timeout"];
+            let period = slow["period"].as_str().and_then(|p| p.strip_suffix('s'));
+            let period: i64 = period.expect("seconds").parse().expect("a number");
+            period * slow["terminate-after"].as_integer().expect("a count")
+        };
+
+        // then: an hour is left for the build; only the hardware's differs from the fakes'
+        let suite = i64::try_from(crate::hw01::checks::SUITE.as_secs()).expect("small");
+        assert_eq!((limit(HARDWARE), suite), (7 * 3600, 8 * 3600));
+        assert_eq!(["default", "ci", "serial"].map(limit), [120; 3]);
     }
 
     #[test]

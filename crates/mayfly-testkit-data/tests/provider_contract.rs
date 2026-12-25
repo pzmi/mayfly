@@ -1,12 +1,17 @@
 //! The `VmProvider` contract's own tests (ver §5): the in-memory fake passes every case, and each
 //! deliberately broken provider of ver §5 fails the cases that exist to catch it.
 
+use std::future::pending;
+use std::time::Duration;
+
 use mayfly_data::{VmError, VmProvider};
 use mayfly_data_domain::Inventory;
 use mayfly_domain::{Millis, OwnedVmName, ProviderInstanceId};
 use mayfly_protocol::{BaseName, OwnershipProof, RunOptions};
 use mayfly_testkit_data::FakeVmProvider;
-use mayfly_testkit_data::provider_contract::{FakeWorld, ProviderCase, check_vm_provider_contract};
+use mayfly_testkit_data::provider_contract::{
+    FakeWorld, ProviderCase, check_case, check_vm_provider_contract,
+};
 
 /// Deletes by prefix: every VM of the target's pool and host, and anything whose name starts
 /// with the target's.
@@ -226,4 +231,45 @@ fn should_fail_the_listing_cases_when_a_provider_reads_a_failed_listing_as_empty
             && failed.contains(&ProviderCase::HangIsAmbiguous),
         "{report}"
     );
+}
+
+/// Never answers.
+struct SilentProvider;
+
+impl VmProvider for SilentProvider {
+    async fn inventory(&self) -> Inventory {
+        pending().await
+    }
+
+    async fn clone_vm(
+        &self,
+        _base: &BaseName,
+        _name: &OwnedVmName,
+    ) -> Result<ProviderInstanceId, VmError> {
+        pending().await
+    }
+
+    async fn start(&self, _name: &OwnedVmName, _options: &RunOptions) -> Result<(), VmError> {
+        pending().await
+    }
+
+    async fn stop(&self, _proof: &OwnershipProof, _grace: Millis) -> Result<(), VmError> {
+        pending().await
+    }
+
+    async fn delete(&self, _proof: &OwnershipProof) -> Result<(), VmError> {
+        pending().await
+    }
+}
+
+#[test]
+fn should_end_a_case_at_the_worlds_own_bound_when_a_provider_never_answers() {
+    // given
+    let make = || FakeWorld::wrapped(|_| SilentProvider).bounded(Duration::from_millis(3));
+
+    // when
+    let outcome = check_case(&make, ProviderCase::CloneGivesFreshIdentity);
+
+    // then
+    assert!(outcome.is_err_and(|why| why.contains("timed out after 3ms")));
 }

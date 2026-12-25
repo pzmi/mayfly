@@ -20,6 +20,7 @@ pub mod disk;
 pub mod homes;
 pub mod host;
 pub mod last;
+pub mod launcher;
 pub mod parts;
 pub mod pins;
 pub mod redact;
@@ -34,7 +35,7 @@ use std::ffi::OsString;
 use std::io::{IsTerminal as _, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -104,6 +105,8 @@ pub struct Env {
     pub mayfly: PathBuf,
     /// `/usr/bin/pmset` (macOS only).
     pub pmset: Option<PathBuf>,
+    /// `/usr/bin/caffeinate` (macOS only).
+    pub caffeinate: Option<PathBuf>,
     /// `/bin/launchctl` (macOS only).
     pub launchctl: Option<PathBuf>,
     /// `/usr/bin/hdiutil` (macOS only).
@@ -131,12 +134,18 @@ pub struct Env {
     pub identity: Identity,
     /// The few variables `cargo`, `security` and `sudo` get.
     pub user_env: Vec<(OsString, OsString)>,
+    /// Why this Mac cannot build mayfly's launchers, with what to do about it, or nothing.
+    pub no_launchers: Option<String>,
     /// What the owner reads.
     pub out: RefCell<Box<dyn Write>>,
     /// The time between two tries to unmount a volume that is in use.
     pub pause: Duration,
-    /// Set by Ctrl-C, SIGTERM or SIGHUP.
+    /// Set by Ctrl-C, SIGTERM or SIGHUP, or by a full disk.
     pub interrupt: Arc<AtomicBool>,
+    /// `ps`, which says what still runs.
+    pub ps: PathBuf,
+    /// The disk that stays free, and why the run was ended for it.
+    pub floor: disk::Floor,
     /// Names this run's VMs (`hw01-<run id>-…`).
     pub run_id: String,
     /// Test seams.
@@ -272,6 +281,7 @@ impl Env {
             cargo: var("CARGO").map_or_else(|| PathBuf::from("cargo"), PathBuf::from),
             mayfly,
             pmset: existing("/usr/bin/pmset"),
+            caffeinate: existing("/usr/bin/caffeinate"),
             launchctl: existing("/bin/launchctl"),
             hdiutil: existing("/usr/bin/hdiutil"),
             volumes,
@@ -282,6 +292,13 @@ impl Env {
             temp_parent: std::env::temp_dir(),
             keep_parent: Path::new(home.as_deref().ok_or("HOME is not set")?)
                 .join("mayfly-hw01-images"),
+            no_launchers: crate::repo::host(&repo)
+                .and_then(|host| {
+                    crate::guest_launcher::guests(&host)
+                        .iter()
+                        .try_for_each(|guest| crate::check::require_target(&repo, guest.target))
+                })
+                .err(),
             out: RefCell::new(Box::new(std::io::stderr())),
             pause: Duration::from_secs(2),
             caller_homes,
@@ -297,6 +314,12 @@ impl Env {
             },
             repo,
             user_env,
+            ps: PathBuf::from(crate::child::PS),
+            floor: disk::Floor {
+                bytes: Arc::new(AtomicU64::new(disk::RESERVE)),
+                why: Arc::default(),
+                interrupt: Arc::clone(&interrupt),
+            },
             interrupt,
             run_id: run_id(),
             hooks: Hooks::default(),
@@ -419,6 +442,14 @@ struct Ready {
 /// `tests::should_refuse_a_new_part_when_an_earlier_run_was_not_cleaned_up`.
 fn prepare(env: &Env, options: &Options) -> Result<Ready, String> {
     let parts = options.selected()?;
+    if let Some(why) = &env.no_launchers
+        && let Some(part) = parts.iter().find(|part| part.builds_launchers())
+    {
+        let part = part.name();
+        return Err(format!(
+            "the part `{part}` builds mayfly's launchers, and cannot: {why}"
+        ));
+    }
     let pins = pins::load(&env.pins)?;
     let images = [("linux", &pins.linux), ("macos", &pins.macos)];
     let images =
@@ -454,8 +485,14 @@ fn prepare(env: &Env, options: &Options) -> Result<Ready, String> {
         (None, Some(folder)) => folder.parent().unwrap_or(folder),
         (None, None) => env.temp_parent.as_path(),
     };
-    let free = disk::free(place);
-    parts::fits(&parts, &pins, free, kept.as_ref())?;
+    let free = disk::free(place).ok_or_else(|| {
+        format!(
+            "the free disk space at {} could not be read",
+            place.display()
+        )
+    })?;
+    let reserve = env.floor.bytes.load(Ordering::SeqCst);
+    parts::fits(&parts, &pins, free, reserve, kept.as_ref())?;
     let plan = parts::plan(&parts, &pins, free, kept.as_ref(), keep_in);
     Ok(Ready {
         parts,
@@ -541,6 +578,47 @@ fn versions(session: &Session<'_>) -> BTreeMap<String, String> {
     versions
 }
 
+/// `caffeinate`, which keeps the Mac from sleeping while nobody touches it: a part can take hours, and
+/// a sleeping Mac loses its downloads. Ended when dropped, or by itself when this process has ended.
+struct Awake(std::process::Child);
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        let _ended = self.0.kill();
+        let _reaped = self.0.wait();
+    }
+}
+
+/// Keeps the Mac awake until the result is dropped, and says so. Pinned by
+/// `tests::should_keep_the_mac_awake_when_a_run_starts`.
+fn stay_awake(env: &Env) -> Option<Awake> {
+    use std::os::unix::process::CommandExt;
+    let program = env.caffeinate.as_ref()?;
+    let started = std::process::Command::new(program)
+        .args(["-i", "-w", &std::process::id().to_string()])
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        // Ctrl-C asks the run to clean up, which it does awake
+        .process_group(0)
+        .spawn();
+    match started {
+        Ok(child) => {
+            env.tell(
+                "this Mac stays awake until the run ends; keep it plugged in and its lid open",
+            );
+            Some(Awake(child))
+        }
+        Err(why) => {
+            env.tell(&format!(
+                "this Mac may fall asleep during the run (caffeinate: {why}): keep it awake yourself"
+            ));
+            None
+        }
+    }
+}
+
 /// The checkout's commit, `+changes` when it has any.
 fn commit(session: &Session<'_>) -> String {
     let repo = session.env.repo.display().to_string();
@@ -588,6 +666,7 @@ pub fn execute(env: &Env, options: &Options) -> Outcome {
         "run directory {}; after a crash or a second Ctrl-C, run `cargo xtask hw01 --cleanup`",
         session.run_dir.display()
     ));
+    let _awake = stay_awake(env);
     session.about = (commit(&session), versions(&session));
     session.service_user.clone_from(&options.service_user);
     session.book = Some(ready.book);
@@ -604,6 +683,14 @@ pub fn execute(env: &Env, options: &Options) -> Outcome {
             )],
         ));
     }
+    if let Some(full) = session.full_disk() {
+        env.tell(&full);
+        session.results.push(CheckResult::fail(
+            "hw01",
+            "HW-01X",
+            vec![Value::String(full)],
+        ));
+    }
     session.end_part(if interrupted {
         State::Interrupted
     } else {
@@ -616,7 +703,7 @@ pub fn execute(env: &Env, options: &Options) -> Outcome {
     let failures = results(&report, &ran)
         .filter(|(status, _)| *status == "fail")
         .count();
-    let code = if interrupted {
+    let code = if interrupted && session.full_disk().is_none() {
         130
     } else if failures > 0 || !leftovers.is_empty() || unwritten.is_some() {
         1

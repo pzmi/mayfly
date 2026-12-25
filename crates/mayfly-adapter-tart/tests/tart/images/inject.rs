@@ -9,6 +9,11 @@ use super::*;
 /// The directory the launcher is in.
 const DIRECTORY: &str = "/usr/local/libexec/mayfly";
 
+/// The commands that put a launcher into a guest, one a line; `{unless root}` begins one that only an
+/// agent that is not root runs, through `sudo`. xtask's `hw01` puts launchers into guests by code of
+/// its own, and `tools/xtask/src/hw01/tests.rs` holds it to the same file.
+const STEPS: &str = include_str!("launcher-steps.txt");
+
 /// A world whose guests have no launcher and are as `guests` says.
 fn world(guests: &str) -> ImageTartWorld {
     let guests = format!("launcher = \"absent\"\n{guests}");
@@ -66,21 +71,19 @@ fn should_run_exactly_these_commands_when_the_agent_runs_as_root_or_not() {
 
         // then
         assert_eq!(made, Ok(()));
-        let mut expected = vec!["/usr/bin/id -u".to_owned(), "/usr/bin/id -g".to_owned()];
-        if !sudo.is_empty() {
-            expected.push(format!("{sudo}/usr/bin/id -u"));
-        }
-        expected.extend([
-            format!("{sudo}/bin/mkdir -p {DIRECTORY}"),
-            format!("{sudo}{test} ! -d {LAUNCHER}"),
-            format!("{sudo}/bin/rm -f {LAUNCHER}.new"),
-            format!("-i {sudo}/bin/dd of={LAUNCHER}.new"),
-            format!("{sudo}{chown} 0:0 {DIRECTORY} {LAUNCHER}.new"),
-            format!("{sudo}/bin/chmod 0755 {DIRECTORY} {LAUNCHER}.new"),
-            format!("{sudo}/bin/mv -f {LAUNCHER}.new {LAUNCHER}"),
-            format!("{sudo}{LAUNCHER} setup {uid} {gid}"),
-            format!("{LAUNCHER} install-runner {RUNNER} {pin}"),
-        ]);
+        let mut expected: Vec<String> = STEPS
+            .lines()
+            .filter(|line| !sudo.is_empty() || !line.starts_with("{unless root}"))
+            .map(|line| {
+                line.replace("{unless root}", sudo)
+                    .replace("{sudo}", sudo)
+                    .replace("{chown}", chown)
+                    .replace("{test}", test)
+                    .replace("{uid}", &uid.to_string())
+                    .replace("{gid}", &gid.to_string())
+            })
+            .collect();
+        expected.push(format!("{LAUNCHER} install-runner {RUNNER} {pin}"));
         assert_eq!(commands(&world, &base), expected);
         let entry = world.entry(base.as_str()).expect("an entry");
         assert_eq!(entry.launcher_revision, Some(1));

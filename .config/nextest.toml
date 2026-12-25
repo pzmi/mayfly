@@ -5,13 +5,18 @@
 # ci:      the gate and CI; runs every test, writes JUnit.
 # serial:  one test at a time, for the timed modules and for chasing a race (a later task
 #          selects it); same bounds as the others.
+# hardware: real Tart, a real Mac's Keychain (`cargo xtask hw01`, the stage `real-tart`): one test
+#          at a time, bounded by what the whole suite may take there.
 #
 # PROPTEST_CASES is set by `cargo xtask test` (tools/xtask/src/test.rs): nextest has no
 # profile-level environment table. Failing seeds persist under each crate's committed
 # `proptest-regressions/` directory.
 #
 # A test that runs 30 s is reported slow and is terminated after four such periods, so a hang
-# is a failure, never a stuck gate.
+# is a failure, never a stuck gate. Under `hardware` one test is a whole contract, which pulls
+# images, boots guests and installs runners: it ends at seven hours, before `hw01` gives its suite
+# up (`SUITE` in tools/xtask/src/hw01/checks.rs), since nextest alone can end its test; each of its
+# calls and cases ends long before.
 
 # Tests that start `mayflyd` or a fake binary (rule 4): each runs several processes that wait on
 # one another in real time, so at most a lane's two (CARGO_BUILD_JOBS) run at once, whatever the
@@ -49,3 +54,9 @@ retries = 0
 fail-fast = false
 test-threads = 1
 slow-timeout = { period = "30s", terminate-after = 4 }
+
+[profile.hardware]
+retries = 0
+fail-fast = false
+test-threads = 1
+slow-timeout = { period = "1800s", terminate-after = 14 }

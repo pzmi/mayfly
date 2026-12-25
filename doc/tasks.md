@@ -5105,9 +5105,9 @@ judged by).
 #### IMG-01 The product in-guest launcher and a reproducible image recipe
 Cites: ADR 0082 decision 4 (the launcher contract), ADR 0087 decision 10 (`install-runner`), ADRs
 0030, 0038, plan §8.3, `crates/mayfly-adapter-tart/src/guest.rs` and `guest/claims.rs`.
-mayfly ships no product in-guest launcher and no card built one: `tools/hw01/launcher` is a test
-script with two verbs (with no verb it exits 64, so no job can start), and `mayfly-fake-tart`
-(`src/guest.rs`) only emulates the contract. Build the launcher and the recipe that makes an image
+When this card was written mayfly shipped no in-guest launcher: `cargo xtask hw01` used a test script
+with two verbs (with no verb it exited 64, so no job could start), and `mayfly-fake-tart`
+(`src/guest.rs`) only emulated the contract. Build the launcher and the recipe that makes an image
 holding it. An image holds:
 - the Tart guest agent (ADR 0038: an image without it is refused);
 - the launcher at `/usr/local/libexec/mayfly/launcher`, runnable by the user `tart exec` runs as,
@@ -5171,6 +5171,10 @@ leaves no supervisor and no runner (`crates/mayfly-adapter-tart/tests/tart/guest
 (`crates/mayfly-cli/tests/e2e_mayflyd/real_launcher.rs`). `release-check` starts the `mayflyd` of the archive it packed, which has to find its
 launchers there (`tools/xtask/src/release/package.rs`). The packaging needs no part of its own: it
 came with the fifth.
+
+`cargo xtask hw01` builds the same launchers, puts one into a real guest and asks it to prove itself,
+and gives them to the `ImageStore` contract on real Tart (IC-17 and IC-18 included); no Mac has run
+that yet.
 
 Open: the hardware checks, a real guest and a real runner first, and the macOS archive with both
 launchers, which has not been built. The `IMG-01` entry of `release-blockers.toml` stays until the
@@ -5634,18 +5638,18 @@ card as first built, `cargo xtask hw01 [--macos] [--service-mode --service-user 
   user; the command installs a uniquely named temporary LaunchDaemon (one `sudo` prompt), boots
   the Linux image under it without a GUI session and removes the daemon. It never creates or
   deletes a user.
-- **The `ImageStore` contract's image.** IC-01..IC-14 need a registry holding an image with
-  mayfly's launcher. A further step of the command builds one in the throwaway home: it clones
-  the pinned Linux image, installs a test launcher (`tools/hw01/launcher`, a reviewed script that
-  implements only ADR 0082's `install-runner` and `verify`, for this test; not the product
-  launcher) through `tart exec`, and pushes it with `tart push --insecure` to a loopback OCI
-  registry the command serves itself on `127.0.0.1` (port 0) for the run; the gated contract
+- **The `ImageStore` contract's image.** IC-01..IC-18 need a registry holding an image, and
+  mayfly's launchers, which the store puts into each base itself (ADR 0097). The command clones the
+  pinned Linux image and pushes it, unchanged, with `tart push --insecure` to a loopback OCI
+  registry it serves itself on `127.0.0.1` (port 0) for the run, and builds the launchers with
+  `cargo xtask guest-launchers` (at first it pushed an image with a test launcher in it, and IC-17
+  and IC-18 were `not_run`); the gated contract
   world beside `tests/tart/images.rs` (`tests/real_tart_images.rs`) then pulls it by digest. Its
   `ManifestSource` reads the loopback registry's directory, because `RegistryManifests` speaks
   HTTPS only; `RegistryManifests` is checked against the public registry instead
   (`public-manifest-fetch`, the pinned Linux image). IC-14 (a macOS base beside a Linux one) runs
   with `--macos`, which also pushes a macOS contract image, and both runner pins; without them it
-  is `not_run`. If any step of that build fails, IC-01..IC-14 are reported `not_run` with
+  is `not_run`. If any step of that fails, IC-01..IC-18 are reported `not_run` with
   the failing step, never passed; a check that needs `--macos` or `--service-mode` without the
   flag is `not_run` too.
 - **It cleans up what it made, and only that.** Each VM, image, keychain, LaunchDaemon, process
@@ -5667,7 +5671,7 @@ a run creates and then deletes exactly its record's entries, leaving a VM and a 
 create untouched, also when a check fails midway and when the run is interrupted; the report's
 schema test, and a redaction test that plants a hostname, username, serial number, real MAC and
 token in check output and finds none in the report; an unbuildable contract image yields
-`not_run` for IC-01..IC-14; `tools/hw01/images.toml` holds digests only. ADR 0015 gets a dated
+`not_run` for IC-01..IC-18; `tools/hw01/images.toml` holds digests only. ADR 0015 gets a dated
 amendment (owner, 2026-11-11): the real-Tart lane is `cargo xtask hw01` from a terminal and
 `hardware.yml` is optional; the D14 row, fnd §7 and ver §2's hardware row follow. `cargo xtask
 check` green.
@@ -5697,6 +5701,8 @@ where it is answered ("planned": no part does it yet):
 | DP-04, DP-07 | the `VmProvider` and `ImageStore` contracts (IC-14 with `macos` too) | `contracts` |
 | SEC-02 | the `SecretProvider` contract and `security -w` | `keychain` |
 | DP-07 | a VM under a launchd daemon of a dedicated user | `service` |
+| IMG-01 | mayfly's own launcher built, put into a guest and answering for it (`guest-launchers`, `launcher-verify`), and installing the runner | `linux`, `macos` |
+| IMG-01 | the store's launcher in a base, and a base with an older one (IC-17, IC-18) | `contracts` |
 | IMG-01 | inherited descriptors, the exec's end, the config's bytes, an agent that is not up | `linux`, `macos` (planned) |
 | IMG-01 | `brew install`, then a start of `mayflyd` | by hand |
 | E2E-02 | what one `status` costs at 5, 2 and 1 s with two VMs | `linux` (planned) |
@@ -5717,8 +5723,8 @@ string, the `list`/`get` JSON shapes, `Memory` in MiB and `Disk` in whole decima
 with "does not exist", the hypervisor-limit wording of `tart run`, `tart set --memory` before a
 run, and that `tart run` under the shim keeps its VM when the daemon is killed.
 DP-07: `tests/real_tart.rs` also runs VP-17 (the world records `mfb-contract` as owned and
-`Ready` with its fingerprint). The `ImageStore` contract (IC-01..IC-14) on real Tart needs a
-registry holding a mayfly image with the launcher's `install-runner`: HW-01X builds that image and
+`Ready` with its fingerprint). The `ImageStore` contract (IC-01..IC-18) on real Tart needs a
+registry holding an image and mayfly's launchers: HW-01X pushes the one and builds the others, for
 the gated world beside `tests/tart/images.rs`, or reports the contract `not_run`. HW-01 confirms
 what ADR 0087 assumes, on Tart 2.41.1 (TART-01's note): `tart pull <repo>@sha256:…` and the OCI listing's `Name` for
 it (`<repo>@<digest>` for an entry, `<repo>:<digest>` for a link); the cache layout (`cache/OCIs/<repo>/<digest>/` with `config.json`, `nvram.bin`, `disk.img`, the

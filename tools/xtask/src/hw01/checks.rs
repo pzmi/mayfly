@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::child::{Call, Finished, last_lines};
+use crate::test::HARDWARE;
 
+use super::launcher::{self, LAUNCHER, Launchers};
 use super::parts::Part;
 use super::registry::{self, Registry};
 use super::report::{CheckResult, shape};
@@ -23,23 +25,27 @@ use super::session::{
 };
 use super::{homes, host};
 
-/// Where every mayfly image keeps its launcher (ADR 0082).
-pub const LAUNCHER: &str = "/usr/local/libexec/mayfly/launcher";
-
 /// The Tart release this checkout supports (TART-01).
 pub(super) const TART_VERSION: &str = "2.41.1";
 
 /// The IC cases of the `ImageStore` contract.
-pub const IC_CASES: [&str; 14] = [
+pub const IC_CASES: [&str; 18] = [
     "IC-01", "IC-02", "IC-03", "IC-04", "IC-05", "IC-06", "IC-07", "IC-08", "IC-09", "IC-10",
-    "IC-11", "IC-12", "IC-13", "IC-14",
+    "IC-11", "IC-12", "IC-13", "IC-14", "IC-15", "IC-16", "IC-17", "IC-18",
 ];
 
 /// The repository the contract image is pushed to on the loopback registry.
 const CONTRACT_REPOSITORY: &str = "mayfly-contract";
 
-/// How long a contract suite run through cargo may take (its first build included).
-const SUITE: Duration = Duration::from_secs(4 * 3600);
+/// How long a contract suite run through cargo may take, its first build included. With the macOS
+/// image each case of the `ImageStore` contract unpacks 25 GB into a home of its own.
+pub const SUITE: Duration = Duration::from_secs(8 * 3600);
+
+/// How long a command may take that may ask the person at the Mac: `sudo`, a Keychain dialog.
+const ASKED: Duration = Duration::from_secs(300);
+
+/// How long a suite has to end after it was asked to: nextest gives its test 10 s before it kills it.
+const GRACE: Duration = Duration::from_secs(30);
 
 /// What the session knows of the Linux base after the Tart checks.
 #[derive(Debug, Clone)]
@@ -56,8 +62,6 @@ struct ContractImage {
     repository: String,
     digest: String,
     manifest: Vec<u8>,
-    /// The stopped local VM it was pushed from.
-    source: String,
 }
 
 pub(super) fn text(s: impl Into<String>) -> Value {
@@ -86,7 +90,7 @@ pub(super) fn check(
 ) {
     if s.interrupted() {
         s.results
-            .push(CheckResult::not_run(id, task, "the run was interrupted"));
+            .push(CheckResult::not_run(id, task, &s.stopped_by()));
         return;
     }
     s.step(id);
@@ -195,6 +199,7 @@ fn nonce() -> String {
 struct Shared {
     pulled: Option<Result<Pulled, String>>,
     contract: Option<Result<ContractImage, String>>,
+    launchers: Option<Result<Launchers, String>>,
     base: Option<Result<String, String>>,
     macos: Option<Result<String, String>>,
 }
@@ -210,10 +215,18 @@ impl Shared {
             .get_or_insert_with(|| contract_image(s, &pulled))
             .clone()
     }
+
+    fn launchers(&mut self, s: &mut Session<'_>) -> Result<Launchers, String> {
+        self.launchers
+            .get_or_insert_with(|| guest_launchers(s))
+            .clone()
+    }
 }
 
 /// Runs the checks of `parts`, in order. A part that an interruption kept from starting leaves what
-/// the report holds of it.
+/// the report holds of it. The launchers are built before an image is downloaded, so that a failed
+/// build does not cost a download. Pinned by
+/// `hw01::tests::should_build_the_launchers_before_any_download_when_a_part_needs_both`.
 pub fn all(s: &mut Session<'_>, parts: &[Part], service_user: Option<&str>) {
     let mut shared = Shared::default();
     for part in parts {
@@ -225,13 +238,16 @@ pub fn all(s: &mut Session<'_>, parts: &[Part], service_user: Option<&str>) {
             Part::Host => host::checks(s),
             Part::Homes => homes::checks(s),
             Part::Linux => {
+                let launchers = shared.launchers(s);
                 let pulled = shared.pulled(s);
                 shared.base = Some(tart_basics(s, &pulled));
+                let guest = launcher_verify(s, &pulled, &launchers);
+                install_runner_linux(s, &guest);
                 let contract = shared.contract(s);
-                install_runner_linux(s, &contract);
                 registry_checks(s, &contract);
             }
             Part::Contracts => {
+                let launchers = shared.launchers(s);
                 let pulled = shared.pulled(s);
                 vm_provider_contract(s, &pulled);
                 let contract = shared.contract(s);
@@ -243,12 +259,13 @@ pub fn all(s: &mut Session<'_>, parts: &[Part], service_user: Option<&str>) {
                 } else {
                     None
                 };
-                image_store_contract(s, &contract, macos.as_ref(), &pulled);
+                image_store_contract(s, &contract, macos.as_ref(), &pulled, &launchers);
             }
             Part::Keychain => keychain(s),
             Part::Macos => {
+                let launchers = shared.launchers(s);
                 let pulled = shared.macos.take().unwrap_or_else(|| pull_macos(s));
-                macos_checks(s, &pulled);
+                macos_checks(s, &pulled, &launchers);
             }
             Part::Service => {
                 let pulled = shared.pulled(s);
@@ -273,7 +290,10 @@ fn pull_linux(s: &mut Session<'_>) -> Result<Pulled, String> {
     check(s, "pull-by-digest", "DP-07", |s| {
         let done = match s.pull(&pulled.reference, false) {
             Ok(done) => done,
-            Err(e) => return CheckResult::fail("pull-by-digest", "DP-07", vec![text(e)]),
+            Err(e) => {
+                outcome = Err(e.clone());
+                return CheckResult::fail("pull-by-digest", "DP-07", vec![text(e)]);
+            }
         };
         let listed = s.tart(&["list", "--source", "oci", "--format", "json"], SHORT);
         let entries = listed.as_ref().ok().and_then(json).unwrap_or(Value::Null);
@@ -654,6 +674,30 @@ fn user_env_with(
     env
 }
 
+/// What a suite said of its cases, by their id: the status and why, from its lines
+/// `hw01-case <id> <status> <JSON array>`; libtest may have begun such a line with the test's name.
+/// Pinned by `tests::should_read_what_each_case_said_when_a_suite_ran`.
+fn verdicts(done: &Finished) -> BTreeMap<String, (String, Vec<Value>)> {
+    [done.out(), done.err()]
+        .iter()
+        .flat_map(|output| output.lines())
+        .filter_map(|line| {
+            let (_, rest) = line.split_once("hw01-case ")?;
+            let mut parts = rest.trim().splitn(3, ' ');
+            let (id, status) = (parts.next()?, parts.next()?);
+            let said = parts.next().unwrap_or_default();
+            let said = serde_json::from_str(said).unwrap_or_else(|_| vec![text(said)]);
+            Some((id.to_owned(), (status.to_owned(), said)))
+        })
+        .collect()
+}
+
+/// Whether `id` is `<prefix>NN`.
+fn is_case(id: &str, prefix: &str) -> bool {
+    id.strip_prefix(prefix)
+        .is_some_and(|n| n.len() == 2 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// The last lines of a suite's output that say what failed, bounded.
 fn tail(done: &Finished) -> Vec<Value> {
     let all = format!(
@@ -663,6 +707,7 @@ fn tail(done: &Finished) -> Vec<Value> {
     );
     let found: Vec<Value> = all
         .lines()
+        .filter(|l| !l.contains("hw01-case "))
         .filter(|l| {
             l.contains("FAIL") || l.contains("VP-") || l.contains("SP-") || l.contains("panicked")
         })
@@ -700,12 +745,20 @@ fn vm_provider_contract(s: &mut Session<'_>, pulled: &Result<Pulled, String>) {
             SUITE,
         );
         call.limit = 1 << 20;
-        match s.run(&call) {
+        call.grace = GRACE;
+        match s.run_suite(&call) {
             Ok(done) => {
                 let mut evidence = vec![json!({
                     "cases": "VP-01..VP-10, VP-13..VP-15, VP-17",
                     "result": done.how(),
                 })];
+                evidence.extend(
+                    verdicts(&done)
+                        .into_iter()
+                        // a compiler's message may quote the line that prints them
+                        .filter(|(case, _)| is_case(case, "VP-"))
+                        .map(|(case, (_, said))| json!({"failed": case, "said": said})),
+                );
                 evidence.extend(tail(&done));
                 CheckResult::verdict("vm-provider-contract", "DP-04", done.ok(), evidence)
             }
@@ -714,122 +767,114 @@ fn vm_provider_contract(s: &mut Session<'_>, pulled: &Result<Pulled, String>) {
     });
 }
 
-/// Installs the test launcher into the booted `vm` through `tart exec` (argv only).
-fn install_launcher(s: &Session<'_>, vm: &str) -> Result<(), String> {
-    let script = fs::read(s.env.repo.join("tools/hw01/launcher"))
-        .map_err(|e| format!("read the launcher: {e}"))?;
-    let steps: [(&[&str], Option<&[u8]>); 3] = [
-        (
-            &[
-                "exec",
-                vm,
-                "sudo",
-                "mkdir",
-                "-p",
-                "/usr/local/libexec/mayfly",
-            ],
-            None,
-        ),
-        (&["exec", "-i", vm, "sudo", "tee", LAUNCHER], Some(&script)),
-        (&["exec", vm, "sudo", "chmod", "0755", LAUNCHER], None),
-    ];
-    for (args, stdin) in steps {
-        let mut call = Call::new(&s.env.tart, args, &s.tart_env(), SHORT);
-        if let Some(bytes) = stdin {
-            call = call.input(bytes);
+/// The launchers of this checkout, in the run's folder.
+fn guest_launchers(s: &mut Session<'_>) -> Result<Launchers, String> {
+    let mut built = Err("the launchers were not built".to_owned());
+    check(s, "guest-launchers", "IMG-01", |s| {
+        built = launcher::build(s).map_err(|e| format!("the launchers were not built: {e}"));
+        match &built {
+            Ok(l) => CheckResult::pass(
+                "guest-launchers",
+                "IMG-01",
+                vec![json!({
+                    "revision": l.revision,
+                    "sha256": l.sha256,
+                })],
+            ),
+            Err(e) => CheckResult::fail("guest-launchers", "IMG-01", vec![text(e.clone())]),
         }
-        let done = s.tart_call(call)?;
-        if !done.ok() {
-            return Err(format!("tart {}: {}", args.join(" "), done.summary()));
-        }
+    });
+    built
+}
+
+/// A VM of the Linux image with mayfly's launcher in it, which proves itself; stopped, its name.
+fn launcher_verify(
+    s: &mut Session<'_>,
+    pulled: &Result<Pulled, String>,
+    launchers: &Result<Launchers, String>,
+) -> Result<String, String> {
+    let ready = pulled.as_ref().and_then(|p| Ok((p, launchers.as_ref()?)));
+    let ready = ready.map_err(Clone::clone);
+    let mut guest = Err("no guest holds the launcher".to_owned());
+    after(
+        s,
+        &ready,
+        "launcher-verify",
+        "DP-05",
+        |s, (p, launchers)| {
+            let vm = s.vm("launcher");
+            let result = (|| -> Result<Vec<Value>, Value> {
+                s.clone_vm(&p.reference, &vm, &[])
+                    .map_err(|e| format!("clone: {e}"))?;
+                s.boot(&vm).map_err(|e| format!("boot: {e}"))?;
+                s.wait_guest(&vm).map_err(|e| format!("guest agent: {e}"))?;
+                let installed = launcher::install(s, launchers, &vm, "linux-arm64")?;
+                Ok(vec![installed, launcher::verify(s, &vm, &nonce())?])
+            })();
+            let stopped = s.halt(&vm).map_err(|e| text(format!("stop: {e}")));
+            match result.and_then(|evidence| stopped.map(|_| evidence)) {
+                Ok(evidence) => {
+                    guest = Ok(vm);
+                    CheckResult::pass("launcher-verify", "DP-05", evidence)
+                }
+                Err(e) => {
+                    guest = Err("no guest holds the launcher: see `launcher-verify`".to_owned());
+                    CheckResult::fail("launcher-verify", "DP-05", vec![e])
+                }
+            }
+        },
+    );
+    guest
+}
+
+/// The image `reference`, pushed as it is to the loopback registry under `tag`: mayfly puts its
+/// launcher into each base itself. The registry starts with the first push. The manifest it serves.
+fn push_contract(s: &mut Session<'_>, reference: &str, tag: &str) -> Result<Vec<u8>, String> {
+    let source = s.vm(&format!("push-{tag}"));
+    s.clone_vm(reference, &source, &[])
+        .map_err(|e| format!("clone: {e}"))?;
+    let dir = s.run_dir.join("registry");
+    if s.registry.is_none() {
+        let registry =
+            Registry::start(&dir).map_err(|e| format!("start the loopback registry: {e}"))?;
+        s.registry = Some(registry);
     }
-    Ok(())
+    let host = s.registry.as_ref().ok_or("no registry")?.host();
+    let target = format!("{host}/{CONTRACT_REPOSITORY}:{tag}");
+    let pinned = [&s.pins.linux, &s.pins.macos];
+    let size = pinned.iter().find(|image| image.reference() == reference);
+    s.room(size.map_or(0, |image| image.size_bytes))?;
+    let done = s.tart(&["push", "--insecure", &source, &target], TRANSFER)?;
+    if !done.ok() {
+        return Err(format!("push: {}", done.summary()));
+    }
+    fs::read(registry::manifest_path(&dir, CONTRACT_REPOSITORY, tag))
+        .map_err(|e| format!("push: the registry holds no manifest ({e})"))
 }
 
 fn contract_image(
     s: &mut Session<'_>,
     pulled: &Result<Pulled, String>,
 ) -> Result<ContractImage, String> {
-    let mut built: Result<ContractImage, String> = Err("the Linux image was not pulled".to_owned());
-    let mut steps: Vec<Value> = Vec::new();
-    after(s, pulled, "launcher-verify", "DP-05", |s, p| {
-        let source = s.vm("contract");
-        let result = (|| -> Result<(String, Value), Value> {
-            s.clone_vm(&p.reference, &source, &[])
-                .map_err(|e| format!("clone: {e}"))?;
-            s.boot(&source).map_err(|e| format!("boot: {e}"))?;
-            s.wait_guest(&source)
-                .map_err(|e| format!("guest agent: {e}"))?;
-            install_launcher(s, &source).map_err(|e| format!("install the launcher: {e}"))?;
-            let nonce = nonce();
-            let call = Call::new(
-                &s.env.tart,
-                &["exec", "-i", &source, LAUNCHER, "verify"],
-                &s.tart_env(),
-                SHORT,
-            )
-            .input(format!("{nonce}\n").as_bytes());
-            let answer = s.tart_call(call)?;
-            let claims = json(&answer).unwrap_or(Value::Null);
-            let mac = s.inspect(&source)?.map(|(m, _)| m).unwrap_or_default();
-            let verified = claims["v"] == json!(1)
-                && claims["nonce"] == json!(nonce)
-                && claims["mac"].as_str() == Some(mac.as_str());
-            let evidence = json!({"said": if verified { Value::Null } else { unexpected(&answer) }, "exit": answer.code, "claims_shape": shape(&claims), "nonce_echoed": claims["nonce"] == json!(nonce), "mac_matches_tart": claims["mac"].as_str() == Some(mac.as_str()), "os": claims["os"]});
-            s.halt(&source).map_err(|e| format!("stop: {e}"))?;
-            if verified {
-                Ok((source.clone(), evidence))
-            } else {
-                Err(json!({"verify_answered": evidence}))
-            }
-        })();
-        match result {
-            Ok((source, evidence)) => {
-                built = Ok(ContractImage {
-                    repository: String::new(),
-                    digest: String::new(),
-                    manifest: Vec::new(),
-                    source,
-                });
-                CheckResult::pass("launcher-verify", "DP-05", vec![evidence])
-            }
-            Err(e) => {
-                let why = e.as_str().unwrap_or("`verify` answered something else");
-                built = Err(format!("the contract image was not built: {why}"));
-                CheckResult::fail("launcher-verify", "DP-05", vec![e])
-            }
+    let mut pushed = Err("the contract image was not built".to_owned());
+    after(s, pulled, "contract-image", "DP-07", |s, p| {
+        let built = push_contract(s, &p.reference, "linux").map(|manifest| ContractImage {
+            repository: format!(
+                "{}/{CONTRACT_REPOSITORY}",
+                s.registry.as_ref().map(Registry::host).unwrap_or_default()
+            ),
+            digest: registry::digest(&manifest),
+            manifest,
+        });
+        pushed = built.map_err(|e| format!("the contract image was not built: {e}"));
+        match &pushed {
+            Ok(_) => CheckResult::pass("contract-image", "DP-07", vec![json!({"pushed": true})]),
+            Err(e) => CheckResult::fail("contract-image", "DP-07", vec![text(e.clone())]),
         }
     });
-    let prepared = built.clone();
-    let mut pushed: Result<ContractImage, String> = prepared.clone();
-    after(s, &prepared, "contract-image", "DP-07", |s, image| {
-        let result = (|| -> Result<ContractImage, String> {
-            let dir = s.run_dir.join("registry");
-            let registry =
-                Registry::start(&dir).map_err(|e| format!("start the loopback registry: {e}"))?;
-            let repository = format!("{}/{CONTRACT_REPOSITORY}", registry.host());
-            s.registry = Some(registry);
-            steps.push(json!({"registry": "started on 127.0.0.1"}));
-            let target = format!("{repository}:hw01");
-            let done = s.tart(&["push", "--insecure", &image.source, &target], TRANSFER)?;
-            steps.push(json!({"push": done.summary()}));
-            if !done.ok() {
-                return Err(format!("push: {}", done.summary()));
-            }
-            let manifest = fs::read(registry::manifest_path(&dir, CONTRACT_REPOSITORY, "hw01"))
-                .map_err(|e| format!("push: the registry holds no manifest ({e})"))?;
-            Ok(ContractImage {
-                repository,
-                digest: registry::digest(&manifest),
-                manifest,
-                source: image.source.clone(),
-            })
-        })();
-        pushed = result
-            .clone()
-            .map_err(|e| format!("the contract image was not built: {e}"));
-        CheckResult::verdict("contract-image", "DP-07", result.is_ok(), steps.clone())
-    });
+    if let Err(e) = pulled {
+        return Err(e.clone());
+    }
     pushed
 }
 
@@ -851,11 +896,11 @@ fn install_runner(s: &mut Session<'_>, vm: &str, os: &str) -> Result<Value, Valu
     }
 }
 
-fn install_runner_linux(s: &mut Session<'_>, contract: &Result<ContractImage, String>) {
-    let ready = contract
-        .as_ref()
-        .map_err(Clone::clone)
-        .and_then(|c| s.pins.runner.for_os("linux").map(|_| c.source.clone()));
+/// In a clone of the VM `guest`, which has the launcher.
+fn install_runner_linux(s: &mut Session<'_>, guest: &Result<String, String>) {
+    let ready = guest
+        .clone()
+        .and_then(|guest| s.pins.runner.for_os("linux").map(|_| guest));
     after(s, &ready, "install-runner-linux", "DP-07", |s, source| {
         let vm = s.vm("install");
         if let Err(e) = s.clone_vm(source, &vm, &[]) {
@@ -965,7 +1010,8 @@ fn registry_checks(s: &mut Session<'_>, contract: &Result<ContractImage, String>
         let mut held = true;
         let mut reordered = manifest.clone();
         if let Some(layers) = reordered["layers"].as_array_mut() {
-            layers.rotate_left(1);
+            let one = layers.len().min(1);
+            layers.rotate_left(one);
         }
         if let Some(layers) = manifest["layers"].as_array_mut() {
             for layer in layers {
@@ -996,12 +1042,11 @@ fn image_store_contract(
     contract: &Result<ContractImage, String>,
     macos_digest: Option<&String>,
     pulled: &Result<Pulled, String>,
+    launchers: &Result<Launchers, String>,
 ) {
-    let ready = contract.as_ref().map_err(Clone::clone).and_then(|c| {
-        s.pins
-            .runner
-            .for_os("linux")
-            .map(|(v, sha)| (c.clone(), v.to_owned(), sha.to_owned()))
+    let ready = contract.clone().and_then(|c| {
+        let (version, sha) = s.pins.runner.for_os("linux")?;
+        Ok((c, version.to_owned(), sha.to_owned(), launchers.clone()?))
     });
     // The osx-arm64 pin and the macOS contract image only matter to IC-14; without them the
     // world reports it `not_run`.
@@ -1011,7 +1056,7 @@ fn image_store_contract(
         .for_os("osx")
         .ok()
         .map(|(_, sha)| sha.to_owned());
-    let (contract, version, sha) = match ready {
+    let (contract, version, sha, launchers) = match ready {
         Ok(ready) => ready,
         Err(reason) => {
             for id in IC_CASES.iter().chain(["public-manifest-fetch"].iter()) {
@@ -1020,14 +1065,20 @@ fn image_store_contract(
             return;
         }
     };
-    if s.interrupted() {
+    let macos = if macos_digest.is_some() {
+        s.pins.macos.size_bytes
+    } else {
+        0
+    };
+    if !s.interrupted() {
+        s.step("image-store-contract");
+    }
+    if let Err(why) = s.may_run(s.pins.linux.size_bytes.saturating_add(macos)) {
         for id in IC_CASES.iter().chain(["public-manifest-fetch"].iter()) {
-            s.results
-                .push(CheckResult::not_run(id, "DP-07", "the run was interrupted"));
+            s.results.push(CheckResult::not_run(id, "DP-07", &why));
         }
         return;
     }
-    s.step("image-store-contract");
     let root = s.run_dir.join("ic");
     let made = fs::create_dir(&root).and_then(|()| {
         fs::set_permissions(&root, std::os::unix::fs::PermissionsExt::from_mode(0o700))
@@ -1073,6 +1124,14 @@ fn image_store_contract(
                     .unwrap_or_default(),
             ),
             ("MAYFLY_HW01_PUBLIC_IMAGE", public),
+            (
+                "MAYFLY_HW01_LAUNCHERS",
+                launchers.folder.display().to_string(),
+            ),
+            (
+                "MAYFLY_HW01_LAUNCHER_REVISION",
+                launchers.revision.to_string(),
+            ),
         ],
     );
     let args = [
@@ -1081,7 +1140,7 @@ fn image_store_contract(
         "--workspace",
         "--locked",
         "--profile",
-        "serial",
+        HARDWARE,
         "--no-capture",
         "--features",
         "mayfly-adapter-tart/real-tart",
@@ -1091,32 +1150,9 @@ fn image_store_contract(
     let mut call = Call::new(&s.env.cargo, &args, &env, SUITE);
     call.cwd = Some(s.env.repo.clone());
     call.limit = 4 << 20;
-    let done = s.run(&call);
-    let output = done
-        .as_ref()
-        .map(|d| {
-            format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&d.stdout),
-                String::from_utf8_lossy(&d.stderr)
-            )
-        })
-        .unwrap_or_default();
-    let verdicts: BTreeMap<String, (String, String)> = output
-        .lines()
-        .filter_map(|line| {
-            let rest = line.trim().strip_prefix("hw01-case ")?;
-            let mut parts = rest.splitn(3, ' ');
-            let (id, status) = (parts.next()?, parts.next()?);
-            Some((
-                id.to_owned(),
-                (
-                    status.to_owned(),
-                    parts.next().unwrap_or_default().to_owned(),
-                ),
-            ))
-        })
-        .collect();
+    call.grace = GRACE;
+    let done = s.run_suite(&call);
+    let verdicts = done.as_ref().map(verdicts).unwrap_or_default();
     // the suite writes much, and why it failed at the end
     let mut silent = vec![text("the suite printed no verdict")];
     match &done {
@@ -1128,13 +1164,14 @@ fn image_store_contract(
     }
     for id in IC_CASES.iter().chain(["public-manifest-fetch"].iter()) {
         let result = match verdicts.get(*id) {
-            Some((status, detail)) if status == "pass" => {
-                CheckResult::pass(id, "DP-07", vec![text(detail.clone())])
+            Some((status, said)) if status == "pass" => {
+                CheckResult::pass(id, "DP-07", said.clone())
             }
-            Some((status, detail)) if status == "not_run" => {
-                CheckResult::not_run(id, "DP-07", detail)
+            Some((status, said)) if status == "not_run" => {
+                let why = said.first().and_then(Value::as_str).unwrap_or_default();
+                CheckResult::not_run(id, "DP-07", why)
             }
-            Some((_, detail)) => CheckResult::fail(id, "DP-07", vec![text(detail.clone())]),
+            Some((_, said)) => CheckResult::fail(id, "DP-07", said.clone()),
             None => CheckResult::fail(id, "DP-07", silent.clone()),
         };
         s.results.push(result);
@@ -1160,11 +1197,8 @@ fn keychain(s: &mut Session<'_>) {
     };
     if s.interrupted() {
         for id in FACTS.iter().chain(["secret-provider-contract"].iter()) {
-            s.results.push(CheckResult::not_run(
-                id,
-                "SEC-02",
-                "the run was interrupted",
-            ));
+            s.results
+                .push(CheckResult::not_run(id, "SEC-02", &s.stopped_by()));
         }
         return;
     }
@@ -1178,9 +1212,7 @@ fn keychain(s: &mut Session<'_>) {
     let value = nonce();
     s.secrets.extend([password.clone(), value.clone()]);
     let service = format!("mayfly-hw01-{}", s.env.run_id);
-    let sec = |s: &Session<'_>, args: &[&str]| {
-        s.run(&s.user_call(&security, args, Duration::from_secs(60)))
-    };
+    let sec = |s: &Session<'_>, args: &[&str]| s.run(&s.user_call(&security, args, ASKED));
     let prepared = (|| -> Result<(), String> {
         s.note(Entry::Keychain { path: path.clone() })?;
         for args in [
@@ -1337,7 +1369,7 @@ fn keychain(s: &mut Session<'_>) {
             "--workspace",
             "--locked",
             "--profile",
-            "serial",
+            HARDWARE,
             "--features",
             "mayfly-adapter-secrets/real-keychain",
             "-E",
@@ -1346,7 +1378,8 @@ fn keychain(s: &mut Session<'_>) {
         let mut call = Call::new(&s.env.cargo, &args, &env, SUITE);
         call.cwd = Some(s.env.repo.clone());
         call.limit = 1 << 20;
-        match s.run(&call) {
+        call.grace = GRACE;
+        match s.run_suite(&call) {
             Ok(done) => {
                 let mut evidence = vec![json!({"cases": "SP-01..SP-08", "result": done.how()})];
                 evidence.extend(tail(&done));
@@ -1364,8 +1397,8 @@ fn config_ecid(s: &Session<'_>, vm: &str) -> Option<Value> {
     config.get("ecid").cloned()
 }
 
-/// With the parts `macos` and `contracts` together: the macOS image with the test launcher, pushed beside the Linux contract
-/// image (tag `hw01-macos` of the same repository), so IC-14 has a macOS base beside a Linux one.
+/// With the parts `macos` and `contracts` together: the macOS image, pushed beside the Linux contract
+/// image (another tag of the same repository), so IC-14 has a macOS base beside a Linux one.
 /// Returns its digest.
 fn macos_contract_image(
     s: &mut Session<'_>,
@@ -1382,30 +1415,8 @@ fn macos_contract_image(
         &ready,
         "contract-image-macos",
         "DP-07",
-        |s, (reference, contract)| {
-            let source = s.vm("contract-macos");
-            let result = (|| -> Result<String, String> {
-                s.clone_vm(reference, &source, &[])
-                    .map_err(|e| format!("clone: {e}"))?;
-                s.boot(&source).map_err(|e| format!("boot: {e}"))?;
-                s.wait_guest(&source)
-                    .map_err(|e| format!("guest agent: {e}"))?;
-                install_launcher(s, &source).map_err(|e| format!("install the launcher: {e}"))?;
-                s.halt(&source).map_err(|e| format!("stop: {e}"))?;
-                let target = format!("{}:hw01-macos", contract.repository);
-                let done = s.tart(&["push", "--insecure", &source, &target], TRANSFER)?;
-                if !done.ok() {
-                    return Err(format!("push: {}", done.summary()));
-                }
-                let dir = s.registry.as_ref().ok_or("no registry")?.dir.clone();
-                let manifest = fs::read(registry::manifest_path(
-                    &dir,
-                    CONTRACT_REPOSITORY,
-                    "hw01-macos",
-                ))
-                .map_err(|e| format!("push: the registry holds no manifest ({e})"))?;
-                Ok(registry::digest(&manifest))
-            })();
+        |s, (reference, _)| {
+            let result = push_contract(s, reference, "macos").map(|m| registry::digest(&m));
             built = result.clone();
             match result {
                 Ok(_) => CheckResult::pass(
@@ -1437,7 +1448,11 @@ fn pull_macos(s: &mut Session<'_>) -> Result<String, String> {
     pulled
 }
 
-fn macos_checks(s: &mut Session<'_>, pulled: &Result<String, String>) {
+fn macos_checks(
+    s: &mut Session<'_>,
+    pulled: &Result<String, String>,
+    launchers: &Result<Launchers, String>,
+) {
     let mut cloned: Result<String, String> = Err("the macOS image was not cloned".to_owned());
     after(
         s,
@@ -1474,22 +1489,28 @@ fn macos_checks(s: &mut Session<'_>, pulled: &Result<String, String>) {
             )
         },
     );
-    after(s, &cloned, "macos-exec-install-runner", "DP-07", |s, vm| {
-        let result = s
-            .boot(vm)
-            .and_then(|_| s.wait_guest(vm))
-            .and_then(|()| install_launcher(s, vm))
-            .map_err(text)
-            .and_then(|()| {
-                let _stopped = s.halt(vm);
-                install_runner(s, vm, "osx")
-            });
-        let _stopped = s.halt(vm);
-        match result {
-            Ok(evidence) => CheckResult::pass("macos-exec-install-runner", "DP-07", vec![evidence]),
-            Err(e) => CheckResult::fail("macos-exec-install-runner", "DP-07", vec![e]),
-        }
-    });
+    let ready = cloned.and_then(|vm| Ok((vm, launchers.clone()?)));
+    after(
+        s,
+        &ready,
+        "macos-exec-install-runner",
+        "DP-07",
+        |s, (vm, launchers)| {
+            let result = (|| -> Result<Vec<Value>, Value> {
+                s.boot(vm)?;
+                s.wait_guest(vm)?;
+                let installed = launcher::install(s, launchers, vm, "osx-arm64")?;
+                let verified = launcher::verify(s, vm, &nonce())?;
+                s.halt(vm)?;
+                Ok(vec![installed, verified, install_runner(s, vm, "osx")?])
+            })();
+            let _stopped = s.halt(vm);
+            match result {
+                Ok(evidence) => CheckResult::pass("macos-exec-install-runner", "DP-07", evidence),
+                Err(e) => CheckResult::fail("macos-exec-install-runner", "DP-07", vec![e]),
+            }
+        },
+    );
     after(s, pulled, "hypervisor-limit", "DP-04", |s, reference| {
         let vms: Vec<String> = (1..=3).map(|n| s.vm(&format!("limit-{n}"))).collect();
         for vm in &vms {
@@ -1591,7 +1612,7 @@ fn service_mode(s: &mut Session<'_>, user: Option<&str>, base: &Result<String, S
                 return Err("the service user must not be the user running hw01".to_owned());
             }
             s.say("sudo asks for your password now: it is needed to run a VM as another user");
-            let mut ask = s.user_call(&sudo, &["-v"], Duration::from_secs(300));
+            let mut ask = s.user_call(&sudo, &["-v"], ASKED);
             ask.foreground = true;
             if !s.run(&ask)?.ok() {
                 return Err("sudo was refused".to_owned());
@@ -1733,4 +1754,49 @@ fn service_mode(s: &mut Session<'_>, user: Option<&str>, base: &Result<String, S
             Err(e) => CheckResult::fail("launchd-service-mode", "DP-07", vec![text(e)]),
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_read_what_each_case_said_when_a_suite_ran() {
+        // given: the first line begun by libtest, one indented by nextest, one in plain words
+        let done = Finished {
+            code: Some(1),
+            stdout: b"test x ... hw01-case IC-01 pass [\"IC-01 PullByDigest\"]\n\
+                      hw01-case journal pass 12 ms\n"
+                .to_vec(),
+            stderr:
+                b"    hw01-case IC-17 fail [\"got Definite\",\"tart pull x: exit 1: a [b] c\"]\n\
+                      hw01-case\nother words\n"
+                    .to_vec(),
+            timed_out: false,
+            interrupted: false,
+            survivors: Vec::new(),
+        };
+
+        // when
+        let said = verdicts(&done);
+
+        // then
+        let of = |id: &str| said.get(id).cloned();
+        let one = |status: &str, words: &[&str]| {
+            Some((
+                status.to_owned(),
+                words.iter().map(|w| text(*w)).collect::<Vec<_>>(),
+            ))
+        };
+        assert_eq!(of("IC-01"), one("pass", &["IC-01 PullByDigest"]));
+        let why = ["got Definite", "tart pull x: exit 1: a [b] c"];
+        assert_eq!(of("IC-17"), one("fail", &why));
+        assert_eq!(of("journal"), one("pass", &["12 ms"]));
+        assert_eq!(said.len(), 3);
+        let ids = ["VP-03", "VP-3", "VP-{id}", "{id}", "IC-03"];
+        assert_eq!(
+            ids.map(|id| is_case(id, "VP-")),
+            [true, false, false, false, false]
+        );
+    }
 }

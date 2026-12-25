@@ -39,7 +39,7 @@ use mayfly_testkit_shared::poll::within;
 
 use crate::provider::{FakeVm, FakeVmProvider, Fault, Op};
 
-/// The longest a whole case may take before it is reported as hung.
+/// The longest a whole case may take before it is reported as hung, over a fake.
 pub const CASE_BOUND: Duration = Duration::from_secs(120);
 
 /// The names a child may receive (ADR 0058 rule 2, plan §8.2): the allowlist, `TART_HOME` and
@@ -75,6 +75,13 @@ pub trait ProviderWorld {
 
     /// The provider as it is now.
     fn provider(&self) -> &Self::Provider;
+
+    /// The longest one case may take before it is reported as hung: [`CASE_BOUND`], unless the world
+    /// needs longer, as one on real VMs does. Pinned by
+    /// `should_end_a_case_at_the_worlds_own_bound_when_a_provider_never_answers`.
+    fn case_bound(&self) -> Duration {
+        CASE_BOUND
+    }
 
     /// Replaces the provider with a new one over the same VMs and nothing remembered, as a
     /// restarted daemon builds it.
@@ -293,11 +300,12 @@ pub fn check_case<W: ProviderWorld>(make: &dyn Fn() -> W, case: ProviderCase) ->
         .build()
         .map_err(|e| format!("the case's runtime did not build: {e}"))?;
     let mut world = make();
+    let bound = world.case_bound();
     runtime.block_on(async {
         // Boxed: a case's future nests every provider call it awaits, which can outgrow a test
         // thread's stack in a debug build.
         within(
-            CASE_BOUND,
+            bound,
             "the case: a provider future never completed",
             Box::pin(run_case(&mut world, case)),
         )
@@ -791,6 +799,7 @@ pub struct FakeWorld<P = FakeVmProvider> {
     provider: P,
     wrap: fn(FakeVmProvider) -> P,
     minted: Cell<u8>,
+    bound: Duration,
 }
 
 impl FakeWorld {
@@ -817,7 +826,14 @@ impl<P> FakeWorld<P> {
             fake,
             wrap,
             minted: Cell::new(0),
+            bound: CASE_BOUND,
         }
+    }
+
+    /// The same world, its cases ended after `bound`.
+    #[must_use]
+    pub fn bounded(self, bound: Duration) -> Self {
+        Self { bound, ..self }
     }
 
     /// The fake underneath.
@@ -838,6 +854,10 @@ impl<P: VmProvider> ProviderWorld for FakeWorld<P> {
 
     fn provider(&self) -> &P {
         &self.provider
+    }
+
+    fn case_bound(&self) -> Duration {
+        self.bound
     }
 
     fn restart(&mut self) {

@@ -1,5 +1,5 @@
 //! `tools/hw01/images.toml`: the images `hw01` pulls, each by digest, and the runner release the
-//! test launcher downloads. A tag anywhere is refused before anything runs; a value the owner has
+//! launcher downloads. A tag anywhere is refused before anything runs; a value the owner has
 //! not filled in (`owner-fills-in`) leaves the checks that need it `not_run`.
 
 use std::path::Path;

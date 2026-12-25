@@ -16,7 +16,7 @@ schema = 1
 repository = "ghcr.io/cirruslabs/ubuntu"
 digest = "sha256:97166c84ea5f102be33d2959f70e83861a36bd749f1715ab669d93e6c9f31476"
 size_bytes = 3058088661
-reason = "Ubuntu 24.04 arm64 with the Tart guest agent: small enough to pull on every run; the VmProvider contract's base, the run lock, tart exec and the test launcher's install-runner."
+reason = "Ubuntu 24.04 arm64 with the Tart guest agent: small enough to pull on every run; the VmProvider contract's base, the run lock, tart exec and the launcher's install-runner."
 
 # Pulled only by the part `macos` (tens of gigabytes).
 [images.macos]
@@ -25,7 +25,7 @@ digest = "sha256:8386ef670c04b38e57bd0e97fe2cde6bc0598e1bcfba0212ecba1814e659a6b
 size_bytes = 25411969700
 reason = "macOS 15 arm64 base with the Tart guest agent: --random-serial, the hypervisor's VM limit and install-runner in a macOS guest."
 
-# The runner release the test launcher's `install-runner` downloads inside the guest:
+# The runner release the launcher's `install-runner` downloads inside the guest:
 # https://github.com/actions/runner/releases/download/v<version>/actions-runner-<platform>-<version>.tar.gz
 # (GitHub redirects the download to its release-assets host). The runner ships one package per
 # platform, so a version is pinned per platform, as the image store pins it (`ImageConfig::runners`,
