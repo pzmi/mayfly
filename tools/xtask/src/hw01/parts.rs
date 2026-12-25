@@ -107,8 +107,11 @@ impl Part {
             },
             Self::Linux => About {
                 does: "pulls the Linux image, clones, starts, stops and deletes VMs of it, runs \
-                       commands in them, puts mayfly's launcher into one, and pushes one to a \
-                       registry on 127.0.0.1",
+                       commands in them, puts mayfly's launcher into one, and starts a small script \
+                       in two VMs, where a job's runner would be, and asks both for two minutes how \
+                       it is doing; runs one VM in a second Tart folder of its own and renames that \
+                       folder meanwhile; pushes the image to a registry on 127.0.0.1 and pulls it \
+                       from there, also twice at once",
                 makes: "VMs, images, the launchers and the registry's files in the run's folder; \
                         builds the launchers in this checkout's target/",
                 images: (true, false),
@@ -134,8 +137,9 @@ impl Part {
                 measured: None,
             },
             Self::Macos => About {
-                does: "pulls the macOS image, starts up to three VMs of it at once and puts \
-                       mayfly's launcher and a runner into one",
+                does: "pulls the macOS image, starts up to three VMs of it at once, puts \
+                       mayfly's launcher and a runner into one, and lets it start a script there as \
+                       if it were a runner",
                 makes: "VMs, the image and the launchers in the run's folder; builds the launchers \
                         in this checkout's target/",
                 images: (false, true),
@@ -339,7 +343,12 @@ pub fn plan(
 fn least_bytes(parts: &[Part], pins: &Pins, kept: Option<&Kept>) -> u64 {
     let has = |part| parts.contains(&part);
     let copies = |pushed: bool| u64::from(pushed) + u64::from(has(Part::Contracts) && pushed);
-    let linux = copies(has(Part::Linux) || has(Part::Contracts));
+    // `linux` pulls the registry's twice at once, before `contracts` has a home of its own
+    let linux = if has(Part::Linux) {
+        3
+    } else {
+        copies(has(Part::Contracts))
+    };
     let macos = copies(has(Part::Macos) && has(Part::Contracts));
     download_bytes(parts, pins, kept)
         .saturating_add(pins.linux.size_bytes.saturating_mul(linux))
@@ -492,18 +501,18 @@ mod tests {
 
         // when
         let service = fits(&[Part::Service], &pins(), free, 0, None);
-        // pulled, in the registry and in a world's home
+        // pulled, in the registry, and pulled from there twice at once
         let linux = fits(
             &[Part::Linux, Part::Contracts],
             &pins(),
-            19_200_000_000,
+            22_300_000_000,
             RESERVE,
             None,
         );
         let tight = fits(
             &[Part::Linux, Part::Contracts],
             &pins(),
-            19_100_000_000,
+            22_200_000_000,
             RESERVE,
             None,
         );
@@ -520,7 +529,7 @@ mod tests {
 
         // then
         assert_eq!((service, linux), (Ok(()), Ok(())));
-        assert!(tight.is_err_and(|e| e.contains("at least 9.2 GB")));
+        assert!(tight.is_err_and(|e| e.contains("at least 12.3 GB")));
         assert!(both.is_err_and(|e| e.contains("at least 85.5 GB")));
         assert!(macos.is_err_and(|e| e.contains("25.5 GB") && e.contains("4.0 GB")));
         assert_eq!(host.map(|fits| fits.is_ok()), [true, false]);

@@ -19,6 +19,7 @@ pub mod checks;
 pub mod disk;
 pub mod homes;
 pub mod host;
+pub mod jobs;
 pub mod last;
 pub mod launcher;
 pub mod parts;
@@ -109,6 +110,8 @@ pub struct Env {
     pub caffeinate: Option<PathBuf>,
     /// `/bin/launchctl` (macOS only).
     pub launchctl: Option<PathBuf>,
+    /// `/usr/bin/top` (macOS only).
+    pub top: Option<PathBuf>,
     /// `/usr/bin/hdiutil` (macOS only).
     pub hdiutil: Option<PathBuf>,
     /// Where volumes are mounted: `/Volumes`.
@@ -140,6 +143,8 @@ pub struct Env {
     pub out: RefCell<Box<dyn Write>>,
     /// The time between two tries to unmount a volume that is in use.
     pub pause: Duration,
+    /// How long two running VMs are asked for their job's state at each period.
+    pub window: Duration,
     /// Set by Ctrl-C, SIGTERM or SIGHUP, or by a full disk.
     pub interrupt: Arc<AtomicBool>,
     /// `ps`, which says what still runs.
@@ -283,6 +288,7 @@ impl Env {
             pmset: existing("/usr/bin/pmset"),
             caffeinate: existing("/usr/bin/caffeinate"),
             launchctl: existing("/bin/launchctl"),
+            top: existing("/usr/bin/top"),
             hdiutil: existing("/usr/bin/hdiutil"),
             volumes,
             security: existing("/usr/bin/security"),
@@ -301,6 +307,7 @@ impl Env {
                 .err(),
             out: RefCell::new(Box::new(std::io::stderr())),
             pause: Duration::from_secs(2),
+            window: Duration::from_secs(30),
             caller_homes,
             identity: Identity {
                 hostnames,

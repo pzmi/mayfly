@@ -6,16 +6,18 @@
 //! the ones after it go on.
 
 use std::fs;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
 use crate::child::Finished;
 
-use super::checks::{check, text, unexpected};
+use super::checks::{after, check, text, unexpected};
 use super::report::CheckResult;
-use super::session::{IMAGE, Session, VOLUME_PREFIX, json as parsed, remove_empty};
+use super::session::{
+    IMAGE, Session, VOLUME_PREFIX, json as parsed, mkdir_private, private, remove_empty,
+};
 use super::volume::{self, Mounted};
 
 const TASK: &str = "OPS-01C";
@@ -47,20 +49,23 @@ fn finding(s: &mut Session<'_>, id: &str, f: impl FnOnce(&mut Session<'_>) -> Fo
     });
 }
 
-/// A `TART_HOME` of the run, noted and not made.
-fn home(s: &mut Session<'_>, name: &str) -> Result<PathBuf, String> {
+/// A `TART_HOME` of the run, noted and not made. The folder it is in is private, whatever the umask:
+/// the cleanup asks no home in another one. Pinned by
+/// `hw01::tests::should_keep_further_homes_in_a_private_folder_when_one_is_made`.
+pub(super) fn home(s: &mut Session<'_>, name: &str) -> Result<PathBuf, String> {
     let homes = s.run_dir.join("homes");
-    fs::create_dir_all(&homes).map_err(|e| format!("a folder for homes: {e}"))?;
+    if homes.symlink_metadata().is_err() {
+        mkdir_private(&homes)?;
+    }
+    private(&homes)?;
     let home = homes.join(name);
     s.add_home(&home)?;
     Ok(home)
 }
 
 /// One that is there, empty and for this user alone.
-fn made(home: &Path) -> Result<(), String> {
-    fs::create_dir(home)
-        .and_then(|()| fs::set_permissions(home, fs::Permissions::from_mode(0o700)))
-        .map_err(|e| format!("a home: {e}"))
+pub(super) fn made(home: &Path) -> Result<(), String> {
+    mkdir_private(home).map_err(|e| format!("a home: {e}"))
 }
 
 /// What is in `folder`, by name; `null` when it is not there.
@@ -248,6 +253,81 @@ fn renamed(s: &mut Session<'_>) -> Found {
         && before.mac == after.mac
         && before.files == after.files;
     let evidence = json!({"listed_after": told(&names), "vm": before.against(&after)});
+    Ok((held, vec![evidence]))
+}
+
+/// The further homes a VM ever runs in, under their names before and after the renaming; the others
+/// hold empty VMs only.
+pub const RUNNING: [&str; 2] = ["running", "running-renamed"];
+
+/// A VM of the image `reference` that runs in a second home, which is then renamed under it: what
+/// `tart exec`, `get` and `stop` do in both places. Pinned by
+/// `hw01::tests::should_stop_the_vm_of_a_second_home_when_the_home_was_renamed`.
+pub fn running(s: &mut Session<'_>, reference: &Result<String, String>) {
+    after(
+        s,
+        reference,
+        "home-of-a-running-vm",
+        TASK,
+        |s, reference| {
+            let vm = s.vm("moved");
+            let found = in_a_second_home(s, reference, &vm);
+            if !s.interrupted() && s.run_pid(&vm).is_some() {
+                // under either name, whatever went wrong; first where it is after the renaming
+                for name in RUNNING.iter().rev() {
+                    let home = s.run_dir.join("homes").join(name);
+                    if home.is_dir() {
+                        let _stopped = s.halt_at(&home, &vm);
+                    }
+                }
+            }
+            match found {
+                Ok((held, evidence)) => {
+                    CheckResult::verdict("home-of-a-running-vm", TASK, held, evidence)
+                }
+                Err(why) => CheckResult::fail("home-of-a-running-vm", TASK, vec![text(why)]),
+            }
+        },
+    );
+}
+
+fn in_a_second_home(s: &mut Session<'_>, reference: &str, vm: &str) -> Found {
+    let (from, to) = (home(s, RUNNING[0])?, home(s, RUNNING[1])?);
+    made(&from)?;
+    // Tart's own first look at the home, before a VM comes to it
+    let empty = s.tart_at(&from, &["list", "--source", "local"])?;
+    if !empty.ok() {
+        return Err(format!("tart list in a new home: {}", empty.summary()));
+    }
+    s.clone_vm(reference, vm, &[])?;
+    let vms = from.join("vms");
+    // the image is in the first home's cache only: the clone goes over, not the download
+    fs::create_dir_all(&vms)
+        .and_then(|()| fs::rename(s.home.join("vms").join(vm), vms.join(vm)))
+        .map_err(|e| format!("moving a VM to a second home: {e}"))?;
+    s.boot_at(&from, vm)?;
+    s.wait_guest_at(&from, vm)?;
+    let ask = |s: &Session<'_>, home: &Path| -> Result<(bool, Value), String> {
+        let exec = s.tart_at(home, &["exec", vm, "true"])?;
+        let got = s.tart_at(home, &["get", vm, "--format", "json"])?;
+        let runs = parsed(&got).is_some_and(|got| got["Running"] == json!(true));
+        let evidence = json!({
+            "exec": exec.summary(),
+            "running": if runs { json!(true) } else { unexpected(&got) },
+        });
+        Ok((exec.ok() && runs, evidence))
+    };
+    let second = ask(s, &from)?;
+    fs::rename(&from, &to).map_err(|e| format!("renaming a home: {e}"))?;
+    s.step("second-home-renamed");
+    let renamed = ask(s, &to)?;
+    let stopped = s.halt_at(&to, vm);
+    let held = second.0 && renamed.0 && stopped.is_ok();
+    let evidence = json!({
+        "second_home": second.1,
+        "renamed_while_it_ran": renamed.1,
+        "stopped_after_the_rename": stopped.map_or_else(|e| e, |done| done.summary()),
+    });
     Ok((held, vec![evidence]))
 }
 

@@ -17,13 +17,13 @@ use crate::test::HARDWARE;
 
 use super::launcher::{self, LAUNCHER, Launchers};
 use super::parts::Part;
-use super::registry::{self, Registry};
+use super::registry::{self, Asked, Registry};
 use super::report::{CheckResult, shape};
 use super::session::{
     BOOT, CLONE, Entry, KEYCHAIN, PRIVILEGED_PREFIX, SHORT, Session, TRANSFER, daemon,
     is_missing_vm, json,
 };
-use super::{homes, host};
+use super::{homes, host, jobs};
 
 /// The Tart release this checkout supports (TART-01).
 pub(super) const TART_VERSION: &str = "2.41.1";
@@ -99,7 +99,7 @@ pub(super) fn check(
     s.save();
 }
 
-fn after<T>(
+pub(super) fn after<T>(
     s: &mut Session<'_>,
     prerequisite: &Result<T, String>,
     id: &str,
@@ -183,7 +183,7 @@ fn is_mac(text: &str) -> bool {
         })
 }
 
-fn nonce() -> String {
+pub(super) fn nonce() -> String {
     let mut bytes = [0u8; 16];
     let random = fs::File::open("/dev/urandom")
         .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes));
@@ -242,9 +242,17 @@ pub fn all(s: &mut Session<'_>, parts: &[Part], service_user: Option<&str>) {
                 let pulled = shared.pulled(s);
                 shared.base = Some(tart_basics(s, &pulled));
                 let guest = launcher_verify(s, &pulled, &launchers);
-                install_runner_linux(s, &guest);
+                let installed = install_runner_linux(s, &guest);
+                // the script takes the place of a runner; without one the launcher is enough
+                jobs::linux(s, &installed.or(guest));
+                homes::running(s, &pulled.map(|p| p.reference));
                 let contract = shared.contract(s);
                 registry_checks(s, &contract);
+                if let Ok(c) = &contract {
+                    let reference = format!("{}@{}", c.repository, c.digest);
+                    let entry = cache_entry(&s.home, &c.repository, &c.digest);
+                    jobs::two_pulls(s, &reference, &entry, &c.manifest);
+                }
             }
             Part::Contracts => {
                 let launchers = shared.launchers(s);
@@ -287,6 +295,13 @@ fn pull_linux(s: &mut Session<'_>) -> Result<Pulled, String> {
         repository: image.repository.clone(),
     };
     let mut outcome = Err("the run was interrupted before the pull".to_owned());
+    // before the look at `vms`, since `tart list` is the first call in a new home
+    let kept = s.images().contains(&pulled.reference)
+        || cache_entry(&s.home, &pulled.repository, &pulled.digest)
+            .symlink_metadata()
+            .is_ok();
+    let vms = s.home.join("vms");
+    let without = !vms.exists();
     check(s, "pull-by-digest", "DP-07", |s| {
         let done = match s.pull(&pulled.reference, false) {
             Ok(done) => done,
@@ -325,6 +340,21 @@ fn pull_linux(s: &mut Session<'_>) -> Result<Pulled, String> {
             ],
         )
     });
+    if without && !kept && outcome.is_ok() {
+        check(s, "pull-makes-no-vms", "OPS-01C", |_| {
+            let made = vms.exists();
+            let evidence = vec![json!({"vms_after_the_pull": made})];
+            CheckResult::verdict("pull-makes-no-vms", "OPS-01C", !made, evidence)
+        });
+    } else {
+        let why = match &outcome {
+            Err(why) => why.as_str(),
+            Ok(_) if kept => "the image was there already, so nothing was pulled",
+            Ok(_) => "the home held VMs before the pull",
+        };
+        let result = CheckResult::not_run("pull-makes-no-vms", "OPS-01C", why);
+        s.results.push(result);
+    }
     if outcome.is_ok() {
         after(s, &outcome, "cache-layout", "DP-07", |s, p| {
             cache_layout(s, p)
@@ -443,33 +473,38 @@ fn tart_basics(s: &mut Session<'_>, pulled: &Result<Pulled, String>) -> Result<S
     after(s, &cloned, "set-random-mac", "DEC-01", |s, base| {
         let before = s.inspect(base).ok().flatten().map(|(mac, _)| mac);
         match s.random_mac(base) {
-            Ok(after) => CheckResult::verdict(
-                "set-random-mac",
-                "DEC-01",
-                is_mac(&after) && before.as_deref() != Some(after.as_str()),
-                vec![
-                    json!({"read_back_is_a_mac": is_mac(&after), "changed": before.as_deref() != Some(after.as_str())}),
-                ],
-            ),
+            Ok(after) => {
+                let changed = before.map(|before| before != after);
+                let evidence = json!({"read_back_is_a_mac": is_mac(&after), "changed": changed});
+                let held = is_mac(&after) && changed == Some(true);
+                CheckResult::verdict("set-random-mac", "DEC-01", held, vec![evidence])
+            }
             Err(e) => CheckResult::fail("set-random-mac", "DEC-01", vec![text(e)]),
         }
     });
     after(s, &cloned, "set-memory", "DP-04", |s, base| {
-        let set = s.tart(&["set", base, "--memory", "2048"], SHORT);
-        let got = s.tart(&["get", base, "--format", "json"], SHORT);
-        let memory = got
-            .as_ref()
-            .ok()
-            .and_then(json)
-            .map(|v| v["Memory"].clone());
-        let get_said = said(&got, memory == Some(json!(2048)));
+        let ask = |s: &Session<'_>| {
+            let got = s.tart(&["get", base, "--format", "json"], SHORT);
+            let memory = got.as_ref().ok().and_then(json);
+            (memory.and_then(|v| v["Memory"].as_u64()), got)
+        };
+        let (before, _) = ask(s);
+        // another than it has, so that the change is seen
+        let wanted: u64 = if before == Some(2048) { 3072 } else { 2048 };
+        let set = s.tart(&["set", base, "--memory", &wanted.to_string()], SHORT);
+        let (after, got) = ask(s);
+        let read = after == Some(wanted);
         CheckResult::verdict(
             "set-memory",
             "DP-04",
-            set.as_ref().is_ok_and(Finished::ok) && memory == Some(json!(2048)),
-            vec![
-                json!({"set": set.map(|d| d.summary()).unwrap_or_else(|e| e), "memory_after": memory, "get_said": get_said}),
-            ],
+            set.as_ref().is_ok_and(Finished::ok) && before.is_some() && read,
+            vec![json!({
+                "set": set.map(|d| d.summary()).unwrap_or_else(|e| e),
+                "memory_before": before,
+                "memory_wanted": wanted,
+                "memory_after": after,
+                "get_said": said(&got, read),
+            })],
         )
     });
     check(s, "missing-vm-errors", "TART-01", |s| {
@@ -619,6 +654,11 @@ fn tart_basics(s: &mut Session<'_>, pulled: &Result<Pulled, String>) -> Result<S
 }
 
 fn list_get_json(s: &mut Session<'_>, base: &str) -> CheckResult {
+    // made after `base` and named before it, so that the order of the names is seen
+    let reference = s.pins.linux.reference();
+    if let Err(e) = s.clone_vm(&reference, &s.vm("another"), &[]) {
+        return CheckResult::fail("list-get-json", "TART-01", vec![text(e)]);
+    }
     let got = s.tart(&["get", base, "--format", "json"], SHORT);
     let listed = s.tart(&["list", "--format", "json"], SHORT);
     let info = got.as_ref().ok().and_then(json).unwrap_or(Value::Null);
@@ -645,9 +685,10 @@ fn list_get_json(s: &mut Session<'_>, base: &str) -> CheckResult {
             .collect();
         names.windows(2).all(|w| w[0] <= w[1])
     });
+    let of = |source: &str| sources.iter().filter(|s| *s == source).count();
+    let comparable = of("local") >= 2 && of("oci") >= 1;
     let integers = info["Memory"].is_u64() && (info["Disk"].is_u64() || info["Disk"].is_null());
-    let held =
-        info["MACAddress"].is_string() && integers && local_first && sorted && !entries.is_empty();
+    let held = info["MACAddress"].is_string() && integers && local_first && sorted && comparable;
     CheckResult::verdict(
         "list-get-json",
         "TART-01",
@@ -659,8 +700,9 @@ fn list_get_json(s: &mut Session<'_>, base: &str) -> CheckResult {
             "list_entry_shape": entries.first().map(shape),
             "memory_mib": info["Memory"],
             "disk_gb": info["Disk"],
-            "local_before_oci": local_first,
-            "sorted_by_name_per_source": sorted,
+            "listed": {"local": of("local"), "oci": of("oci")},
+            "local_before_oci": comparable.then_some(local_first),
+            "sorted_by_name_per_source": comparable.then_some(sorted),
         })],
     )
 }
@@ -722,6 +764,39 @@ fn tail(done: &Finished) -> Vec<Value> {
     found
 }
 
+/// How many tests nextest says it ran, in its last line: `Summary [ 0.1s] 1 test run: 1 passed`.
+fn tests_run(done: &Finished) -> Option<u64> {
+    [done.out(), done.err()]
+        .iter()
+        .flat_map(|output| output.lines())
+        .filter_map(|line| {
+            line.trim_start()
+                .strip_prefix("Summary [")?
+                .split_once("] ")
+        })
+        // `1/3 tests run` when it was ended early
+        .filter_map(|(_, ran)| ran.split([' ', '/']).next()?.parse().ok())
+        .next_back()
+}
+
+/// What the contract suite `id`, one test that goes through `cases`, came to: it passes only when it
+/// says that a test ran. Pinned by
+/// `tests::should_fail_a_suite_when_it_does_not_say_that_a_test_ran`.
+fn suite(id: &str, task: &'static str, cases: &str, done: &Finished) -> CheckResult {
+    let ran = tests_run(done);
+    let mut evidence = vec![json!({"cases": cases, "result": done.how(), "tests_run": ran})];
+    evidence.extend(
+        verdicts(done)
+            .into_iter()
+            // a compiler's message may quote the line that prints them
+            .filter(|(case, _)| is_case(case, "VP-"))
+            .map(|(case, (_, said))| json!({"failed": case, "said": said})),
+    );
+    evidence.extend(tail(done));
+    let held = done.ok() && ran.is_some_and(|ran| ran > 0);
+    CheckResult::verdict(id, task, held, evidence)
+}
+
 fn vm_provider_contract(s: &mut Session<'_>, pulled: &Result<Pulled, String>) {
     after(s, pulled, "vm-provider-contract", "DP-04", |s, p| {
         if let Err(e) = s.clone_vm(&p.reference, "mfb-contract", &[]) {
@@ -744,23 +819,12 @@ fn vm_provider_contract(s: &mut Session<'_>, pulled: &Result<Pulled, String>) {
             ],
             SUITE,
         );
-        call.limit = 1 << 20;
+        call.limit = 4 << 20;
         call.grace = GRACE;
         match s.run_suite(&call) {
             Ok(done) => {
-                let mut evidence = vec![json!({
-                    "cases": "VP-01..VP-10, VP-13..VP-15, VP-17",
-                    "result": done.how(),
-                })];
-                evidence.extend(
-                    verdicts(&done)
-                        .into_iter()
-                        // a compiler's message may quote the line that prints them
-                        .filter(|(case, _)| is_case(case, "VP-"))
-                        .map(|(case, (_, said))| json!({"failed": case, "said": said})),
-                );
-                evidence.extend(tail(&done));
-                CheckResult::verdict("vm-provider-contract", "DP-04", done.ok(), evidence)
+                let cases = "VP-01..VP-10, VP-13..VP-15, VP-17";
+                suite("vm-provider-contract", "DP-04", cases, &done)
             }
             Err(e) => CheckResult::fail("vm-provider-contract", "DP-04", vec![text(e)]),
         }
@@ -793,37 +857,31 @@ fn launcher_verify(
     pulled: &Result<Pulled, String>,
     launchers: &Result<Launchers, String>,
 ) -> Result<String, String> {
-    let ready = pulled.as_ref().and_then(|p| Ok((p, launchers.as_ref()?)));
-    let ready = ready.map_err(Clone::clone);
+    let vm = s.vm("launcher");
+    let source = pulled.clone().map(|p| Some(p.reference));
+    let up = jobs::first_answers(s, &source, &vm, ["agent-not-up", "exec-missing-program"]);
+    let ready = up.and_then(|()| launchers.clone());
     let mut guest = Err("no guest holds the launcher".to_owned());
-    after(
-        s,
-        &ready,
-        "launcher-verify",
-        "DP-05",
-        |s, (p, launchers)| {
-            let vm = s.vm("launcher");
-            let result = (|| -> Result<Vec<Value>, Value> {
-                s.clone_vm(&p.reference, &vm, &[])
-                    .map_err(|e| format!("clone: {e}"))?;
-                s.boot(&vm).map_err(|e| format!("boot: {e}"))?;
-                s.wait_guest(&vm).map_err(|e| format!("guest agent: {e}"))?;
-                let installed = launcher::install(s, launchers, &vm, "linux-arm64")?;
-                Ok(vec![installed, launcher::verify(s, &vm, &nonce())?])
-            })();
-            let stopped = s.halt(&vm).map_err(|e| text(format!("stop: {e}")));
-            match result.and_then(|evidence| stopped.map(|_| evidence)) {
-                Ok(evidence) => {
-                    guest = Ok(vm);
-                    CheckResult::pass("launcher-verify", "DP-05", evidence)
-                }
-                Err(e) => {
-                    guest = Err("no guest holds the launcher: see `launcher-verify`".to_owned());
-                    CheckResult::fail("launcher-verify", "DP-05", vec![e])
-                }
+    after(s, &ready, "launcher-verify", "DP-05", |s, launchers| {
+        let result = (|| -> Result<Vec<Value>, Value> {
+            let installed = launcher::install(s, launchers, &vm, "linux-arm64")?;
+            Ok(vec![installed, launcher::verify(s, &vm, &nonce())?])
+        })();
+        let stopped = s.halt(&vm).map_err(|e| text(format!("stop: {e}")));
+        match result.and_then(|evidence| stopped.map(|_| evidence)) {
+            Ok(evidence) => {
+                guest = Ok(vm.clone());
+                CheckResult::pass("launcher-verify", "DP-05", evidence)
             }
-        },
-    );
+            Err(e) => {
+                guest = Err("no guest holds the launcher: see `launcher-verify`".to_owned());
+                CheckResult::fail("launcher-verify", "DP-05", vec![e])
+            }
+        }
+    });
+    if !s.interrupted() && s.run_pid(&vm).is_some() {
+        let _stopped = s.halt(&vm);
+    }
     guest
 }
 
@@ -897,7 +955,11 @@ fn install_runner(s: &mut Session<'_>, vm: &str, os: &str) -> Result<Value, Valu
 }
 
 /// In a clone of the VM `guest`, which has the launcher.
-fn install_runner_linux(s: &mut Session<'_>, guest: &Result<String, String>) {
+fn install_runner_linux(
+    s: &mut Session<'_>,
+    guest: &Result<String, String>,
+) -> Result<String, String> {
+    let mut installed = Err("no guest has a runner".to_owned());
     let ready = guest
         .clone()
         .and_then(|guest| s.pins.runner.for_os("linux").map(|_| guest));
@@ -907,17 +969,39 @@ fn install_runner_linux(s: &mut Session<'_>, guest: &Result<String, String>) {
             return CheckResult::fail("install-runner-linux", "DP-07", vec![text(e)]);
         }
         match install_runner(s, &vm, "linux") {
-            Ok(evidence) => CheckResult::pass("install-runner-linux", "DP-07", vec![evidence]),
+            Ok(evidence) => {
+                installed = Ok(vm);
+                CheckResult::pass("install-runner-linux", "DP-07", vec![evidence])
+            }
             Err(e) => CheckResult::fail("install-runner-linux", "DP-07", vec![e]),
         }
     });
+    installed
 }
 
-fn registry_lines(s: &Session<'_>) -> usize {
-    s.registry
-        .as_ref()
-        .and_then(|r| fs::read_to_string(r.dir.join("requests.log")).ok())
-        .map_or(0, |l| l.lines().count())
+/// What the run's registry was asked for; `None` when that is not known.
+pub(super) fn asked(s: &Session<'_>) -> Option<Asked> {
+    s.registry.as_ref().and_then(Registry::asked)
+}
+
+/// Whether no cache entry went away between two looks, `before` a pull and a clone that both `worked`
+/// and after them. Pinned by `tests::should_say_nothing_of_pruning_when_nothing_could_be_pruned`.
+fn no_auto_prune(before: &BTreeSet<String>, after: &BTreeSet<String>, worked: bool) -> CheckResult {
+    let (id, task) = ("no-auto-prune", "TART-01");
+    let gone = before.difference(after).count();
+    let evidence = vec![json!({"entries_before": before.len(), "entries_gone": gone})];
+    if gone == 0 && before.is_empty() {
+        CheckResult::not_run(id, task, "no cache entry was seen before the pull").with(evidence)
+    } else if gone == 0 && !worked {
+        CheckResult::not_run(
+            id,
+            task,
+            "the pull or the clone failed: see `clone-offline`",
+        )
+        .with(evidence)
+    } else {
+        CheckResult::verdict(id, task, gone == 0, evidence)
+    }
 }
 
 /// Stores `bytes` as a manifest of the contract repository under `reference`.
@@ -931,29 +1015,34 @@ fn registry_checks(s: &mut Session<'_>, contract: &Result<ContractImage, String>
     after(s, contract, "clone-offline", "DP-07", |s, c| {
         let reference = format!("{}@{}", c.repository, c.digest);
         let entries_before = cache_entries(&s.home);
+        let at_first = asked(s).unwrap_or_default();
         let pulled = s.pull(&reference, true);
         let entry = cache_entry(&s.home, &c.repository, &c.digest);
         let times = change_times(&entry);
-        let requests = registry_lines(s);
+        let after_pull = asked(s);
         let vm = s.vm("offline");
         let cloned = s.clone_vm(&reference, &vm, &[]);
-        let quiet = registry_lines(s) == requests;
+        // the pull has to be in the log, or a quiet log says nothing of the clone
+        let logged = (after_pull.as_ref())
+            .is_some_and(|asked| asked.since(&at_first).for_manifest(&c.digest));
+        let during_clone = (asked(s).zip(after_pull))
+            .map(|(now, before)| now.since(&before))
+            .map(|asked| asked.manifests.len() + asked.blobs.len());
+        let quiet = logged && during_clone == Some(0);
         let unchanged = !times.is_empty() && change_times(&entry) == times;
-        let kept = cache_entries(&s.home).is_superset(&entries_before);
-        s.results.push(CheckResult::verdict(
-            "no-auto-prune",
-            "TART-01",
-            kept,
-            vec![json!({"cache_entries_kept_across_pull_and_clone": kept})],
-        ));
+        let worked = pulled.as_ref().is_ok_and(Finished::ok) && cloned.is_ok();
+        let entries_after = cache_entries(&s.home);
+        s.results
+            .push(no_auto_prune(&entries_before, &entries_after, worked));
         CheckResult::verdict(
             "clone-offline",
             "DP-07",
-            pulled.as_ref().is_ok_and(Finished::ok) && cloned.is_ok() && quiet && unchanged,
+            worked && quiet && unchanged,
             vec![json!({
                 "pull": pulled.map(|d| d.summary()).unwrap_or_else(|e| e),
                 "clone": cloned.map(|d| d.summary()).unwrap_or_else(|e| e),
-                "registry_requests_during_clone": registry_lines(s) - requests,
+                "registry_saw_the_pull": logged,
+                "registry_requests_during_clone": during_clone,
                 "cache_files_change_times_unchanged": unchanged,
             })],
         )
@@ -967,10 +1056,17 @@ fn registry_checks(s: &mut Session<'_>, contract: &Result<ContractImage, String>
             return CheckResult::fail("pull-link-form", "TART-01", vec![text(e)]);
         }
         let reference = format!("{}@{requested}", c.repository);
-        let pulled = s.pull(&reference, true);
         let link = cache_entry(&s.home, &c.repository, &requested);
         let target = cache_entry(&s.home, &c.repository, &c.digest);
+        // Tart keeps an entry that was pulled by its own digest, as `clone-offline` did, whatever
+        // links to it: the claim is about one that only the link brought in. Pinned by
+        // `hw01::tests::should_pass_the_link_check_when_only_the_link_brought_the_entry_in`.
+        let own = format!("{}@{}", c.repository, c.digest);
+        let own_deleted = s.tart(&["delete", &own], SHORT);
+        let absent = fs::symlink_metadata(&target).is_err();
+        let pulled = s.pull(&reference, true);
         let read = fs::read_link(&link).ok();
+        let target_there = target.is_dir();
         let absolute = read.as_ref().is_some_and(|t| t.is_absolute());
         let names_served = read
             .as_ref()
@@ -985,16 +1081,21 @@ fn registry_checks(s: &mut Session<'_>, contract: &Result<ContractImage, String>
             pulled.as_ref().is_ok_and(Finished::ok)
                 && absolute
                 && names_served
+                && absent
+                && target_there
                 && link_gone
                 && target_gone,
             vec![json!({
+                "absent_before": absent,
+                "delete_by_its_own_digest": own_deleted.map(|d| d.summary()).unwrap_or_else(|e| e),
                 "pull": pulled.map(|d| d.summary()).unwrap_or_else(|e| e),
                 "is_link": read.is_some(),
                 "absolute": absolute,
                 "names_the_served_manifest": names_served,
                 "delete": deleted.map(|d| d.summary()).unwrap_or_else(|e| e),
                 "link_removed": link_gone,
-                "linked_entry_removed": target_gone,
+                "linked_entry_was_there": target_there,
+                "linked_entry_removed": target_there && target_gone,
             })],
         )
     });
@@ -1026,12 +1127,21 @@ fn registry_checks(s: &mut Session<'_>, contract: &Result<ContractImage, String>
             if let Err(e) = serve_manifest(s, &digest, &bytes) {
                 return CheckResult::fail("pull-refusals", "TART-01", vec![text(e)]);
             }
+            let before = asked(s).unwrap_or_default();
             let done = s.pull(&format!("{}@{digest}", c.repository), true);
-            let refused = done.as_ref().is_ok_and(|d| !d.ok());
-            held &= refused;
-            evidence.push(
-                json!({name: done.map(|d| d.summary()).unwrap_or_else(|e| e), "refused": refused}),
-            );
+            // only a manifest that is another one, and that Tart was given, can be refused for it
+            let changed = serde_json::from_slice::<Value>(&c.manifest).ok() != Some(variant);
+            let given = asked(s).is_some_and(|now| now.since(&before).for_manifest(&digest));
+            let failed = done
+                .as_ref()
+                .is_ok_and(|d| d.code.is_some_and(|code| code != 0));
+            held &= changed && given && failed;
+            evidence.push(json!({
+                name: done.map(|d| d.summary()).unwrap_or_else(|e| e),
+                "manifest_changed": changed,
+                "registry_gave_it": given,
+                "refused": changed && given && failed,
+            }));
         }
         CheckResult::verdict("pull-refusals", "TART-01", held, evidence)
     });
@@ -1377,17 +1487,19 @@ fn keychain(s: &mut Session<'_>) {
         ];
         let mut call = Call::new(&s.env.cargo, &args, &env, SUITE);
         call.cwd = Some(s.env.repo.clone());
-        call.limit = 1 << 20;
+        call.limit = 4 << 20;
         call.grace = GRACE;
         match s.run_suite(&call) {
-            Ok(done) => {
-                let mut evidence = vec![json!({"cases": "SP-01..SP-08", "result": done.how()})];
-                evidence.extend(tail(&done));
-                CheckResult::verdict("secret-provider-contract", "SEC-02", done.ok(), evidence)
-            }
+            Ok(done) => suite("secret-provider-contract", "SEC-02", "SP-01..SP-08", &done),
             Err(e) => CheckResult::fail("secret-provider-contract", "SEC-02", vec![text(e)]),
         }
     });
+}
+
+/// Whether both are the same; `None` when one of them is not known. Pinned by
+/// `tests::should_not_know_what_is_the_same_when_one_was_not_read`.
+fn same<T: PartialEq>(one: Option<T>, other: Option<T>) -> Option<bool> {
+    one.zip(other).map(|(one, other)| one == other)
 }
 
 fn config_ecid(s: &Session<'_>, vm: &str) -> Option<Value> {
@@ -1472,24 +1584,30 @@ fn macos_checks(
             let booted = s.boot(&vm).and_then(|_| s.wait_guest(&vm));
             let mac_after = s.inspect(&vm).ok().flatten().map(|(m, _)| m);
             let _stopped = s.halt(&vm);
+            let (ecid_kept, mac_kept) = (same(before, after), same(mac, mac_after));
             CheckResult::verdict(
                 "macos-random-serial",
                 "TART-01",
                 set.as_ref().is_ok_and(Finished::ok)
-                    && before.is_some()
-                    && before != after
+                    && ecid_kept == Some(false)
                     && booted.is_ok()
-                    && mac == mac_after,
+                    && mac_kept == Some(true),
                 vec![json!({
                     "set": set.map(|d| d.summary()).unwrap_or_else(|e| e),
-                    "ecid_changed": before.is_some() && before != after,
+                    "ecid_changed": ecid_kept.map(|kept| !kept),
                     "booted": booted.err(),
-                    "mac_kept_across_boot": mac == mac_after,
+                    "mac_kept_across_boot": mac_kept,
                 })],
             )
         },
     );
-    let ready = cloned.and_then(|vm| Ok((vm, launchers.clone()?)));
+    let up = cloned.and_then(|vm| {
+        let ids = ["macos-agent-not-up", "macos-exec-missing-program"];
+        jobs::first_answers(s, &Ok(None), &vm, ids).map(|()| vm)
+    });
+    let running = up.clone().ok();
+    let ready = up.and_then(|vm| Ok((vm, launchers.clone()?)));
+    let mut installed = Err("no macOS guest holds the launcher".to_owned());
     after(
         s,
         &ready,
@@ -1497,20 +1615,27 @@ fn macos_checks(
         "DP-07",
         |s, (vm, launchers)| {
             let result = (|| -> Result<Vec<Value>, Value> {
-                s.boot(vm)?;
-                s.wait_guest(vm)?;
-                let installed = launcher::install(s, launchers, vm, "osx-arm64")?;
+                let put = launcher::install(s, launchers, vm, "osx-arm64")?;
+                installed = Ok(vm.clone());
                 let verified = launcher::verify(s, vm, &nonce())?;
                 s.halt(vm)?;
-                Ok(vec![installed, verified, install_runner(s, vm, "osx")?])
+                Ok(vec![put, verified, install_runner(s, vm, "osx")?])
             })();
-            let _stopped = s.halt(vm);
             match result {
                 Ok(evidence) => CheckResult::pass("macos-exec-install-runner", "DP-07", evidence),
                 Err(e) => CheckResult::fail("macos-exec-install-runner", "DP-07", vec![e]),
             }
         },
     );
+    // stopped, also when the launchers were not built
+    if let Some(vm) = running
+        && !s.interrupted()
+        && s.run_pid(&vm).is_some()
+    {
+        let _stopped = s.halt(&vm);
+    }
+    let job = jobs::launched(s, &installed, "macos-job", "macos-launch-script-runner");
+    jobs::ended(s, &job, "macos-runner-end");
     after(s, pulled, "hypervisor-limit", "DP-04", |s, reference| {
         let vms: Vec<String> = (1..=3).map(|n| s.vm(&format!("limit-{n}"))).collect();
         for vm in &vms {
@@ -1759,6 +1884,83 @@ fn service_mode(s: &mut Session<'_>, user: Option<&str>, base: &Result<String, S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hw01::report::Status;
+
+    fn finished(out: &str, err: &str) -> Finished {
+        Finished {
+            code: Some(0),
+            stdout: out.as_bytes().to_vec(),
+            stderr: err.as_bytes().to_vec(),
+            timed_out: false,
+            interrupted: false,
+            survivors: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn should_fail_a_suite_when_it_does_not_say_that_a_test_ran() {
+        // given: all of them exit 0
+        let said = [
+            "     Summary [   0.005s] 1 test run: 1 passed, 3 skipped\n",
+            "     Summary [  12.105s] 1/3 tests run: 1 passed, 0 skipped\n",
+            "     Summary [   0.000s] 0 tests run: 0 passed, 3 skipped\n",
+            "    Finished `test` profile\n",
+        ]
+        .map(|err| finished("", err));
+
+        // when
+        let ran = said.each_ref().map(tests_run);
+        let results = said.each_ref().map(|done| {
+            ["vm-provider-contract", "secret-provider-contract"]
+                .map(|id| suite(id, "DP-04", "", done).status)
+        });
+
+        // then
+        assert_eq!(ran, [Some(1), Some(1), Some(0), None]);
+        let of = |status: Status| [status.clone(), status];
+        let [pass, fail] = [Status::Pass, Status::Fail].map(of);
+        assert_eq!(results, [pass.clone(), pass, fail.clone(), fail]);
+    }
+
+    #[test]
+    fn should_say_nothing_of_pruning_when_nothing_could_be_pruned() {
+        // given
+        let set = |names: &[&str]| -> BTreeSet<String> {
+            names.iter().map(|name| (*name).to_owned()).collect()
+        };
+        let (none, one, two) = (set(&[]), set(&["a"]), set(&["a", "b"]));
+
+        // when
+        let results = [
+            no_auto_prune(&one, &two, true),
+            no_auto_prune(&none, &two, true),
+            no_auto_prune(&one, &one, false),
+            no_auto_prune(&two, &one, true),
+            no_auto_prune(&two, &one, false),
+        ];
+
+        // then
+        let seen = results.map(|result| match result.status {
+            Status::Pass => "pass",
+            Status::Fail => "fail",
+            Status::NotRun(_) => "not_run",
+        });
+        assert_eq!(seen, ["pass", "not_run", "not_run", "fail", "fail"]);
+    }
+
+    #[test]
+    fn should_not_know_what_is_the_same_when_one_was_not_read() {
+        // given
+        let mac = Some("a");
+
+        // when
+        let known = [same(mac, mac), same(mac, Some("b"))];
+        let unknown = [same(mac, None), same(None, mac), same::<&str>(None, None)];
+
+        // then
+        assert_eq!(known, [Some(true), Some(false)]);
+        assert_eq!(unknown, [None; 3]);
+    }
 
     #[test]
     fn should_read_what_each_case_said_when_a_suite_ran() {

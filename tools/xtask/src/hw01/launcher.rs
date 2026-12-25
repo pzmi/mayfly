@@ -84,6 +84,9 @@ fn read(folder: &Path) -> Result<Launchers, String> {
     if list.schema != 1 {
         return Err(format!("{LIST}: schema {}, not 1", list.schema));
     }
+    if list.sha256.is_empty() {
+        return Err(format!("{LIST} names no launcher"));
+    }
     for (platform, sha256) in &list.sha256 {
         let bytes = of(folder.join(platform).join("launcher"))?;
         if registry::digest(&bytes) != format!("sha256:{sha256}") {
@@ -98,7 +101,15 @@ fn read(folder: &Path) -> Result<Launchers, String> {
 }
 
 /// What `tart exec <vm> <argv>…` printed, `stdin` given to it.
-fn exec(s: &Session<'_>, vm: &str, argv: &[&str], stdin: Option<&[u8]>) -> Result<String, String> {
+///
+/// # Errors
+/// It could not start, or did not exit 0.
+pub fn exec(
+    s: &Session<'_>,
+    vm: &str,
+    argv: &[&str],
+    stdin: Option<&[u8]>,
+) -> Result<String, String> {
     let mut args = vec!["exec"];
     args.extend(stdin.map(|_| "-i"));
     args.push(vm);
@@ -111,12 +122,27 @@ fn exec(s: &Session<'_>, vm: &str, argv: &[&str], stdin: Option<&[u8]>) -> Resul
     if done.ok() {
         Ok(done.out())
     } else {
-        Err(format!(
-            "install the launcher: tart {}: {}",
-            args.join(" "),
-            done.summary()
-        ))
+        Err(format!("tart {}: {}", args.join(" "), done.summary()))
     }
+}
+
+/// [`exec`] as root, with `sudo` unless the user `uid`, whom `tart exec` runs as, is root.
+///
+/// # Errors
+/// As [`exec`].
+pub fn as_root(
+    s: &Session<'_>,
+    vm: &str,
+    uid: &str,
+    argv: &[&str],
+    stdin: Option<&[u8]>,
+) -> Result<String, String> {
+    let sudo: &[&str] = if uid == "0" {
+        &[]
+    } else {
+        &["/usr/bin/sudo", "-n"]
+    };
+    exec(s, vm, &[sudo, argv].concat(), stdin)
 }
 
 /// Puts the launcher of `platform` into the booted `vm` and sets it up for the user `tart exec` runs
@@ -131,6 +157,10 @@ pub fn install(
     vm: &str,
     platform: &str,
 ) -> Result<Value, Value> {
+    put(s, launchers, vm, platform).map_err(|why| json!({"install the launcher": why}))
+}
+
+fn put(s: &Session<'_>, launchers: &Launchers, vm: &str, platform: &str) -> Result<Value, Value> {
     let sha256 = launchers
         .sha256
         .get(platform)
@@ -147,13 +177,8 @@ pub fn install(
 
     let uid = exec(s, vm, &["/usr/bin/id", "-u"], None)?;
     let gid = exec(s, vm, &["/usr/bin/id", "-g"], None)?;
-    let sudo: &[&str] = if uid == "0" {
-        &[]
-    } else {
-        &["/usr/bin/sudo", "-n"]
-    };
-    let as_root = |argv: &[&str], stdin| exec(s, vm, &[sudo, argv].concat(), stdin);
-    if !sudo.is_empty() {
+    let as_root = |argv: &[&str], stdin| as_root(s, vm, &uid, argv, stdin);
+    if uid != "0" {
         let root = as_root(&["/usr/bin/id", "-u"], None)?;
         if root != "0" {
             return Err(json!({"sudo_runs_as_uid": root, "expected": "0"}));

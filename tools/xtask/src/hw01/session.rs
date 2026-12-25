@@ -32,6 +32,7 @@ use crate::child::{self, Call, Finished, Process};
 
 use super::Env;
 use super::disk;
+use super::homes::RUNNING;
 use super::last::{self, Last};
 use super::parts::Part;
 use super::pins::Pins;
@@ -42,6 +43,8 @@ use super::volume::{self, Left, Mounted};
 
 /// A short `tart` call (`get`, `list`, `set`, `stop`, `delete`).
 pub const SHORT: Duration = Duration::from_secs(120);
+/// A pull from the run's own registry, on 127.0.0.1.
+pub const LOOPBACK: Duration = Duration::from_secs(1800);
 /// A pull or a push of a whole image.
 pub const TRANSFER: Duration = Duration::from_secs(3 * 3600);
 /// A clone.
@@ -174,7 +177,7 @@ pub fn is_missing_vm(done: &Finished, name: &str) -> bool {
 }
 
 /// Why a directory is not private to this user.
-fn private(path: &Path) -> Result<(), String> {
+pub(super) fn private(path: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(format!("{} is not a plain directory", path.display()));
@@ -213,7 +216,7 @@ fn identity(path: &Path) -> Option<(u64, u64)> {
     fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
 
-fn mkdir_private(path: &Path) -> Result<(), String> {
+pub(super) fn mkdir_private(path: &Path) -> Result<(), String> {
     fs::create_dir(path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("cannot chmod {}: {e}", path.display()))
@@ -303,6 +306,54 @@ fn own_homes(run_dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
 
 /// How long the programs of a stopped VM have to end.
 const STOPPED: Duration = Duration::from_secs(5);
+
+/// The further homes of the part `homes` and of a check of `linux` that are there and private; none
+/// that is a link. A home that never had a running VM is left out when it is not private: Tart may
+/// have made it. Pinned by
+/// `hw01::tests::should_stop_the_vm_in_the_renamed_home_when_a_crashed_run_is_cleaned_up`.
+///
+/// # Errors
+/// A VM of the run may run where no `tart` is to be sent, and what to do: the folder of the homes, or
+/// a home one ran in, is there and is not a private folder of this user. Pinned by
+/// `hw01::tests::should_keep_the_folder_when_its_further_homes_are_not_private`.
+fn further_homes(run_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let homes = run_dir.join("homes");
+    if (homes.symlink_metadata()).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(Vec::new());
+    }
+    let look = |path: &Path| {
+        private(path).map_err(|why| {
+            // a folder of this user's that is only too open can be put right
+            let open = path.symlink_metadata().is_ok_and(|meta| {
+                meta.is_dir() && meta.uid() == rustix::process::geteuid().as_raw()
+            });
+            let fix = if open {
+                format!("make it private with `chmod 700 {}`", quoted(path))
+            } else {
+                "see what it is".to_owned()
+            };
+            format!(
+                "a VM of this run may still run in a further home, and none was asked: {why}; {fix}"
+            )
+        })
+    };
+    look(&homes)?;
+    let unread = |e: std::io::Error| {
+        format!("a VM of this run may still run in a further home, and none was asked: {e}")
+    };
+    let mut found = Vec::new();
+    for home in fs::read_dir(&homes).map_err(unread)? {
+        let home = home.map_err(unread)?.path();
+        if RUNNING.iter().any(|name| home.ends_with(name)) {
+            look(&home)?;
+        }
+        if private(&home).is_ok() {
+            found.push(home);
+        }
+    }
+    found.sort();
+    Ok(found)
+}
 
 /// The file of the keychain a run makes, in its directory.
 pub const KEYCHAIN: &str = "hw01.keychain-db";
@@ -405,6 +456,10 @@ pub fn by_hand(env: &Env, run_dir: &Path, why: &str) -> String {
         Err(doubt) => return format!("{doubt} ({why})"),
     };
     let (mut homes, _) = own_homes(run_dir);
+    match further_homes(run_dir) {
+        Ok(further) => homes.extend(further),
+        Err(why) => steps.push(format!("{why}, then start `--cleanup` again")),
+    }
     homes.extend(Some(run_dir.join("home")).filter(|home| private(home).is_ok()));
     for home in homes {
         let of = format!("TART_HOME='{}' tart", home.display());
@@ -921,12 +976,56 @@ impl<'e> Session<'e> {
     /// # Errors
     /// It is not one of them, or `tart` could not start.
     pub fn tart_at(&self, home: &Path, args: &[&str]) -> Result<Finished, String> {
+        self.at(home, args, SHORT)
+    }
+
+    /// `tart args…` against the run's home or one [`Self::add_home`] noted.
+    fn at(&self, home: &Path, args: &[&str], deadline: Duration) -> Result<Finished, String> {
+        if home == self.home {
+            return self.tart(args, deadline);
+        }
         if !self.homes.iter().any(|own| own == home) {
             return Err(format!("refused: {} is not the run's", home.display()));
         }
-        let mut call = Call::new(&self.env.tart, args, &self.tart_env_at(home), SHORT);
+        let mut call = Call::new(&self.env.tart, args, &self.tart_env_at(home), deadline);
         call.cwd = Some(self.tart_dir());
         child::run(&call, self.flag()).map_err(|e| format!("cannot run tart: {e}"))
+    }
+
+    /// Runs `call` to its end while `work` is done here; what both came to, and how long the call took.
+    pub fn beside<T>(
+        &self,
+        call: &Call,
+        work: impl FnOnce() -> T,
+    ) -> ((Result<Finished, String>, Duration), T) {
+        let (flag, from) = (self.flag(), Instant::now());
+        thread::scope(|scope| {
+            let other = scope.spawn(|| (child::run(call, flag), from.elapsed()));
+            let done = work();
+            let other = match other.join() {
+                Ok((ran, took)) => (
+                    ran.map_err(|e| format!("{}: {e}", call.program.display())),
+                    took,
+                ),
+                Err(_) => (
+                    Err("the call's thread ended early".to_owned()),
+                    from.elapsed(),
+                ),
+            };
+            (other, done)
+        })
+    }
+
+    /// Waits `time`, or until the run is interrupted.
+    pub fn wait(&self, time: Duration) {
+        let until = Instant::now() + time;
+        while !self.interrupted() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            thread::sleep(left.min(Duration::from_millis(100)));
+        }
     }
 
     /// Notes the volume the run mounts, from `image`, before it is mounted; where it will be.
@@ -952,7 +1051,11 @@ impl<'e> Session<'e> {
     /// # Errors
     /// Another failure, or an answer that is not the expected JSON.
     pub fn inspect(&self, name: &str) -> Result<Option<(String, bool)>, String> {
-        let done = self.tart(&["get", name, "--format", "json"], SHORT)?;
+        self.inspect_at(&self.home, name)
+    }
+
+    fn inspect_at(&self, home: &Path, name: &str) -> Result<Option<(String, bool)>, String> {
+        let done = self.tart_at(home, &["get", name, "--format", "json"])?;
         if !done.ok() {
             if is_missing_vm(&done, name) {
                 return Ok(None);
@@ -1031,10 +1134,12 @@ impl<'e> Session<'e> {
             reference: reference.to_owned(),
         })?;
         let mut args = vec!["pull", reference];
+        let mut deadline = TRANSFER;
         if insecure {
             args.push("--insecure");
+            deadline = LOOPBACK;
         }
-        self.tart(&args, TRANSFER)
+        self.tart(&args, deadline)
     }
 
     /// Starts `tart run --no-graphics <name>` as this run's child (recorded first) and waits for
@@ -1044,6 +1149,14 @@ impl<'e> Session<'e> {
     /// It could not start, exited, or was not listed running within [`BOOT`].
     pub fn boot(&mut self, name: &str) -> Result<u32, String> {
         self.checked_home()?;
+        self.boot_at(&self.home.clone(), name)
+    }
+
+    /// The same in `home`, one [`Self::add_home`] noted.
+    ///
+    /// # Errors
+    /// As [`Self::boot`].
+    pub fn boot_at(&mut self, home: &Path, name: &str) -> Result<u32, String> {
         let id = u32::try_from(self.record.len()).unwrap_or(u32::MAX);
         self.note(Entry::Process {
             id,
@@ -1053,7 +1166,7 @@ impl<'e> Session<'e> {
         let child = child::spawn(
             &self.env.tart,
             &["run", "--no-graphics", name],
-            &self.tart_env(),
+            &self.tart_env_at(home),
             &log,
             &self.tart_dir(),
         )
@@ -1064,7 +1177,7 @@ impl<'e> Session<'e> {
         self.note(Entry::ProcessPid { id, pid, seen })?;
         let started = Instant::now();
         loop {
-            if let Ok(Some((_, true))) = self.inspect(name) {
+            if let Ok(Some((_, true))) = self.inspect_at(home, name) {
                 return Ok(pid);
             }
             let exited = self
@@ -1086,15 +1199,49 @@ impl<'e> Session<'e> {
     /// # Errors
     /// It did not within [`BOOT`].
     pub fn wait_guest(&self, name: &str) -> Result<(), String> {
+        self.wait_guest_at(&self.home, name)
+    }
+
+    /// The same in `home`.
+    ///
+    /// # Errors
+    /// As [`Self::wait_guest`].
+    pub fn wait_guest_at(&self, home: &Path, name: &str) -> Result<(), String> {
+        self.first_answer(home, name, Duration::from_secs(2), &mut Vec::new())
+    }
+
+    /// The same, asked `every` so often; each other answer goes to `refusals`, once.
+    ///
+    /// # Errors
+    /// As [`Self::wait_guest`].
+    pub fn wait_guest_noting(
+        &self,
+        name: &str,
+        every: Duration,
+        refusals: &mut Vec<Finished>,
+    ) -> Result<(), String> {
+        self.first_answer(&self.home, name, every, refusals)
+    }
+
+    fn first_answer(
+        &self,
+        home: &Path,
+        name: &str,
+        every: Duration,
+        refusals: &mut Vec<Finished>,
+    ) -> Result<(), String> {
         let started = Instant::now();
         let mut last = String::new();
         while started.elapsed() < BOOT && !self.interrupted() {
-            let done = self.tart(&["exec", name, "true"], Duration::from_secs(30))?;
+            let done = self.at(home, &["exec", name, "true"], Duration::from_secs(30))?;
             if done.ok() {
                 return Ok(());
             }
             last = done.summary();
-            thread::sleep(Duration::from_secs(2));
+            if !refusals.contains(&done) {
+                refusals.push(done);
+            }
+            self.wait(every);
         }
         Err(format!("the guest agent did not answer: {last}"))
     }
@@ -1104,7 +1251,21 @@ impl<'e> Session<'e> {
     /// # Errors
     /// The stop failed.
     pub fn halt(&mut self, name: &str) -> Result<Finished, String> {
-        let done = self.tart(&["stop", name, "--timeout", "60"], SHORT)?;
+        self.halt_at(&self.home.clone(), name)
+    }
+
+    /// The same in `home`. Pinned by
+    /// `hw01::tests::should_stop_the_vm_in_the_renamed_home_when_ctrl_c_comes_after_the_renaming`.
+    ///
+    /// # Errors
+    /// As [`Self::halt`].
+    pub fn halt_at(&mut self, home: &Path, name: &str) -> Result<Finished, String> {
+        let done = self.tart_at(home, &["stop", name, "--timeout", "60"])?;
+        if !done.ok() && self.interrupted() {
+            // no stop may start any more, and without one its `tart run` would only be killed: the
+            // cleanup stops the VM first
+            return Err(format!("tart stop {}", done.summary()));
+        }
         let what = format!("tart run {name}");
         let ids: Vec<u32> = self
             .record
@@ -1391,6 +1552,13 @@ impl<'e> Session<'e> {
                 let _stopped = self.tart(&["stop", name, "--timeout", "30"], SHORT);
             }
         }
+        // one that may not be asked is said below, where the folder stays for it
+        for home in further_homes(&self.run_dir).unwrap_or_default() {
+            let listed = self.listed_in(&home).unwrap_or_default();
+            for (name, _) in listed.iter().filter(|(_, running)| *running) {
+                let _stopped = self.tart_in(&home, &["stop", name, "--timeout", "30"]);
+            }
+        }
         let ids: Vec<u32> = self.children.keys().copied().collect();
         for id in ids {
             self.reap(id, Duration::from_secs(30));
@@ -1549,7 +1717,15 @@ impl<'e> Session<'e> {
             ));
             return leftovers;
         }
-        let used = self.still_used(&homes);
+        // the others never had a running VM, and Tart may refuse to list one that was renamed
+        let further = further_homes(&self.run_dir);
+        homes.extend(
+            (further.iter().flatten())
+                .filter(|home| RUNNING.iter().any(|name| home.ends_with(name)))
+                .cloned(),
+        );
+        let mut used = self.still_used(&homes);
+        used.extend(further.err());
         if !used.is_empty() {
             leftovers.extend(used);
             // a service that is still there would start its VM again
@@ -1585,7 +1761,7 @@ impl<'e> Session<'e> {
     }
 
     /// The images Tart lists in the run's home; none when it does not answer.
-    fn images(&self) -> Vec<String> {
+    pub fn images(&self) -> Vec<String> {
         let listed = self.tart(&["list", "--source", "oci", "--format", "json"], SHORT);
         let listed = listed.ok().and_then(|done| json(&done));
         let images = listed.as_ref().and_then(Value::as_array);

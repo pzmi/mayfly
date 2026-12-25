@@ -1,5 +1,6 @@
 //! The report `hw01` writes: versioned JSON, one section per part. A section holds one entry per
-//! check (`pass`, `fail` with bounded evidence, or `not_run` with its reason), the commit it ran
+//! check (`pass`, `fail` with bounded evidence, or `not_run` with its reason and what was seen all
+//! the same), the commit it ran
 //! at, the host's macOS, Tart and toolchain versions, the time and disk it took, and what cleanup
 //! could not delete. Everything passes [`Redactor::value`] before it is written; evidence that
 //! fails it fails its check and is dropped. [`validate`] is the schema, checked on every report
@@ -75,7 +76,7 @@ impl CheckResult {
         }
     }
 
-    /// A check that could not run.
+    /// A check that could not run, or did not see what it is there to see.
     pub fn not_run(id: &str, task: &'static str, reason: &str) -> Self {
         Self {
             id: id.to_owned(),
@@ -83,6 +84,12 @@ impl CheckResult {
             status: Status::NotRun(reason.to_owned()),
             evidence: Vec::new(),
         }
+    }
+
+    /// The same with what was seen.
+    pub fn with(mut self, evidence: Vec<Value>) -> Self {
+        self.evidence = evidence;
+        self
     }
 
     /// Pass when `held`, fail otherwise, with `evidence` either way.
@@ -193,7 +200,7 @@ impl Section {
                     ),
                     (Status::Pass, Ok(Value::Array(e))) => ("pass", e, None),
                     (Status::Fail, Ok(Value::Array(e))) => ("fail", e, None),
-                    (Status::NotRun(why), Ok(_)) => ("not_run", Vec::new(), Some(why.clone())),
+                    (Status::NotRun(why), Ok(Value::Array(e))) => ("not_run", e, Some(why.clone())),
                     (_, Ok(_)) => (
                         "fail",
                         Vec::new(),
@@ -416,9 +423,6 @@ fn validate_section(report: &Value) -> Result<(), String> {
             "not_run" => {
                 require(check, "reason", "string")
                     .map_err(|e| format!("check {id}: not_run needs a reason ({e})"))?;
-                if !check["evidence"].as_array().is_some_and(Vec::is_empty) {
-                    return Err(format!("check {id}: not_run carries evidence"));
-                }
             }
             other => return Err(format!("check {id}: unknown status {other}")),
         }
@@ -450,7 +454,8 @@ mod tests {
                     "TART-01",
                     vec![shape(&json!({"Memory": 4096, "Disk": null}))],
                 ),
-                CheckResult::not_run("IC-01", "DP-07", "the contract image was not built: push"),
+                CheckResult::not_run("IC-01", "DP-07", "the contract image was not built: push")
+                    .with(vec![json!({"answered_after_ms": 5})]),
             ],
             leftovers: vec!["vm hw01-x-linux".to_owned()],
             ..Section::default()
@@ -488,6 +493,7 @@ mod tests {
         assert_eq!(statuses, ["pass", "fail", "not_run"]);
         assert_eq!(json["checks"][1]["evidence"][0]["Memory"], "integer");
         assert_eq!(json["checks"][1]["evidence"][0]["Disk"], "null");
+        assert_eq!(json["checks"][2]["evidence"][0]["answered_after_ms"], 5);
         assert_eq!(json["state"], "unfinished");
     }
 

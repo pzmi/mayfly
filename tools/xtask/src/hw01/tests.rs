@@ -101,6 +101,31 @@ case "$TART_HOME" in
 *..*) ;;
 "$ROOT"/tmp/mayfly-hw01-*/* | "$ROOT"/mayfly-hw01-images/mayfly-hw01-*/* | \
 "$ROOT"/volumes/mayfly-hw01-*/*)
+  # Tart knows a VM by its folder, the fake by a file beside it: a folder moved to another home is
+  # followed by that file
+  case "$TART_HOME" in
+  */homes/running) for vm in "$TART_HOME"/vms/*/; do
+      name=$(basename "$vm")
+      [ ! -f "${TART_HOME%/homes/running}/home/vms/$name.json" ] ||
+        mv "${TART_HOME%/homes/running}/home/vms/$name.json" "$TART_HOME/vms/"
+    done
+    # and a VM that runs has its files open, where the fake reads its home by path: so by one that
+    # follows the folder when it is renamed
+    [ "$1" != run ] || { cd "$TART_HOME" && TART_HOME=/proc/self/cwd exec "$FAKE" "$@"; } ;;
+  esac
+  # the job of a launch, which the fake only emulates: its log says what the script would
+  launcher=/usr/local/libexec/mayfly/launcher
+  case "$*" in
+  "exec -i "*" $launcher") cat > "$ROOT/frame-$3"
+    sum=$(tail -n +2 "$ROOT/frame-$3" | sha256sum); echo "hw01 config ${sum%% *}" > "$ROOT/log-$3"
+    echo "hw01 descriptors 0 1 2 3 / 0 1 2 3" >> "$ROOT/log-$3"
+    "$FAKE" "$@" < "$ROOT/frame-$3"; exit ;;
+  exec*" $launcher diagnostics") cat "$ROOT/log-$2"; exit ;;
+  exec*" $launcher status") [ ! -e "$ROOT/go-$2" ] || { echo '{"v":1,"state":"exited","code":7}'; exit; } ;;
+  exec*"/usr/bin/touch "*/go) : > "$ROOT/go-$2"; exit ;;
+  exec*" /bin/cat /proc/stat") n=$(cat "$ROOT/stat-$2" 2>/dev/null || echo 1)
+    echo $((n + 1)) > "$ROOT/stat-$2"; echo "cpu $n 0 0 $((n * 9)) 0 0 0 0 0 0"; exit ;;
+  esac
   [ "$1" = push ] || exec "$FAKE" "$@"
   # which the fake has not: only the manifest reaches the registry's folder
   [ ! -e "$ROOT/push-refused" ] || { echo "Error: the registry refused" >&2; exit 1; }
@@ -149,6 +174,10 @@ esac"#,
             "printf 'Battery Power:\n sleep 1 (sleep prevented by powerd)\nAC Power:\n sleep 0\n'",
         ),
         ("caffeinate", r#"echo "$*" > "$ROOT/awake""#),
+        (
+            "top",
+            r#"printf 'CPU usage: 90.0%% user\nCPU usage: 3.1%% user, 4.2%% sys, 92.7%% idle\n'"#,
+        ),
         ("launchctl", "echo 'Could not find service' >&2; exit 113"),
         (
             "mayfly",
@@ -156,7 +185,8 @@ esac"#,
 echo '{"checks": [{"name": "sleep", "verdict": "fail", "detail": "the host sleeps (Battery Power after 1 min)"}]}'
 exit 1"#,
         ),
-        // `cargo test` prints what the journal's test prints; a build and a suite only succeed
+        // `cargo test` prints what the journal's test prints, a suite how many tests ran, unless
+        // `no-tests` is there; a build only succeeds
         (
             "cargo",
             r#"if [ "$1 $2 $3" = "xtask guest-launchers --out" ]; then
@@ -173,6 +203,10 @@ if [ -n "$MAYFLY_HW01_LAUNCHERS" ]; then
   echo "$MAYFLY_HW01_LAUNCHER_REVISION $(cat "$MAYFLY_HW01_LAUNCHERS/linux-arm64/launcher")" \
     > "$ROOT/suite-launcher"
 fi
+case "$*" in
+*real-tart* | *nextest*) [ -e "$ROOT/no-tests" ] ||
+  echo '     Summary [   0.1s] 1 test run: 1 passed, 9 skipped' >&2 ;;
+esac
 [ -n "$MAYFLY_HW01_JOURNAL_DIR" ] || exit 0
 [ -d "$MAYFLY_HW01_JOURNAL_DIR" ] || exit 1
 echo 'test append::tests::x ... hw01-case journal-commit-cost pass {"commits_each":500}'"#,
@@ -290,6 +324,7 @@ impl World {
             pmset: Some(bin.join("pmset")),
             caffeinate: Some(bin.join("caffeinate")),
             launchctl: Some(bin.join("launchctl")),
+            top: Some(bin.join("top")),
             hdiutil: Some(bin.join("hdiutil")),
             volumes: self.root.join("volumes"),
             security: None,
@@ -302,6 +337,7 @@ impl World {
             no_launchers: None,
             out: RefCell::new(Box::new(std::io::sink())),
             pause: std::time::Duration::ZERO,
+            window: std::time::Duration::ZERO,
             caller_homes: vec![self.caller_home.clone()],
             identity,
             user_env: vec![("PATH".into(), "/usr/bin:/bin".into())],
@@ -511,10 +547,9 @@ fn should_delete_exactly_the_record_when_a_check_fails_midway() {
         deleted.is_subset(&recorded.union(&images).cloned().collect()),
         "{deleted:?}"
     );
-    assert!(
-        recorded.is_subset(&deleted),
-        "every recorded VM deleted: {recorded:?} {deleted:?}"
-    );
+    // one VM moved to a second home, and goes with that folder
+    let left: Vec<&String> = recorded.difference(&deleted).collect();
+    assert_eq!(left, ["hw01-0a1b2c3d-moved"], "every other VM deleted");
     world.assert_clean();
 }
 
@@ -882,6 +917,95 @@ fn should_put_mayflys_own_launcher_into_the_guest_when_the_linux_part_runs() {
         suite, "1 a launcher for Linux\n",
         "the contract gets the same"
     );
+    world.assert_clean();
+}
+
+#[test]
+fn should_follow_a_job_to_its_exit_code_when_a_script_is_its_runner() {
+    // given
+    let world = World::new();
+    let env = world.env("", Identity::default(), None);
+
+    // when
+    let outcome = execute(&env, &world.only(&[Part::Linux]));
+
+    // then: launched, asked about beside a second one, and followed to its end
+    let report = &outcome.report;
+    for id in ["launch-script-runner", "status-cost", "runner-end"] {
+        let why = evidence(report, id);
+        assert_eq!(status(report, id).0, "pass", "{id}: {why:#}");
+    }
+    let launched = &evidence(report, "launch-script-runner")[0];
+    assert_eq!(launched["config_bytes"], 65536, "{launched}");
+    let cost = evidence(report, "status-cost");
+    let rows = cost.as_array().expect("rows");
+    let asked: Vec<&Value> = rows.iter().map(|row| &row["asked"]).collect();
+    assert_eq!(asked, [0, 2, 2, 2], "two VMs, one round each");
+    assert_eq!(
+        rows[3]["guests_busy_per_mille"],
+        serde_json::json!([100, 100])
+    );
+    assert_eq!(
+        rows[0]["mac"], "CPU usage: 3.1% user, 4.2% sys, 92.7% idle",
+        "the second sample, which is the measured one"
+    );
+    let end = &evidence(report, "runner-end")[0];
+    assert_eq!(end["status_at_the_end"]["code"], 7, "{end}");
+    world.assert_clean();
+}
+
+#[test]
+fn should_report_tarts_own_words_when_the_guests_agent_is_not_up_yet() {
+    // given: the words mayfly knows, then others
+    let world = World::new();
+    let mut env = world.env("", Identity::default(), None);
+    let root = world.root.display();
+    env.tart = odd_tart(
+        &world,
+        &format!(
+            "\"exec \"*) if [ \"$2 $3\" = \"hw01-0a1b2c3d-launcher true\" ]; then\n\
+             n=$(cat '{root}/tries' 2>/dev/null || echo 0); echo $((n + 1)) > '{root}/tries'\n\
+             case $n in 0) echo 'is the Tart Guest Agent running?' >&2; exit 1 ;;\n\
+             1) echo 'the socket is not there' >&2; exit 2 ;; esac; fi ;;"
+        ),
+    );
+
+    // when
+    let outcome = execute(&env, &world.only(&[Part::Linux]));
+
+    // then: a finding, and the guest is used all the same
+    let report = &outcome.report;
+    assert_eq!(status(report, "agent-not-up").0, "fail");
+    let said = evidence(report, "agent-not-up");
+    assert_eq!(
+        said[0]["refusals"],
+        serde_json::json!([
+            {"answered": "exit 1: is the Tart Guest Agent running?", "printed": ""},
+            {"answered": "exit 2: the socket is not there", "printed": ""},
+        ])
+    );
+    assert_eq!(status(report, "exec-missing-program").0, "pass");
+    assert_eq!(status(report, "launcher-verify").0, "pass");
+    world.assert_clean();
+}
+
+#[test]
+fn should_stop_the_vm_of_a_second_home_when_the_home_was_renamed() {
+    // given
+    let world = World::new();
+    let env = world.env("", Identity::default(), None);
+
+    // when
+    let outcome = execute(&env, &world.only(&[Part::Linux]));
+
+    // then
+    let said = evidence(&outcome.report, "home-of-a-running-vm");
+    assert_eq!(said[0]["second_home"]["running"], true, "{said:#}");
+    assert_eq!(
+        said[0]["renamed_while_it_ran"]["exec"], "exit 0",
+        "{said:#}"
+    );
+    assert_eq!(said[0]["stopped_after_the_rename"], "exit 0", "{said:#}");
     world.assert_clean();
 }
 
@@ -1327,6 +1451,11 @@ fn should_keep_only_the_images_for_the_next_run_when_asked_to() {
     assert_eq!(lines.len(), 1, "the image and no VM: {vms}");
     assert!(lines[0].starts_with("registry.example/linux"), "{vms}");
     assert!(next.plan.contains("are used again"), "{}", next.plan);
+    let (_, why) = status(&second.report, "pull-makes-no-vms");
+    assert!(
+        why.contains("was there already"),
+        "nothing was pulled: {why}"
+    );
     let reused =
         |outcome: &super::Outcome| outcome.report["parts"]["linux"]["images_were_kept"].as_bool();
     assert_eq!((reused(&first), reused(&second)), (Some(false), Some(true)));
@@ -2029,4 +2158,497 @@ fn should_keep_the_mac_awake_when_a_run_starts() {
         (2, 1),
         "{said}"
     );
+}
+
+/// The home `name` a run of the part `homes` or `linux` would have made in the crashed run `run_dir`,
+/// there and noted, with the code of those parts.
+fn further_home(env: &Env, run_dir: &Path, name: &str) -> PathBuf {
+    let pins = super::pins::load(&env.pins).expect("pins");
+    let mut session = Session::resume(env, pins, run_dir).expect("a session");
+    let home = super::homes::home(&mut session, name).expect("a home");
+    super::homes::made(&home).expect("made");
+    home
+}
+
+fn mode(path: &Path) -> u32 {
+    let meta = path.symlink_metadata().expect("it is there");
+    std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o7777
+}
+
+fn chmod(path: &Path, mode: u32) {
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode))
+        .expect("chmod");
+}
+
+#[test]
+fn should_keep_further_homes_in_a_private_folder_when_one_is_made() {
+    // given: whatever the umask of this process is
+    let world = World::new();
+    let env = world.env("", Identity::default(), None);
+    let run_dir = crashed(&world, Some(""));
+
+    // when
+    let home = further_home(&env, &run_dir, "running");
+
+    // then
+    assert_eq!((mode(&run_dir.join("homes")), mode(&home)), (0o700, 0o700));
+}
+
+#[test]
+fn should_stop_the_vm_in_the_renamed_home_when_ctrl_c_comes_after_the_renaming() {
+    // given
+    let world = World::new();
+    let mut env = world.env("", Identity::default(), Some("second-home-renamed"));
+    let stops = world.root.join("stops");
+    let case = format!(
+        "\"stop \"*) echo \"$TART_HOME $2\" >> '{}' ;;",
+        stops.display()
+    );
+    env.tart = odd_tart(&world, &case);
+
+    // when
+    let outcome = execute(&env, &world.only(&[Part::Linux]));
+
+    // then: by the cleanup, since the interrupted check can start nothing more
+    assert_eq!(outcome.code, 130);
+    let stops = std::fs::read_to_string(stops).expect("a stop");
+    let there = |line: &str| line.ends_with("/homes/running-renamed hw01-0a1b2c3d-moved");
+    assert!(stops.lines().any(there), "{stops}");
+    assert_only_the_swept_foreign_vm(&outcome.leftovers);
+    world.assert_clean();
+}
+
+#[test]
+fn should_stop_the_vm_in_the_renamed_home_when_a_crashed_run_is_cleaned_up() {
+    // given: a VM runs there, and nothing in the record says so
+    let world = World::new();
+    let mut env = world.env("", Identity::default(), None);
+    let run_dir = crashed(&world, Some(""));
+    further_home(&env, &run_dir, "running-renamed");
+    let stopped = world.root.join("stopped");
+    let case = format!(
+        "\"list \"*/homes/running-renamed) [ -e '{0}' ] && echo '[]' ||\n\
+         echo '[{{\"Name\": \"left\", \"Running\": true}}]'; exit 0 ;;\n\
+         \"stop \"*/homes/running-renamed) echo \"$2\" > '{0}'; exit 0 ;;",
+        stopped.display()
+    );
+    env.tart = odd_tart(&world, &case);
+    let page = Page::of(&env);
+
+    // when
+    let code = super::clean_up(&env, None);
+
+    // then
+    assert_eq!((code, run_dir.exists()), (0, false), "{}", page.text());
+    let stopped = std::fs::read_to_string(stopped).expect("a stop");
+    assert_eq!(stopped, "left\n");
+}
+
+#[test]
+fn should_keep_the_folder_when_the_renamed_home_cannot_be_listed() {
+    // given
+    let world = World::new();
+    let mut env = world.env("", Identity::default(), None);
+    let run_dir = crashed(&world, Some(""));
+    let home = further_home(&env, &run_dir, "running-renamed");
+    let case = "\"list \"*/homes/running-renamed) echo 'it was moved' >&2; exit 3 ;;";
+    env.tart = odd_tart(&world, case);
+    let page = Page::of(&env);
+
+    // when
+    let code = super::clean_up(&env, None);
+
+    // then
+    let text = page.text();
+    assert_eq!((code, home.is_dir()), (1, true), "{text}");
+    assert!(
+        text.contains(
+            "$RUN/homes/running-renamed could not be listed (tart list: exit 3: it was moved)"
+        ),
+        "{text}"
+    );
+    let command = format!("TART_HOME='{}' tart list", home.display());
+    assert!(text.contains(&command), "{text}");
+}
+
+#[test]
+fn should_keep_the_folder_when_its_further_homes_are_not_private() {
+    // given: the folder of the homes open to others, or one that a VM ran in; and the first in a run
+    // that has lost its record
+    for (open, record) in [
+        ("homes", Some("")),
+        ("homes/running", Some("")),
+        ("homes", None),
+    ] {
+        let world = World::new();
+        let env = world.env("", Identity::default(), None);
+        let run_dir = crashed(&world, Some(""));
+        further_home(&env, &run_dir, "running");
+        if record.is_none() {
+            std::fs::remove_file(run_dir.join("record.jsonl")).expect("a lost record");
+        }
+        let open = run_dir.join(open);
+        chmod(&open, 0o755);
+        let page = Page::of(&env);
+
+        // when
+        let code = super::clean_up(&env, None);
+        let kept = run_dir.join("homes/running").is_dir();
+        chmod(&open, 0o700);
+        let again = super::clean_up(&env, None);
+
+        // then: said with the way out, which works
+        let text = page.text();
+        assert_eq!((code == 0, kept), (false, true), "{text}");
+        assert!(text.contains("may still run in a further home"), "{text}");
+        let fix = format!("chmod 700 '{}'", open.display());
+        assert!(text.contains(&fix), "{text}");
+        assert!(text.contains("--cleanup"), "{text}");
+        assert_eq!(again == 0, record.is_some(), "{text}");
+        assert_eq!(run_dir.exists(), record.is_none(), "{text}");
+    }
+}
+
+#[test]
+fn should_not_pass_when_the_guest_answered_at_the_first_try() {
+    // given
+    let world = World::new();
+    let env = world.env("", Identity::default(), None);
+
+    // when
+    let outcome = execute(&env, &world.only(&[Part::Linux]));
+
+    // then: the times are there all the same
+    let (state, why) = status(&outcome.report, "agent-not-up");
+    assert_eq!(state, "not_run");
+    assert_eq!(why, "the guest answered at the first try");
+    let said = &evidence(&outcome.report, "agent-not-up")[0];
+    assert_eq!(said["refusals"], serde_json::json!([]), "{said}");
+    assert!(said["answered_after_ms"].is_u64(), "{said}");
+    assert_eq!(status(&outcome.report, "exec-missing-program").0, "pass");
+    world.assert_clean();
+}
+
+#[test]
+fn should_fail_when_the_guest_is_gone_after_a_missing_program() {
+    // given: from the question about the program on, once, nothing is answered
+    let world = World::new();
+    let mut env = world.env("", Identity::default(), None);
+    let gone = world.root.join("gone");
+    let case = format!(
+        "\"exec \"*) case \"$2 $4\" in\n\
+         'hw01-0a1b2c3d-launcher version') : > '{0}'; echo 'no VM' >&2; exit 1 ;; esac\n\
+         [ ! -e '{0}' ] || {{ rm '{0}'; echo 'no VM' >&2; exit 1; }} ;;",
+        gone.display()
+    );
+    env.tart = odd_tart(&world, &case);
+
+    // when
+    let outcome = execute(&env, &world.only(&[Part::Linux]));
+
+    // then
+    assert_eq!(status(&outcome.report, "exec-missing-program").0, "fail");
+    let said = evidence(&outcome.report, "exec-missing-program");
+    assert_eq!(said[1]["then_the_guest_said"]["answered"], "exit 1: no VM");
+    world.assert_clean();
+}
+
+#[test]
+fn should_fail_the_measurement_when_a_number_is_missing() {
+    // given: `top` fails, or the guests' load cannot be read
+    for no_top in [true, false] {
+        let world = World::new();
+        let mut env = world.env("", Identity::default(), None);
+        if no_top {
+            script(
+                &world.root.join("bin/top"),
+                "#!/bin/sh\necho 'no samples' >&2\nexit 1\n",
+            );
+        } else {
+            let case = "\"exec \"*) [ \"$3\" != /bin/cat ] || exit 1 ;;";
+            env.tart = odd_tart(&world, case);
+        }
+
+        // when
+        let outcome = execute(&env, &world.only(&[Part::Linux]));
+
+        // then: with the numbers that were there
+        assert_eq!(status(&outcome.report, "status-cost").0, "fail");
+        let row = &evidence(&outcome.report, "status-cost")[1];
+        assert!(row["median_ms"].is_u64(), "{row}");
+        let (mac, guests) = (&row["mac"], &row["guests_busy_per_mille"]);
+        if no_top {
+            assert_eq!(mac["answered"], "exit 1: no samples", "{row}");
+            assert_eq!(*guests, serde_json::json!([100, 100]), "{row}");
+        } else {
+            assert!(mac.as_str().is_some_and(|mac| mac.starts_with("CPU usage")));
+            assert_eq!(*guests, serde_json::json!([null, null]), "{row}");
+        }
+        world.assert_clean();
+    }
+}
+
+/// Runs `more` too at every step, with the run's home.
+fn at_steps(env: &mut Env, more: impl Fn(&str, &Path) + 'static) {
+    let before = env.hooks.on_step.take().expect("a hook");
+    env.hooks.on_step = Some(Box::new(move |step, home| {
+        more(step, home);
+        before(step, home);
+    }));
+}
+
+/// The shell `case` in which a pull makes the cache entry real Tart makes: a folder named by the
+/// manifest the run's registry served, marked as pulled by its `own` digest or not, and a link to it
+/// for another digest that was asked for; only the link where `$0.dangling` is there.
+const CACHING: &str = r#""pull "*) at="$TART_HOME/cache/OCIs/${2%@*}" asked=${2#*@}
+  served="${TART_HOME%/home}/registry/manifests/mayfly-contract/$asked"
+  [ -e "$served" ] && sum=$(sha256sum < "$served") && real="sha256:${sum%% *}" || real=$asked
+  mkdir -p "$at"
+  if [ ! -e "$at/$real" ] && { [ "$real" = "$asked" ] || [ ! -e "$0.dangling" ]; }; then
+    mkdir "$at/$real" && echo '{"macAddress":"x","ecid":"e"}' > "$at/$real/config.json" &&
+    echo x > "$at/$real/nvram.bin" && echo x > "$at/$real/disk.img"
+  fi
+  if [ "$real" = "$asked" ]; then : > "$at/$real/own"; else ln -s "$at/$real" "$at/$asked"; fi ;;"#;
+
+#[test]
+fn should_not_pass_when_nothing_was_seen_to_change() {
+    // given: the MAC before cannot be read; a VM with the memory that is asked for first, which Tart
+    // does not change
+    let world = World::new();
+    let mut env = world.env("", Identity::default(), None);
+    let blind = world.root.join("blind");
+    let case = format!(
+        "\"get \"*) [ ! -e '{0}' ] || {{ rm '{0}'; exit 3; }} ;;\n\
+         \"set \"*) [ \"$3\" != --memory ] || exit 0 ;;",
+        blind.display()
+    );
+    env.tart = odd_tart(&world, &case);
+    at_steps(&mut env, move |step, home| {
+        if step == "set-random-mac" {
+            std::fs::write(&blind, "").expect("a mark");
+        }
+        if step == "set-memory" {
+            let args = ["set", "hw01-0a1b2c3d-linux", "--memory", "2048"];
+            assert!(tart_in(home, &args).status.success());
+        }
+    });
+
+    // when
+    let outcome = execute(&env, &world.only(&[Part::Linux]));
+
+    // then
+    let report = &outcome.report;
+    assert_eq!(status(report, "set-random-mac").0, "fail");
+    let mac = &evidence(report, "set-random-mac")[0];
+    assert_eq!(mac["read_back_is_a_mac"], true, "{mac}");
+    assert_eq!(mac["changed"], Value::Null, "{mac}");
+    assert_eq!(status(report, "set-memory").0, "fail");
+    let memory = &evidence(report, "set-memory")[0];
+    assert_eq!(memory["set"], "exit 0", "{memory}");
+    assert_eq!(memory["memory_before"], 2048, "{memory}");
+    assert_eq!(memory["memory_wanted"], 3072, "{memory}");
+    world.assert_clean();
+}
+
+#[test]
+fn should_see_the_order_of_the_names_when_vms_are_listed() {
+    // given: a `tart list` that lists the VMs as they were made
+    let world = World::new();
+    let mut env = world.env("", Identity::default(), None);
+    let vm = |name: &str, source: &str| format!(r#"{{"Name":"{name}","Source":"{source}"}}"#);
+    let listed = [
+        vm("hw01-0a1b2c3d-linux", "local"),
+        vm("hw01-0a1b2c3d-another", "local"),
+        vm("registry.example/linux", "OCI"),
+    ];
+    let case = format!(
+        "\"list \"*) [ \"$*\" != 'list --format json' ] || {{ echo '[{}]'; exit 0; }} ;;",
+        listed.join(",")
+    );
+    let ordered = execute(&env, &world.only(&[Part::Linux]));
+    env.tart = odd_tart(&world, &case);
+
+    // when
+    let outcome = execute(&env, &world.only(&[Part::Linux]));
+
+    // then
+    let why = evidence(&ordered.report, "list-get-json");
+    assert_eq!(status(&ordered.report, "list-get-json").0, "pass", "{why}");
+    assert_eq!(why[0]["sorted_by_name_per_source"], true, "{why}");
+    assert_eq!(status(&outcome.report, "list-get-json").0, "fail");
+    let said = &evidence(&outcome.report, "list-get-json")[0];
+    assert_eq!(said["sorted_by_name_per_source"], false, "{said}");
+    world.assert_clean();
+}
+
+#[test]
+fn should_not_pass_when_the_registry_was_not_seen_to_be_asked() {
+    // given: pulls that work and that the registry's log does not hold, and that make a link to
+    // nothing; then pulls that fail before Tart was given a manifest
+    let world = World::new();
+    let mut env = world.env("", Identity::default(), None);
+    let refuse = world.root.join("refuse");
+    let case = format!(
+        "\"pull \"*) if [ -e '{}' ]; then echo 'connection refused' >&2; exit 1; fi ;;",
+        refuse.display()
+    );
+    let caching = odd_tart(&world, CACHING);
+    let below = world.root.join("bin/caching-tart");
+    std::fs::rename(caching, &below).expect("moved");
+    std::fs::write(world.root.join("bin/caching-tart.dangling"), "").expect("a mark");
+    let odd = world.root.join("bin/odd-tart");
+    let text = format!(
+        "#!/bin/sh\ncase \"$1 $TART_HOME\" in {case}\n\"delete \"*) at=\"$TART_HOME/cache/OCIs/${{2%@*}}/${{2#*@}}\"\n\
+         [ ! -L \"$at\" ] || rm \"$at\" ;; esac\nexec '{}' \"$@\"\n",
+        below.display()
+    );
+    script(&odd, &text);
+    env.tart = odd;
+    at_steps(&mut env, move |step, _| {
+        if step == "pull-refusals" {
+            std::fs::write(&refuse, "").expect("a mark");
+        }
+    });
+
+    // when
+    let outcome = execute(&env, &world.only(&[Part::Linux]));
+
+    // then
+    let report = &outcome.report;
+    let offline = &evidence(report, "clone-offline")[0];
+    assert_eq!(offline["clone"], "exit 0", "{offline}");
+    assert_eq!(offline["cache_files_change_times_unchanged"], true);
+    assert_eq!(offline["registry_saw_the_pull"], false, "{offline}");
+    assert_eq!(status(report, "clone-offline").0, "fail");
+    let link = &evidence(report, "pull-link-form")[0];
+    for seen in ["is_link", "names_the_served_manifest", "link_removed"] {
+        assert_eq!(link[seen], true, "{link}");
+    }
+    assert_eq!(link["linked_entry_was_there"], false, "{link}");
+    assert_eq!(status(report, "pull-link-form").0, "fail");
+    let refused = &evidence(report, "pull-refusals")[0];
+    assert_eq!(refused["layers_out_of_order"], "exit 1: connection refused");
+    assert_eq!(refused["registry_gave_it"], false, "{refused}");
+    assert_eq!(status(report, "pull-refusals").0, "fail");
+    assert_eq!(status(report, "two-pulls-at-once").0, "fail");
+    world.assert_clean();
+}
+
+/// Beside [`CACHING`], what `tart delete` does with a cache entry: deleted by its own digest it goes,
+/// but nothing does where `$0.stuck` is there; a link goes, and with it the entry it led to, unless
+/// that was pulled by its own digest.
+const COLLECTING: &str = r#""delete "*) case "$2" in *@*) ;; *) exec "${0%/*}/tart" "$@" ;; esac
+  all="$TART_HOME/cache/OCIs" at="$TART_HOME/cache/OCIs/${2%@*}/${2#*@}"
+  if [ -L "$at" ]; then
+    to=$(readlink "$at"); rm "$at"; [ -e "$to/own" ] || rm -r "$to"
+  elif [ -d "$at" ] && [ ! -e "$0.stuck" ]; then rm -r "$at"; fi
+  # the fake forgets the image, and does not find the entry it would delete
+  mv "$all" "$all.kept"; "${0%/*}/tart" "$@"; code=$?; rm -rf "$all"; mv "$all.kept" "$all"
+  exit $code ;;"#;
+
+#[test]
+fn should_pass_the_link_check_when_only_the_link_brought_the_entry_in() {
+    for stuck in [false, true] {
+        // given: a Tart that keeps what was pulled by its own digest, and one that also does not
+        // delete it when it is told to
+        let world = World::new();
+        let mut env = world.env("", Identity::default(), None);
+        env.tart = odd_tart(&world, &format!("{CACHING}\n{COLLECTING}"));
+        if stuck {
+            std::fs::write(world.root.join("bin/odd-tart.stuck"), "").expect("a mark");
+        }
+
+        // when
+        let outcome = execute(&env, &world.only(&[Part::Linux]));
+
+        // then
+        let said = &evidence(&outcome.report, "pull-link-form")[0];
+        let expected = if stuck { "fail" } else { "pass" };
+        assert_eq!(
+            status(&outcome.report, "pull-link-form").0,
+            expected,
+            "{said:#}"
+        );
+        assert_eq!(said["absent_before"], !stuck, "{said:#}");
+        assert_eq!(said["linked_entry_removed"], !stuck, "{said:#}");
+        world.assert_clean();
+    }
+}
+
+#[test]
+fn should_not_pass_when_the_new_serial_cannot_be_read() {
+    // given: a VM whose configuration has no `ecid` any more after `--random-serial`
+    let world = World::new();
+    let mut env = world.env("", Identity::default(), None);
+    let below = world.root.join("bin/tart");
+    let case = format!(
+        "{CACHING}\n\"set \"*) if [ \"$3\" = --random-serial ]; then '{}' \"$@\" || exit; \n\
+         at=\"$TART_HOME/vms/$2/config.json\"; sed 's/\"ecid\"/\"other\"/' \"$at\" > \"$at.new\" &&\n\
+         mv \"$at.new\" \"$at\"; exit; fi ;;",
+        below.display()
+    );
+    env.tart = odd_tart(&world, &case);
+
+    // when
+    let outcome = execute(&env, &world.only(&[Part::Macos]));
+
+    // then
+    let said = &evidence(&outcome.report, "macos-random-serial")[0];
+    assert_eq!(said["set"], "exit 0", "{said}");
+    assert_eq!(said["booted"], Value::Null, "{said}");
+    assert_eq!(said["mac_kept_across_boot"], true, "{said}");
+    assert_eq!(said["ecid_changed"], Value::Null, "{said}");
+    assert_eq!(status(&outcome.report, "macos-random-serial").0, "fail");
+    world.assert_clean();
+}
+
+#[test]
+fn should_fail_a_contract_when_its_suite_ran_no_test() {
+    for (ran, expected) in [(true, "pass"), (false, "fail")] {
+        // given: a suite that ends well either way
+        let world = World::new();
+        let env = world.env("", Identity::default(), None);
+        if !ran {
+            std::fs::write(world.root.join("no-tests"), "").expect("a mark");
+        }
+
+        // when
+        let outcome = execute(&env, &world.only(&[Part::Contracts]));
+
+        // then
+        let said = &evidence(&outcome.report, "vm-provider-contract")[0];
+        assert_eq!(said["result"], "exit 0", "{said}");
+        assert_eq!(said["tests_run"].as_u64(), ran.then_some(1), "{said}");
+        assert_eq!(status(&outcome.report, "vm-provider-contract").0, expected);
+        world.assert_clean();
+    }
+}
+
+#[test]
+fn should_not_say_that_a_pull_makes_no_vms_when_the_image_was_kept() {
+    // given: a home with the kept image and without a VM's folder
+    let world = World::new();
+    let mut env = world.env("", Identity::default(), None);
+    env.hooks.on_home = None;
+    let keep = Options {
+        keep_downloads: true,
+        ..world.only(&[Part::Linux])
+    };
+    let first = execute(&env, &keep);
+    let home = world.run_dirs()[0].join("home");
+    std::fs::remove_dir_all(home.join("vms")).expect("no VM is there");
+    let mut env = world.env("", Identity::default(), Some("cache-layout"));
+    env.hooks.on_home = None;
+
+    // when
+    let second = execute(&env, &world.only(&[Part::Linux]));
+
+    // then
+    let id = "pull-makes-no-vms";
+    assert_eq!(status(&first.report, id).0, "pass");
+    let (state, why) = status(&second.report, id);
+    assert_eq!(state, "not_run");
+    assert!(why.contains("was there already"), "{why}");
+    let _cleaned = super::clean_up(&env, None);
+    world.assert_clean();
 }

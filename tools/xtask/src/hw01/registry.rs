@@ -11,6 +11,7 @@
 //! blobs/sha256/<hex>                 a blob
 //! manifests/<repository, / as %2F>/<tag or sha256:hex>   a manifest's exact bytes
 //! requests.log                       one line per manifest request: <METHOD> <repository>@<ref>
+//! blobs.log                          one line per blob that was sent: <digest> <bytes>
 //! uploads/<n>                        an upload in progress
 //! ```
 //!
@@ -31,6 +32,35 @@ use sha2::{Digest, Sha256};
 /// The most bytes of a request head or a manifest body read.
 const HEAD_LIMIT: usize = 64 << 10;
 const MANIFEST_LIMIT: u64 = 4 << 20;
+
+/// The log of the manifest requests, and that of the blobs sent.
+const REQUESTS: &str = "requests.log";
+const BLOBS: &str = "blobs.log";
+
+/// What a registry was asked for since it started.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Asked {
+    /// The manifest requests, `<METHOD> <repository>@<ref>` each.
+    pub manifests: Vec<String>,
+    /// Each blob sent, or part of one, by its digest, and how many bytes of it.
+    pub blobs: Vec<(String, u64)>,
+}
+
+impl Asked {
+    /// What came after `before`.
+    pub fn since(&self, before: &Self) -> Self {
+        Self {
+            manifests: self.manifests[before.manifests.len().min(self.manifests.len())..].to_vec(),
+            blobs: self.blobs[before.blobs.len().min(self.blobs.len())..].to_vec(),
+        }
+    }
+
+    /// Whether the manifest of `digest` was asked for.
+    pub fn for_manifest(&self, digest: &str) -> bool {
+        (self.manifests.iter())
+            .any(|line| line.starts_with("GET ") && line.ends_with(&format!("@{digest}")))
+    }
+}
 
 /// The registry, serving until dropped.
 #[derive(Debug)]
@@ -111,6 +141,27 @@ impl Registry {
             addr,
             dir: dir.to_path_buf(),
             stop,
+        })
+    }
+
+    /// What it was asked for so far; `None` when no manifest was asked for or its log cannot be
+    /// read, so that a log that is missing is never an answer. Pinned by
+    /// `tests::should_serve_back_what_was_pushed_when_blobs_and_a_manifest_are_uploaded`.
+    pub fn asked(&self) -> Option<Asked> {
+        let manifests = fs::read_to_string(self.dir.join(REQUESTS)).ok()?;
+        // it is there from the first blob on
+        let blobs = match fs::read_to_string(self.dir.join(BLOBS)) {
+            Ok(blobs) => blobs,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(_) => return None,
+        };
+        let blob = |line: &str| {
+            let (digest, bytes) = line.split_once(' ')?;
+            Some((digest.to_owned(), bytes.parse().ok()?))
+        };
+        Some(Asked {
+            manifests: manifests.lines().map(str::to_owned).collect(),
+            blobs: blobs.lines().map(blob).collect::<Option<_>>()?,
         })
     }
 
@@ -260,11 +311,11 @@ fn respond(
     stream.flush()
 }
 
-fn log(dir: &Path, line: &str) {
+fn log(dir: &Path, file: &str, line: &str) {
     if let Ok(mut file) = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join("requests.log"))
+        .open(dir.join(file))
     {
         let _logged = writeln!(file, "{line}");
     }
@@ -350,7 +401,7 @@ fn manifest(
             }
             fs::write(path, &bytes)?;
         }
-        log(dir, &format!("PUT {repository}@{reference}"));
+        log(dir, REQUESTS, &format!("PUT {repository}@{reference}"));
         return respond(
             writer,
             "201 Created",
@@ -362,7 +413,11 @@ fn manifest(
         );
     }
     discard(request, reader)?;
-    log(dir, &format!("{} {repository}@{reference}", request.method));
+    log(
+        dir,
+        REQUESTS,
+        &format!("{} {repository}@{reference}", request.method),
+    );
     let bytes = if safe {
         fs::read(manifest_path(dir, repository, reference)).ok()
     } else {
@@ -428,6 +483,7 @@ fn blob(
         headers.push(("Content-Length", length.to_string()));
         return respond(writer, status, &headers, None);
     }
+    log(dir, BLOBS, &format!("{digest} {length}"));
     file.seek(SeekFrom::Start(start))?;
     respond(writer, status, &headers, Some((&mut file, length)))
 }
@@ -623,6 +679,11 @@ mod tests {
         );
 
         // then
+        let asked = registry.asked().expect("its logs");
+        assert_eq!(asked.blobs, [(blob_digest.clone(), 5)]);
+        assert!(asked.for_manifest(&digest(manifest)));
+        assert!(!asked.for_manifest(&blob_digest));
+        assert_eq!(asked.since(&asked), Asked::default());
         assert!(started.starts_with("HTTP/1.1 202"), "{started}");
         assert!(patched.starts_with("HTTP/1.1 202"), "{patched}");
         assert!(put.starts_with("HTTP/1.1 201"), "{put}");

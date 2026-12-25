@@ -183,6 +183,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | FND-03 | ADRs for D1–D15 and the ADR index | FND-02 | haiku | |
 | FND-04 | CI, security and supply-chain workflows | FND-02 | sonnet | ⛳ |
 | FND-05 | nextest profiles, testkit poll helper, coverage stage | FND-04 | sonnet | |
+| FND-05G | Make the test that runs all of `cargo xtask architecture` faster | FND-05 | sonnet | |
 | FND-06 | Formal toolchain: Quint and Apalache pins, `formal` stages | FND-04 | sonnet | |
 | FND-07 | ADR parser: `Rejected` status and decider annotations | FND-02 | haiku | |
 | FND-07M | Pause the native macOS CI job behind a repository switch | FND-04 | sonnet | |
@@ -416,6 +417,15 @@ edge), which this task creates (ADR 0019: data-plane tests cannot use the contro
 coverage stage
 with `cargo-llvm-cov` and `coverage-floor.toml` (start 85% overall, 90% changed lines, ratcheted).
 Accept: `check` runs nextest; a sleeping test fails the hygiene rule; coverage stage in CI.
+
+#### FND-05G A faster test of the whole architecture check
+Cites: fnd §3, ver §2. `should_exit_zero_when_repository_and_fixtures_are_checked` runs all of
+`cargo xtask architecture`, instrumented in the `coverage` stage: 39 s in CI, but close to
+nextest's 120 s limit on a loaded machine, and over it once. The other tests of
+`tools/xtask/tests/architecture_fixtures.rs` check the same fixtures a second time. Check each
+fixture once, or split the test, so that no part comes near the limit.
+Accept: every fixture and the repository are still checked in `check` and by the coverage run; the
+limit in `.config/nextest.toml` is unchanged; the time before and after is in the commit.
 
 #### FND-06 Formal toolchain
 Cites: ver §6, D10, D15. `formal/package.json` + lockfile pinning Quint; Apalache pinned with
@@ -5695,7 +5705,7 @@ where it is answered ("planned": no part does it yet):
 | ES-14 | what a journal commit costs with both full-flush settings on and off (median, 99th percentile) | `host` |
 | ES-14 | that a commit calls `fcntl(F_FULLFSYNC)` | by hand (`fs_usage`) |
 | OPS-01C | a missing home; `list` in a new home makes no `vms`, `create` does; two homes; a renamed home and its file identities; a home on an unmounted volume | `homes` |
-| OPS-01C | `tart stop` and `tart exec` on a running VM of a second and of a renamed home; that `tart pull` makes no `vms` | `linux` (planned) |
+| OPS-01C | `tart stop` and `tart exec` on a running VM of a second and of a renamed home; that `tart pull` makes no `vms` | `linux` |
 | OPS-01C | launchd's retries on the mendable exits | `service` (planned) |
 | TART-01, DEC-01, DP-07 | the Tart command line, the run lock, the cache, `tart exec`, `install-runner` | `linux`, `macos` |
 | DP-04, DP-07 | the `VmProvider` and `ImageStore` contracts (IC-14 with `macos` too) | `contracts` |
@@ -5703,9 +5713,11 @@ where it is answered ("planned": no part does it yet):
 | DP-07 | a VM under a launchd daemon of a dedicated user | `service` |
 | IMG-01 | mayfly's own launcher built, put into a guest and answering for it (`guest-launchers`, `launcher-verify`), and installing the runner | `linux`, `macos` |
 | IMG-01 | the store's launcher in a base, and a base with an older one (IC-17, IC-18) | `contracts` |
-| IMG-01 | inherited descriptors, the exec's end, the config's bytes, an agent that is not up | `linux`, `macos` (planned) |
+| IMG-01 | inherited descriptors, the exec's end, the config's bytes, an agent that is not up | `linux`, `macos` |
 | IMG-01 | `brew install`, then a start of `mayflyd` | by hand |
-| E2E-02 | what one `status` costs at 5, 2 and 1 s with two VMs | `linux` (planned) |
+| E2E-02 | what one `status` costs at 5, 2 and 1 s with two VMs | `linux` |
+| DP-08 | two pulls of one image at once | `linux` |
+| CP-27 | that a clone that only booted, as a base does, counts against the two macOS guests, and Tart's words then | `macos` |
 
 In detail:
 DEC-01: also verifies `tart set --random-mac` and MAC read-back, `tart exec -i`, the run lock and
