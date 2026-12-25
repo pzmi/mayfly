@@ -55,8 +55,8 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::daemon::{
-    DaemonError, Exec, Options, SHUTDOWN_DEADLINE, SharedLaunches, data_plane, prepared,
-    shipped_launchers,
+    DaemonError, DataPlaneParts, Exec, Options, SHUTDOWN_DEADLINE, SharedLaunches, data_plane,
+    prepared, shipped_launchers,
 };
 use crate::identity::known_host_id;
 use crate::operator::server::Operators;
@@ -178,7 +178,9 @@ async fn sessions(
     let Some(first) = connected(&socket, &mut pace, &mut stop).await else {
         return Ok(());
     };
-    let (mut exec, floor, _) = data_plane(&loaded, &options, launchers, &host).await?;
+    let DataPlaneParts {
+        mut exec, floor, ..
+    } = data_plane(&loaded, &options, launchers, &host).await?;
     let stored = floor.stored().map_err(DaemonError::Floor)?;
     if stored.is_some_and(|floor| floor.next().is_none()) {
         // no session can ever be entered: ended here, by the process whose file it is, with the

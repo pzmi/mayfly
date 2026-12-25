@@ -51,6 +51,7 @@ pub mod service;
 pub mod sizing;
 pub mod state_dir;
 pub mod supervise;
+mod tart_folders;
 pub mod trust;
 pub mod trusted_file;
 pub mod vm_shim;

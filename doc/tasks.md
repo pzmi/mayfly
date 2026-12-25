@@ -5422,6 +5422,21 @@ Eight commits, each safe alone:
    later is listed again; a path that cannot be read is an unread home, never dropped. While two
    listed homes have one id (a copied folder), neither's listing may forget what the shared base
    record holds of clones.
+   **As built (commit 3).** The service's run manages the home in use and every other one
+   `places.json` records, with an id, for its journal and host; a terminal run reads the same
+   records and writes none. A
+   former home shows its `mf-*` VMs only, so that an old base does not count as the current
+   one's; its clones' disks come from its record set aside (`bases.<id>.json`, shared by a copy);
+   its floor file is raised to the session's floor by the first look at it, and one that cannot be
+   raised is unread. Homes are told apart by path and id. A former home recorded with no id is not
+   read: where a session ran it counts as unread, so admission stays closed; elsewhere `doctor`
+   names it. With `--role control`, `status` says nothing of folders. The host probe still counts foreign VMs in the
+   home in use only. `status` (`tart_folders`) and `doctor` name a home that did not answer, is
+   not there, is not the one used or cannot be read, a name in two homes, and two homes with one
+   id. A VM prepared in a former home may still take a job there. **Commit 3 lands together with
+   commits 6 to 8** (the orchestrator's, 2026-12-25): alone, a former home deleted for good keeps
+   admission closed and the runbook's move of a gone folder no longer works; nobody writes a home
+   id by hand. Commit 8 writes the runbook's final text, with the command.
    **What this does not do.** It holds in a run that has completed recovery. After a restart with a
    home unread nothing is deleted until it reads or is given up: without a complete listing
    recovery classifies nothing. `doctor` and `status` say so, with the folder and the way out
@@ -6223,6 +6238,7 @@ where it is answered ("planned": no part does it yet):
 | OPS-01, OPS-01C | `mayfly service install` and `uninstall` under the real launchd; its retries on an exit that may mend, here a taken port; that a `mayflyd` that ended well stays down until `launchctl kickstart` | `service` |
 | DP-07 | that a VM goes on when the launchd job that started its shim is unloaded | `service` |
 | DP-07 | whether launchd ends the processes of a job when it drops the job (evidence of `vm-outlives-bootout`, not a verdict) | `service` |
+| OPS-01C | how long a whole look at a home with many VMs and bases takes (one `tart get` each). Near 10 s, the `get`s run side by side or the bound of a former home grows: else new VMs would wait for good | planned |
 | TART-01, DEC-01, DP-07 | the Tart command line, the run lock, the cache, `tart exec`, `install-runner` | `linux`, `macos` |
 | DP-04, DP-07 | the `VmProvider` and `ImageStore` contracts (IC-14 with `macos` too) | `contracts` |
 | SEC-02 | the `SecretProvider` contract and `security -w` | `keychain` |

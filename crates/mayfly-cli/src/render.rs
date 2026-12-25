@@ -113,6 +113,9 @@ fn status(s: &Status, out: &mut dyn Write) {
     for pool in &s.pools {
         pool_lines(pool, out);
     }
+    for problem in &s.tart_folders {
+        let _ = writeln!(out, "Tart folders: {}", problem.message);
+    }
     for host in &s.hosts {
         let admission = if host.admission_open {
             "open"

@@ -245,7 +245,7 @@ impl TartProvider {
         match self.file_gate.get() {
             Some(gate) => {
                 let bound = self.config().deadlines.list;
-                gate.ask(bound, Duration::ZERO, check).await == Some(true)
+                gate.ask(bound, Duration::ZERO, check).await == Ok(true)
             }
             None => check.await,
         }

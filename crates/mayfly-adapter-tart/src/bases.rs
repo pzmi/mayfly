@@ -445,6 +445,13 @@ impl BaseRecords {
         Ok(read_at(&self.path)?.unwrap_or_default())
     }
 
+    /// The records of the home `id` set aside, as a registry of their own: what a provider
+    /// over that home reads its clones' disks from. `None` for an id no file can be named for.
+    #[must_use]
+    pub fn of_home(&self, id: &str) -> Option<Self> {
+        self.aside(id).ok().map(Self::open)
+    }
+
     /// The record set aside for the home `id`.
     fn aside(&self, id: &str) -> Result<PathBuf, Unreadable> {
         let stem = self.path.file_stem().and_then(|s| s.to_str());

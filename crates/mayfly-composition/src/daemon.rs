@@ -172,8 +172,8 @@ use mayfly_adapter_sqlite::{OpenError, SqliteJournal, SqliteLedger, SqliteOption
 use mayfly_adapter_tart::bases::SignaturePolicy;
 use mayfly_adapter_tart::{
     BaseRecords, Deadlines, FloorFile, FloorUnreadable, GuestConfig, GuestDeadlines, GuestLauncher,
-    ImageConfig, ImageDeadlines, RegistryManifests, RunnerPlatform, ShimProgram, TartConfig,
-    TartGuestTransport, TartImageStore, TartProvider,
+    Home, Homes, HomesGuest, HomesProvider, ImageConfig, ImageDeadlines, RegistryManifests,
+    RunnerPlatform, ShimProgram, TartConfig, TartGuestTransport, TartImageStore, TartProvider,
 };
 use mayfly_control::breaker::BreakerPolicy;
 use mayfly_control::delivery::{
@@ -703,9 +703,9 @@ type Store = AggregateStore<Journal, SystemClock, OsRng, Notifier>;
 type Ledger = SqliteLedger<AnchoredStoreClock>;
 type Worker = DeliveryWorker<Journal, Ledger, OsRng, SystemClock>;
 pub(crate) type Exec = Executor<
-    TartProvider,
+    HomesProvider,
     TartImageStore<RegistryManifests>,
-    TartGuestTransport<SharedLaunches>,
+    HomesGuest<SharedLaunches>,
     OsProbe<ProviderOf>,
     DataClock,
     RandomObservationIds,
@@ -1014,7 +1014,7 @@ impl Unnoted {
 /// noted again until they do. Pinned by
 /// `tests/daemon.rs::should_make_no_vm_until_the_floor_is_noted_when_the_records_cannot_be_written`.
 struct NotedFloor {
-    file: FloorFile,
+    file: HomesFloor,
     records: Option<Records>,
     unnoted: Unnoted,
 }
@@ -1167,7 +1167,7 @@ pub(crate) async fn data_plane(
     options: &Options,
     launchers: Shipped,
     host: &HostId,
-) -> Result<(Exec, FloorFile, String), DaemonError> {
+) -> Result<DataPlaneParts, DaemonError> {
     let (config, images) = (&loaded.config, &loaded.images);
     let state_dir = &loaded.places.state_dir;
     let tart = tart_config(&loaded.places, options);
@@ -1198,6 +1198,8 @@ pub(crate) async fn data_plane(
     use_bases_of(&bases, &tart.tart_home)?;
     let manifests = RegistryManifests::with_realm_hosts(images.realm_hosts.clone())
         .map_err(|_| DaemonError::Start("the registry client's TLS setup"))?;
+    // the homes first: a home whose id two folders share may not forget a clone's disk
+    let (homes, unknown) = tart_homes(options, state_dir, &tart, &bases, host)?;
     let store = TartImageStore::new(
         tart.clone(),
         ImageConfig {
@@ -1225,16 +1227,19 @@ pub(crate) async fn data_plane(
     let boot_id = probe
         .boot_id()
         .map_err(|_| DaemonError::Start("the host's boot id"))?;
-    let guest = TartGuestTransport::new(
-        tart.clone(),
-        GuestConfig {
-            deadlines: GUEST_DEADLINES,
-            claims_limit: 64 << 10,
-            diagnostics_limit: 8 << 20,
-            diagnostics_dir: state_dir.join("diagnostics"),
-        },
-        SharedLaunches::default(),
-    );
+    let launches = SharedLaunches::default();
+    let guest = homes.guest(|tart| {
+        TartGuestTransport::new(
+            tart,
+            GuestConfig {
+                deadlines: GUEST_DEADLINES,
+                claims_limit: 64 << 10,
+                diagnostics_limit: 8 << 20,
+                diagnostics_dir: state_dir.join("diagnostics"),
+            },
+            launches.clone(),
+        )
+    });
     let ids = RandomObservationIds::seeded()
         .map_err(|_| DaemonError::Start("the operating system's random generator"))?;
     let exec = Executor::start(
@@ -1249,7 +1254,7 @@ pub(crate) async fn data_plane(
             dp_version: options.version.clone(),
         },
         Ports {
-            provider: TartProvider::new(tart, bases),
+            provider: HomesProvider::new(Arc::clone(&homes)),
             images: store,
             guest,
             host: probe,
@@ -1260,7 +1265,123 @@ pub(crate) async fn data_plane(
     )
     .await
     .map_err(|_| DaemonError::Start("a probe of the host"))?;
-    Ok((exec, floor, boot_id))
+    let floor = HomesFloor {
+        file: floor,
+        homes: Arc::clone(&homes),
+    };
+    Ok(DataPlaneParts {
+        exec,
+        floor,
+        boot_id,
+        folders: TartFolders { homes, unknown },
+    })
+}
+
+/// What [`data_plane`] builds.
+pub(crate) struct DataPlaneParts {
+    pub(crate) exec: Exec,
+    pub(crate) floor: HomesFloor,
+    pub(crate) boot_id: String,
+    pub(crate) folders: TartFolders,
+}
+
+/// The Tart folders of this run, for `status`.
+pub struct TartFolders {
+    homes: Arc<Homes>,
+    /// Folders used before that recorded no id, so nothing is done with them.
+    unknown: Vec<PathBuf>,
+}
+
+impl TartFolders {
+    /// What is wrong with them; `started` says that the run finished starting.
+    pub(crate) fn problems(&self, started: bool) -> Vec<crate::operator::wire::TartFolderProblem> {
+        crate::tart_folders::problems(&self.homes.report(), &self.unknown, started)
+    }
+}
+
+/// The floor file of the `TART_HOME` in use, and word of each floor to the other homes, which
+/// get it in their own files before anything is done there.
+pub(crate) struct HomesFloor {
+    file: FloorFile,
+    homes: Arc<Homes>,
+}
+
+impl std::ops::Deref for HomesFloor {
+    type Target = FloorFile;
+
+    fn deref(&self) -> &FloorFile {
+        &self.file
+    }
+}
+
+impl FloorStore for HomesFloor {
+    async fn raise(&self, epoch: Epoch) -> Result<(), FloorFailed> {
+        self.file.raise(epoch).await?;
+        self.homes.floor_raised(epoch);
+        Ok(())
+    }
+}
+
+/// The `TART_HOME` in use and the others the service's records have for this journal and host,
+/// where VMs mayfly made may still be (ADR 0095 decision 10). All share the shim directory. A run
+/// from a terminal reads the same records, and writes none: with one home only it would read a VM
+/// in another as absent. Pinned by
+/// `tests/daemon.rs::should_keep_the_former_folder_listed_when_mayflyd_is_run_from_a_terminal` and
+/// `tests/daemon.rs::should_delete_the_finished_vm_of_the_former_folder_when_the_tart_home_changed`.
+fn tart_homes(
+    options: &Options,
+    state_dir: &Path,
+    tart: &TartConfig,
+    bases: &Arc<BaseRecords>,
+    host: &HostId,
+) -> Result<(Arc<Homes>, Vec<PathBuf>), DaemonError> {
+    let history = match options.env.home.as_deref() {
+        Some(user) => places::read(user, crate::trusted_file::effective_uid())
+            .map_err(DaemonError::History)?,
+        None => None,
+    };
+    let used = history
+        .map(|history| places::homes(&history, state_dir, &tart.tart_home, &host.to_string()))
+        .unwrap_or_default();
+    let current = Home {
+        id: used.current.clone(),
+        provider: TartProvider::new(tart.clone(), Arc::clone(bases)),
+    };
+    let older = used
+        .older
+        .into_iter()
+        .map(|(tart_home, id)| {
+            // a copy of the folder in use shares its record
+            let records = if used.current.as_ref() == Some(&id) {
+                Arc::clone(bases)
+            } else {
+                Arc::new(bases.of_home(&id).unwrap_or_else(|| {
+                    // an id no file is named for has no record set aside
+                    BaseRecords::open(state_dir.join("images").join("bases.none.json"))
+                }))
+            };
+            let config = TartConfig {
+                tart_home,
+                ..tart.clone()
+            };
+            Home {
+                id: Some(id),
+                provider: TartProvider::new(config, records),
+            }
+        })
+        .chain(used.unrecorded.into_iter().map(|tart_home| {
+            // listed so that nothing is read as absent; never read, its id being unknown
+            let config = TartConfig {
+                tart_home,
+                ..tart.clone()
+            };
+            Home {
+                id: None,
+                provider: TartProvider::new(config, Arc::clone(bases)),
+            }
+        }))
+        .collect();
+    Ok((Arc::new(Homes::new(current, older)), used.unknown))
 }
 
 /// How long each call into a guest may take, at most. A read's ends `mayfly_data::ANSWER_MARGIN` before
@@ -1696,13 +1817,20 @@ async fn run_control_plane(
     let journal = SqliteJournal::open(&journal_path, SqliteOptions::new(SystemClock.now()))
         .map_err(DaemonError::Journal)?;
     let unnoted = Unnoted::new();
+    let mut folders = None;
     let (mut data, facts) = match link_listener {
         Some(listener) => (
             DataSide::Joining(listener, Pace::new()),
             host_facts(&loaded).await?,
         ),
         None => {
-            let (exec, floor, boot_id) = data_plane(&loaded, &options, launchers, &host).await?;
+            let DataPlaneParts {
+                exec,
+                floor,
+                boot_id,
+                folders: of_run,
+            } = data_plane(&loaded, &options, launchers, &host).await?;
+            folders = Some(of_run);
             let facts = StartFacts {
                 reading: exec.ledger().probe.clone(),
                 unmeasured: exec.ledger().unmeasured_listed(),
@@ -1783,6 +1911,7 @@ async fn run_control_plane(
         inventories: &daemon.inventories,
         listing_wanted: &daemon.listing_wanted,
         listings: &daemon.listings,
+        folders: folders.as_ref(),
         metrics: endpoint.as_ref().map(crate::metrics::Endpoint::address),
     };
     // the socket stops with the root (its post-stop wait is bounded like the runs', in

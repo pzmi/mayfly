@@ -2,7 +2,7 @@
 //! a `stat`, and the listings of the other homes must not wait for it.
 
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::{Semaphore, watch};
@@ -27,6 +27,16 @@ pub(crate) async fn side_by_side<T: Send + 'static>(
     answers
 }
 
+/// Why [`Gate::ask`] has no answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoAnswer {
+    /// The home did not answer in time, now or at a check not long ago.
+    Home,
+    /// Its turn did not come within the bound, behind checks that each answered in time: this
+    /// says nothing of the home.
+    Queue,
+}
+
 /// One home's gate. A check runs as a task of its own, so that it goes on when the bound or
 /// the caller gives up on it, and only one runs at a time: a hung home holds one thread,
 /// however many ask.
@@ -37,6 +47,8 @@ pub(crate) async fn side_by_side<T: Send + 'static>(
 #[derive(Debug, Clone)]
 pub(crate) struct Gate {
     running: Arc<Semaphore>,
+    /// When the check that runs now, or ran last, was started.
+    began: Arc<Mutex<Option<Instant>>>,
     /// When a check last ran into its bound; `None` once one has answered.
     hung: Arc<watch::Sender<Option<Instant>>>,
 }
@@ -45,18 +57,30 @@ impl Gate {
     pub(crate) fn new() -> Self {
         Self {
             running: Arc::new(Semaphore::new(1)),
+            began: Arc::new(Mutex::new(None)),
             hung: Arc::new(watch::Sender::new(None)),
         }
     }
 
     /// Whether the last check of this home ran into its bound.
-    #[cfg(test)]
-    fn hangs(&self) -> bool {
+    pub(crate) fn hangs(&self) -> bool {
         self.hung.borrow().is_some()
     }
 
-    /// What `work` answers within `bound`; `None` when it does not, and when `bound` passes
-    /// while it waits for the check before it, which says nothing of the home. A home whose check ran into
+    /// Why a turn that did not come within `bound` did not: several checks that each answered in
+    /// time may add up to longer, but one that has itself run that long is the home's. The mark
+    /// of its timer may be due at the very instant this wait ends, so it is not relied on.
+    fn waited_out(&self, bound: Duration) -> NoAnswer {
+        let began = *self.began.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.hangs() || began.is_some_and(|began| began.elapsed() >= bound) {
+            NoAnswer::Home
+        } else {
+            NoAnswer::Queue
+        }
+    }
+
+    /// What `work` answers within `bound`; [`NoAnswer::Home`] when it does not, and
+    /// [`NoAnswer::Queue`] when `bound` passes while it waits for the check before it. A home whose check ran into
     /// its bound is not waited for again: it is asked `again` after that at the earliest, and
     /// never while the check that hung still runs. Pinned by
     /// `tests::should_not_start_another_check_when_the_one_that_hung_never_returns` and
@@ -66,23 +90,23 @@ impl Gate {
         bound: Duration,
         again: Duration,
         work: impl Future<Output = T> + Send + 'static,
-    ) -> Option<T> {
+    ) -> Result<T, NoAnswer> {
         let since = *self.hung.borrow();
         let running = Arc::clone(&self.running);
         let permit = match since {
-            Some(since) if since.elapsed() < again => return None,
-            Some(_) => running.try_acquire_owned().ok()?,
+            Some(since) if since.elapsed() < again => return Err(NoAnswer::Home),
+            Some(_) => running.try_acquire_owned().map_err(|_| NoAnswer::Home)?,
             None => {
                 let mut hung = self.hung.subscribe();
                 tokio::select! {
-                    permit = running.acquire_owned() => permit.ok()?,
+                    permit = running.acquire_owned() => permit.map_err(|_| NoAnswer::Home)?,
                     // the check this one waits behind hung
-                    _ = hung.wait_for(Option::is_some) => return None,
-                    // several that each answer in time may add up to longer than the bound
-                    () = tokio::time::sleep(bound) => return None,
+                    _ = hung.wait_for(Option::is_some) => return Err(NoAnswer::Home),
+                    () = tokio::time::sleep(bound) => return Err(self.waited_out(bound)),
                 }
             }
         };
+        *self.began.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
         let mut check = tokio::spawn(async move {
             let _running = permit;
             work.await
@@ -105,6 +129,7 @@ impl Gate {
         .await
         .ok()
         .flatten()
+        .ok_or(NoAnswer::Home)
     }
 }
 
@@ -126,20 +151,25 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn should_not_start_another_check_when_the_one_that_hung_never_returns() {
-        // given: a check that never returns, and one waiting behind it
-        let gate = Gate::new();
-        let ran = Arc::new(AtomicU32::new(0));
-        let hanging = gate.ask(BOUND, AGAIN, std::future::pending::<u32>());
+        // The wait behind and the hung check's timer end at the same instant, and which is
+        // taken first is random: often enough, both are.
+        for _ in 0..64 {
+            // given: a check that never returns, and one waiting behind it
+            let gate = Gate::new();
+            let ran = Arc::new(AtomicU32::new(0));
+            let hanging = gate.ask(BOUND, AGAIN, std::future::pending::<u32>());
 
-        // when
-        let (first, behind) = tokio::join!(hanging, gate.ask(BOUND, AGAIN, counted(&ran)));
-        tokio::time::advance(AGAIN * 2).await;
-        let later = gate.ask(BOUND, AGAIN, counted(&ran)).await;
+            // when
+            let (first, behind) = tokio::join!(hanging, gate.ask(BOUND, AGAIN, counted(&ran)));
+            tokio::time::advance(AGAIN * 2).await;
+            let later = gate.ask(BOUND, AGAIN, counted(&ran)).await;
 
-        // then
-        assert_eq!((first, behind, later), (None, None, None));
-        assert_eq!(ran.load(Ordering::SeqCst), 0);
-        assert!(gate.hangs());
+            // then
+            let none = Err(NoAnswer::Home);
+            assert_eq!((first, behind, later), (none, none, none));
+            assert_eq!(ran.load(Ordering::SeqCst), 0);
+            assert!(gate.hangs());
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -160,7 +190,10 @@ mod tests {
         let later = gate.ask(BOUND, AGAIN, counted(&ran)).await;
 
         // then
-        assert_eq!((hung, soon, later), (None, None, Some(0)));
+        assert_eq!(
+            (hung, soon, later),
+            (Err(NoAnswer::Home), Err(NoAnswer::Home), Ok(0))
+        );
         assert!(!gate.hangs());
     }
 
@@ -195,7 +228,10 @@ mod tests {
         );
 
         // then
-        assert_eq!((one, two, three), (Some(true), Some(true), None));
+        assert_eq!(
+            (one, two, three),
+            (Ok(true), Ok(true), Err(NoAnswer::Queue))
+        );
         assert!(
             (BOUND..BOUND + Duration::from_secs(1)).contains(&gave_up),
             "{gave_up:?}"

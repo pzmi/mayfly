@@ -182,6 +182,7 @@ fn status() -> Status {
                 note: "asked 2 times".to_owned(),
             }],
         },
+        tart_folders: Vec::new(),
         metrics: Some("127.0.0.1:9464".to_owned()),
     }
 }

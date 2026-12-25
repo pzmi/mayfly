@@ -60,6 +60,7 @@ use super::wire::{
     API, Answer, COMMANDS, DEFAULT_DRAIN_SECS, EventLine, Following, Lagged, MAX_SINCE_SECS,
     PoolList, QuarantineList, QuarantineResolution, Request, Reset, Status, VmList,
 };
+use crate::daemon::TartFolders;
 use crate::github::{DOCTOR_WAIT, ReaperDesk, TrustDesk};
 use crate::listings::Listings;
 use crate::sizing::SizingReport;
@@ -324,6 +325,8 @@ pub struct Service<'a, J, C, R, N> {
     pub reaper: &'a ReaperDesk,
     /// The trust checks' desk (GH-08): `trust` answers what they found.
     pub trust: &'a TrustDesk,
+    /// The Tart folders of the data plane in this process; `None` under `--role control`.
+    pub folders: Option<&'a TartFolders>,
     /// The run's listings: what proves a quarantined VM absent (CP-06).
     pub inventories: &'a Inventories,
     /// Asks the run for a new listing (CP-06).
@@ -605,7 +608,11 @@ where
                 host.failing_listing.clone_from(&failing);
             }
         }
+        let tart_folders = self
+            .folders
+            .map_or_else(Vec::new, |folders| folders.problems(*self.ready.borrow()));
         Answer::served(&Status {
+            tart_folders,
             host: self.host.as_str().to_owned(),
             version: self.version.to_owned(),
             run: {

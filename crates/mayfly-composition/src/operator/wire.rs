@@ -235,6 +235,11 @@ pub struct Status {
     /// when none is served; an older client ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics: Option<String>,
+    /// What is wrong with the Tart folders, when the service uses more than one or used one it
+    /// cannot manage. Absent when nothing is, and from a daemon older than this field; an older
+    /// client ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tart_folders: Vec<TartFolderProblem>,
 }
 
 /// The run of a [`Status`].
@@ -368,6 +373,17 @@ pub struct HostStatus {
     /// daemon older than this field; an older client ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failing_listing: Option<FailingListing>,
+}
+
+/// Something wrong with a `TART_HOME` the service uses, in [`Status::tart_folders`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TartFolderProblem {
+    /// The folders it is about.
+    pub folders: Vec<String>,
+    /// No new job starts while it lasts.
+    pub blocks: bool,
+    /// What is wrong, what it holds back and what ends it, for an operator.
+    pub message: String,
 }
 
 /// A listing that keeps failing, in [`HostStatus::failing_listing`].

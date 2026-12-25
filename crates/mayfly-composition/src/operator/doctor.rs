@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use super::client;
 use super::host_checks::{self, Host, Subject};
-use super::wire::{HostStatus, Reaper, Request, Status, Trust};
+use super::wire::{HostStatus, Reaper, Request, Status, TartFolderProblem, Trust};
 use crate::config::{Config, LoadError};
 use crate::manifest::{self, ManifestLoadError};
 use crate::paths::PlatformEnv;
@@ -213,6 +213,7 @@ pub fn run(
         checks.push(check("floor_record", Verdict::Fail, why.clone()));
     }
     checks.push(listing_check(&status.hosts));
+    checks.extend(tart_folders_check(&status.tart_folders));
     checks.extend(drain_check(&status.hosts));
     let tripped: Vec<&str> = status
         .pools
@@ -330,6 +331,25 @@ fn service_hint(
     };
     let log = log.map_or_else(|| "its log".to_owned(), |path| path.display().to_string());
     format!("{why}; the service is installed: read {log}, then `{command}`")
+}
+
+/// `tart_folders`: what is wrong with the Tart folders, a `fail` when it keeps jobs from
+/// starting; no row when nothing is. Pinned by
+/// `tests::should_fail_the_folder_check_only_when_a_problem_keeps_jobs_from_starting`.
+fn tart_folders_check(problems: &[TartFolderProblem]) -> Option<Check> {
+    if problems.is_empty() {
+        return None;
+    }
+    let verdict = if problems.iter().any(|problem| problem.blocks) {
+        Verdict::Fail
+    } else {
+        Verdict::Warn
+    };
+    let found: Vec<&str> = problems
+        .iter()
+        .map(|problem| problem.message.as_str())
+        .collect();
+    Some(check("tart_folders", verdict, found.join(" ")))
 }
 
 /// `listing`: which host's listing keeps failing, since when, and what to look at. A failure
@@ -1144,5 +1164,26 @@ mod tests {
             assert!(line.contains("run doctor as mayflyd's user"), "{line}");
         }
         assert_eq!((absent.as_str(), moved.as_str()), ("down", "down"));
+    }
+
+    #[test]
+    fn should_fail_the_folder_check_only_when_a_problem_keeps_jobs_from_starting() {
+        // given
+        let problem = |blocks| TartFolderProblem {
+            folders: vec!["/a".to_owned()],
+            blocks,
+            message: "about /a".to_owned(),
+        };
+
+        // when
+        let found = [
+            vec![],
+            vec![problem(false)],
+            vec![problem(false), problem(true)],
+        ]
+        .map(|problems| tart_folders_check(&problems).map(|found| found.verdict));
+
+        // then
+        assert_eq!(found, [None, Some(Verdict::Warn), Some(Verdict::Fail)]);
     }
 }

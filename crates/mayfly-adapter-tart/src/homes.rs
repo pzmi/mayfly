@@ -15,7 +15,8 @@
 //!   of the target; that they show nothing of it follows the rule for absence.
 //!
 //! A home is unread when its id file is not the expected one (`tart` then never runs on it),
-//! when `vms` does not read, when `tart list` fails, or when it does not answer within a bound.
+//! when its floor file cannot be raised to the session's floor, when `vms` does not read, when
+//! `tart list` fails, or when it does not answer within a bound.
 //! The homes are looked at side by side, and a home that ran into its bound is not waited for
 //! again ([`OLDER_HOME_BOUND`]). With one home every call goes straight to its provider,
 //! unchecked.
@@ -23,24 +24,27 @@
 //! Pinned by `tests/tart/homes.rs`, and the provider and guest contracts run over two homes
 //! there.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::io::Read;
-use std::path::Path;
-use std::sync::Arc;
+use std::io::{ErrorKind, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use mayfly_data::FloorStore as _;
 use mayfly_data::{
     Ambiguity, BaseName, Diagnostics, DiagnosticsLoss, GuestAnswer, GuestTransport, Inventory,
     InventoryGap, LaunchAnswer, LaunchSecrets, Nonce, OwnershipProof, Reobserved, RunOptions,
     RunnerStatus, SecretHandle, VmError, VmObservation, VmProvider, reobserve,
 };
-use mayfly_domain::{Millis, OwnedVmName, ProviderInstanceId};
+use mayfly_domain::{Epoch, Millis, OwnedVmName, ProviderInstanceId};
 
 use crate::config::TartConfig;
+use crate::floor::FloorFile;
 use crate::guest::TartGuestTransport;
 use crate::process::blocking::blocking;
-use crate::process::gate::{Gate, side_by_side};
+use crate::process::gate::{Gate, NoAnswer, side_by_side};
 use crate::provider::{ProbeError, Removal, TartProvider};
 
 /// The file in a `TART_HOME` that says which folder it is.
@@ -62,7 +66,8 @@ pub const HUNG_HOME_AGAIN: Duration = Duration::from_secs(60);
 #[derive(Debug)]
 pub struct Home {
     /// The id its [`HOME_ID_FILE`] must hold. `None` is accepted for the current home only (a
-    /// run that records no places): an older home without one is never used.
+    /// run that records no places): an older home without one is never read, so nothing is
+    /// read as absent while it is listed.
     pub id: Option<String>,
     /// The provider whose `tart_home` it is; all share one shim directory.
     pub provider: TartProvider,
@@ -82,6 +87,77 @@ pub struct Homes {
     gates: Vec<Gate>,
     /// An older home's bound, and how long after it ran into it the home is asked again.
     older: (Duration, Duration),
+    /// The session's epoch floor, for the older homes' floor files; 0 before one is raised.
+    floor: AtomicU64,
+    /// Each home's floor file, in the homes' order; the current home's is not used here.
+    floors: Vec<Arc<OlderFloor>>,
+    /// What the last listing of every home found wrong.
+    report: Mutex<HomesReport>,
+}
+
+/// An older home's floor file and the floor already raised into it, so that a session writes it
+/// once.
+#[derive(Debug)]
+struct OlderFloor {
+    file: FloorFile,
+    raised: AtomicU64,
+}
+
+impl OlderFloor {
+    /// Raises the file to `floor`; `false` when it cannot be, or holds a higher one (a later
+    /// session ran there).
+    async fn raise(&self, floor: u64) -> bool {
+        if self.raised.load(Ordering::Acquire) >= floor {
+            return true;
+        }
+        let raised = self.file.raise(Epoch::new(floor)).await.is_ok();
+        if raised {
+            self.raised.fetch_max(floor, Ordering::Release);
+        }
+        raised
+    }
+}
+
+/// What the last listing of every home found wrong, for `status` and `doctor`. Empty with one
+/// home, and before the first listing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HomesReport {
+    /// The homes not read, with why.
+    pub unread: Vec<(PathBuf, Unread)>,
+    /// The `mf-*` names two folders show, with the folders.
+    pub doubled: Vec<(String, Vec<PathBuf>)>,
+    /// The ids two folders have (one is a copy), with the folders.
+    pub same_id: Vec<(String, Vec<PathBuf>)>,
+}
+
+/// Why a home was not read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unread {
+    /// The folder is not there.
+    Missing,
+    /// The folder, or its id file, cannot be looked at.
+    Unreadable,
+    /// Its id file is missing or names another id.
+    OtherId,
+    /// No id was ever recorded for it, so no folder at its path can be told from it.
+    Unrecorded,
+    /// Its floor file cannot be raised to the session's floor, or holds a higher one.
+    Floor,
+    /// `tart` could not list it: its `vms` does not read, or `tart` failed.
+    Listing,
+    /// It did not answer within this long: a disk that hangs.
+    NoAnswer(Duration),
+    /// mayfly's turn to look at it did not come within this long.
+    Busy(Duration),
+}
+
+impl Unread {
+    const fn from_gate(why: NoAnswer, bound: Duration) -> Self {
+        match why {
+            NoAnswer::Home => Self::NoAnswer(bound),
+            NoAnswer::Queue => Self::Busy(bound),
+        }
+    }
 }
 
 /// Whether a VM of this name is one mayfly may have made.
@@ -97,6 +173,10 @@ struct Readable {
     ours: BTreeSet<(String, usize)>,
     /// Why the first home not read was not.
     unread: Option<InventoryGap>,
+    /// Each home not read.
+    skipped: Vec<(usize, Unread)>,
+    /// The entries that are folders of their own and were asked.
+    own: Vec<usize>,
 }
 
 /// What one look for a name found.
@@ -125,13 +205,16 @@ impl Seen {
     }
 }
 
-/// Whether `home`'s id file holds `id`.
-async fn holds_id(home: &Path, id: &str) -> bool {
+/// Whether `home`'s id file holds `id`; an error when it cannot be told.
+async fn holds_id(home: &Path, id: &str) -> Result<bool, Option<std::io::Error>> {
     let path = home.join(HOME_ID_FILE);
     let id = id.to_owned();
     blocking(move || {
-        if !std::fs::symlink_metadata(&path)?.is_file() {
-            return Ok(false);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
         }
         let mut text = String::new();
         std::fs::File::open(&path)?
@@ -140,7 +223,6 @@ async fn holds_id(home: &Path, id: &str) -> bool {
         Ok::<_, std::io::Error>(text.trim_end_matches('\n') == id)
     })
     .await
-    .unwrap_or(false)
 }
 
 /// What one entry gave in a pass over the homes.
@@ -151,28 +233,38 @@ enum Looked<T> {
     /// The folder an earlier entry is now, holding the id of both: listed through that one.
     Repeat,
     /// Its folder could not be read, is not the one it stands for, or did not answer.
-    Unread,
+    Unread(Unread),
 }
 
 /// Which folder `home` is now, by a live `stat` (device numbers are reused, so none is
-/// remembered), when `tart` may run on it: it holds the id it stands for.
-async fn identify(home: Arc<Home>) -> Option<(u64, u64)> {
+/// remembered), when `tart` may run on it: it holds the id it stands for. Only the current home
+/// may stand for none.
+async fn identify(home: Arc<Home>, current: bool) -> Result<(u64, u64), Unread> {
     use std::os::unix::fs::MetadataExt;
     let path = home.path().to_path_buf();
     let folder = blocking(move || std::fs::metadata(path).map(|meta| (meta.dev(), meta.ino())))
         .await
-        .ok()?;
-    let is_the_home = match &home.id {
-        Some(id) => holds_id(home.path(), id).await,
+        .map_err(|error| match error.map(|error| error.kind()) {
+            Some(ErrorKind::NotFound) => Unread::Missing,
+            _ => Unread::Unreadable,
+        })?;
+    match &home.id {
+        Some(id) => match holds_id(home.path(), id).await {
+            Ok(true) => Ok(folder),
+            Ok(false) => Err(Unread::OtherId),
+            Err(_) => Err(Unread::Unreadable),
+        },
         // accepted for the current home only, which every run lists
-        None => true,
-    };
-    is_the_home.then_some(folder)
+        None if current => Ok(folder),
+        None => Err(Unread::Unrecorded),
+    }
 }
 
 impl Homes {
-    /// The current home and the older ones; an older entry with the path of one already in the
-    /// list is dropped. Two paths that are one folder both stay, and each pass lists the folder
+    /// The current home and the older ones; an older entry with the path and id of one already
+    /// in the list is dropped. One path with another id is another folder, which is not there
+    /// while this one is (`tests/tart/homes.rs::
+    /// should_count_a_home_unread_when_another_folder_took_its_path`). Two paths that are one folder both stay, and each pass lists the folder
     /// once: a link may be retargeted, or a disk mounted over one of them, and they are two
     /// folders from then on. Pinned by
     /// `tests/tart/homes.rs::should_list_a_folder_once_when_it_is_given_twice` and
@@ -189,11 +281,12 @@ impl Homes {
     /// [`Homes::new`] with the bound of an older home and the wait after it, for tests.
     #[must_use]
     pub fn bounded(current: Home, older: Vec<Home>, bound: Duration, again: Duration) -> Self {
-        // an older home without an id cannot be told from any folder, so it is never listed
-        let older = older.into_iter().filter(|home| home.id.is_some());
         let mut list = vec![current];
         for home in older {
-            if !list.iter().any(|known| known.path() == home.path()) {
+            if !list
+                .iter()
+                .any(|known| known.path() == home.path() && known.id == home.id)
+            {
                 list.push(home);
             }
         }
@@ -211,11 +304,50 @@ impl Homes {
         if list.len() > 1 {
             list[0].provider.bound_file_checks(gates[0].clone());
         }
+        let floors = list
+            .iter()
+            .map(|home| {
+                Arc::new(OlderFloor {
+                    file: FloorFile::in_home(home.path()),
+                    raised: AtomicU64::new(0),
+                })
+            })
+            .collect();
         Self {
+            floors,
             gates,
             list: list.into_iter().map(Arc::new).collect(),
             older: (bound, again),
+            floor: AtomicU64::new(0),
+            report: Mutex::default(),
         }
+    }
+
+    /// The session's floor is `epoch`: an older home gets it in its own floor file before
+    /// anything is done there.
+    pub fn floor_raised(&self, epoch: Epoch) {
+        self.floor.fetch_max(epoch.get(), Ordering::Release);
+    }
+
+    /// What the last listing found wrong.
+    #[must_use]
+    pub fn report(&self) -> HomesReport {
+        self.report
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether something may be done in home `index`: its floor file holds the session's floor
+    /// (ADR 0026: no effect in a home below its floor; `formal/recovery.qnt`'s
+    /// `noEffectInAHomeBelowItsFloor`). The current home's is raised as the session is entered,
+    /// an older one's by the look that finds the home ([`Homes::each`]), which counts it unread
+    /// when that fails. Pinned by
+    /// `tests/tart/homes.rs::should_raise_an_older_homes_floor_when_acting_there`.
+    fn ready(&self, index: usize) -> bool {
+        index == 0
+            || self.floors[index].raised.load(Ordering::Acquire)
+                >= self.floor.load(Ordering::Acquire)
     }
 
     /// How many homes there are.
@@ -249,6 +381,10 @@ impl Homes {
     /// folder an earlier one is counts as a repeat only when it holds its own id: a path that
     /// leads to another home now is unread, not skipped. Pinned by `tests/tart/homes.rs::
     /// should_count_a_home_unread_when_its_path_leads_to_another_home_now`.
+    ///
+    /// An older home gets the session's floor here, before anything it shows is used: one whose
+    /// floor file cannot be raised is unread, so nothing there is refused and nothing is read as
+    /// absent (`should_report_incomplete_when_an_older_homes_floor_cannot_be_raised`).
     async fn each<T, F>(&self, question: impl Fn(Arc<Home>) -> F) -> Vec<Looked<T>>
     where
         T: Send + 'static,
@@ -263,16 +399,29 @@ impl Homes {
                 let (home, gate) = (Arc::clone(home), gate.clone());
                 let asked = question(Arc::clone(&home));
                 let (bound, again) = self.older;
+                let older_floor = Arc::clone(&self.floors[index]);
+                let floor = self.floor.load(Ordering::Acquire);
                 // of the current home only the file checks are bounded here: its calls have
                 // their deadlines
                 let files = home.provider.config().deadlines.list;
                 async move {
                     if index == 0 {
-                        let folder = gate.ask(files, Duration::ZERO, identify(home)).await??;
-                        Some((folder, asked.await))
+                        let folder = gate
+                            .ask(files, Duration::ZERO, identify(home, true))
+                            .await
+                            .map_err(|why| Unread::from_gate(why, files))??;
+                        Ok((folder, asked.await))
                     } else {
-                        let look = async move { Some((identify(home).await?, asked.await)) };
-                        gate.ask(bound, again, look).await?
+                        let look = async move {
+                            let folder = identify(home, false).await?;
+                            if floor > 0 && !older_floor.raise(floor).await {
+                                return Err(Unread::Floor);
+                            }
+                            Ok((folder, asked.await))
+                        };
+                        gate.ask(bound, again, look)
+                            .await
+                            .map_err(|why| Unread::from_gate(why, bound))?
                     }
                 }
             })
@@ -280,10 +429,10 @@ impl Homes {
         let mut seen = BTreeSet::new();
         let mut looked = Vec::with_capacity(visits.len());
         for visit in side_by_side(visits).await {
-            looked.push(match visit.flatten() {
-                Some((folder, answer)) if seen.insert(folder) => Looked::Own(answer),
-                Some(_) => Looked::Repeat,
-                None => Looked::Unread,
+            looked.push(match visit.unwrap_or(Err(Unread::Unreadable)) {
+                Ok((folder, answer)) if seen.insert(folder) => Looked::Own(answer),
+                Ok(_) => Looked::Repeat,
+                Err(why) => Looked::Unread(why),
             });
         }
         looked
@@ -306,7 +455,7 @@ impl Homes {
                         seen.holders.push(index);
                     }
                 }
-                Looked::Own(None) | Looked::Unread => seen.unread = true,
+                Looked::Own(None) | Looked::Unread(_) => seen.unread = true,
             }
         }
         seen
@@ -334,7 +483,14 @@ impl Homes {
         for (index, looked) in looked.into_iter().enumerate() {
             match looked {
                 Looked::Repeat => {}
-                Looked::Own(Inventory::Complete { vms }) => {
+                Looked::Own(Inventory::Complete { mut vms }) => {
+                    readable.own.push(index);
+                    // of an older home only what mayfly may have made: its bases and other VMs
+                    // are not this deployment's any more, and a base listed there would read as
+                    // one the current home still has
+                    if index > 0 {
+                        vms.retain(|vm| ours(&vm.name));
+                    }
                     readable.ours.extend(
                         vms.iter()
                             .filter(|vm| ours(&vm.name))
@@ -343,10 +499,19 @@ impl Homes {
                     readable.vms.extend(vms);
                 }
                 Looked::Own(Inventory::Incomplete { reason }) => {
+                    readable.own.push(index);
                     readable.unread.get_or_insert(reason);
+                    // the current home's `vms` checks are bounded inside its listing
+                    let why = if self.gates[index].hangs() {
+                        Unread::NoAnswer(self.list[index].provider.config().deadlines.list)
+                    } else {
+                        Unread::Listing
+                    };
+                    readable.skipped.push((index, why));
                 }
-                Looked::Unread => {
+                Looked::Unread(why) => {
                     readable.unread.get_or_insert(InventoryGap::ListFailed);
+                    readable.skipped.push((index, why));
                 }
             }
         }
@@ -366,7 +531,7 @@ impl Homes {
                         .filter(|name| ours(name))
                         .map(|name| (name, index)),
                 ),
-                Looked::Own(None) | Looked::Unread => return false,
+                Looked::Own(None) | Looked::Unread(_) => return false,
             }
         }
         *first == second
@@ -376,6 +541,8 @@ impl Homes {
     /// `mf-*` name is in two homes, or the second listing puts the `mf-*` names elsewhere.
     async fn inventory_of_all(&self) -> Inventory {
         let readable = self.readable().await;
+        let report = self.problems(&readable);
+        *self.report.lock().unwrap_or_else(PoisonError::into_inner) = report;
         if let Some(reason) = readable.unread {
             return Inventory::Incomplete { reason };
         }
@@ -386,6 +553,32 @@ impl Homes {
             };
         }
         Inventory::Complete { vms: readable.vms }
+    }
+
+    /// What `readable` and the list say is wrong.
+    fn problems(&self, readable: &Readable) -> HomesReport {
+        let path = |index: usize| self.list[index].path().to_path_buf();
+        let mut names: BTreeMap<&str, Vec<PathBuf>> = BTreeMap::new();
+        for (name, index) in &readable.ours {
+            names.entry(name).or_default().push(path(*index));
+        }
+        let mut ids: BTreeMap<&str, Vec<PathBuf>> = BTreeMap::new();
+        for &index in &readable.own {
+            if let Some(id) = &self.list[index].id {
+                ids.entry(id).or_default().push(path(index));
+            }
+        }
+        let doubled =
+            |(key, paths): (&str, Vec<PathBuf>)| (paths.len() > 1).then(|| (key.to_owned(), paths));
+        HomesReport {
+            unread: readable
+                .skipped
+                .iter()
+                .map(|(index, why)| (path(*index), *why))
+                .collect(),
+            doubled: names.into_iter().filter_map(doubled).collect(),
+            same_id: ids.into_iter().filter_map(doubled).collect(),
+        }
     }
 
     /// What the homes it can read show of `target`, by the rules of [`reobserve`]; that
@@ -441,9 +634,11 @@ impl HomesProvider {
         } else {
             self.homes.look(name).await.existing()
         };
-        index
-            .map(|i| &self.homes.list[i].provider)
-            .ok_or(VmError::Definite)
+        let index = index.ok_or(VmError::Definite)?;
+        if !self.homes.ready(index) {
+            return Err(VmError::Definite);
+        }
+        Ok(&self.homes.list[index].provider)
     }
 }
 
@@ -488,6 +683,9 @@ impl VmProvider for HomesProvider {
             self.homes.look(&name.to_string()).await.new_work()
         };
         let index = index.ok_or(VmError::Definite)?;
+        if !self.homes.ready(index) {
+            return Err(VmError::Definite);
+        }
         self.homes.list[index].provider.start(name, options).await
     }
 
@@ -522,6 +720,13 @@ pub struct HomesGuest<S> {
 }
 
 impl<S: LaunchSecrets> HomesGuest<S> {
+    /// Where the configs to deliver come from, as [`TartGuestTransport::secrets`]: one for every
+    /// home.
+    #[must_use]
+    pub fn secrets(&self) -> &S {
+        self.guests[0].secrets()
+    }
+
     async fn seen(&self, vm: &OwnedVmName) -> Option<Seen> {
         if self.homes.count() == 1 {
             return None;
@@ -533,9 +738,11 @@ impl<S: LaunchSecrets> HomesGuest<S> {
 impl<S: LaunchSecrets> GuestTransport for HomesGuest<S> {
     async fn verify(&self, vm: &OwnedVmName, nonce: Nonce) -> Result<GuestAnswer, VmError> {
         let index = self.seen(vm).await.map_or(Some(0), |seen| seen.new_work());
-        self.guests[index.ok_or(VmError::Definite)?]
-            .verify(vm, nonce)
-            .await
+        let index = index.ok_or(VmError::Definite)?;
+        if !self.homes.ready(index) {
+            return Err(VmError::Definite);
+        }
+        self.guests[index].verify(vm, nonce).await
     }
 
     async fn launch(
@@ -544,10 +751,15 @@ impl<S: LaunchSecrets> GuestTransport for HomesGuest<S> {
         instance_id: &ProviderInstanceId,
         launch: SecretHandle,
     ) -> Result<LaunchAnswer, VmError> {
-        let index = self.seen(vm).await.map_or(Some(0), |seen| seen.new_work());
+        let mut index = self.seen(vm).await.map_or(Some(0), |seen| seen.new_work());
+        if let Some(found) = index
+            && !self.homes.ready(found)
+        {
+            index = None;
+        }
         let Some(index) = index else {
             // the handle is discarded however a launch ends (ADR 0082)
-            self.guests[0].secrets().discard(launch);
+            self.secrets().discard(launch);
             return Err(VmError::Definite);
         };
         self.guests[index].launch(vm, instance_id, launch).await

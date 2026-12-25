@@ -8,14 +8,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mayfly_adapter_tart::{
-    GuestConfig, HOME_ID_FILE, Home, Homes, HomesGuest, HomesProvider, TartGuestTransport,
-    TartProvider,
+    FloorFile, GuestConfig, HOME_ID_FILE, Home, Homes, HomesGuest, HomesProvider, HomesReport,
+    TartGuestTransport, TartProvider, Unread,
 };
 use mayfly_data::{
-    Ambiguity, BaseName, Diagnostics, DiagnosticsLoss, GuestTransport, Inventory, InventoryGap,
-    LaunchSecrets, Nonce, Reobserved, RunOptions, SecretHandle, VmError, VmProvider,
+    Ambiguity, BaseName, Diagnostics, DiagnosticsLoss, FloorStore as _, GuestTransport, Inventory,
+    InventoryGap, LaunchSecrets, Nonce, Reobserved, RunOptions, SecretHandle, VmError, VmProvider,
 };
-use mayfly_domain::{OwnedVmName, ProviderInstanceId, Resources};
+use mayfly_domain::{Epoch, OwnedVmName, ProviderInstanceId, Resources};
 use mayfly_testkit_data::guest_contract::check_guest_transport_contract;
 use mayfly_testkit_data::provider_contract::{
     ListingFault, ProviderWorld, base, check_vm_provider_contract, proof, vm,
@@ -150,8 +150,8 @@ fn should_list_the_vms_of_both_homes_when_every_home_reads() {
     // when
     let inventory = runtime().block_on(two.provider().inventory());
 
-    // then
-    let mut expected = vec![base().as_str().to_owned(), base().as_str().to_owned()];
+    // then: of the older home only what mayfly may have made
+    let mut expected = vec![base().as_str().to_owned()];
     expected.extend([name(1), name(2)]);
     expected.sort();
     assert_eq!(listed_names(inventory), expected);
@@ -310,7 +310,7 @@ fn should_report_incomplete_when_the_second_listing_shows_a_vm_the_first_did_not
 
     // then: and the listing after it is whole, so it was the one corrupted answer that told
     assert_eq!(inventory, UNLISTED);
-    let mut expected = vec![base().as_str().to_owned(), base().as_str().to_owned()];
+    let mut expected = vec![base().as_str().to_owned()];
     expected.push(name(1));
     expected.sort();
     assert_eq!(
@@ -797,4 +797,111 @@ fn should_delete_in_the_older_home_when_the_current_homes_vms_hang() {
     assert_eq!(absent, Reobserved::Incomplete);
     assert_eq!(deleted, Ok(()));
     assert!(two.older.exists(&name(1)).is_none());
+}
+
+#[test]
+fn should_raise_an_older_homes_floor_when_acting_there() {
+    // given: a session at epoch 7, a VM in the older home, and that home's floor at 3
+    let two = Two::new();
+    let id = cloned_in(&two.older, 1);
+    let floor = FloorFile::in_home(&two.older.home());
+    let runtime = runtime();
+    runtime
+        .block_on(floor.raise(Epoch::new(3)))
+        .expect("a floor");
+    let homes = two.homes();
+    homes.floor_raised(Epoch::new(7));
+
+    // when
+    let deleted = runtime.block_on(HomesProvider::new(homes).delete(&proof(1, &id)));
+
+    // then
+    assert_eq!(deleted, Ok(()));
+    assert_eq!(floor.stored().expect("reads"), Some(Epoch::new(7)));
+}
+
+#[test]
+fn should_report_incomplete_when_an_older_homes_floor_cannot_be_raised() {
+    // given: the older home holds a floor above this session's, as after a later session
+    let two = Two::new();
+    let id = cloned_in(&two.older, 1);
+    let runtime = runtime();
+    let floor = FloorFile::in_home(&two.older.home());
+    runtime
+        .block_on(floor.raise(Epoch::new(9)))
+        .expect("a floor");
+    let homes = two.homes();
+    homes.floor_raised(Epoch::new(7));
+    let provider = HomesProvider::new(Arc::clone(&homes));
+
+    // when
+    let inventory = runtime.block_on(provider.inventory());
+    let target = runtime.block_on(provider.reobserve(&vm(1)));
+    let deleted = runtime.block_on(provider.delete(&proof(1, &id)));
+
+    // then: nothing is read as absent, nothing is done there, and the folder is named
+    assert_eq!(inventory, UNLISTED);
+    assert_eq!(target, Reobserved::Incomplete);
+    assert_eq!(deleted, Err(VmError::Definite));
+    assert!(two.older.exists(&name(1)).is_some());
+    assert_eq!(homes.report().unread, [(two.older.home(), Unread::Floor)]);
+}
+
+#[test]
+fn should_count_a_home_unread_when_another_folder_took_its_path() {
+    // given: two entries for one path, the folder there being the second's
+    let two = Two::new();
+    cloned_in(&two.older, 1);
+    let taken = home(&two.older, &two.current, OLDER);
+    let gone = Home {
+        id: Some("0000000000000000000000000000000e".to_owned()),
+        provider: TartProvider::new(
+            config(&two.older.home(), &two.current.shims()),
+            two.older.records(),
+        ),
+    };
+    let homes = Arc::new(Homes::new(
+        home(&two.current, &two.current, CURRENT),
+        vec![taken, gone],
+    ));
+
+    // when
+    let inventory = runtime().block_on(HomesProvider::new(Arc::clone(&homes)).inventory());
+
+    // then
+    assert_eq!(inventory, UNLISTED);
+    assert_eq!(homes.report().unread, [(two.older.home(), Unread::OtherId)]);
+}
+
+#[test]
+fn should_report_each_folder_that_is_wrong_when_the_homes_are_listed() {
+    // given: a name in two homes, one of which is a copy by its id
+    let two = Two::new();
+    cloned_in(&two.current, 1);
+    cloned_in(&two.older, 1);
+    let homes = Arc::new(Homes::new(
+        home(&two.current, &two.current, CURRENT),
+        vec![home(&two.older, &two.current, CURRENT)],
+    ));
+    let provider = HomesProvider::new(Arc::clone(&homes));
+    let runtime = runtime();
+    let both = vec![two.current.home(), two.older.home()];
+
+    // when
+    let _ = runtime.block_on(provider.inventory());
+    let doubled = homes.report();
+    disk_away(&two.older);
+    let _ = runtime.block_on(provider.inventory());
+    let away = homes.report();
+
+    // then
+    assert_eq!(
+        doubled,
+        HomesReport {
+            unread: Vec::new(),
+            doubled: vec![(name(1), both.clone())],
+            same_id: vec![(CURRENT.to_owned(), both.clone())],
+        }
+    );
+    assert_eq!(away.unread, [(two.older.home(), Unread::Listing)]);
 }

@@ -214,6 +214,7 @@ impl Kit {
                 trust: &self.trust,
                 inventories: &self.inventories,
                 listing_wanted: &self.listing_wanted,
+                folders: None,
                 listings: &self.listings,
                 metrics: None,
             };

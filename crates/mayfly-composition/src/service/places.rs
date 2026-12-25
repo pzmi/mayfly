@@ -480,6 +480,72 @@ pub fn highest_floor(history: &History, state_dir: &Path, host: &str) -> Option<
         .max()
 }
 
+/// The `TART_HOME`s a journal and host have used, as they bear on the one in use now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Homes {
+    /// The id recorded for the one in use.
+    pub current: Option<String>,
+    /// The others a run can manage: each path with the id recorded for it.
+    pub older: Vec<(PathBuf, String)>,
+    /// The others no id was ever recorded for, which no run can tell from an empty folder, but
+    /// where a session ran, so VMs may be there: nothing is read as absent while one is listed.
+    pub unrecorded: Vec<PathBuf>,
+    /// The same, where no session ran.
+    pub unknown: Vec<PathBuf>,
+}
+
+/// The homes `history` has for the journal in `state_dir` on `host`, the one in use being at
+/// `tart_home`. Of one path recorded several times with one id the last entry speaks; another
+/// id at a path is another folder, which may have moved away. An entry without an id at the
+/// path in use is the folder in use. Pinned by
+/// `tests::should_give_the_other_homes_of_the_journal_and_host_when_several_are_recorded`.
+#[must_use]
+pub fn homes(history: &History, state_dir: &Path, tart_home: &Path, host: &str) -> Homes {
+    let mut found = Homes::default();
+    let mut seen: Vec<(&Path, Option<&str>)> = Vec::new();
+    let ours = |used: &&Used| used.state_dir == state_dir && of_host(used, host);
+    found.current = history
+        .places
+        .iter()
+        .rev()
+        .filter(ours)
+        .find(|used| used.tart_home == tart_home)
+        .and_then(|used| used.home.as_ref())
+        .map(|home| home.id.clone());
+    for used in history.places.iter().rev().filter(ours) {
+        let id = used.home.as_ref().map(|home| home.id.as_str());
+        let in_use =
+            used.tart_home == tart_home && (id.is_none() || id == found.current.as_deref());
+        if in_use || seen.contains(&(used.tart_home.as_path(), id)) {
+            continue;
+        }
+        seen.push((&used.tart_home, id));
+        match id {
+            Some(id) => found.older.push((used.tart_home.clone(), id.to_owned())),
+            None => {
+                let at_path = || {
+                    history
+                        .places
+                        .iter()
+                        .filter(ours)
+                        .filter(|entry| entry.tart_home == used.tart_home)
+                };
+                // an entry with an id at the path speaks for it
+                if at_path().any(|entry| entry.home.is_some()) {
+                    continue;
+                }
+                // an earlier entry of the same path may hold the floor
+                if at_path().any(|entry| entry.floor.is_some()) {
+                    found.unrecorded.push(used.tart_home.clone());
+                } else {
+                    found.unknown.push(used.tart_home.clone());
+                }
+            }
+        }
+    }
+    found
+}
+
 /// Whether `used` is `host`'s: its own, or one seeded before any daemon ran there.
 fn of_host(used: &Used, host: &str) -> bool {
     used.host_id.as_deref().is_none_or(|own| own == host)
@@ -653,6 +719,60 @@ mod tests {
 
         // then
         assert_eq!(floors, [Some(Epoch::new(5)), None]);
+    }
+
+    #[test]
+    fn should_give_the_other_homes_of_the_journal_and_host_when_several_are_recorded() {
+        // given
+        let used = |state: &str, home: &str, host: &str, id: Option<&str>| Used {
+            state_dir: PathBuf::from(state),
+            tart_home: PathBuf::from(home),
+            socket: PathBuf::from("/s"),
+            host_id: Some(host.to_owned()),
+            home: id.map(|id| HomeId {
+                id: id.to_owned(),
+                dev: 1,
+                ino: 1,
+                more: Map::new(),
+            }),
+            floor: None,
+            more: Map::new(),
+        };
+        let ran = |mut used: Used| {
+            used.floor = Some(mayfly_domain::Epoch::new(3));
+            used
+        };
+        let history = History {
+            v: VERSION,
+            places: vec![
+                // moved away since, and another folder took its path
+                used("/a", "/now", "h", Some("9")),
+                used("/a", "/first", "h", Some("1")),
+                used("/a", "/never", "h", None),
+                ran(used("/a", "/ran", "h", None)),
+                used("/a", "/theirs", "other", Some("2")),
+                used("/b", "/elsewhere", "h", Some("3")),
+                used("/a", "/now", "h", Some("4")),
+            ],
+            ..History::default()
+        };
+
+        // when
+        let found = homes(&history, Path::new("/a"), Path::new("/now"), "h");
+
+        // then
+        assert_eq!(
+            found,
+            Homes {
+                current: Some("4".to_owned()),
+                older: vec![
+                    (PathBuf::from("/first"), "1".to_owned()),
+                    (PathBuf::from("/now"), "9".to_owned()),
+                ],
+                unrecorded: vec![PathBuf::from("/ran")],
+                unknown: vec![PathBuf::from("/never")],
+            }
+        );
     }
 
     /// The keys an older build reads. A new one is read by it as `more` and dropped by none,

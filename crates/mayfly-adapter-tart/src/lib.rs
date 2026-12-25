@@ -50,7 +50,8 @@ pub use config::{Deadlines, ShimProgram, TartConfig};
 pub use floor::{FloorFile, FloorUnreadable};
 pub use guest::{GuestConfig, GuestDeadlines, TartGuestTransport};
 pub use homes::{
-    HOME_ID_FILE, HUNG_HOME_AGAIN, Home, Homes, HomesGuest, HomesProvider, OLDER_HOME_BOUND,
+    HOME_ID_FILE, HUNG_HOME_AGAIN, Home, Homes, HomesGuest, HomesProvider, HomesReport,
+    OLDER_HOME_BOUND, Unread,
 };
 pub use images::{ConfigError, ImageConfig, ImageDeadlines, RunnerPlatform, TartImageStore};
 pub use inject::GuestLauncher;

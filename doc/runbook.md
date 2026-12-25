@@ -156,8 +156,17 @@ Do not create the floor file by hand. If the old folder is gone for good, it dep
   `mayfly quarantine resolve <attempt> --delete|--release`, not `--keep`: a kept one stays listed.
 - `TART_HOME='<old>' tart list` shows nothing running. A base still being built is not in
   `mayfly vm list`: wait for it.
-- **Never skip this.** `mayflyd` looks only in the folder it is configured with: a VM left in the
-  old one is managed and removed by nothing, and may be recorded as gone while it still runs.
+- **Never skip this.** A `mayflyd` run from a terminal by another user, or with another
+  `state_dir`, does not know the old folder: a VM left there is managed and removed by nothing,
+  and may be recorded as gone while it still runs.
+- **Keep the old folder.** The service goes on looking in every folder it has used, and finishes
+  and deletes the VMs left there; a VM already prepared in an old folder may still take a job
+  before it is deleted. A `mayflyd` run by hand by the same user, with the same `state_dir`,
+  looks in the same folders. While one cannot be read it takes no new job; `mayfly status`
+  and the `tart_folders` row of `mayfly doctor` name the folder and what to do (pinned by
+  `crates/mayfly-composition/tests/daemon.rs` `should_delete_the_finished_vm_of_the_former_folder_when_the_tart_home_changed`,
+  `should_say_the_former_folder_is_away_and_go_on_when_it_is_back` and
+  `should_keep_the_former_folder_listed_when_mayflyd_is_run_from_a_terminal`).
 - A VM that vanished may stay in `vm list` with no way to resolve it. Once `tart list` shows no
   `mf-*` VM at all (the flag skips the question for every VM), a service is stopped with
   `mayfly service uninstall --leave-vms`, which only skips asking for VMs; go on with the stopped

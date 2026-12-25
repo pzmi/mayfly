@@ -324,16 +324,26 @@ max_running = 2
 
     /// The fake run directly, as an operator's own `tart` with this home would.
     fn tart(&self, args: &[&str]) -> std::process::Output {
+        self.tart_in(&self.tart_home(), args)
+    }
+
+    /// [`World::tart`] with another home.
+    fn tart_in(&self, home: &Path, args: &[&str]) -> std::process::Output {
         cleared(sibling("tart"))
-            .env("TART_HOME", self.tart_home())
+            .env("TART_HOME", home)
             .args(args)
             .output()
             .expect("run the fake tart")
     }
 
     fn names(&self) -> Vec<String> {
+        self.names_in(&self.tart_home())
+    }
+
+    /// The names `tart list` shows in `home`.
+    fn names_in(&self, home: &Path) -> Vec<String> {
         let listed: Value =
-            serde_json::from_slice(&self.tart(&["list", "--format", "json"]).stdout)
+            serde_json::from_slice(&self.tart_in(home, &["list", "--format", "json"]).stdout)
                 .expect("tart list json");
         let mut names: Vec<String> = listed
             .as_array()
@@ -490,9 +500,18 @@ max_running = 2
     }
 
     fn launch(&self, role: &[&str], log: &Path) -> Daemon {
+        self.launch_as(role, log, role.contains(&"--installed-state-dir"))
+    }
+
+    /// [`World::launch`]; `of_its_user` gives the daemon the world's `HOME`, where the service's
+    /// records are.
+    fn launch_as(&self, role: &[&str], log: &Path, of_its_user: bool) -> Daemon {
         let log = std::fs::File::create(log).expect("the daemon's log");
         let config = self.config().display().to_string();
         let mut command = self.mayflyd(&["--config", &config]);
+        if of_its_user {
+            command.env("HOME", self.path("home"));
+        }
         if role.contains(&"data") {
             command.env_remove("MAYFLY_APP_KEY");
         }
@@ -6150,6 +6169,320 @@ mod placement {
             leased_for(&world, mayfly_control::registration::REGISTRATION_MANAGER).is_some(),
             "the killed manager's leases outlive the run"
         );
+    }
+
+    /// Starts `mayflyd` as the installed service of `world`'s places, keeping its records.
+    fn start_installed(world: &World, tart_home: &Path) -> Daemon {
+        let [state, home, socket] = [
+            world.state(),
+            tart_home.to_path_buf(),
+            world.state().join("mayfly.sock"),
+        ]
+        .map(|path| path.display().to_string());
+        world.launch(
+            &[
+                "--installed-state-dir",
+                &state,
+                "--installed-tart-home",
+                &home,
+                "--installed-socket",
+                &socket,
+            ],
+            &world.log(),
+        )
+    }
+
+    /// Queues a job and waits until its runner is launched and takes it.
+    fn job_taken(
+        world: &World,
+        github: &ServedGithub,
+        host: &HostId,
+        run_id: u64,
+        before: &[AttemptId],
+        started: std::time::Instant,
+    ) -> (Launched, i64) {
+        let job = github.fake.queue_job(pool_job(run_id));
+        let mut runner = None;
+        let mut launched = None;
+        mayfly_testkit_shared::poll::wait_until(left(started), "a runner took the job", || {
+            let journal = open_journal(world);
+            for attempt in reserved_attempts(&journal, host) {
+                let events = attempt_events(&journal, attempt);
+                let is = |e: &AttemptEvent| matches!(e, AttemptEvent::RunnerLaunched(_));
+                let exited = |e: &AttemptEvent| matches!(e, AttemptEvent::RunnerExited(_));
+                if before.contains(&attempt) || !events.iter().any(is) || events.iter().any(exited)
+                {
+                    continue;
+                }
+                let Some(vm) = events.iter().find_map(|e| match e {
+                    AttemptEvent::AttemptStarted(s) => Some(s.vm_name.to_string()),
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                let id = runner_named(github, &vm);
+                if github.fake.start_job(job, id).is_ok() {
+                    runner = Some(id);
+                    launched = Some(Launched { attempt, vm });
+                    break;
+                }
+            }
+            runner.is_some()
+        });
+        let job = i64::try_from(job).expect("a job id");
+        (launched.expect("launched"), job)
+    }
+
+    /// Completes `job` once its runner exited, and waits until its VM is deleted and released.
+    fn finished(
+        world: &World,
+        github: &ServedGithub,
+        host: &HostId,
+        run: &Launched,
+        job: i64,
+        started: std::time::Instant,
+    ) {
+        let exited = mayfly_testkit_shared::poll::try_wait_until(
+            left(started),
+            "the runner's exit recorded",
+            || exits(&open_journal(world), run.attempt) == 1,
+        );
+        if let Err(timed_out) = exited {
+            panic!(
+                "{timed_out}; job {job}; status: {}; the attempt: {:?}",
+                world.try_status(),
+                attempt_events(&open_journal(world), run.attempt)
+            );
+        }
+        github
+            .fake
+            .complete_job(u64::try_from(job).expect("a job id"), "succeeded")
+            .expect("the job completes");
+        let waited = mayfly_testkit_shared::poll::try_wait_until(
+            left(started),
+            "the finished attempt's VM deleted and its slot released",
+            || released(&open_journal(world), host, run.attempt),
+        );
+        if let Err(timed_out) = waited {
+            panic!(
+                "{timed_out}; status: {}; the attempt: {:?}",
+                world.try_status(),
+                attempt_events(&open_journal(world), run.attempt)
+            );
+        }
+    }
+
+    /// What `status` says of the Tart folders.
+    fn folder_messages(world: &World) -> Vec<String> {
+        world.try_status()["tart_folders"]
+            .as_array()
+            .map(|problems| {
+                problems
+                    .iter()
+                    .filter_map(|p| p["message"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Stops the VMs running in another home of a world, when dropped.
+    struct StoppedIn<'w>(&'w World, PathBuf);
+
+    impl Drop for StoppedIn<'_> {
+        fn drop(&mut self) {
+            let listed = self.0.tart_in(&self.1, &["list", "--format", "json"]);
+            let entries: Vec<Value> = serde_json::from_slice(&listed.stdout).unwrap_or_default();
+            for name in entries
+                .iter()
+                .filter(|e| e["Running"] == true)
+                .filter_map(|e| e["Name"].as_str())
+            {
+                let _stopped = self.0.tart_in(&self.1, &["stop", name, "--timeout", "5"]);
+            }
+        }
+    }
+
+    /// The installed service ran a job in one Tart folder, was stopped while the job ran, and its
+    /// config now names another, made ready for it.
+    struct Moved {
+        _registry: FakeRegistry,
+        github: ServedGithub,
+        world: World,
+        host: HostId,
+        old_run: Launched,
+        old_job: i64,
+        former: PathBuf,
+        new: PathBuf,
+        _leash: std::fs::File,
+    }
+
+    fn moved_while_a_job_ran(started: std::time::Instant) -> Moved {
+        let (image, registry) = registry();
+        let github = ServedGithub::start(daemon_knobs());
+        let mut world = serving(&registry, &image, true);
+        world.serve_github(&github);
+        let repository = format!("{}/{IMAGE_NAME}", registry.host());
+        std::fs::write(world.tart_home().join("faults.toml"), runner_rule(3_000))
+            .expect("the rule");
+        let daemon = start_installed(&world, &world.tart_home());
+        daemon.ready();
+        let host = host_of(&world);
+        let (old_run, old_job) = job_taken(&world, &github, &host, 9, &[], started);
+        assert_eq!(daemon.terminate(), Some(0));
+        let former = world.tart_home();
+        let new = edit_tart_home(&world);
+        private_dir(&new);
+        // this release starts in another folder only with the floor file there
+        let floor = "mayfly-epoch-floor.json";
+        std::fs::copy(former.join(floor), new.join(floor)).expect("the floor copied");
+        mayfly_testkit_shared::world::guests_without_launcher(&new).expect("guests");
+        let leash = mayfly_testkit_shared::world::leash(&new).expect("the leash");
+        seed_tart_home(&new, &repository, &image).expect("fake-tart's registry");
+        std::fs::write(new.join("faults.toml"), runner_rule(3_000)).expect("the rule");
+        Moved {
+            _registry: registry,
+            github,
+            world,
+            host,
+            old_run,
+            old_job,
+            former,
+            new,
+            _leash: leash,
+        }
+    }
+
+    #[test]
+    fn should_delete_the_finished_vm_of_the_former_folder_when_the_tart_home_changed() {
+        // given
+        let started = std::time::Instant::now();
+        let moved = moved_while_a_job_ran(started);
+        let Moved {
+            github,
+            world,
+            host,
+            old_run,
+            old_job,
+            former,
+            new,
+            ..
+        } = &moved;
+        let _reaped = Reaped(world);
+        let _stopped = StoppedIn(world, new.clone());
+
+        // when: it runs with the new folder and the old job ends
+        let at_restart = world.names_in(former);
+        let daemon = start_installed(world, new);
+        daemon.ready();
+        finished(world, github, host, old_run, *old_job, started);
+
+        // then: its VM is deleted where it was
+        let kept = world.names_in(former);
+        assert!(at_restart.contains(&old_run.vm), "{at_restart:?}");
+        assert!(!kept.contains(&old_run.vm), "{kept:?}");
+
+        // when: a job is offered. A VM prepared before the move may take it, or one prepared
+        // since: which is not fixed. The former folder held one such VM at most, so the job
+        // after it runs on a new one.
+        let (mut new_run, mut new_job) =
+            job_taken(world, github, host, 10, &[old_run.attempt], started);
+        if at_restart.contains(&new_run.vm) {
+            finished(world, github, host, &new_run, new_job, started);
+            let kept = world.names_in(former);
+            assert!(!kept.contains(&new_run.vm), "{kept:?}");
+            let done = [old_run.attempt, new_run.attempt];
+            (new_run, new_job) = job_taken(world, github, host, 11, &done, started);
+        }
+        let _ = new_job;
+
+        // then: the job's VM is in the folder in use, and nothing is wrong with either
+        let made = world.names_in(new);
+        assert!(made.contains(&new_run.vm), "{made:?}");
+        assert_eq!(folder_messages(world), Vec::<String>::new());
+        assert_eq!(daemon.terminate(), Some(0));
+    }
+
+    #[test]
+    fn should_say_the_former_folder_is_away_and_go_on_when_it_is_back() {
+        // given: the former folder is away when the service restarts
+        let started = std::time::Instant::now();
+        let moved = moved_while_a_job_ran(started);
+        let Moved {
+            github,
+            world,
+            host,
+            old_run,
+            old_job,
+            former,
+            new,
+            ..
+        } = &moved;
+        let _reaped = Reaped(world);
+        let _stopped = StoppedIn(world, new.clone());
+        let away = former.with_extension("away");
+        std::fs::rename(former, &away).expect("the folder goes away");
+
+        // when
+        let daemon = start_installed(world, new);
+        let mut said = Vec::new();
+        mayfly_testkit_shared::poll::wait_until(left(started), "status says so", || {
+            said = folder_messages(world);
+            !said.is_empty()
+        });
+        let doctor = world.doctor();
+
+        // then: status and doctor name the folder and the way out
+        let folder = former.display().to_string();
+        assert!(said[0].contains(&folder), "{said:?}");
+        assert!(said[0].contains("Put the folder back"), "{said:?}");
+        assert!(doctor.to_string().contains(&folder), "{doctor}");
+
+        // when: it is back
+        std::fs::rename(&away, former).expect("the folder is back");
+        daemon.ready();
+        // the runner's VM may have stopped with its disk away, its exit never seen: which of the
+        // two ends the attempt is not fixed
+        github
+            .fake
+            .complete_job(u64::try_from(*old_job).expect("a job id"), "succeeded")
+            .expect("the job completes");
+        mayfly_testkit_shared::poll::wait_until(left(started), "the old slot released", || {
+            released(&open_journal(world), host, old_run.attempt)
+        });
+
+        // then: nothing is left to say, and the job's VM is gone
+        mayfly_testkit_shared::poll::wait_until(left(started), "nothing to say", || {
+            folder_messages(world).is_empty()
+        });
+        let kept = world.names_in(former);
+        assert!(!kept.contains(&old_run.vm), "{kept:?}");
+        assert_eq!(daemon.terminate(), Some(0));
+    }
+
+    #[test]
+    fn should_keep_the_former_folder_listed_when_mayflyd_is_run_from_a_terminal() {
+        // given: the former folder is away
+        let started = std::time::Instant::now();
+        let moved = moved_while_a_job_ran(started);
+        let Moved {
+            world, former, new, ..
+        } = &moved;
+        let _reaped = Reaped(world);
+        let _stopped = StoppedIn(world, new.clone());
+        std::fs::rename(former, former.with_extension("away")).expect("the folder goes away");
+
+        // when: mayflyd is run by hand, by the service's user
+        let daemon = world.launch_as(&[], &world.log(), true);
+        let mut said = Vec::new();
+        mayfly_testkit_shared::poll::wait_until(left(started), "status says so", || {
+            said = folder_messages(world);
+            !said.is_empty()
+        });
+
+        // then: it blocks on the former folder, so no VM there is read as gone
+        let folder = former.display().to_string();
+        assert!(said[0].contains(&folder), "{said:?}");
+        assert_eq!(daemon.terminate(), Some(0));
     }
 
     #[test]

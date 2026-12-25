@@ -1,0 +1,239 @@
+//! What `status` and `doctor` say of the Tart folders (OPS-01C): a service that has used more
+//! than one keeps managing the VMs in each, and a folder that is away, or a VM name in two,
+//! holds work back. Written for someone who does not know how mayfly keeps them.
+
+use std::path::{Path, PathBuf};
+
+use mayfly_adapter_tart::{HomesReport, Unread};
+
+use crate::operator::wire::TartFolderProblem;
+
+fn show(folders: &[PathBuf]) -> String {
+    folders
+        .iter()
+        .map(|folder| folder.display().to_string())
+        .collect::<Vec<_>>()
+        .join(" and ")
+}
+
+fn problem(folders: &[PathBuf], blocks: bool, message: String) -> TartFolderProblem {
+    TartFolderProblem {
+        folders: folders
+            .iter()
+            .map(|folder| folder.display().to_string())
+            .collect(),
+        blocks,
+        message,
+    }
+}
+
+fn unread(folder: &Path, why: Unread, started: bool) -> TartFolderProblem {
+    let at = folder.display();
+    let hung;
+    let (what, way_out) = match why {
+        Unread::Missing => (
+            "the folder is not there",
+            "Put the folder back, or connect the disk it is on.",
+        ),
+        Unread::Unreadable => (
+            "the folder, or its file mayfly-home-id, cannot be read",
+            "Check its permissions and the disk it is on.",
+        ),
+        Unread::OtherId => (
+            "it is not the folder mayfly used: its file mayfly-home-id is missing or names \
+             another folder",
+            "Connect the disk the folder is on, or put the folder mayfly used back.",
+        ),
+        Unread::Unrecorded => (
+            "mayfly ran there but recorded no id for it, so it cannot tell whether the folder at \
+             this path is the one it used",
+            "See what is there with `TART_HOME=<folder> tart list`.",
+        ),
+        Unread::Floor => (
+            "mayfly cannot write its file mayfly-epoch-floor.json there",
+            "Check that the disk is not full or read-only and that no other mayfly uses the \
+             folder.",
+        ),
+        Unread::NoAnswer(within) => (
+            {
+                hung = format!("the folder did not answer within {} s", within.as_secs());
+                hung.as_str()
+            },
+            "Check the disk or network share it is on, and reconnect it.",
+        ),
+        Unread::Busy(within) => (
+            {
+                hung = format!("mayfly could not look at it within {} s", within.as_secs());
+                hung.as_str()
+            },
+            "mayfly looks again by itself; if this stays, check the disk it is on.",
+        ),
+        Unread::Listing => (
+            "the folder cannot be read: its `vms` folder does not open, or `tart list` fails",
+            "Check that the disk is connected and that `TART_HOME=<folder> tart list` works for \
+             the user mayfly runs as.",
+        ),
+    };
+    // a folder with no recorded id is never read, so nothing here may promise that it will be
+    let unrecorded = matches!(why, Unread::Unrecorded);
+    let blocked = if unrecorded {
+        "While it is listed"
+    } else {
+        "Until it can be read"
+    };
+    let deleting = match (started, unrecorded) {
+        (true, _) => "Finished VMs in the other folders are still deleted.",
+        (false, false) => {
+            "mayfly started while this was so, so it deletes no VM either until the folder can be \
+             read."
+        }
+        (false, true) => "mayfly started while this was so, so it deletes no VM either.",
+    };
+    problem(
+        &[folder.to_path_buf()],
+        true,
+        format!(
+            "mayfly cannot read the Tart folder {at}: {what}. It may hold VMs mayfly made. \
+             {blocked} no new job starts. {deleting} {way_out} If the folder is gone for \
+             good, this version has no command to give it up."
+        ),
+    )
+}
+
+/// The problems of `report`, and of the folders `unknown` that can be told nothing of.
+/// `started` says that this run finished starting. Pinned by
+/// `tests::should_tell_why_when_a_folder_hangs_is_not_there_or_cannot_be_read`,
+/// `tests::should_say_what_goes_on_only_when_the_run_has_finished_starting` and
+/// `tests::should_name_both_folders_and_the_copy_when_a_name_is_in_two_with_one_id`.
+pub(crate) fn problems(
+    report: &HomesReport,
+    unknown: &[PathBuf],
+    started: bool,
+) -> Vec<TartFolderProblem> {
+    let mut found: Vec<TartFolderProblem> = report
+        .unread
+        .iter()
+        .map(|(folder, why)| unread(folder, *why, started))
+        .collect();
+    let same = |folders: &[PathBuf]| report.same_id.iter().any(|(_, ids)| ids == folders);
+    found.extend(report.doubled.iter().map(|(name, folders)| {
+        let copied = if same(folders) {
+            " The two folders also have the same mayfly-home-id, so one looks like a copy of the \
+             other."
+        } else {
+            ""
+        };
+        problem(
+            folders,
+            true,
+            format!(
+                "the VM {name} is in two Tart folders: {}.{copied} mayfly cannot tell which is \
+                 meant, so it touches neither and starts no new job. Delete the copy you do not \
+                 need with `TART_HOME=<folder> tart delete {name}`; if one is running, keep that \
+                 one.",
+                show(folders)
+            ),
+        )
+    }));
+    found.extend(
+        report
+            .same_id
+            .iter()
+            .filter(|(_, folders)| !report.doubled.iter().any(|(_, twice)| twice == folders))
+            .map(|(id, folders)| {
+                problem(
+                    folders,
+                    false,
+                    format!(
+                        "the Tart folders {} have the same id {id} in mayfly-home-id, so one \
+                         looks like a copy of the other. mayfly uses both. Do not delete either \
+                         while mayfly still lists it, or it will count as a folder that is away.",
+                        show(folders)
+                    ),
+                )
+            }),
+    );
+    found.extend(unknown.iter().map(|folder| {
+        problem(
+            std::slice::from_ref(folder),
+            false,
+            format!(
+                "mayfly used the Tart folder {0} before but recorded no id for it, so it does not \
+                 manage VMs left there, and may record them as gone. See them with \
+                 `TART_HOME={0} tart list`.",
+                folder.display()
+            ),
+        )
+    }));
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn should_say_what_goes_on_only_when_the_run_has_finished_starting() {
+        // given
+        let report = HomesReport {
+            unread: vec![(PathBuf::from("/old"), Unread::Missing)],
+            ..HomesReport::default()
+        };
+
+        // when
+        let [running, starting] =
+            [true, false].map(|started| problems(&report, &[], started).remove(0));
+
+        // then
+        assert!(running.blocks && starting.blocks);
+        assert!(running.message.contains("/old") && running.message.contains("still deleted"));
+        assert!(starting.message.contains("deletes no VM"));
+    }
+
+    #[test]
+    fn should_tell_why_when_a_folder_hangs_is_not_there_or_cannot_be_read() {
+        // given
+        let said = |why| {
+            let report = HomesReport {
+                unread: vec![(PathBuf::from("/old"), why)],
+                ..HomesReport::default()
+            };
+            problems(&report, &[], true).remove(0).message
+        };
+
+        // when
+        let [hung, gone, unreadable] = [
+            Unread::NoAnswer(Duration::from_secs(10)),
+            Unread::Missing,
+            Unread::Listing,
+        ]
+        .map(said);
+
+        // then
+        assert!(hung.contains("did not answer within 10 s"), "{hung}");
+        assert!(gone.contains("is not there"), "{gone}");
+        assert!(unreadable.contains("cannot be read"), "{unreadable}");
+    }
+
+    #[test]
+    fn should_name_both_folders_and_the_copy_when_a_name_is_in_two_with_one_id() {
+        // given
+        let both = vec![PathBuf::from("/a"), PathBuf::from("/b")];
+        let report = HomesReport {
+            doubled: vec![("mf-x".to_owned(), both.clone())],
+            same_id: vec![("abc".to_owned(), both)],
+            ..HomesReport::default()
+        };
+
+        // when
+        let found = problems(&report, &[], true);
+
+        // then: one problem, not one for the name and one for the id
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].folders, ["/a", "/b"]);
+        assert!(found[0].message.contains("same mayfly-home-id"));
+        assert!(found[0].message.contains("tart delete mf-x"));
+    }
+}
