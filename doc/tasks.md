@@ -2928,6 +2928,10 @@ Five commits:
 Commits 1 to 3 and 5 block the release. IMG-05 reuses `retry_delay` with a 15-minute floor, since the old
 base keeps serving. ADR 0025 gets a note on the residual risk it describes.
 
+**A shim folder removed under a new build** (OPS-01C): a former folder's base of the same name
+being settled removes the shim folder when no shim holds it, also between the new build making it
+and its shim locking it; that build then fails.
+
 **A way out for a quarantined base** (to build with this card or right after it): nothing in the product
 clears a `quarantined` entry of the base registry. No clone is made from the base, eviction refuses
 it, materialise refuses it (so a failure of this card retries for ever), and neither `status` nor
@@ -5586,6 +5590,9 @@ Eight commits, each safe alone:
      (an id file deleted by hand, a folder restored without it): with such VMs it refuses too and
      names them, and a listing that fails proves neither, so it refuses with that reason. A test
      for each of the three: the id there, the id gone with VMs listed, the listing failing.
+   - **A former folder wiped and made again empty** is refused (`FormerFolderLost`, another folder
+     at its path) with no way out named. Close it here: the refusal names this command, with a
+     test.
    - **With no history too** (the orchestrator's, 2026-12-25): the command gives up an old folder
      the history does not list, naming it by the id in the base registry. Until this commit is
      there, no refusal or message names it.

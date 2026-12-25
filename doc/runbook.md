@@ -65,9 +65,12 @@ cut short, two places are on record and, with no daemon answering in either, eac
 the other: `--leave-vms` ends that, and leaves whatever VMs run there unmanaged.
 
 **After editing `tart_home`** `mayflyd` starts in the new folder and keeps managing what is left
-in the old one: see "Moving the Tart folder" below. The one refusal is a base left half built by a
-build that did not record its folder: put the old value back, `launchctl kickstart -k
-gui/$(id -u)/io.github.pzmi.mayfly`, wait until `mayfly status` answers, and edit again.
+in the old one: see "Moving the Tart folder" below. `service install --replace` refuses such an
+edit when the old folder cannot be read, when another folder is at its path, or when a base was
+left half built by a build that did not record its folder. For the last: put the old value back,
+`launchctl kickstart -k gui/$(id -u)/io.github.pzmi.mayfly`, wait until `mayfly status` answers,
+and edit again. A plain restart does not check for that record; only a host that ran an
+unreleased build can have one.
 
 **After editing `state_dir`** run that command before anything restarts
 `mayflyd`. The plist names the places it was installed for, and a `mayflyd` started by the
@@ -516,7 +519,9 @@ in that step, `false` that it was refused.
   image does not fit), `look` (Tart did not answer), `clone`, `prove` (the clone's own MAC), `content`,
   `boot`, `launcher` (`base_launcher_refused`, right before it, says more), `install_runner`, `stop`,
   `record`, `look_again`, `fingerprint` or `shim_held` (a VM of the base's name still runs from a
-  former Tart folder; mayfly makes the base once it has settled that one). With `cleanup_step` the half-made base could not be shown to
+  former Tart folder; mayfly makes the base once it has settled that one. A quarantined base it
+  never stops, so the build waits: `mayfly status` names it, and you stop it by hand with
+  `TART_HOME='<old>' tart stop <name>`). With `cleanup_step` the half-made base could not be shown to
   be gone either, so it may still be there (with `check`, one that an earlier try left), and mayfly
   keeps its record. In this release only a restart of `mayflyd` removes it: until then the build counts
   as unanswered, nothing asks for that base again, and no pool gets the image on that host. A restart
