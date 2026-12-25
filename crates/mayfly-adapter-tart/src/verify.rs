@@ -202,6 +202,19 @@ pub fn layout(raw: &[u8]) -> Result<Layout, Refusal> {
     })
 }
 
+/// What one pull of the image downloads: its layers' sizes summed, as a registry holds them.
+/// Pinned by `tests::should_sum_the_uncompressed_chunks_when_a_disk_is_measured`.
+///
+/// # Errors
+/// [`Refusal::Unparseable`].
+pub fn download_bytes(raw: &[u8]) -> Result<u64, Refusal> {
+    let manifest: Manifest = serde_json::from_slice(raw).map_err(|_| Refusal::Unparseable)?;
+    Ok(manifest
+        .layers
+        .iter()
+        .fold(0, |sum: u64, layer| sum.saturating_add(layer.size)))
+}
+
 /// Opens `path` as a regular file, never through a symlink.
 fn regular(path: &Path, what: &'static str) -> Result<File, Refusal> {
     // O_NOFOLLOW on the open itself: no window between a check and the open in which the file
@@ -675,6 +688,7 @@ mod tests {
 
         // then: the reconstructed disk, never the compressed layer sizes
         assert_eq!(disk, Ok(42 << 30));
+        assert_eq!(download_bytes(&raw), Ok(12), "four layers");
     }
 
     #[test]

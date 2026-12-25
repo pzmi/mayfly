@@ -6,5 +6,5 @@ invalid image manifest: 9 errors
   revision: -1 is below 0 (fix: use 0 or more)
   runner.version: is not a runner version (fix: write `X.Y.Z`, like `version = "2.330.0"`)
   runner.sha256: is not a SHA-256 of 64 lowercase hex digits (fix: write the SHA-256 of the runner package for the image's guest)
-  launcher: required, but absent (fix: add `[launcher]`)
+  launcher.sha256: is not a SHA-256 of 64 lowercase hex digits (fix: write the SHA-256 of mayfly's launcher for the image's guest, or leave `[launcher]` out)
   capabilities.guest_agent: expected a boolean, found a string (fix: write it as `guest_agent = true`)

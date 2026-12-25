@@ -1,6 +1,6 @@
 //! `mayfly` binary of `mayfly-cli` (shared plane): the operator CLI over `mayflyd`'s socket
 //! (RT-03: `status`, `pool`, `host`, `vm list`, `events`, `doctor`), `mayfly config validate`
-//! and `mayfly image verify` offline (OPS-02), `mayfly service
+//! and `mayfly image verify` offline (OPS-02), `mayfly image init` (IMG-01), `mayfly service
 //! install|uninstall` (ADR 0095), and `mayfly vm-shim`, a VM's shim (ADR 0037).
 
 use std::process::ExitCode;
@@ -28,6 +28,7 @@ fn main() -> ExitCode {
             ExitCode::from(u8::try_from(code).unwrap_or(1))
         }
         MayflyCommand::ImageVerify(path) => checked(mayfly_cli::image_verify(&path)),
+        MayflyCommand::ImageInit(asked) => checked(mayfly_cli::image_init(&asked)),
         MayflyCommand::ConfigValidate(path) => checked(mayfly_cli::config_validate(&path)),
         MayflyCommand::Operator {
             target,

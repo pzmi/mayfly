@@ -1066,7 +1066,7 @@ Quarantined --case resolved--> Deleting;  Quarantined --observed absence--> Lost
 - **As built (OPS-02, ADR 0091):** the manifest recorded stays `{os, runner_version, revision}`:
   the runner's checksum (which joins the data plane's pin table, checked at the
   materialisation), the architecture (checked by `mayflyd` at start) and the launcher hash
-  (recorded and format-checked; comparing it with the image's launcher is planned, no task yet)
+  (an optional pin, compared at every start with the launcher mayfly ships, IMG-01)
   stay in mayfly's manifest file, since nothing in the control plane reads them.
   `RecordVerification{passed}` means the manifest passed `mayflyd`'s checks against its
   deployment; a mismatch refuses the start, never a permanent rejection. The content is
@@ -1075,6 +1075,11 @@ Quarantined --case resolved--> Deleting;  Quarantined --observed absence--> Lost
   (planned, no task yet). The pin (`mayfly_control::images::pin_image`)
   is refused unless the image is `Verified`, names its `ImageVerified` event and is saved with a
   read of the image stream, so a withdrawal that commits first refuses it.
+- **Proposed amendment (2026-12-25, planner, IMG-07; ADR 0091 decision 10):** a digest fixes the bytes
+  and the guest of an image, not the runner that mayfly puts into its base. Today a manifest with
+  another runner version for a known digest is refused (`manifest_immutable`). As proposed, a newer one
+  is a refresh: a second base of the same digest, built beside the first. What tells the two bases
+  apart then, and in which stream, is IMG-07's to model. Not built.
 
 ### 6.7 `ImagePlacement` [Image]
 

@@ -4,7 +4,7 @@
 //! commits between the pin's read and its save refusing the pin at commit.
 
 use mayfly_control::images::{
-    CatalogError, PinError, Pinned, pin_image, record_verification, register_image,
+    CatalogError, PinError, Pinned, pin_image, record_verification, register_image, registered_as,
 };
 use mayfly_control::journal::Journal as _;
 use mayfly_control::placement::image_instance;
@@ -306,10 +306,14 @@ fn should_refuse_another_manifest_when_a_registered_digest_is_registered_again()
         EPOCH,
     ));
 
+    let held = block_on(registered_as(&kit.store, &ImageDigest::sample()));
+    let unknown = block_on(registered_as(&kit.store, &other()));
+
     // then
     assert_eq!(again, Ok(()));
     assert_eq!(
         other_manifest,
         Err(CatalogError::Refused("manifest_immutable"))
     );
+    assert_eq!((held, unknown), (Ok(Some(manifest())), Ok(None)));
 }

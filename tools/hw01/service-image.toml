@@ -1,4 +1,4 @@
-# The image `service.toml` names. There is none: no digest, runner or launcher is this one.
+# The image `service.toml` names. There is none: no digest and no runner is this one.
 schema = 1
 provider = "tart"
 os = "linux"
@@ -9,9 +9,6 @@ revision = 1
 [runner]
 version = "2.330.0"
 sha256 = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
-
-[launcher]
-sha256 = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
 
 [capabilities]
 guest_agent = true

@@ -234,8 +234,16 @@ impl RunnerPlatform {
     }
 }
 
+/// The architecture Tart's `config.json` names, when it names one: Tart reads none as `arm64`.
+#[must_use]
+pub fn config_arch(raw: &[u8]) -> Option<String> {
+    let config: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    config.get("arch")?.as_str().map(str::to_owned)
+}
+
 /// The guest OS Tart's `config.json` names (`"os": "darwin"` or `"linux"`).
-fn config_guest(raw: &[u8]) -> Option<GuestOs> {
+#[must_use]
+pub fn config_guest(raw: &[u8]) -> Option<GuestOs> {
     let config: serde_json::Value = serde_json::from_slice(raw).ok()?;
     match config.get("os")?.as_str()? {
         "darwin" => Some(GuestOs::Macos),

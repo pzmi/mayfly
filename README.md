@@ -20,6 +20,8 @@ A release is installed with Homebrew from a tap (ADR 0044, ADR 0096; `doc/runboo
 repository's releases page lists what exists. The Linux archive needs glibc 2.39 or newer. Before a pool lists a public repository, set `cancel_refused_runs = true` on it
 ([why, and what it costs](doc/security.md)).
 
+A pool also needs an image of a VM: [doc/images.md](doc/images.md) goes from a public one to the first job.
+
 ## Development
 
 The toolchain is pinned in `rust-toolchain.toml`. The gate is `cargo xtask check`; `cargo xtask quick`

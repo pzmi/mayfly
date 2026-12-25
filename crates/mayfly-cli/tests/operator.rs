@@ -77,10 +77,9 @@ impl World {
         std::fs::write(
             world.path("lin.toml"),
             format!(
-                "schema = 1\nprovider = \"tart\"\nos = \"linux\"\narch = \"arm64\"\nsource = \"{repository}@sha256:{}\"\nrevision = 1\n\n[runner]\nversion = \"2.330.0\"\nsha256 = \"{}\"\n\n[launcher]\nsha256 = \"{}\"\n\n[capabilities]\nguest_agent = true\n",
+                "schema = 1\nprovider = \"tart\"\nos = \"linux\"\narch = \"arm64\"\nsource = \"{repository}@sha256:{}\"\nrevision = 1\n\n[runner]\nversion = \"2.330.0\"\nsha256 = \"{}\"\n\n[capabilities]\nguest_agent = true\n",
                 "a".repeat(64),
-                "c".repeat(64),
-                "d".repeat(64)
+                "c".repeat(64)
             ),
         )
         .expect("the manifest");

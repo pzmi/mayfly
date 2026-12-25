@@ -1156,6 +1156,7 @@ version = "0.1.0"
 dependencies = [
  "mayfly-data",
  "mayfly-domain",
+ "mayfly-fake-registry",
  "mayfly-testkit-data",
  "mayfly-testkit-shared",
  "reqwest",

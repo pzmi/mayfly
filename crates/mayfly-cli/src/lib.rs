@@ -9,6 +9,8 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use mayfly_composition::daemon::{DaemonError, Options};
+use mayfly_composition::image_init::Asked;
+pub use mayfly_composition::image_init::TESTED_RUNNER;
 use mayfly_composition::operator::doctor::{SocketFrom, Verdict};
 use mayfly_composition::operator::host_checks::{Host, SystemHost};
 use mayfly_composition::operator::wire::{Failure, QuarantineResolution, Request};
@@ -242,6 +244,8 @@ pub enum MayflyCommand {
     VmShim(Vec<OsString>),
     /// `mayfly image verify <manifest>`: check an image manifest (plan §11, OPS-02).
     ImageVerify(PathBuf),
+    /// `mayfly image init`: write the manifest of an image in a registry (IMG-01).
+    ImageInit(Asked),
     /// `mayfly config validate <path>`: check a configuration offline (plan §11).
     ConfigValidate(PathBuf),
     /// A request to the daemon over its socket (RT-03): `status`, `pool ...`, `host ...`,
@@ -282,7 +286,48 @@ pub enum MayflyCommand {
 }
 
 /// The usage of `mayfly image`.
-const IMAGE_USAGE: &str = "usage: mayfly image verify <manifest>";
+const IMAGE_USAGE: &str = "usage: mayfly image verify <manifest>
+       mayfly image init --from <image> --runner <version> --runner-sha256 <hex> --out <manifest>
+                         [--replace] [--realm-host <host>]...
+  --from           the image in its registry, host/path:tag or host/path@sha256:<digest>
+  --runner         the version of GitHub's runner, from https://github.com/actions/runner/releases
+  --runner-sha256  its package's SHA-256: among the checksums in that release's notes, the
+                   line of actions-runner-osx-arm64-<version>.tar.gz for a macOS image and of
+                   actions-runner-linux-arm64-<version>.tar.gz for a Linux image; or, of a package
+                   you downloaded, what `shasum -a 256 <file>` prints
+  --out            the file to write
+  --replace        write it anew when it is there and says something else
+  --realm-host     a host the registry may hand out its pull tokens at";
+
+/// The options of `mayfly image init`; `None` for any other word, or one given twice. What is
+/// missing is told by the command itself, option by option.
+fn image_init_options(args: &[OsString]) -> Option<Asked> {
+    let mut asked = Asked::default();
+    let mut args = args.iter().map(|arg| arg.to_str());
+    while let Some(option) = args.next() {
+        let option = option?;
+        if option == "--replace" {
+            asked.replace = true;
+            continue;
+        }
+        let value = args.next()??.to_owned();
+        let before = match option {
+            "--from" => asked.from.replace(value),
+            "--runner" => asked.runner.replace(value),
+            "--runner-sha256" => asked.runner_sha256.replace(value),
+            "--out" => asked.out.replace(value.into()).map(|_| String::new()),
+            "--realm-host" => {
+                asked.realm_hosts.push(value);
+                None
+            }
+            _ => return None,
+        };
+        if before.is_some() {
+            return None;
+        }
+    }
+    Some(asked)
+}
 
 /// The usage of `mayfly`.
 pub const MAYFLY_USAGE: &str = "usage: mayfly [--socket <path>] [--config <path>] <command>
@@ -296,6 +341,7 @@ pub const MAYFLY_USAGE: &str = "usage: mayfly [--socket <path>] [--config <path>
   doctor [--json]
   config validate <path>
   image verify <manifest>
+  image init --from <image> --runner <version> --runner-sha256 <hex> --out <manifest> [--replace]
   --config <path> service install [--replace [--leave-vms]] | service uninstall [--leave-vms]   (macOS)
 durations: a whole number and s, m, h or d (30m, 6h)";
 
@@ -452,6 +498,8 @@ impl MayflyCommand {
                     Some([verb, path]) if verb == "verify" => {
                         Self::ImageVerify(PathBuf::from(path))
                     }
+                    Some([verb, options @ ..]) if verb == "init" => image_init_options(options)
+                        .map_or_else(|| Self::Usage(IMAGE_USAGE.to_owned()), Self::ImageInit),
                     _ => Self::Usage(IMAGE_USAGE.to_owned()),
                 };
             }
@@ -674,6 +722,14 @@ pub fn image_verify(path: &std::path::Path) -> Result<String, (u8, String)> {
         .map_err(|error| (error.exit_code(), error.to_string()))
 }
 
+/// `mayfly image init` ([`mayfly_composition::image_init`]).
+///
+/// # Errors
+/// The exit code and what to do.
+pub fn image_init(asked: &Asked) -> Result<String, (u8, String)> {
+    mayfly_composition::image_init::run(asked)
+}
+
 #[cfg(test)]
 mod tests {
     use mayfly_composition::operator::wire::{QuarantineResolution, Request};
@@ -682,6 +738,42 @@ mod tests {
         DaemonArgs, IMAGE_USAGE, MAYFLY_USAGE, MayflyCommand, Role, Target, find_on_path,
         version_line,
     };
+
+    #[test]
+    fn should_read_the_options_when_the_command_is_image_init() {
+        // given
+        let parse = |line: &str| MayflyCommand::parse(words(line));
+        let usage = MayflyCommand::Usage(IMAGE_USAGE.to_owned());
+
+        // when
+        let whole = parse(
+            "image init --out m.toml --from g/a:x --realm-host a.b --runner 1.2.3 --replace \
+             --runner-sha256 ab --realm-host c.d",
+        );
+        let bare = parse("image init");
+        let wrong = [
+            "image init m.toml",
+            "image init --from",
+            "image init --from a --from b",
+            "image init --out a --out b",
+            "image init --os macos",
+        ];
+
+        // then
+        let asked = super::Asked {
+            from: Some("g/a:x".to_owned()),
+            runner: Some("1.2.3".to_owned()),
+            runner_sha256: Some("ab".to_owned()),
+            out: Some("m.toml".into()),
+            replace: true,
+            realm_hosts: vec!["a.b".to_owned(), "c.d".to_owned()],
+        };
+        assert_eq!(whole, MayflyCommand::ImageInit(asked));
+        assert_eq!(bare, MayflyCommand::ImageInit(super::Asked::default()));
+        for line in wrong {
+            assert_eq!(parse(line), usage, "{line}");
+        }
+    }
 
     #[test]
     fn should_leave_vms_only_when_the_flag_names_it() {

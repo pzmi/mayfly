@@ -7,5 +7,6 @@
 blocker = [
   { card = "IMG-01", reason = "the in-guest launcher has run no job in a real guest: its tests are over a fake Tart" },
   { card = "IMG-05", reason = "a base keeps the launcher it was built with, so an upgrade would leave old launchers on every host" },
+  { card = "IMG-07", reason = "an image keeps its first runner version for good, and GitHub gives no jobs to a runner that is too old" },
   { card = "IMG-02", reason = "no job-started hook in the guest: a runner started for a trusted job can be handed a fork's job" },
 ]

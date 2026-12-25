@@ -47,6 +47,6 @@ pub use floor::{FloorFile, FloorUnreadable};
 pub use guest::{GuestConfig, GuestDeadlines, TartGuestTransport};
 pub use images::{ConfigError, ImageConfig, ImageDeadlines, RunnerPlatform, TartImageStore};
 pub use inject::GuestLauncher;
-pub use oci::{FetchError, ManifestSource, RegistryManifests};
+pub use oci::{FetchError, ManifestSource, RegistryManifests, RegistryProblem};
 pub use provider::{ProbeError, TartProvider};
 pub use shim::ShimReading;

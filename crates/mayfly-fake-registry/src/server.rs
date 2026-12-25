@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::Response;
 use serde_json::json;
 use tokio::sync::oneshot;
@@ -33,7 +33,11 @@ pub struct Served {
 struct Shared {
     images: Images,
     served: Mutex<Vec<Served>>,
+    authorized: Mutex<Vec<String>>,
 }
+
+/// The token of [`Images::ask_for_a_token`].
+const TOKEN: &str = "a-token-anyone-gets";
 
 /// A running registry. It serves on its own thread and current-thread runtime, so a test that
 /// blocks its own thread (on a child's output, say) is still answered. [`FakeRegistry::stop`]
@@ -64,6 +68,7 @@ impl FakeRegistry {
         let shared = Arc::new(Shared {
             images,
             served: Mutex::new(Vec::new()),
+            authorized: Mutex::new(Vec::new()),
         });
         let (tx, rx) = oneshot::channel::<()>();
         let state = Arc::clone(&shared);
@@ -129,6 +134,16 @@ impl FakeRegistry {
             .clone()
     }
 
+    /// The path of every request answered so far that carried an `Authorization` header.
+    #[must_use]
+    pub fn authorized(&self) -> Vec<String> {
+        self.shared
+            .authorized
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Stops serving and waits for the thread.
     ///
     /// # Errors
@@ -156,9 +171,29 @@ impl Drop for FakeRegistry {
     }
 }
 
-async fn handle(State(shared): State<Arc<Shared>>, method: Method, uri: Uri) -> Response {
+async fn handle(
+    State(shared): State<Arc<Shared>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
     let path = uri.path().to_owned();
-    let response = answer(&shared.images, &method, &path);
+    let of = |name| headers.get(name).and_then(|v| v.to_str().ok());
+    let credentials = of(header::AUTHORIZATION);
+    if credentials.is_some() {
+        shared
+            .authorized
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(path.clone());
+    }
+    let with_token = credentials == Some(format!("Bearer {TOKEN}").as_str());
+    let host = of(header::HOST).unwrap_or_default();
+    let response = if shared.images.token && path.starts_with("/v2/") && !with_token {
+        challenge(host, &path)
+    } else {
+        answer(&shared.images, &method, &path)
+    };
     shared
         .served
         .lock()
@@ -200,6 +235,44 @@ fn error(status: StatusCode, code: &str, message: &str) -> Response {
     respond(status, "application/json", None, body)
 }
 
+/// The question for a token to pull the repository of `path`, to be had at `host`.
+fn challenge(host: &str, path: &str) -> Response {
+    let name = path
+        .strip_prefix("/v2/")
+        .and_then(|rest| {
+            rest.rsplit_once("/manifests/")
+                .or_else(|| rest.rsplit_once("/blobs/"))
+        })
+        .map_or("", |(name, _)| name);
+    let asked = format!(
+        "Bearer realm=\"https://{host}/token\",service=\"fake\",scope=\"repository:{name}:pull\""
+    );
+    let mut refused = error(
+        StatusCode::UNAUTHORIZED,
+        "UNAUTHORIZED",
+        "a token is needed",
+    );
+    if let Ok(value) = HeaderValue::from_str(&asked) {
+        refused
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, value);
+    }
+    refused
+}
+
+fn redirect(to: &str) -> Response {
+    let mut sent = respond(
+        StatusCode::TEMPORARY_REDIRECT,
+        "text/plain",
+        None,
+        Vec::new(),
+    );
+    if let Ok(value) = HeaderValue::from_str(to) {
+        sent.headers_mut().insert(header::LOCATION, value);
+    }
+    sent
+}
+
 /// What the registry answers `method path`: the OCI distribution API's pull subset (see the
 /// crate docs). A `HEAD` gets the `GET`'s headers; the HTTP layer leaves the body out.
 fn answer(images: &Images, method: &Method, path: &str) -> Response {
@@ -216,6 +289,21 @@ fn answer(images: &Images, method: &Method, path: &str) -> Response {
     }
     if path == "/v2/" || path == "/v2" {
         return respond(StatusCode::OK, "application/json", None, b"{}".to_vec());
+    }
+    if images.token && path == "/token" {
+        let body = serde_json::to_vec(&json!({ "token": TOKEN })).unwrap_or_default();
+        return respond(StatusCode::OK, "application/json", None, body);
+    }
+    if let Some(digest) = path.strip_prefix("/moved/") {
+        return redirect(&format!("/stored/{digest}"));
+    }
+    if let Some(blob) = path.strip_prefix("/stored/").and_then(|d| images.stored(d)) {
+        return respond(
+            StatusCode::OK,
+            "application/octet-stream",
+            None,
+            blob.clone(),
+        );
     }
     let Some(rest) = path.strip_prefix("/v2/") else {
         return error(StatusCode::NOT_FOUND, "UNSUPPORTED", "not a registry route");
@@ -246,6 +334,9 @@ fn answer(images: &Images, method: &Method, path: &str) -> Response {
         && !name.is_empty()
     {
         return match images.blob(name, digest) {
+            Some(_) if let Some(to) = &images.redirects => {
+                redirect(&to.replace("{digest}", digest))
+            }
             Some(blob) => respond(
                 StatusCode::OK,
                 "application/octet-stream",

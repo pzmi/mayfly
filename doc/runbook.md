@@ -243,6 +243,8 @@ A dry run attests nothing and creates no release.
     has run no job in a real guest.
   - IMG-05: until it lands, a base keeps the launcher it was built with, so an upgrade would leave
     old launchers on every host.
+  - IMG-07: until it lands, an image keeps its first runner version for good, and GitHub gives no jobs
+    to a runner that is too old.
   - IMG-02: until it lands, a runner started for a trusted job can be handed a fork's job
     assigned beside it (`doc/security.md`).
 - A dry run with `macos` ticked is green on the commit to tag: the release needs a macOS runner,
@@ -443,9 +445,15 @@ does: `TART_HOME='<tart_home>' tart list --source oci`, then
 (`crates/mayfly-adapter-tart/tests/tart/images/hangs.rs`). `timed_out=true` means a time limit ran out
 in that step, `false` that it was refused.
 
-- **`image_not_pulled`**: `step` is `manifest` (the registry did not give the pinned manifest),
+- **`image_not_pulled`**: `step` is `manifest` (the registry did not give the pinned manifest;
+  mayfly uses no proxy, so it must be reachable without one),
   `layout` (not an image mayfly can check), `tart_pull`, `content` (what was pulled is not what the
-  manifest names) or `record` (mayfly's own list could not be written).
+  manifest names) or `record` (mayfly's own list could not be written). For `manifest` and `layout`,
+  `mayfly image init` asks the registry the same and gives the reason in words: `--from
+  <repository>@<digest>`, the runner as in the manifest, `--realm-host` for each of `[images]
+  realm_hosts`, and a new file for `--out`, to delete afterwards if it was written. If it names an
+  address from 198.18.0.0 to 198.19.255.255, the usual cause is a proxy or VPN tool on this Mac that
+  answers names with made-up addresses: make an exception for the registry's hosts in that tool.
 - **`base_not_made`**: `step` is `check` (refused before anything was made: a name, a pin or the pulled
   image does not fit), `look` (Tart did not answer), `clone`, `prove` (the clone's own MAC), `content`,
   `boot`, `launcher` (`base_launcher_refused`, right before it, says more), `install_runner`, `stop`,
@@ -494,6 +502,7 @@ To have a base of an old recipe built again, delete it, with mayfly's `TART_HOME
   what the refusals say to do:
     crates/mayfly-composition/src/guest_launchers.rs tests::should_say_what_helps_when_the_archive_has_no_launcher_for_the_platform
     and should_refuse_a_file_when_others_may_write_it
+  another launcher than a manifest pins: the same file's tests::should_refuse_when_a_manifest_pins_another_launcher
   each reason, with the platform and the file:
     crates/mayfly-composition/src/guest_launchers.rs tests::should_refuse_with_the_platform_and_the_file_when_a_pinned_launcher_is_not_whole
   where it looks: the same file's tests::should_find_the_folder_beside_the_real_program_when_it_is_linked

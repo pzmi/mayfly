@@ -13,6 +13,7 @@ Amended 2026-12-23 (owner, OPS-01, ADR 0095): decision 5, the macOS service's st
 Amendment proposed 2026-12-25 (the orchestrator's, CP-34): a run's end releases its delivery
 claims.
 Amendment proposed 2026-12-24 (planner, IMG-01, ADR 0097): decision 6, `[launcher] sha256` optional.
+Amendment proposed 2026-12-25 (planner, IMG-01, IMG-07): decision 10, a newer runner on the same digest.
 
 ## Context
 
@@ -195,9 +196,8 @@ Numbered on from the decisions above.
 9. **The journal records `{os, runner_version, revision}`** (`ImageRegistered` v1, unchanged):
    what the control plane decides with. The rest stays in the file: the runner's checksum joins
    the data plane's pin table, which checks the package at the materialisation (ADR 0087
-   decision 10); the architecture is checked at every start; the launcher's checksum is
-   recorded and format-checked only, and comparing it with the image's launcher is planned (no
-   task yet). Recording them in the journal would be a new event version that nothing reads.
+   decision 10); the architecture and an optional pin of mayfly's launcher are checked at every
+   start. Recording them in the journal would be a new event version that nothing reads.
 10. **A refusal at run time leaves the pin as it was**: a digest registered with another
     manifest (`manifest_immutable`), a rejected or withdrawn image. It is logged at ERROR for
     the operator (`image_registration_refused`, `image_pin_refused`), and the run goes on. The
@@ -236,8 +236,24 @@ Decision 6 requires `[launcher] sha256`, the hash of a launcher the image holds,
 compares. With mayfly's own launcher installed into every base (ADR 0097) the image holds none that
 matters. The key becomes an optional pin: absent, the launcher mayfly ships is used and recorded
 with the base; present, it must equal the shipped one for that guest's system, or `mayflyd` refuses
-to start under decision 7, naming both hashes. A manifest written before stays readable. Planned
-under IMG-01, not built.
+to start under decision 7, naming both hashes. A manifest written before stays readable. The reverse does not
+hold: a `mayflyd` from before refuses a file without `[launcher]`. None is released, so it takes no
+second release. Built under
+IMG-01 (`guest_launchers::pinned`), with exit 1 like every fault of the launchers, and asked by `service
+install` and `doctor` too. Pinned by
+`tests/daemon.rs::should_refuse_to_start_when_a_manifest_pins_another_launcher` and
+`tests/service.rs::should_install_nothing_when_a_manifest_pins_another_launcher`.
+
+### Amended 2026-12-25 (planner, IMG-01, IMG-07): a newer runner on the same digest (proposed)
+
+Decision 10 leaves a pool on its old pin when its manifest gives a known digest another runner version.
+So a newer runner needs an image with another digest, although the image itself would do, and GitHub
+gives no jobs to a runner that is too old. As proposed, a manifest that names a **newer** runner for a
+known digest is a refresh, not a contradiction: a base with it is built beside the current one, new
+clones move over once it is ready, and the old one stays for a rollback. What still contradicts (another
+guest, a revision with nothing else changed) is refused as before. Planned (IMG-07), not built: until
+then `mayfly image init --replace` refuses such a change and says why. Pinned by `mayfly-cli`'s
+`tests/image_init.rs::should_change_the_file_only_when_told_to_and_the_image_moved`.
 
 ## The GitHub side (RT-07, 2026-11-13)
 

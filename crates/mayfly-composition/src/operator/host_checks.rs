@@ -179,20 +179,21 @@ fn launchers_check(
     };
     // a manifest that is no regular file is not opened: a FIFO would hold doctor
     let irregular = |path: &Path| std::fs::metadata(path).is_ok_and(|m| !m.is_file());
-    let runners = config
+    let resolved = config
         .images
         .as_ref()
         .filter(|_| !config.pools.iter().any(|p| irregular(&p.image_manifest)))
         .and_then(|images| {
             let read = |path: &Path| Manifest::load_trusted(path, euid);
             manifest::resolve(&config.pools, images, read).ok()
-        })
-        .map(|resolved| resolved.runners);
-    let Some(runners) = runners else {
+        });
+    let Some(resolved) = resolved else {
         return unchecked(name, "the image manifests did not load");
     };
-    match guest_launchers::read(&place, &runners, euid) {
-        Ok(_) => check(
+    let launchers = guest_launchers::read(&place, &resolved.runners, euid)
+        .and_then(|launchers| guest_launchers::pinned(&launchers, &resolved.manifests));
+    match launchers {
+        Ok(()) => check(
             name,
             Verdict::Ok,
             format!(

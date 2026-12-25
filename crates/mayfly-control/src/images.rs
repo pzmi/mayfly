@@ -182,6 +182,27 @@ where
     )
 }
 
+/// What `digest` was registered with, for a person whose manifest was refused; `None` when it is not
+/// registered.
+///
+/// # Errors
+/// [`SaveError`]: the store did not answer.
+pub async fn registered_as<J, C, R, N>(
+    store: &AggregateStore<J, C, R, N>,
+    digest: &ImageDigest,
+) -> Result<Option<ImageManifest>, SaveError>
+where
+    J: Journal,
+    C: Clock,
+    R: Rng,
+    N: StoreNotifier,
+{
+    let (image, _) = store
+        .load_with_head::<Image>(image_instance(digest))
+        .await?;
+    Ok(image.manifest)
+}
+
 /// `RecordVerification` of `digest` with `outcome` by `actor` under `run_epoch`.
 ///
 /// # Errors

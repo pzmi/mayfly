@@ -1408,7 +1408,7 @@ pub(crate) fn sha256_ok(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn realm_host_ok(text: &str) -> bool {
+pub(crate) fn realm_host_ok(text: &str) -> bool {
     (1..=253).contains(&text.len())
         && text
             .bytes()

@@ -15,9 +15,6 @@
 //! version = "2.330.0"
 //! sha256 = "<the runner package's SHA-256>"
 //!
-//! [launcher]
-//! sha256 = "<the in-image launcher's SHA-256>"
-//!
 //! [capabilities]
 //! guest_agent = true
 //! ```
@@ -31,6 +28,9 @@
 //! - **The guest agent is required.** `capabilities.guest_agent` must be `true`: mayfly reaches
 //!   a guest only through `tart exec` (ADR 0038), so an image without the agent could never be
 //!   verified or given its runner (`guest_agent_missing.toml`).
+//! - **An optional `[launcher] sha256`** pins the launcher mayfly puts into a base (ADR 0097): with
+//!   it, `mayflyd` refuses to start unless it is the one that mayfly ships for the image's guest
+//!   ([`crate::guest_launchers::pinned`]). Without it that one is used all the same.
 //! - **Read like the configuration** (`crate::config`): unknown keys refused, every problem
 //!   reported with its field and its fix, all at once.
 //! - **Checked against the deployment by `mayflyd`** ([`resolve`]): the image's repository is
@@ -127,9 +127,9 @@ pub struct Manifest {
     pub revision: u64,
     /// The runner its base is given.
     pub runner: RunnerPin,
-    /// The SHA-256 of the fixed in-image launcher (ADR 0082), 64 lowercase hex digits: recorded
-    /// and format-checked; comparing it with the image's launcher is planned, no task yet.
-    pub launcher_sha256: String,
+    /// The SHA-256 mayfly's launcher for the image's guest must have, 64 lowercase hex digits
+    /// ([`crate::guest_launchers::pinned`]).
+    pub launcher_sha256: Option<String>,
 }
 
 impl Manifest {
@@ -185,26 +185,17 @@ impl Manifest {
             true,
         );
         let runner = root.read_section_with("runner", true, &["version", "sha256"], read_runner);
-        let launcher_sha256 = root.read_section_with("launcher", true, &["sha256"], |reader| {
+        let launcher_sha256 = root.read_section_with("launcher", false, &["sha256"], |reader| {
             read_sha256(
                 reader,
                 "sha256",
-                "the SHA-256 of the image's launcher (ADR 0082)",
+                "the SHA-256 of mayfly's launcher for the image's guest, or leave `[launcher]` out",
             )
         });
         let agent =
             root.read_section_with("capabilities", true, &["guest_agent"], read_capabilities);
         let errors = root.finish();
-        match (
-            provider,
-            os,
-            arch,
-            source,
-            revision,
-            runner,
-            launcher_sha256,
-            agent,
-        ) {
+        match (provider, os, arch, source, revision, runner, agent) {
             (
                 Some(provider),
                 Some(os),
@@ -212,7 +203,6 @@ impl Manifest {
                 Some(source),
                 Some(revision),
                 Some(runner),
-                Some(launcher_sha256),
                 Some(()),
             ) if errors.is_empty() => Ok(Self {
                 provider,
@@ -230,9 +220,7 @@ impl Manifest {
     /// What the control plane records of it (`ImageRegistered`'s manifest): the guest, the
     /// runner version and the revision. The rest stays in the file: the runner's checksum joins
     /// the data plane's pin table, which checks the package at the materialisation (ADR 0087
-    /// decision 10); the architecture is checked here; the launcher's checksum is recorded and
-    /// format-checked only, and comparing it with the image's launcher is planned, no task yet
-    /// (ADR 0091 decision 9).
+    /// decision 10); the architecture is checked here, the launcher's checksum at every start.
     #[must_use]
     pub const fn recorded(&self) -> ImageManifest {
         ImageManifest {
@@ -422,7 +410,7 @@ fn read_runner(reader: &mut Reader) -> Option<RunnerPin> {
 }
 
 /// `X.Y.Z` as three numbers, each fitting `u32`.
-fn runner_version(text: &str) -> Option<RunnerVersion> {
+pub(crate) fn runner_version(text: &str) -> Option<RunnerVersion> {
     if !runner_version_ok(text) {
         return None;
     }

@@ -343,7 +343,10 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | IMG-04 | Variables for the runner's environment, `runner.env`, if HW-02 shows the need | IMG-01, HW-02 | sonnet | |
 | IMG-05 | A stale base is replaced by one built beside it | IMG-01, OPS-01C | opus | |
 | IMG-06 | The launcher closes descriptors the guest's agent leaks, if HW-01 finds any | IMG-01, HW-01 | opus | |
+| IMG-07 | A newer runner on the same image; before a first release | IMG-05 | opus | |
+| IMG-08 | An image's repository from its manifest, not one for the host | IMG-01 | opus | |
 | IMG-09 | Why an image isn't ready, in `status` | IMG-01, CP-31 | opus | |
+| IMG-10 | A proxy named in the configuration | IMG-01, HW-01 | opus | |
 | OPS-03 | Release workflow: macOS binaries, checksums, provenance, SBOM | FND-04, OPS-01, CP-11 | sonnet | ⛳ |
 | OPS-04 | Runbooks and operator docs | OPS-01, VER-04 | haiku | |
 | OPS-05 | Watchdog, heartbeat metric, distinct exit codes | RT-02, RT-04 | sonnet | |
@@ -5387,6 +5390,56 @@ Accept: contract tests with low, high and many leaked descriptors, none of them 
 second replacement; no bash; the config nowhere but in the pipe and the runner; an amendment of ADR
 0097 for the owner.
 
+#### IMG-07 A newer runner on the same image
+Cites: ADR 0091 decision 10 (its amendment of 2026-12-25, proposed), ADRs 0030, 0039, OD12, P17, P18,
+IMG-05, OPS-06. **Blocks a first release**, with the first two parts of OPS-06; an entry in
+`release-blockers.toml`. A digest keeps the runner version it was first registered with
+(`manifest_immutable`), so a newer runner needs an image with another digest, even when the image is
+fine. After IMG-05, whose side-by-side replacement it uses.
+1. A manifest that names a newer runner for a known digest: the next start asks for a refresh
+   (`RequestRefresh`), a base with that runner is built beside the current one, new clones move over once
+   it is ready, and the old one stays for a rollback. Jobs go on meanwhile. No ERROR, and no other digest
+   needed. An older version than the current one is a rollback, if its base is still there.
+2. `mayfly image refresh <pool>` (OPS-06) leads to the same path; there is no second one.
+3. Model, domain model (`Image`: what of a manifest is fixed by its digest) and ADR 0091 decision 10
+   first.
+4. `mayfly image init --replace` then writes the change it refuses today, and `doc/images.md` loses the
+   limitation.
+What GitHub refuses, read on 2026-12-25 at
+<https://docs.github.com/en/actions/reference/runners/self-hosted-runners> ("Runner software updates on
+self-hosted runners"): "If you do not update your runner within 63 days of a new major, minor, or patch
+version becoming available, the GitHub Actions service will not assign jobs to it. If a critical security
+update is required, the service will not assign jobs until the runner is updated." That is of github.com
+and GitHub Enterprise Cloud; for GitHub Enterprise Server the same page says 30 days. It says too that
+the day a version becomes available can differ from its release date. ADR 0030 said 30 for all; its
+correction is proposed there. The numbers can change, so the text names the product and the date read.
+5. The dates of a version come from GitHub, read the same day at
+   <https://docs.github.com/en/rest/actions/self-hosted-runners>:
+   `GET /orgs/{org}/actions/runners/deprecations/{version}` and, for a repository's runners,
+   `GET /repos/{owner}/{repo}/actions/runners/deprecations/{version}`. They answer
+   `registration_deprecates_at`, from when the version can no longer register, and
+   `runtime_deprecates_at`, from when it gets no jobs; `null` means no date is set.
+6. Permissions: the organisation's needs "Self-hosted runners", read, which the App of an organisation
+   has (ADR 0045, `doc/github-scaleset.md` §13). The repository's needs "Administration", read, which an
+   App for repository runners has as "Read and write". So no wider permission is expected. Should one be
+   needed after all (GHES, a later change), that is a decision for ADR 0045 and never a detail of this card.
+7. Without an answer (no permission, GHES without the endpoint, offline) `status` and `doctor` count from
+   the release date of the next version plus the documented days, say that this is an estimate, and never
+   refuse or delay a job because of it. Without either they say that the age is not known.
+Accept: e2e on fake-tart: a newer runner on the same digest with a job running throughout; a build that
+fails keeps the old base serving; a rollback; an older build that reads the new events; the three
+sources of the date (GitHub's answer, the estimate, none), the last two with jobs still running.
+
+#### IMG-08 An image's repository from its manifest
+Cites: ADR 0091 decision 7 and its alternatives, ADR 0087, `doc/event-store.md` §6. A host pulls from one
+`[images] repository`, so a macOS and a Linux pool from two public repositories do not work on one host:
+the operator has to push both images to one of their own. The repository is in each manifest already. As
+proposed: it goes with the pull directive (an optional field; prepare, then activate, if an older data
+plane would pull from the wrong place), `[images] repository` becomes the default, and the registry's
+realm hosts stay a list for the host. Not a release blocker.
+Accept: two pools from two repositories on one host over fake-tart; an older peer refuses rather than
+pulls something else; `doc/images.md` loses the limitation.
+
 #### IMG-09 Why an image isn't ready, in `status`
 Cites: plan §3.3, §5.2, §11, `doc/event-store.md` §6, FND-05H, CP-31. `mayfly status` and `doctor` say
 only `failed` of an image that could not be placed; the reason is a line in the log of the data plane,
@@ -5399,6 +5452,22 @@ release blocker, but done before the text of the first release is written.
 Accept: each step's reason seen in `status --json` and in `doctor` over fake-tart, and an unknown word
 from a newer build shown as it is; goldens for the event with and without the reason; the text of the
 runbook.
+**And a manifest that was not taken** (`image_registration_refused`, the review of `image init`): its
+digest is registered with another runner version or revision, and the pool stays on the image it had.
+Today only `mayflyd`'s log says so, with the registered values. `status` and `doctor` say for the pool
+that its manifest was not taken, which image goes on serving, and the runner version and revision that
+are registered, so that they can be entered, with that runner version's own SHA-256.
+
+#### IMG-10 A proxy named in the configuration
+Cites: ADR 0087 (its amendment of 2026-12-25), ADR 0064, plan §13. mayfly uses no proxy, so a host that
+reaches the registry or GitHub only through one cannot work. As proposed: a field of the configuration
+names it, never the environment; through it only hosts the operator named are asked, the registry and
+`[images] realm_hosts`. The operator's list then stands in for the check of the address, which a proxy
+makes itself. For `mayfly image init` a redirect's host must be listed too. GitHub's client gets the
+same field. First HW-01's answer: whether Tart's pull takes the proxy from macOS's settings. Not a
+release blocker.
+Accept: over a fake proxy: a pull's check and a GitHub call go through it, a host that is not listed is
+refused before anything is sent, and the environment's proxy is still ignored; runbook and `doc/images.md`.
 
 #### OPS-02 Image manifest
 Cites: plan §8, OPS. Manifest schema (`schema`, provider, OS, arch, digest-pinned source, runner
@@ -5513,7 +5582,11 @@ digest and runner version; boot once and install the pinned SHA-checked runner v
 verify; move the pool's base pointer keeping the previous; GC unreferenced bases), runner-age
 warnings in `status`, the optional daily runner-only refresh per pool, rollback to the previous
 base.
-Accept: e2e on fake-tart: refresh, use, roll back; a SHA mismatch refuses the runner.
+**Blocks a first release:** the warning in `mayfly status` and `doctor` before GitHub stops giving jobs to
+the pinned runner (from the dates GitHub gives for its version, IMG-07), and the newer runner on a known
+digest, which is IMG-07's. The rest (the daily refresh, the collection of unused bases) does not.
+Accept: e2e on fake-tart: refresh, use, roll back; a SHA mismatch refuses the runner; the warning at its
+threshold, and `doctor` when GitHub does not answer.
 Note (CP-07): the operator path for a `Failed` placement (P17's failure path: a refused pull or
 first materialisation, or a drift) is this command: it requests the pool's placements again, a
 failed one included (`RequestPlacement` after `Failed` starts again); the placement manager never
@@ -5791,6 +5864,7 @@ where it is answered ("planned": no part does it yet):
 | OPS-01C | `tart stop` and `tart exec` on a running VM of a second and of a renamed home; that `tart pull` makes no `vms` | `linux` |
 | OPS-01, OPS-01C | `mayfly service install` and `uninstall` under the real launchd; its retries on an exit that may mend, here a taken port; that a `mayflyd` that ended well stays down until `launchctl kickstart` | `service` |
 | DP-07 | that a VM goes on when the launchd job that started its shim is unloaded | `service` |
+| DP-07 | whether launchd ends the processes of a job when it drops the job (planned: the check notes the job's process and group before the unload, says in its evidence whether they were gone, and names one that still lives) | `service` |
 | TART-01, DEC-01, DP-07 | the Tart command line, the run lock, the cache, `tart exec`, `install-runner` | `linux`, `macos` |
 | DP-04, DP-07 | the `VmProvider` and `ImageStore` contracts (IC-14 with `macos` too) | `contracts` |
 | SEC-02 | the `SecretProvider` contract and `security -w` | `keychain` |
@@ -5799,6 +5873,7 @@ where it is answered ("planned": no part does it yet):
 | IMG-01 | the store's launcher in a base, and a base with an older one (IC-17, IC-18) | `contracts` |
 | IMG-01 | inherited descriptors, the exec's end, the config's bytes, an agent that is not up | `linux`, `macos` |
 | IMG-01 | `brew install`, then a start of `mayflyd` | by hand |
+| IMG-10 | open question: whether `tart pull` takes the proxy from macOS's settings, which mayfly's own requests do not | by hand, on a Mac with one set |
 | E2E-02 | what one `status` costs at 5, 2 and 1 s with two VMs | `linux` |
 | DP-08 | two pulls of one image at once | `linux` |
 | CP-27 | that a clone that only booted, as a base does, counts against the two macOS guests, and Tart's words then | `macos` |

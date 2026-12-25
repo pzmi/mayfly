@@ -81,8 +81,9 @@ fn should_print_the_usage_and_exit_64_when_verify_has_no_manifest() {
 
     // then
     assert_eq!(output.status.code(), Some(64));
-    assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        "usage: mayfly image verify <manifest>\n"
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        said.starts_with("usage: mayfly image verify <manifest>\n"),
+        "{said}"
     );
 }

@@ -844,6 +844,7 @@ fn preflight(request: &Request, env: &PlatformEnv) -> Result<Plan, ServiceError>
             source,
         })
         .and_then(|place| guest_launchers::read(&place, &loaded.images.runners, request.uid))
+        .and_then(|launchers| guest_launchers::pinned(&launchers, &loaded.manifests))
         .map_err(ServiceError::Launchers)?;
     let text = Plist {
         mayflyd: request.mayflyd.clone(),

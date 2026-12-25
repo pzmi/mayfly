@@ -9,8 +9,5 @@ revision = 7
 version = "2.330.0"
 sha256 = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
 
-[launcher]
-sha256 = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
-
 [capabilities]
 guest_agent = true

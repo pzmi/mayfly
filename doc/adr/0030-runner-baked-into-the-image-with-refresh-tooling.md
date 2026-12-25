@@ -4,7 +4,8 @@ Date: 2026-11-09
 
 ## Status
 
-Accepted (owner, 2026-11-09)
+Accepted (owner, 2026-11-09). Amendment proposed 2026-12-25 (planner, IMG-01): how long an old runner
+gets jobs; see the end.
 
 ## Context
 
@@ -39,3 +40,15 @@ failing jobs.
 
 - Runner self-update in the guest: the VM does non-job work, slower and not reproducible.
 - Download the runner at job time: network, latency and supply-chain exposure per job.
+
+## Amended 2026-12-25 (planner, IMG-01): 63 days on github.com, 30 on GHES (proposed)
+
+The context says 30 days, counted from a release that GitHub marks as required. GitHub's documentation,
+read on 2026-12-25 at
+<https://docs.github.com/en/actions/reference/runners/self-hosted-runners> ("Runner software updates on
+self-hosted runners"), says of github.com and GitHub Enterprise Cloud: "If you do not update your runner
+within 63 days of a new major, minor, or patch version becoming available, the GitHub Actions service
+will not assign jobs to it. If a critical security update is required, the service will not assign jobs
+until the runner is updated." The same page for GitHub Enterprise Server says 30 days. So any newer
+version starts the time, not only one that is marked. The decision stands. Showing the time that is left
+is OPS-06's and IMG-07's, from the dates GitHub gives for a version.

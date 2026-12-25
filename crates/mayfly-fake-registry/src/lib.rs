@@ -14,9 +14,10 @@
 //! - anything else: `404` with an OCI error body (`MANIFEST_UNKNOWN`, `BLOB_UNKNOWN`,
 //!   `NAME_UNKNOWN`), or `405` for another method.
 //!
-//! No credentials are asked for (an anonymous pull with no token challenge); of the token
-//! flow, `mayfly-adapter-tart`'s own tests cover the challenge and where it may lead, and none
-//! asks for a token.
+//! No credentials are asked for unless told to ([`Images::ask_for_a_token`]): then what is under
+//! `/v2/` is answered `401` with a `Bearer` challenge until the token `GET /token` gives comes along.
+//! Blobs are served by redirect when told to ([`Images::redirect_blobs`]), as `ghcr.io` does it, from
+//! a path outside `/v2/`. [`FakeRegistry::authorized`] says which requests carried credentials.
 //!
 //! **Independent** (D11, ADR 0012): no workspace crate is imported, and no production crate
 //! imports this one; it is a dev-dependency of the tests that need it.

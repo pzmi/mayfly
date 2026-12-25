@@ -995,6 +995,10 @@ pub(crate) fn shipped_launchers(
         &loaded.images.runners,
         trusted_file::effective_uid(),
     )
+    .and_then(|launchers| {
+        guest_launchers::pinned(&launchers, &loaded.manifests)?;
+        Ok(launchers)
+    })
     .map_err(DaemonError::Launchers)
 }
 
@@ -2067,12 +2071,22 @@ impl Daemon<'_> {
                     code = error.code(),
                     "image_registration_failed"
                 ),
-                Err(error @ CatalogError::Refused(_)) => tracing::error!(
-                    pool = pool.as_str(),
-                    digest = digest.as_str(),
-                    code = error.code(),
-                    "image_registration_refused"
-                ),
+                Err(error @ CatalogError::Refused(_)) => {
+                    // to have it taken, these go into the manifest, with that runner's own SHA-256
+                    let held = images::registered_as(&self.store, digest).await;
+                    let held = held.ok().flatten();
+                    let runner = held
+                        .map(|m| m.runner_version)
+                        .map(|v| format!("{}.{}.{}", v.major, v.minor, v.patch));
+                    tracing::error!(
+                        pool = pool.as_str(),
+                        digest = digest.as_str(),
+                        code = error.code(),
+                        registered_runner = runner,
+                        registered_revision = held.map(|m| m.revision),
+                        "image_registration_refused"
+                    );
+                }
             }
             if registered.is_err() {
                 continue;

@@ -167,10 +167,9 @@ impl World {
         write(
             &at("lin.toml"),
             &format!(
-                "schema = 1\nprovider = \"tart\"\nos = \"linux\"\narch = \"arm64\"\nsource = \"{repository}@sha256:{}\"\nrevision = 1\n\n[runner]\nversion = \"2.330.0\"\nsha256 = \"{}\"\n\n[launcher]\nsha256 = \"{}\"\n\n[capabilities]\nguest_agent = true\n",
+                "schema = 1\nprovider = \"tart\"\nos = \"linux\"\narch = \"arm64\"\nsource = \"{repository}@sha256:{}\"\nrevision = 1\n\n[runner]\nversion = \"2.330.0\"\nsha256 = \"{}\"\n\n[capabilities]\nguest_agent = true\n",
                 "a".repeat(64),
-                "c".repeat(64),
-                "d".repeat(64)
+                "c".repeat(64)
             ),
             0o644,
         );
@@ -965,6 +964,26 @@ fn should_keep_the_old_service_when_the_new_files_lack_a_launcher() {
     assert_eq!(launchd.calls.len(), calls, "nothing unloaded");
     assert!(launchd.loaded);
     assert_eq!(ok(std::fs::read(world.plist())), before);
+}
+
+#[test]
+fn should_install_nothing_when_a_manifest_pins_another_launcher() {
+    // given
+    let world = World::new();
+    let path = world.dir.path().join("lin.toml");
+    let text = ok(std::fs::read_to_string(&path));
+    let pin = format!("{text}\n[launcher]\nsha256 = \"{}\"\n", "d".repeat(64));
+    ok(std::fs::write(&path, pin));
+    let mut launchd = Fake::default();
+
+    // when
+    let refused = world.install(&mut launchd);
+
+    // then
+    let text = refused.expect_err("another launcher").to_string();
+    assert!(text.contains("pins `[launcher] sha256`"), "{text}");
+    assert_eq!(launchd.calls, Vec::<String>::new());
+    assert!(!world.plist().exists());
 }
 
 #[test]

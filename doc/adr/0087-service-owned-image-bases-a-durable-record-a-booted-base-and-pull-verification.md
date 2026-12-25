@@ -8,7 +8,8 @@ Accepted (owner, 2026-11-11), after the owner's review of the first draft and tw
 independent reviews of its implementation. Amended 2026-11-12 (owner, DP-07F): a symlink on
 the way to `TART_HOME` is followed when trusted; see the amendment below. Amendment proposed
 2026-12-24 (planner, IMG-01): the launcher is installed into the base. Amendment proposed
-2026-12-24 (planner, OPS-01C): a Ready base whose VM is gone is built again.
+2026-12-24 (planner, OPS-01C): a Ready base whose VM is gone is built again. Amendment proposed
+2026-12-25 (planner, IMG-01): the registry's client uses no proxy, and `image init` follows one redirect.
 
 ## Context
 
@@ -264,6 +265,22 @@ base are kept while Tart lists their names (`former_clone_disks`, which an older
 Limit: the replaced record was the only proof of the old base, so a base left in another home is
 quarantined if that home is used again. And the check of `vms` cannot tell an unmounted mount
 point at `vms` itself, which is an empty directory, from an emptied one.
+
+### Amended 2026-12-25 (planner, IMG-01): one redirect for a small blob, and no proxy (proposed)
+
+Decision 7.1 stays for the daemon: it reads manifests only, and follows no redirect. `mayfly image init`
+also reads the VM's configuration, which is a blob, and ghcr.io answers for a blob with a redirect to
+its storage. For that one kind of request, exactly one redirect is followed: HTTPS only, to a host's name
+and never an IP literal, without the token, at most 1 MiB, under the same deadline, and checked against
+the size and the digest in the manifest. The name is resolved once, every address it has must be public,
+and those are the ones connected to. The address is never printed, because it can hold a signature.
+
+The client uses no proxy, for the daemon too: a proxy would resolve the name itself, and the check of the
+address would mean nothing. On a host that reaches the registry only through a proxy, the check of an
+image therefore fails, whatever Tart's own pull does there (HW-01 looks whether it takes the proxy from
+macOS's settings). A proxy that the configuration names is planned (IMG-10). Pinned by
+`oci::tests::should_name_the_address_when_the_token_or_the_blob_is_at_one_that_is_not_public` and
+`oci::tests::should_follow_one_redirect_without_the_token_when_a_blob_is_kept_elsewhere`.
 
 ## Upstream Tart proposals (listed, not filed)
 

@@ -171,6 +171,8 @@ pub(crate) struct Published {
 pub struct Images {
     manifests: BTreeMap<(String, String), Published>,
     blobs: BTreeMap<(String, String), Vec<u8>>,
+    pub(crate) token: bool,
+    pub(crate) redirects: Option<String>,
 }
 
 impl Images {
@@ -225,6 +227,31 @@ impl Images {
             },
         );
         self
+    }
+
+    /// Serves what is under `/v2/` only to a request with the token, which it hands out to anyone at
+    /// `/token` of the host it was asked by.
+    #[must_use]
+    pub fn ask_for_a_token(mut self) -> Self {
+        self.token = true;
+        self
+    }
+
+    /// Answers a request for a blob with a redirect to `to`, `{digest}` in it replaced. The registry
+    /// itself serves the blob at `/stored/<digest>`, to anyone, and `/moved/<digest>` redirects there
+    /// once more.
+    #[must_use]
+    pub fn redirect_blobs(mut self, to: &str) -> Self {
+        self.redirects = Some(to.to_owned());
+        self
+    }
+
+    /// The blob `digest` of any repository.
+    pub(crate) fn stored(&self, digest: &str) -> Option<&Vec<u8>> {
+        self.blobs
+            .iter()
+            .find(|((_, held), _)| held == digest)
+            .map(|(_, blob)| blob)
     }
 
     pub(crate) fn manifest(&self, name: &str, reference: &str) -> Option<&Published> {

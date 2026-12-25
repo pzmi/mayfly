@@ -38,6 +38,7 @@ pub mod exit_code;
 pub mod github;
 pub mod guest_launchers;
 pub mod identity;
+pub mod image_init;
 pub mod link_socket;
 pub mod listings;
 pub mod logging;

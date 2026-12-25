@@ -79,7 +79,7 @@ fn should_read_every_field_when_the_macos_fixture_is_parsed() {
         format!("sha256:{}", "a".repeat(64))
     );
     assert_eq!(manifest.runner.sha256, "c".repeat(64));
-    assert_eq!(manifest.launcher_sha256, "d".repeat(64));
+    assert_eq!(manifest.launcher_sha256, Some("d".repeat(64)));
     assert_eq!(
         manifest.recorded(),
         ImageManifest {

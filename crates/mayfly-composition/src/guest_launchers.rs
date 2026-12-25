@@ -33,9 +33,11 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use mayfly_adapter_tart::{GuestLauncher, RunnerPlatform};
+use mayfly_domain::PoolName;
 use serde::Deserialize;
 
 use crate::config::about_the_file;
+use crate::manifest::Manifest;
 use crate::trusted_file::{self, Fault};
 
 /// The folder below the one whose `bin/` holds the program; xtask's
@@ -117,6 +119,48 @@ pub enum LaunchersError {
         /// The file.
         file: PathBuf,
     },
+    /// A pool's image manifest pins another launcher than mayfly ships.
+    Pinned {
+        /// The pool.
+        pool: PoolName,
+        /// Its guest's platform.
+        guest: &'static str,
+        /// The SHA-256 the manifest pins.
+        pinned: String,
+        /// The SHA-256 of the one mayfly ships.
+        shipped: String,
+    },
+}
+
+/// Refuses `launchers`, those [`read`] gave, when one of `manifests` pins another for its guest
+/// (`[launcher] sha256`). Pinned by
+/// `tests::should_refuse_when_a_manifest_pins_another_launcher`.
+///
+/// # Errors
+/// [`LaunchersError::Pinned`], for the first such pool.
+pub fn pinned(
+    launchers: &BTreeMap<RunnerPlatform, GuestLauncher>,
+    manifests: &BTreeMap<PoolName, Manifest>,
+) -> Result<(), LaunchersError> {
+    for (pool, manifest) in manifests {
+        let Some(pinned) = &manifest.launcher_sha256 else {
+            continue;
+        };
+        let guest = manifest.os.runner_platform();
+        let shipped = launchers
+            .iter()
+            .find(|(platform, _)| platform.as_str() == guest)
+            .map(|(_, launcher)| launcher.sha256());
+        if shipped != Some(pinned.as_str()) {
+            return Err(LaunchersError::Pinned {
+                pool: pool.clone(),
+                guest,
+                pinned: pinned.clone(),
+                shipped: shipped.unwrap_or("none").to_owned(),
+            });
+        }
+    }
+    Ok(())
 }
 
 impl LaunchersError {
@@ -139,6 +183,9 @@ impl LaunchersError {
                 platform = platform.as_str()
             ),
             Self::Refused { path, fault } => format!("Fix: {}", fault.fix(path)),
+            Self::Pinned { .. } => "Remove `[launcher]` from the manifest to use the one mayfly \
+                 ships, or install the version of mayfly that ships the pinned one"
+                .to_owned(),
             Self::Io { .. } | Self::List { .. } | Self::Changed { .. } => {
                 "Install mayfly again, with all files of its archive; for one built from source, run \
                  `cargo xtask guest-launchers`"
@@ -171,6 +218,15 @@ impl LaunchersError {
                 "{} is not the file mayfly shipped for {}: its SHA-256 is another",
                 file.display(),
                 platform.as_str(),
+            ),
+            Self::Pinned {
+                pool,
+                guest,
+                pinned,
+                shipped,
+            } => format!(
+                "the image manifest of pool {pool} pins `[launcher] sha256` {pinned}, and the one \
+                 mayfly ships for {guest} is {shipped}"
             ),
         };
         format!("mayfly's launcher for its guests: {said}")
@@ -525,6 +581,40 @@ mod tests {
         assert!(own.is_ok(), "{own:?}");
         let text = others.err().map(|e| e.to_string()).unwrap_or_default();
         assert!(text.contains(&format!("is owned by uid {me}")), "{text}");
+    }
+
+    #[test]
+    fn should_refuse_when_a_manifest_pins_another_launcher() {
+        // given
+        let dir = shipped();
+        let launchers = ok(read_as_own(dir.path(), &pins(&["osx-arm64"])));
+        let right = GuestLauncher::new(7, b"mac").sha256().to_owned();
+        let text = include_str!("../tests/fixtures/manifest/valid/macos.toml");
+        let manifest = ok(Manifest::parse(text));
+        let with = |pin: Option<&str>| {
+            let launcher_sha256 = pin.map(str::to_owned);
+            let manifest = Manifest {
+                launcher_sha256,
+                ..manifest.clone()
+            };
+            let pool = PoolName::new("mac").unwrap_or_else(|e| panic!("{e}"));
+            pinned(&launchers, &BTreeMap::from([(pool, manifest)]))
+        };
+        let other = "d".repeat(64);
+
+        // when
+        let (none, same, another) = (with(None), with(Some(&right)), with(Some(&other)));
+
+        // then
+        assert!(none.is_ok() && same.is_ok(), "{none:?} {same:?}");
+        let Err(error) = another else {
+            panic!("another launcher was taken");
+        };
+        let said = error.to_string();
+        assert!(said.contains("pool mac"), "{said}");
+        assert!(said.contains(&other) && said.contains(&right), "{said}");
+        assert!(said.contains("Remove `[launcher]`"), "{said}");
+        assert!(!error.may_pass());
     }
 
     #[test]

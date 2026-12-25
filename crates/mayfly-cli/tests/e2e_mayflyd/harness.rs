@@ -337,10 +337,9 @@ impl World {
         std::fs::write(
             world.manifest(),
             format!(
-                "schema = 1\nprovider = \"tart\"\nos = \"linux\"\narch = \"arm64\"\nsource = \"{repository}@{digest}\"\nrevision = 1\n\n[runner]\nversion = \"{RUNNER_VERSION}\"\nsha256 = \"{runner}\"\n\n[launcher]\nsha256 = \"{launcher}\"\n\n[capabilities]\nguest_agent = true\n",
+                "schema = 1\nprovider = \"tart\"\nos = \"linux\"\narch = \"arm64\"\nsource = \"{repository}@{digest}\"\nrevision = 1\n\n[runner]\nversion = \"{RUNNER_VERSION}\"\nsha256 = \"{runner}\"\n\n[capabilities]\nguest_agent = true\n",
                 digest = image.digest(),
                 runner = "c".repeat(64),
-                launcher = "d".repeat(64),
             ),
         )
         .expect("the manifest");

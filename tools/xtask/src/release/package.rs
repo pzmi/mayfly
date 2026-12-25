@@ -80,9 +80,6 @@ revision = 1
 version = "2.330.0"
 sha256 = "@SHA256@"
 
-[launcher]
-sha256 = "@SHA256@"
-
 [capabilities]
 guest_agent = true
 "#;

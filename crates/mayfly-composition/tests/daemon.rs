@@ -150,14 +150,10 @@ revision = 1
 version = "2.330.0"
 sha256 = "{runner}"
 
-[launcher]
-sha256 = "{launcher}"
-
 [capabilities]
 guest_agent = true
 "#,
         runner = "c".repeat(64),
-        launcher = "d".repeat(64),
     )
 }
 
@@ -1845,6 +1841,36 @@ fn should_pin_each_pool_to_its_manifest_image_when_the_daemon_starts() {
 }
 
 #[test]
+fn should_log_what_an_image_is_registered_with_when_its_manifest_says_otherwise() {
+    // given: an image registered with revision 1
+    let world = World::new(true);
+    let first = world.start();
+    first.ready();
+    assert_eq!(first.terminate(), Some(0));
+    let written = std::fs::read_to_string(world.manifest()).expect("the manifest");
+    let other = written.replace("revision = 1", "revision = 2");
+    assert_ne!(other, written);
+    std::fs::write(world.manifest(), other).expect("the manifest");
+
+    // when
+    let second = world.start();
+    second.ready();
+    assert_eq!(second.terminate(), Some(0));
+
+    // then: the two values to enter
+    let log = std::fs::read_to_string(world.log()).expect("the log");
+    let refused: Vec<Value> = log
+        .lines()
+        .filter(|line| line.contains("image_registration_refused"))
+        .map(|line| serde_json::from_str(line).expect("a record"))
+        .collect();
+    assert_eq!(refused.len(), 1, "{log}");
+    let text = refused[0].to_string();
+    assert!(text.contains(r#""registered_runner":"2.330.0""#), "{text}");
+    assert!(text.contains(r#""registered_revision":1"#), "{text}");
+}
+
+#[test]
 fn should_refuse_to_start_when_a_pool_manifest_names_a_tag() {
     // given
     let world = World::new(true);
@@ -2088,6 +2114,28 @@ fn should_refuse_to_start_when_a_guests_launcher_is_writable() {
     assert_eq!(code, Some(1), "{report}");
     let fix = format!("Fix: chmod go-w '{}'", launcher.display());
     assert!(report.contains(&fix), "{report}");
+    assert!(!world.state().join("journal.db").exists());
+}
+
+#[test]
+fn should_refuse_to_start_when_a_manifest_pins_another_launcher() {
+    // given
+    let world = World::new(true);
+    let path = world.dir.path().join("lin.toml");
+    let text = std::fs::read_to_string(&path).expect("the manifest");
+    let pin = format!("{text}\n[launcher]\nsha256 = \"{}\"\n", "d".repeat(64));
+    std::fs::write(&path, pin).expect("the pin");
+
+    // when
+    let (code, report) = run_until_exit(&world, "all");
+
+    // then
+    assert_eq!(code, Some(1), "{report}");
+    assert!(
+        report.contains(&format!("pins `[launcher] sha256` {}", "d".repeat(64))),
+        "{report}"
+    );
+    assert!(report.contains("Remove `[launcher]`"), "{report}");
     assert!(!world.state().join("journal.db").exists());
 }
 

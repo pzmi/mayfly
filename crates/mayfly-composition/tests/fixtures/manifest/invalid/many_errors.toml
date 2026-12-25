@@ -9,5 +9,8 @@ revision = -1
 version = "2.330"
 sha256 = "abc"
 
+[launcher]
+sha256 = "sha256:abc"
+
 [capabilities]
 guest_agent = "yes"

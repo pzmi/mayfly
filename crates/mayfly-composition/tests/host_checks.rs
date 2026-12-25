@@ -156,10 +156,9 @@ impl World {
         write(
             &manifest,
             &format!(
-                "schema = 1\nprovider = \"tart\"\nos = \"linux\"\narch = \"arm64\"\nsource = \"127.0.0.1/mayfly/runner@sha256:{}\"\nrevision = 1\n\n[runner]\nversion = \"2.330.0\"\nsha256 = \"{}\"\n\n[launcher]\nsha256 = \"{}\"\n\n[capabilities]\nguest_agent = true\n",
+                "schema = 1\nprovider = \"tart\"\nos = \"linux\"\narch = \"arm64\"\nsource = \"127.0.0.1/mayfly/runner@sha256:{}\"\nrevision = 1\n\n[runner]\nversion = \"2.330.0\"\nsha256 = \"{}\"\n\n[capabilities]\nguest_agent = true\n",
                 "a".repeat(64),
-                "c".repeat(64),
-                "d".repeat(64)
+                "c".repeat(64)
             ),
             0o644,
         );
@@ -825,8 +824,15 @@ fn should_fail_when_the_installed_service_lacks_a_launcher() {
         ..Fake::healthy()
     };
 
+    let manifest = world.dir.path().join("lin.toml");
+    let text = ok(std::fs::read_to_string(&manifest));
+
     // when
     let whole = world.check(&mut host, "guest_launchers");
+    let pin = format!("{text}\n[launcher]\nsha256 = \"{}\"\n", "d".repeat(64));
+    ok(std::fs::write(&manifest, pin));
+    let pinned = world.check(&mut host, "guest_launchers");
+    ok(std::fs::write(&manifest, text));
     set_mode(&launcher, 0o666);
     let writable = world.check(&mut host, "guest_launchers");
     ok(std::fs::remove_file(&launcher));
@@ -841,6 +847,8 @@ fn should_fail_when_the_installed_service_lacks_a_launcher() {
     assert_eq!(by_hand, (Verdict::Warn, gone.1.clone()));
     assert_eq!(unread.0, Verdict::Warn, "{}", unread.1);
     assert_eq!(whole.0, Verdict::Ok, "{}", whole.1);
+    assert_eq!(pinned.0, Verdict::Fail, "{}", pinned.1);
+    assert!(pinned.1.contains("Remove `[launcher]`"), "{}", pinned.1);
     for ((verdict, detail), said) in [(writable, "chmod go-w"), (gone, "Install mayfly again")] {
         assert_eq!(verdict, Verdict::Fail, "{detail}");
         let named = [mayflyd.as_path(), launcher.as_path()]

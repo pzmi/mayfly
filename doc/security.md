@@ -175,6 +175,30 @@ Limitations:
   `crates/mayfly-cli/tests/operator.rs::should_warn_without_opening_it_when_a_manifest_is_not_a_regular_file`);
   a FIFO at the `--config` path makes every command that reads it wait too.
 
+### What `mayfly image init` asks of a registry (IMG-01)
+
+The command writes the manifest that chooses the runner, from what a registry says. What it takes from
+there is the image's manifest, by whose SHA-256 the image is pinned, and the VM's configuration, checked
+against that manifest. It never takes the runner's checksum: the operator gives it.
+
+- A tag is what the registry says at that moment. Whoever controls the registry chooses the image, as
+  with any image that is named by its tag; from then on the digest holds.
+- A registry may send the request for the VM's configuration on to another host. One such redirect is
+  followed: HTTPS only, to a host's name, without the registry's token. The name is looked up once; every
+  address it has must be public, and only those are connected to. A proxy would look it up again, so none
+  is used. A second redirect is refused. Size and time are bounded.
+- Nothing of the address is printed: such an address can hold a signature that gives access.
+- A host's name that the registry gives for its tokens is offered for the command line only when it has
+  the form of one.
+
+Pinned by the tests of `crates/mayfly-adapter-tart/src/oci.rs`
+(`should_follow_one_redirect_without_the_token_when_a_blob_is_kept_elsewhere`,
+`should_not_follow_when_a_blob_is_sent_on_twice_or_without_https`,
+`should_name_the_address_when_the_token_or_the_blob_is_at_one_that_is_not_public`,
+`should_follow_a_redirect_only_when_it_stays_on_https_and_names_a_host`,
+`should_give_no_blob_when_it_is_another_or_larger_than_said`) and
+`crates/mayfly-cli/tests/image_init.rs::should_write_nothing_and_say_why_when_the_registry_or_the_image_will_not_do`.
+
 ### Who may have written the launchers for the guests (IMG-01; ADR 0097 decision 8, Proposed)
 
 `mayflyd` puts a program of its own into every base, which starts the runner of every job. It reads
