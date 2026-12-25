@@ -4,8 +4,8 @@
 //!
 //! - `coverage`: `cargo llvm-cov nextest` over the workspace under the `ci` profile, then the
 //!   overall and per-crate floors of `coverage-floor.toml`;
-//! - `changed-lines`: the lines a change adds or edits in `crates/*/src` against the merge base
-//!   must be covered at `changed_line` percent, so a floor that the old code carries cannot
+//! - `changed-lines`: the lines a change adds or edits in `crates/*/src` against the merge base, or
+//!   against the head a push to `main` replaced (`check --pushed-from`), must be covered at `changed_line` percent, so a floor that the old code carries cannot
 //!   hide new code nothing exercises.
 //!
 //! What is measured: every unit, component, contract and integration test of every workspace
@@ -32,7 +32,7 @@ use std::process::Command;
 
 use serde::Deserialize;
 
-use crate::process::{Stage, finish, run_report};
+use crate::process::{Action, Stage, finish, run_report};
 use crate::{repo, test, tools};
 
 /// The floors file, from the repository root.
@@ -76,6 +76,17 @@ pub fn changed_lines_stage() -> Stage {
     Stage::in_process("changed-lines", CHANGED_DISPLAY, run_changed_lines)
         .needs("cargo-llvm-cov")
         .and_needs("cargo-nextest")
+}
+
+/// The `changed-lines` stage of a push to `main` that replaced `before` as its head.
+pub fn pushed_lines_stage(before: &str) -> Stage {
+    let mut stage = changed_lines_stage();
+    stage.action = Action::InProcessWith {
+        display: CHANGED_DISPLAY,
+        run: run_pushed_lines,
+        given: before.to_owned(),
+    };
+    stage
 }
 
 /// The floors in `coverage-floor.toml`.
@@ -388,6 +399,20 @@ fn default_base(root: &Path) -> Result<String, String> {
     Ok(base)
 }
 
+/// The head that a push replaced, when it is a commit below `HEAD`: the push's own commits are then
+/// what changed, as `land` judged them before it pushed. `None`, and so [`default_base`], for an
+/// empty value (no push), all zeros (a new branch), and a commit that is not here or not below `HEAD`
+/// (a forced push). Pinned by
+/// `tests::should_judge_all_of_a_push_when_the_head_it_replaced_is_known`.
+fn pushed_base(root: &Path, before: &str) -> Option<String> {
+    let id = before.len() == 40 && before.bytes().all(|b| b.is_ascii_hexdigit());
+    if !id || git(root, &["merge-base", "--is-ancestor", before, "HEAD"]).is_err() {
+        return None;
+    }
+    let head = git(root, &["rev-parse", "HEAD"]).ok()?;
+    (head.trim() != before).then(|| before.to_owned())
+}
+
 /// The lines changed since `base`, working tree included: tracked changes from `git diff`, and
 /// every line of an untracked file (a new file is all change).
 fn changed_since(root: &Path, base: &str) -> Result<BTreeMap<String, BTreeSet<u32>>, String> {
@@ -590,6 +615,11 @@ fn run_changed_lines() -> i32 {
     changed_lines(None)
 }
 
+/// The `changed-lines` stage body after a push that replaced `before`.
+fn run_pushed_lines(before: &str) -> i32 {
+    changed_lines(pushed_base(&repo::root(), before).as_deref())
+}
+
 /// The changed-line gate against `since`, or the default base.
 fn changed_lines(since: Option<&str>) -> i32 {
     let root = repo::root();
@@ -675,6 +705,39 @@ end_of_record
         std::fs::create_dir(dir.path().join("target")).expect("a directory");
         std::fs::write(dir.path().join(".gitignore"), "/target\n").expect("written");
         dir
+    }
+
+    #[test]
+    fn should_judge_all_of_a_push_when_the_head_it_replaced_is_known() {
+        // given: three commits on `main`, and one beside them that is no part of the push
+        let dir = repository();
+        let run = |args: &[&str]| git(dir.path(), args).expect("git ran").trim().to_owned();
+        let commit = |message: &str| {
+            let by = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+            let what = ["-c", "commit.gpgsign=false", "commit", "--quiet"];
+            let rest = ["--allow-empty", "-m", message];
+            run(&[&by[..], &what[..], &rest[..]].concat());
+            run(&["rev-parse", "HEAD"])
+        };
+        run(&["checkout", "--quiet", "-b", "main"]);
+        let replaced = commit("before the push");
+        run(&["checkout", "--quiet", "-b", "beside"]);
+        let beside = commit("replaced by force");
+        run(&["checkout", "--quiet", "main"]);
+        let first = commit("pushed first");
+        run(&["add", ".gitignore"]);
+        let last = commit("pushed last");
+
+        // when
+        let base = |before: &str| pushed_base(dir.path(), before);
+        let zeros = "0".repeat(40);
+        let absent = "1".repeat(40);
+        let unknown = ["", &zeros, &absent, &beside, &last, "main", "--all"].map(base);
+
+        // then: not only the last commit, which is what the merge base of a pushed `main` leaves
+        assert_eq!(base(&replaced), Some(replaced));
+        assert_eq!(unknown, [const { None }; 7]);
+        assert_eq!(default_base(dir.path()), Ok(first));
     }
 
     #[test]

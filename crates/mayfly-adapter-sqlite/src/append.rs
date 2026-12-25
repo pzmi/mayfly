@@ -945,6 +945,20 @@ mod tests {
         serde_json::json!({"median_us": at(50), "p99_us": at(99)})
     }
 
+    #[test]
+    fn should_give_the_middle_and_the_ninety_ninth_when_a_cost_is_summed_up() {
+        // given
+        let took = |count| (1..=count).rev().map(Duration::from_micros).collect();
+
+        // when
+        let costs = [200, 3, 1].map(|count| cost(took(count)));
+
+        // then
+        let expected = [(100, 198), (2, 3), (1, 1)]
+            .map(|(median, p99)| serde_json::json!({"median_us": median, "p99_us": p99}));
+        assert_eq!(costs, expected);
+    }
+
     /// It asserts no time. With `MAYFLY_HW01_JOURNAL_DIR` set, as `cargo xtask hw01 host` sets it, it
     /// makes enough commits in that folder to say what one costs, and prints that.
     #[test]
@@ -979,15 +993,21 @@ mod tests {
             }
         }
 
+        let counts = (on.len(), off.len());
+        let measured = serde_json::json!({
+            "build": if cfg!(debug_assertions) { "debug" } else { "release" },
+            "commits_each": on.len(),
+            "full_flushes_on": cost(on),
+            "full_flushes_off": cost(off),
+        });
+
         // then
-        assert_eq!((on.len(), off.len()), (rounds * commits, rounds * commits));
+        assert_eq!(counts, (rounds * commits, rounds * commits));
+        for setting in ["full_flushes_on", "full_flushes_off"] {
+            let [median, p99] = ["median_us", "p99_us"].map(|key| measured[setting][key].as_u64());
+            assert!(median.is_some() && median <= p99, "{measured}");
+        }
         if asked.is_some() {
-            let measured = serde_json::json!({
-                "build": if cfg!(debug_assertions) { "debug" } else { "release" },
-                "commits_each": on.len(),
-                "full_flushes_on": cost(on),
-                "full_flushes_off": cost(off),
-            });
             println!("hw01-case journal-commit-cost pass {measured}");
         }
     }

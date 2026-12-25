@@ -275,7 +275,10 @@ jobs:
           hit: ${{ steps.rust.outputs.cache-hit }}
 
   # Line coverage of the whole nextest run against `coverage-floor.toml`, then the changed lines
-  # against the merge base. Full history, so the merge base with `origin/main` exists. It
+  # against the merge base. Full history, so the merge base with `origin/main` exists. After a push
+  # to `main` the merge base is the pushed commit itself, and only the last of the commits pushed
+  # together would be judged: the lines are then compared with the head the push replaced, the same
+  # range `land` judged before it pushed. It
   # installs the scanners because xtask's fixture tests run them under instrumentation.
   coverage:
     name: Coverage
@@ -298,7 +301,10 @@ jobs:
         uses: ./.github/actions/install-scanners
 
       - name: Coverage and changed lines
-        run: cargo xtask check --only coverage,changed-lines
+        env:
+          # empty on a pull request, whose `before` is only its own last head
+          PUSHED_FROM: ${{ github.event_name == 'push' && github.event.before || '' }}
+        run: cargo xtask check --only coverage,changed-lines --pushed-from "$PUSHED_FROM"
 
       - name: Save caches (main only)
         uses: ./.github/actions/save-rust-cache

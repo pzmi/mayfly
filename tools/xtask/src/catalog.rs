@@ -468,7 +468,9 @@ mod tests {
                         .chain(args.iter().map(String::as_str))
                         .collect::<Vec<_>>()
                         .join(" "),
-                    Action::InProcess { display, .. } => (*display).to_owned(),
+                    Action::InProcess { display, .. } | Action::InProcessWith { display, .. } => {
+                        (*display).to_owned()
+                    }
                 };
                 let listed = find(stage.name).map(|c| c.command);
                 (listed != Some(shown.as_str())).then_some((stage.name, listed, shown))

@@ -162,10 +162,22 @@ fn select(all: Vec<Stage>, only: &[String]) -> Result<Vec<Stage>, String> {
         .collect())
 }
 
+/// Every stage, `changed-lines` as it is after a push that replaced `pushed_from`, if there was one.
+fn stages_after(pushed_from: Option<&str>) -> Vec<Stage> {
+    let mut stages = stages();
+    if let Some(before) = pushed_from {
+        for stage in stages.iter_mut().filter(|s| s.name == "changed-lines") {
+            *stage = coverage::pushed_lines_stage(before);
+        }
+    }
+    stages
+}
+
 /// Runs `check` (or the stages named by `--only`), prints the stage table and returns the
-/// exit code: 2 for an unknown stage name.
-pub fn run(only: &[String]) -> i32 {
-    match select(stages(), only) {
+/// exit code: 2 for an unknown stage name. After a push that replaced the head `pushed_from`,
+/// `changed-lines` judges what was pushed.
+pub fn run(only: &[String], pushed_from: Option<&str>) -> i32 {
+    match select(stages_after(pushed_from), only) {
         Ok(stages) => finish(&run_report(&stages, &tools::require)),
         Err(err) => {
             eprintln!("xtask: {err}");
@@ -291,7 +303,7 @@ mod tests {
         let only = ["nope".to_owned()];
 
         // when
-        let code = run(&only);
+        let code = run(&only, None);
 
         // then
         assert_eq!(code, 2);
@@ -309,10 +321,44 @@ mod tests {
         let cli = Cli::try_parse_from(args).unwrap();
 
         // then
-        let Command::Check { only } = cli.command else {
+        let Command::Check { only, .. } = cli.command else {
             panic!("not check")
         };
         assert_eq!(only, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn should_give_changed_lines_the_replaced_head_when_a_push_is_checked() {
+        use crate::cli::{Cli, Command};
+        use crate::process::Action;
+        use clap::Parser;
+
+        // given: as `ci.yml` calls it
+        let args = [
+            "xtask",
+            "check",
+            "--only",
+            "coverage",
+            "--pushed-from",
+            "abc",
+        ];
+        let cli = Cli::try_parse_from(args).unwrap();
+        let Command::Check { pushed_from, .. } = cli.command else {
+            panic!("not check")
+        };
+
+        // when
+        let stages = stages_after(pushed_from.as_deref());
+
+        // then
+        let given: Vec<_> = stages
+            .iter()
+            .filter_map(|stage| match &stage.action {
+                Action::InProcessWith { given, .. } => Some((stage.name, given.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(given, [("changed-lines", "abc")]);
     }
 
     type JobMap = BTreeMap<String, Vec<String>>;
@@ -472,6 +518,8 @@ fi
                 }
                 for line in run.lines() {
                     if let Some(args) = line.split("cargo xtask check --only ").nth(1) {
+                        // `--pushed-from` says what one of them compares with, not which run
+                        let args = args.split(" --pushed-from ").next().unwrap_or_default();
                         // `--only a,b` and `--only a --only b` both name stages
                         let args = args.replace("--only ", "");
                         stages.extend(

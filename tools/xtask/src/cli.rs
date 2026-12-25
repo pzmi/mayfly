@@ -113,6 +113,10 @@ pub enum Command {
         /// unknown name exits 2 and lists the stage names.
         #[arg(long, value_name = "STAGE", action = clap::ArgAction::Append, value_delimiter = ',')]
         only: Vec<String>,
+        /// The head a push to `main` replaced, for `changed-lines` to compare with (CI). Ignored when
+        /// it is empty, all zeros or no commit below `HEAD`.
+        #[arg(long, value_name = "SHA")]
+        pushed_from: Option<String>,
     },
     /// Print the check catalog as JSON.
     ListChecks,

@@ -40,6 +40,15 @@ pub enum Action {
         /// The function.
         run: fn() -> i32,
     },
+    /// The same, for a function that takes what the command line gave it.
+    InProcessWith {
+        /// The equivalent command line, for the progress line.
+        display: &'static str,
+        /// The function.
+        run: fn(&str) -> i32,
+        /// What it is given.
+        given: String,
+    },
 }
 
 impl Stage {
@@ -148,6 +157,14 @@ impl Stage {
                     }
                     _ => code,
                 }
+            }
+            Action::InProcessWith {
+                display,
+                run,
+                given,
+            } => {
+                eprintln!("xtask: stage {}: {display}", self.name);
+                run(given)
             }
             Action::InProcess { display, run } => {
                 eprintln!("xtask: stage {}: {display}", self.name);

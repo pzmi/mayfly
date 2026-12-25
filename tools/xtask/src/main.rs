@@ -57,7 +57,7 @@ fn main() -> ExitCode {
             only,
             real_tart_home,
         } => test::run(only.as_deref(), real_tart_home.as_deref()),
-        Command::Check { only } => check::run(only),
+        Command::Check { only, pushed_from } => check::run(only, pushed_from.as_deref()),
         Command::Coverage { changed_since } => coverage::command(changed_since.as_deref()),
         Command::Security => security::run(),
         Command::Fmt => run_fmt(),

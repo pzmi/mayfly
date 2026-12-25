@@ -875,6 +875,7 @@ steers the build (`CLIPPY_CONF_DIR`, `RUSTC_WRAPPER`, `RUSTFLAGS` other than `-D
 | `cargo xtask quick` | fmt-check, architecture, clippy, unit tests: the inner loop | FND-02 |
 | `cargo xtask check` | the full blocking gate; runs every `in_check` stage, prints a stage table, never downgrades a failure | FND-02 |
 | `cargo xtask check --only <a,b>` | named stages in gate order through the same code; unknown name exits 2 listing valid ones | FND-02 |
+| `cargo xtask check --pushed-from <sha>` | CI after a push to `main`: `changed-lines` compares with the head the push replaced, the range `land` judged; an empty, all-zero or unknown one changes nothing | FND-05F |
 | `cargo xtask architecture` | policy, semantic rules, negative and positive fixtures, catalog completeness | FND-02 |
 | `cargo xtask list-checks` | the catalog as JSON: stage, level, command, owning task, `in_check`, plus one row per ARCH rule | FND-02 |
 | `cargo xtask doctor [--json] [--all]` | every pinned tool a `check` stage needs (`--all`: every pinned tool): found, missing, wrong | FND-02, FND-06 |
