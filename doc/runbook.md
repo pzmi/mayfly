@@ -55,16 +55,19 @@ privacy grant can heal that), is retried every 30 s. That is how this release re
 can look like a root-owned folder until the volume is mounted, and that stays stopped.
 
 **Another configuration or program** (after moving either): run
-`mayfly --config <config> service install --replace`. The new `mayflyd` adopts the running VMs. If `state_dir` or `tart_home` change, also by
-an edit of the same file, the command is refused while the old daemon has VMs
-or cannot be asked: drain it first with the command the refusal prints,
-`mayfly --socket '<its socket>' host drain`. For `state_dir` there is also `--leave-vms`; for a
-`tart_home` that is still there there is not (see "Moving the Tart folder"). After an install that was
+`mayfly --config <config> service install --replace`. The new `mayflyd` adopts the running VMs. A
+changed `tart_home` needs no drain while the old folder is there (see "Moving the Tart folder").
+If `state_dir` changes, also by an edit of the same file, the command is refused while the old
+daemon has VMs, is building or deleting a base, or cannot be asked, or its record of bases does not
+read: drain it first with the command the refusal prints,
+`mayfly --socket '<its socket>' host drain`, or pass `--leave-vms`. After an install that was
 cut short, two places are on record and, with no daemon answering in either, each refusal names
 the other: `--leave-vms` ends that, and leaves whatever VMs run there unmanaged.
 
 **After editing `tart_home`** `mayflyd` starts in the new folder and keeps managing what is left
-in the old one: see "Moving the Tart folder" below.
+in the old one: see "Moving the Tart folder" below. The one refusal is a base left half built by a
+build that did not record its folder: put the old value back, `launchctl kickstart -k
+gui/$(id -u)/io.github.pzmi.mayfly`, wait until `mayfly status` answers, and edit again.
 
 **After editing `state_dir`** run that command before anything restarts
 `mayflyd`. The plist names the places it was installed for, and a `mayflyd` started by the
@@ -137,14 +140,15 @@ base is kept, for a move back. `mayfly status` and `mayfly vm list` say which fo
      should_delete_a_half_built_base_when_its_record_is_set_aside. No test runs a
      move under launchd, and no test clones from a base after a move back. -->
 
-**Draining first**, which `service install --replace` still asks for while the old folder is
-there (`--leave-vms` is not needed: the history of places keeps the old folder listed, and its
-VMs managed):
+**`service install --replace` needs no drain either** when `tart_home` is all that moves: running
+jobs go on, and the new `mayflyd` manages what is in the old folder, a base still being built
+included. It refuses when the old folder is there and does not read, or another folder is at its
+path: fix what it names, or put `tart_home` back.
 
-- `mayfly host drain`, then wait until `mayfly vm list` is empty. Resolve quarantined VMs with
-  `mayfly quarantine resolve <attempt> --delete|--release`, not `--keep`: a kept one stays listed.
-- `TART_HOME='<old>' tart list` shows nothing running. A base still being built is not in
-  `mayfly vm list`: `--replace` refuses while one of the installed folder is, so wait for it.
+<!-- Pinned by crates/mayfly-composition/tests/service.rs
+     should_replace_without_a_drain_when_the_former_tart_folder_is_there,
+     should_refuse_the_replacement_when_the_former_tart_folder_does_not_read and
+     should_refuse_the_replacement_when_another_folder_took_the_former_ones_path. -->
 
 A record of the bases is kept for each folder that a service has run in (the file `mayfly-home-id`
 in it): the one in use in `<state_dir>/images/bases.json`, the others beside it in

@@ -506,65 +506,6 @@ fn should_leave_the_daemon_running_when_the_floor_does_not_read() {
 }
 
 #[test]
-fn should_refuse_to_move_the_tart_home_when_a_base_is_being_built() {
-    // given: the old folder there, a base in its first boot, the floor copied
-    let mut world = World::new();
-    let mut launchd = Fake::default();
-    let new = installed_then_moved(&mut world, &mut launchd);
-    let old = world.state().join("tart");
-    ok(std::fs::create_dir(&old));
-    set_mode(&old, 0o700);
-    record_a_base(&world, "customizing");
-    write(
-        &new.join("mayfly-epoch-floor.json"),
-        r#"{"v":1,"epoch":1}"#,
-        0o600,
-    );
-
-    // when
-    let refused = world.install(&mut launchd);
-
-    // then
-    assert!(
-        matches!(refused, Err(ServiceError::BaseBeingBuilt { .. })),
-        "{refused:?}"
-    );
-    assert_eq!(launchd.calls, ["bootstrap"]);
-}
-
-#[test]
-fn should_move_the_tart_home_when_the_base_being_built_is_another_folders() {
-    // given: the record in use names a folder that is not the installed one
-    let mut world = World::new();
-    let mut launchd = Fake::default();
-    let new = installed_then_moved(&mut world, &mut launchd);
-    let old = world.state().join("tart");
-    ok(std::fs::create_dir(&old));
-    set_mode(&old, 0o700);
-    write(&old.join("mayfly-home-id"), &"a".repeat(32), 0o600);
-    record_a_base(&world, "customizing");
-    let record = world.state().join("images").join("bases.json");
-    let registry = ok(std::fs::read_to_string(&record));
-    let of_other = format!(r#"{{"v":1,"home":"{}","#, "b".repeat(32));
-    write(
-        &record,
-        &registry.replacen(r#"{"v":1,"#, &of_other, 1),
-        0o600,
-    );
-    write(
-        &new.join("mayfly-epoch-floor.json"),
-        r#"{"v":1,"epoch":1}"#,
-        0o600,
-    );
-
-    // when
-    let done = world.install(&mut launchd);
-
-    // then
-    assert!(done.is_ok(), "{done:?}");
-}
-
-#[test]
 fn should_install_for_a_renamed_tart_home_when_the_service_was_uninstalled_first() {
     // given: installed, one base and its floor, then uninstalled while the daemon could say it
     // has no VM, and the folder renamed
@@ -1951,6 +1892,75 @@ impl Move {
 }
 
 #[test]
+fn should_refuse_to_move_the_state_directory_when_a_base_is_being_built() {
+    // given: the daemon there has no VM and a base in its first boot, in the record in use or
+    // in one set aside for another folder
+    for (record, state) in [
+        ("bases.json", "customizing"),
+        ("bases.0000000000000000000000000000000a.json", "customizing"),
+        ("bases.json", "retiring"),
+    ] {
+        let mut case = Move::new();
+        let tart = case.world.state().join("tart");
+        ok(std::fs::create_dir(&tart));
+        set_mode(&tart, 0o700);
+        record_a_base(&case.world, state);
+        let images = case.world.state().join("images");
+        ok(std::fs::rename(
+            images.join("bases.json"),
+            images.join(record),
+        ));
+
+        // when
+        let refused = case.world.install(&mut case.launchd);
+        case.world.request.leave_vms = true;
+        let forced = case.world.install(&mut case.launchd);
+
+        // then
+        assert!(
+            matches!(refused, Err(ServiceError::BaseBeingBuilt { .. })),
+            "{record} {state}: {refused:?}"
+        );
+        assert_eq!(ok(forced), Installed::Replaced);
+    }
+}
+
+#[test]
+fn should_refuse_to_move_the_state_directory_when_a_base_record_does_not_read() {
+    // given: the record in use or one set aside does not parse, or its directory is a file
+    for damaged in [
+        Some("bases.json"),
+        Some("bases.0000000000000000000000000000000a.json"),
+        None,
+    ] {
+        let mut case = Move::new();
+        let tart = case.world.state().join("tart");
+        ok(std::fs::create_dir(&tart));
+        set_mode(&tart, 0o700);
+        let images = case.world.state().join("images");
+        if let Some(name) = damaged {
+            ok(std::fs::create_dir(&images));
+            set_mode(&images, 0o700);
+            write(&images.join(name), "not a record", 0o600);
+        } else {
+            write(&images, "", 0o600);
+        }
+
+        // when
+        let refused = case.world.install(&mut case.launchd);
+        case.world.request.leave_vms = true;
+        let forced = case.world.install(&mut case.launchd);
+
+        // then
+        assert!(
+            matches!(refused, Err(ServiceError::BaseRecordUnread { .. })),
+            "{damaged:?}: {refused:?}"
+        );
+        assert_eq!(ok(forced), Installed::Replaced);
+    }
+}
+
+#[test]
 fn should_change_nothing_when_the_record_cannot_be_written() {
     // given: row 1
     let mut case = Move::new();
@@ -2225,7 +2235,7 @@ fn should_treat_an_edited_tart_home_as_a_replacement_when_the_state_directory_st
     // when
     let refused = world.install(&mut launchd);
 
-    // then
+    // then: the folder it had was never made, so nothing says it can be managed
     assert!(
         matches!(refused, Err(ServiceError::VmsRunning { count: 1, .. })),
         "{refused:?}"
@@ -2233,52 +2243,164 @@ fn should_treat_an_edited_tart_home_as_a_replacement_when_the_state_directory_st
     assert_eq!(launchd.calls, ["bootstrap"]);
 }
 
+/// Installed and used in the folder returned, then `tart_home` edited to a new private one.
+fn used_then_moved(world: &mut World, launchd: &mut Fake) -> (PathBuf, PathBuf) {
+    let old = installed_and_used(world, launchd);
+    let new = world.dir.path().join("tart-new");
+    ok(std::fs::create_dir(&new));
+    set_mode(&new, 0o700);
+    configure_tart_home(world, &new);
+    (old, new)
+}
+
+/// The `TART_HOME`s the history of places lists.
+fn listed_homes(world: &World) -> Vec<PathBuf> {
+    let history = ok(places::read(&world.request.home, world.request.uid));
+    history
+        .into_iter()
+        .flat_map(|history| history.places)
+        .map(|used| used.tart_home)
+        .collect()
+}
+
 #[test]
-fn should_name_no_way_to_leave_vms_when_the_former_tart_folder_is_there() {
-    // given: installed and used, then `tart_home` edited to a new folder
+fn should_replace_without_a_drain_when_the_former_tart_folder_is_there() {
+    // given: a daemon with a job running, one that does not answer, and a base half built
+    for vms in [Ok(2), Err("no answer".to_owned())] {
+        let mut world = World::new();
+        let mut launchd = Fake::default();
+        let (old, _new) = used_then_moved(&mut world, &mut launchd);
+        record_a_base(&world, "customizing");
+        let record = world.state().join("images").join("bases.json");
+        let id = ok(std::fs::read_to_string(old.join("mayfly-home-id")));
+        let of_old = format!(r#"{{"v":1,"home":"{}","#, id.trim_end());
+        let registry = ok(std::fs::read_to_string(&record));
+        write(&record, &registry.replacen(r#"{"v":1,"#, &of_old, 1), 0o600);
+        world.vms = vms;
+
+        // when
+        let replaced = world.install(&mut launchd);
+
+        // then: replaced, the former folder listed for the new daemon
+        assert_eq!(ok(replaced), Installed::Replaced);
+        assert!(listed_homes(&world).contains(&old));
+    }
+}
+
+#[test]
+fn should_list_the_former_folder_when_its_replacement_finds_it_unrecorded() {
+    // given: a folder the daemon with VMs never noted
     let mut world = World::new();
     let mut launchd = Fake::default();
-    let old = installed_and_used(&mut world, &mut launchd);
+    ok(world.install(&mut launchd));
+    let old = world.state().join("tart");
+    ok(std::fs::create_dir(&old));
+    set_mode(&old, 0o700);
     let new = world.dir.path().join("tart-new");
     ok(std::fs::create_dir(&new));
     set_mode(&new, 0o700);
     configure_tart_home(&world, &new);
-    world.request.replace = true;
+    (world.request.replace, world.vms) = (true, Ok(1));
 
-    // when: a replacement asked while VMs run, then while the daemon does not answer
-    world.vms = Ok(2);
-    let running = world
-        .install(&mut launchd)
-        .expect_err("refused")
-        .to_string();
-    world.vms = Err("no answer".to_owned());
-    let silent = world
-        .install(&mut launchd)
-        .expect_err("refused")
-        .to_string();
+    // when
+    let replaced = world.install(&mut launchd);
 
-    // then: drain or a plain restart, and no word of leaving them
-    for said in [&running, &silent] {
-        assert!(said.contains(&old.display().to_string()), "{said}");
-        assert!(said.contains("host drain"), "{said}");
-        assert!(said.contains("launchctl kickstart -k"), "{said}");
-        assert!(!said.contains("leave-vms"), "{said}");
-    }
-    assert!(running.contains("2 VM(s)"), "{running}");
+    // then
+    assert_eq!(ok(replaced), Installed::Replaced);
+    assert!(listed_homes(&world).contains(&old));
+    assert!(old.join("mayfly-home-id").exists());
+}
 
-    // when: asked with another configuration than the installed one
-    let other = world.request.config.with_file_name("other.toml");
-    ok(std::fs::copy(&world.request.config, &other));
-    set_mode(&other, 0o600);
-    world.request.config = other;
-    let elsewhere = world
-        .install(&mut launchd)
-        .expect_err("refused")
-        .to_string();
+#[test]
+fn should_refuse_the_replacement_when_an_unfinished_base_names_no_folder() {
+    // given: no VM, and a base half built in a record that does not say its folder, as one of a
+    // build that kept no history
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let (old, new) = used_then_moved(&mut world, &mut launchd);
+    let floor = "mayfly-epoch-floor.json";
+    ok(std::fs::copy(old.join(floor), new.join(floor)));
+    record_a_base(&world, "customizing");
+    let history = places::history_path(&world.request.home);
+    let before = std::fs::read(&history).ok();
+    world.vms = Ok(0);
 
-    // then: a restart would read the old one, so none is named
-    assert!(elsewhere.contains("host drain"), "{elsewhere}");
-    assert!(!elsewhere.contains("launchctl kickstart -k"), "{elsewhere}");
+    // when
+    let refused = world.install(&mut launchd);
+
+    // then: refused, saying to start on the old folder first, and nothing written
+    let said = refused.expect_err("refused").to_string();
+    assert!(said.contains("Start the service once"), "{said}");
+    assert!(said.contains(&old.display().to_string()), "{said}");
+    assert_eq!(std::fs::read(&history).ok(), before);
+    assert_eq!(launchd.calls, ["bootstrap"]);
+}
+
+#[test]
+fn should_refuse_the_replacement_when_the_former_folders_vms_is_a_dangling_link() {
+    // given: `vms` of the former folder links to a disk that is not there, and no VM is known
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let (old, _new) = used_then_moved(&mut world, &mut launchd);
+    let _removed = std::fs::remove_dir_all(old.join("vms"));
+    ok(std::os::unix::fs::symlink(
+        world.dir.path().join("gone"),
+        old.join("vms"),
+    ));
+    world.vms = Ok(0);
+
+    // when
+    let refused = world.install(&mut launchd);
+
+    // then
+    assert!(
+        matches!(refused, Err(ServiceError::FormerFolderLost { .. })),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn should_refuse_the_replacement_when_the_former_tart_folder_does_not_read() {
+    // given: `vms` of the former folder is not a directory
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let (old, _new) = used_then_moved(&mut world, &mut launchd);
+    ok(std::fs::remove_dir_all(old.join("vms")));
+    write(&old.join("vms"), "", 0o600);
+    world.vms = Ok(1);
+
+    // when
+    let refused = world.install(&mut launchd);
+
+    // then
+    let said = refused.expect_err("refused").to_string();
+    assert!(
+        said.contains(&old.join("vms").display().to_string()),
+        "{said}"
+    );
+    assert!(said.contains("install again"), "{said}");
+    assert!(!said.contains("leave-vms"), "{said}");
+    assert_eq!(launchd.calls, ["bootstrap"]);
+}
+
+#[test]
+fn should_refuse_the_replacement_when_another_folder_took_the_former_ones_path() {
+    // given: the former folder's id is not the one recorded
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let (old, _new) = used_then_moved(&mut world, &mut launchd);
+    write(&old.join("mayfly-home-id"), &"a".repeat(32), 0o600);
+    world.vms = Ok(1);
+
+    // when
+    let refused = world.install(&mut launchd);
+
+    // then
+    assert!(
+        matches!(refused, Err(ServiceError::FormerFolderLost { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(launchd.calls, ["bootstrap"]);
 }
 
 #[test]

@@ -212,16 +212,28 @@ disk at the start still only warns, but no longer because nothing depends on the
   `should_enter_no_session_when_the_mark_cannot_be_written`,
   `should_start_in_safe_mode_when_a_former_folder_is_ahead` and
   `should_end_the_session_when_a_former_folder_comes_back_ahead_of_it`.
+- **A replacement that moves `TART_HOME` needs no drain.** It amends decision 5 for a change of
+  `TART_HOME` alone: with VMs running there, or a daemon that cannot be asked, `install
+  --replace` goes through when the former folder is there and reads, and the history of places
+  lists it under the id it holds (the install notes it if no run did). Running jobs go on, and
+  the new daemon manages what is in that folder, a half-built base included. It is refused when
+  the folder does not read or another folder took its path. A folder that is gone keeps decision
+  5's refusal. A change of the state directory is refused as before for VMs, and also while the
+  daemon there is building a base, which only its own records name
+  (`should_refuse_to_move_the_state_directory_when_a_base_is_being_built`); `--leave-vms` leaves
+  both. Pinned by
+  `tests/service.rs::should_replace_without_a_drain_when_the_former_tart_folder_is_there`,
+  `should_list_the_former_folder_when_its_replacement_finds_it_unrecorded`,
+  `should_refuse_the_replacement_when_the_former_tart_folder_does_not_read` and
+  `should_refuse_the_replacement_when_another_folder_took_the_former_ones_path`.
 - **An edited `tart_home` starts.** A home with no floor file is refused only when this host holds
   something of mayfly's in it: a record of bases that names it or no home, or the history's floor
   for that very path. With no floor in the history at all (a lost history, or a host that only an earlier
   version ran from a terminal),
   any recorded base refuses, another home's too. A service run with another `tart_home` than it
-  was installed for starts; `--installed-state-dir` alone still refuses. `service install
-  --replace` still asks the daemon of the old home for its VMs, and while the old folder reads it
-  names the drain and a restart, not `--leave-vms`; a replacement that needs no drain is planned
-  (OPS-01C). Pinned by
-  `crates/mayfly-composition/tests/service.rs::should_name_no_way_to_leave_vms_when_the_former_tart_folder_is_there`,
+  was installed for starts; `--installed-state-dir` alone still refuses. A
+  `service install --replace` that changes only `TART_HOME` needs no drain (next bullet). Pinned
+  by
   `crates/mayfly-composition/tests/daemon.rs::should_start_in_an_empty_folder_when_another_folders_record_has_bases`,
   `should_refuse_a_former_folder_without_its_floor_when_its_own_record_has_bases`,
   `should_refuse_a_folder_that_held_a_floor_when_it_is_empty_and_lost_its_floor` and

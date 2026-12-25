@@ -5461,7 +5461,7 @@ Eight commits, each safe alone:
    Several old homes at once (the model has one) are tested here: each is drained on its own.
    Commit 6b also: a base being built (`mfb-*` running) in a former folder is looked after, or
    the edit is refused while one runs; bases there that are not `Ready` are settled or retired;
-   "drained" covers bases; `none_being_built` names the folder of the record it reads; and `vm
+   `none_being_built` names the folder of the record it reads; and `vm
    list` and `status` say which folder a VM is in. Done: former folders'
    bases are settled there, `none_being_built` reads only the installed folder's record, and both
    views say the folder. Open: "drained" still covers no base, and `install --replace` still asks
@@ -5473,7 +5473,10 @@ Eight commits, each safe alone:
    folder reads. Before this item is done it goes through without a drain when the old folder
    reads, since the new run manages both; it asks the old daemon only what stopping it safely
    takes. Tests with a job running in the old folder: the job ends as usual, its VM is deleted and
-   the new folder takes new jobs.
+   the new folder takes new jobs. Done: the replacement goes through; `BaseBeingBuilt` stays
+   only for a `state_dir` move, which also refuses a base being deleted and a record that does
+   not read, and a `tart_home` move refuses an unfinished base in a record that names no
+   folder (the orchestrator's choices, not the owner's).
    **From the runbook's move (commit 4's procedures), decide here:** an old home recorded by this
    build whose folder was deleted on the runbook's advice can never be listed, so it must not keep
    admission closed (no release has shipped either way); and the refusals a move meets today,

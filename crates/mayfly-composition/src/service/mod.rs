@@ -31,7 +31,7 @@ use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
-use mayfly_adapter_tart::bases::BaseState;
+use mayfly_adapter_tart::bases::{BaseState, Record as BasesRecord};
 use mayfly_adapter_tart::verify::{check_path, check_private};
 use mayfly_adapter_tart::{BaseRecords, FloorFile, FloorUnreadable};
 use mayfly_domain::SecretRef;
@@ -323,13 +323,37 @@ pub enum ServiceError {
     },
     /// The floor at the configured `tart_home` does not read: `mayflyd` would not start.
     FloorUnreadable(FloorUnreadable),
-    /// A base was being built in the `tart_home` installed now, which the move would leave
-    /// running.
+    /// A replacement moves `state_dir` while a base is being built or deleted by the daemon
+    /// there: the next one has no record of it, and would leave its VM running.
     BaseBeingBuilt {
         /// The base.
         name: String,
-        /// The `tart_home` installed now.
-        home: PathBuf,
+        /// The places of the daemon that builds it.
+        at: Box<Whereabouts>,
+    },
+    /// A replacement moves `state_dir`, and the record of bases of the daemon there does not
+    /// read, so it cannot be said that none is being built or deleted.
+    BaseRecordUnread {
+        /// The record, or the directory that does not list.
+        record: PathBuf,
+        /// The places of the daemon whose record it is.
+        at: Box<Whereabouts>,
+    },
+    /// A replacement moves `tart_home` while a base is unfinished in a record that does not say
+    /// which folder it is in: a daemon on the new folder would look for it there and forget it.
+    UnnamedBaseUnfinished {
+        /// The base.
+        name: String,
+        /// The `tart_home` installed.
+        old: PathBuf,
+    },
+    /// The history of places could not be written for the former folder, after every check had
+    /// passed; the running service is as it was.
+    FormerFolderNotListed {
+        /// The `tart_home` installed.
+        old: PathBuf,
+        /// Why.
+        why: String,
     },
     /// `tart_home` names a folder with the id of the one in use that is not it, or cannot be
     /// told to be it.
@@ -350,19 +374,16 @@ pub enum ServiceError {
         /// The configuration it was installed with.
         config: PathBuf,
     },
-    /// A replacement that would move `tart_home` was refused for the VMs of the daemon there,
-    /// while the folder it had still reads: it is not to be left behind. Pinned by
-    /// `tests/service.rs::should_name_no_way_to_leave_vms_when_the_former_tart_folder_is_there`.
-    FormerFolderInUse {
-        /// The refusal: VMs running, or a daemon that could not be asked.
-        refused: Box<ServiceError>,
+    /// A replacement that moves `tart_home` while the former folder is there, and `mayflyd`
+    /// could not go on managing what is in it: it does not read, or the history of places lists
+    /// another folder at its path. Pinned by
+    /// `tests/service.rs::should_refuse_the_replacement_when_the_former_tart_folder_does_not_read`
+    /// and `should_refuse_the_replacement_when_another_folder_took_the_former_ones_path`.
+    FormerFolderLost {
         /// The `tart_home` installed.
         old: PathBuf,
-        /// The operator socket of the daemon there.
-        socket: PathBuf,
-        /// The configuration asked for is the installed one, so a restart of the service reads
-        /// it and starts in the new folder.
-        restarts: bool,
+        /// What keeps it from being managed.
+        why: String,
     },
     /// Another `service` command is at work for this user.
     Busy,
@@ -492,34 +513,11 @@ impl std::fmt::Display for ServiceError {
                 trusted_file::shell_quoted(&at.socket),
                 state = at.state_dir.display(),
             ),
-            Self::FormerFolderInUse {
-                refused,
-                old,
-                socket,
-                restarts,
-            } => {
-                let socket = trusted_file::shell_quoted(socket);
-                match refused.as_ref() {
-                    Self::VmsRunning { count, .. } => {
-                        write!(f, "{count} VM(s) may be running")?;
-                    }
-                    Self::VmsUnknown { why, .. } => {
-                        write!(f, "mayflyd could not be asked about its VMs ({why})")?;
-                    }
-                    other => write!(f, "{other}")?,
-                }
-                write!(f, ", and `tart_home` changes from {}, which is still there", old.display())?;
-                if *restarts {
-                    write!(
-                        f,
-                        ": `launchctl kickstart -k gui/$(id -u)/{LABEL}` starts mayflyd in the new folder, and it goes on managing what is in the old one"
-                    )?;
-                }
-                write!(
-                    f,
-                    ". To install again, first run `mayfly --socket {socket} host drain` and wait until `mayfly --socket {socket} vm list` is empty; resolve a quarantined VM with `mayfly --socket {socket} quarantine resolve <attempt> --delete|--release`. Nothing was changed"
-                )
-            }
+            Self::FormerFolderLost { old, why } => write!(
+                f,
+                "`tart_home` changes from {}, and mayfly could not go on managing what is in that folder: {why}. Fix that, then install again, or put `tart_home` back. Nothing was changed",
+                old.display()
+            ),
             Self::Busy => f.write_str(
                 "another `mayfly service` command is at work for this user: wait for it to end",
             ),
@@ -573,10 +571,27 @@ impl std::fmt::Display for ServiceError {
                 ))
             ),
             Self::FloorUnreadable(e) => write!(f, "{e}. Nothing was changed"),
-            Self::BaseBeingBuilt { name, home } => write!(
+            Self::BaseBeingBuilt { name, at } => write!(
                 f,
-                "the base {name} is being built in {}, and its VM may run: wait until `TART_HOME='<that folder>' tart list` shows nothing running and mayfly has finished the base, then install. If mayflyd is not running, put `tart_home` back and start it: it settles the base. Nothing was changed",
-                home.display()
+                "the base {name} is being built or deleted by the mayflyd of state_dir {}, and its VM may run; a mayflyd with another state_dir has no record of it and would leave it. Wait until `TART_HOME={} tart list` shows nothing running and the base is finished, then install. If mayflyd is not running, put state_dir back and start it: it settles the base. --leave-vms goes on and leaves it. Nothing was changed",
+                at.state_dir.display(),
+                trusted_file::shell_quoted(&at.tart_home),
+            ),
+            Self::BaseRecordUnread { record, at } => write!(
+                f,
+                "{} does not read, so it cannot be said that the mayflyd of state_dir {} has no base being built or deleted, and a mayflyd with another state_dir would leave one. Make it readable (\"the image listing keeps failing\" in the runbook), or put state_dir back. --leave-vms goes on and leaves what is there. Nothing was changed",
+                record.display(),
+                at.state_dir.display(),
+            ),
+            Self::UnnamedBaseUnfinished { name, old } => write!(
+                f,
+                "the base {name} is unfinished, in a record that does not say which Tart folder it is in, so a mayflyd on another tart_home would forget it and leave its VM. Start the service once on the old folder first: put `tart_home` back to {}, run `launchctl kickstart -k gui/$(id -u)/{LABEL}`, wait until `mayfly status` answers, then edit `tart_home` again. --leave-vms goes on and leaves it. Nothing was changed",
+                old.display()
+            ),
+            Self::FormerFolderNotListed { old, why } => write!(
+                f,
+                "the former `tart_home` {} could not be listed in the history of places: {why}. Fix that, then install again. The running service was not touched",
+                old.display()
             ),
             Self::NotRenamed { old, new, how } => {
                 let (old, new) = (old.display(), new.display());
@@ -1073,43 +1088,123 @@ fn swap(
         })
 }
 
-/// Refuses to leave a base being built: its VM is in no attempt, so no answer about VMs counts
-/// it, and the daemon installed next would forget its record and leave it running. Only while the
-/// old folder is there; a renamed one takes its build with it. A registry that does not read is
-/// the start's to judge. Only the record in use when it is the installed folder's, so that the
-/// folder named is the one the base is in. Pinned by
-/// `tests/service.rs::should_refuse_to_move_the_tart_home_when_a_base_is_being_built` and
-/// `should_move_the_tart_home_when_the_base_being_built_is_another_folders`.
-fn none_being_built(new: &Whereabouts, old: Option<&Record>, uid: u32) -> Result<(), ServiceError> {
-    let Some(before) = old.and_then(|record| record.daemons.last()) else {
+/// Whether something is at `tart_home`, readable or not: a link counts, whatever it leads to.
+fn is_there(tart_home: &Path) -> bool {
+    !matches!(
+        fs::symlink_metadata(tart_home),
+        Err(e) if e.kind() == io::ErrorKind::NotFound
+    )
+}
+
+/// The recorded places whose `tart_home` alone differs from `new`'s and is still there: their
+/// daemon's VMs and bases are the next one's to manage.
+fn former_folders<'a>(new: &Whereabouts, old: Option<&'a Record>) -> Vec<&'a Whereabouts> {
+    old.into_iter()
+        .flat_map(|record| &record.daemons)
+        .filter(|daemon| {
+            daemon.state_dir == new.state_dir
+                && daemon.tart_home != new.tart_home
+                && is_there(&daemon.tart_home)
+        })
+        .collect()
+}
+
+/// Whether a `mayflyd` started elsewhere would go on managing what is in the folder of
+/// `former`: it reads, and the history of places lists it or can. A state directory with no
+/// host id has run no daemon, so nothing there is mayfly's. Nothing is written; the host to
+/// list the folder for is returned. Pinned by
+/// `tests/service.rs::should_refuse_the_replacement_when_the_former_tart_folder_does_not_read`.
+fn manageable(home: &Path, uid: u32, former: &Whereabouts) -> Result<Option<String>, String> {
+    let folder = &former.tart_home;
+    let unreadable = |at: &Path, e: io::Error| format!("{} cannot be read ({e})", at.display());
+    fs::read_dir(folder).map_err(|e| unreadable(folder, e))?;
+    let vms = folder.join("vms");
+    if let Err(e) = fs::read_dir(&vms) {
+        // a link to a disk that is not mounted is not found, but it is there
+        let none = matches!(
+            fs::symlink_metadata(&vms),
+            Err(m) if m.kind() == io::ErrorKind::NotFound
+        );
+        if !none {
+            return Err(unreadable(&vms, e));
+        }
+    }
+    let Some(host) = known_host_id(&former.state_dir).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let host = host.to_string();
+    places::check_former(home, uid, former, &host).map_err(|e| e.to_string())?;
+    Ok(Some(host))
+}
+
+/// The name of a base `record` has half made or half deleted, whose VM may run.
+fn unfinished(record: BasesRecord) -> Option<String> {
+    record.bases.into_iter().find_map(|(name, entry)| {
+        matches!(
+            entry.state,
+            BaseState::Cloning
+                | BaseState::Customizing
+                | BaseState::Verifying
+                | BaseState::Retiring
+        )
+        .then_some(name)
+    })
+}
+
+/// Refuses to leave a base being built or deleted by the daemon of a state directory that the
+/// new one does not take over: its VM is in no attempt, so no answer about VMs counts it, and
+/// only that directory's records name it. A record that does not read may hold one. A daemon
+/// whose folder is gone takes its build with it. Pinned by
+/// `tests/service.rs::should_refuse_to_move_the_state_directory_when_a_base_is_being_built` and
+/// `should_refuse_to_move_the_state_directory_when_a_base_record_does_not_read`.
+fn none_being_built(new: &Whereabouts, old: Option<&Record>) -> Result<(), ServiceError> {
+    let left = old
+        .into_iter()
+        .flat_map(|record| &record.daemons)
+        .filter(|daemon| daemon.state_dir != new.state_dir && is_there(&daemon.tart_home));
+    for daemon in left {
+        let images = daemon.state_dir.join("images");
+        let unread = |record: &Path| ServiceError::BaseRecordUnread {
+            record: record.to_path_buf(),
+            at: Box::new(daemon.clone()),
+        };
+        let in_use = images.join("bases.json");
+        let aside = BaseRecords::open(in_use.clone())
+            .others()
+            .map_err(|_| unread(&images))?;
+        for path in std::iter::once(in_use).chain(aside.into_iter().map(|(_, path)| path)) {
+            let record = BaseRecords::open(path.clone())
+                .read()
+                .map_err(|_| unread(&path))?;
+            if let Some(name) = unfinished(record) {
+                return Err(ServiceError::BaseBeingBuilt {
+                    name,
+                    at: Box::new(daemon.clone()),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuses to move `tart_home` while a base is unfinished in a record that does not name its
+/// folder, as one written by a build that kept no history: the next daemon takes such a record
+/// for the new folder's. Pinned by
+/// `tests/service.rs::should_refuse_the_replacement_when_an_unfinished_base_names_no_folder`.
+fn none_unnamed(former: &Whereabouts) -> Result<(), ServiceError> {
+    let in_use = former.state_dir.join("images").join("bases.json");
+    let Ok(record) = BaseRecords::open(in_use).read() else {
         return Ok(());
     };
-    if before.tart_home == new.tart_home || !before.tart_home.exists() {
-        return Ok(());
-    }
-    let bases = BaseRecords::open(new.state_dir.join("images").join("bases.json"));
-    // a record that names another folder than the installed one is that folder's: a run by
-    // hand switched it
-    let of_installed = |id: &String| places::home_id(&before.tart_home, uid).as_ref() == Some(id);
-    let record = bases
-        .read()
-        .ok()
-        .filter(|record| record.home.as_ref().is_none_or(of_installed));
-    let building = record.and_then(|record| {
-        record.bases.into_iter().find(|(_, entry)| {
-            matches!(
-                entry.state,
-                BaseState::Cloning | BaseState::Customizing | BaseState::Verifying
-            )
-        })
-    });
-    match building {
-        Some((name, _)) => Err(ServiceError::BaseBeingBuilt {
+    if record.home.is_none()
+        && let Some(name) = unfinished(record)
+    {
+        return Err(ServiceError::UnnamedBaseUnfinished {
             name,
-            home: before.tart_home.clone(),
-        }),
-        None => Ok(()),
+            old: former.tart_home.clone(),
+        });
     }
+    Ok(())
 }
 
 /// Refuses, before the running daemon is touched, places where the new one would refuse to start
@@ -1161,7 +1256,11 @@ fn has_floor(
 /// or socket are not the ones the record holds, which an edit of the configuration alone
 /// does. A replacement restarts the daemon. The next one adopts the VMs of the state directory
 /// and `TART_HOME` it keeps, whatever its socket; a daemon of any other recorded ones is asked
-/// first, and its VMs or its silence refuse the command, unless `leave_vms`.
+/// first, and its VMs or its silence refuse the command, unless `leave_vms`. One whose
+/// `TART_HOME` alone changes refuses nothing while the former folder is there, reads and can be
+/// listed, unless a base in it is unfinished in a record that does not name its folder: the
+/// next daemon goes on managing what is in it, running jobs included
+/// (`tests/service.rs::should_replace_without_a_drain_when_the_former_tart_folder_is_there`).
 ///
 /// The plist gives `mayflyd` the places it was installed for, and `mayflyd` starts nothing when
 /// its configuration gives another state directory (`daemon::DaemonError::Moved`). So a daemon
@@ -1263,16 +1362,9 @@ pub fn install(
             };
             match how {
                 places::Renamed::Same => Ok(()),
-                // the folder it had is there: draining is the only way, as `--leave-vms` would
-                // leave its VMs
-                places::Renamed::Unrelated if moved && fs::read_dir(&old.tart_home).is_ok() => {
-                    Err(ServiceError::FormerFolderInUse {
-                        refused: Box::new(error),
-                        old: old.tart_home.clone(),
-                        socket: old.socket.clone(),
-                        restarts: record.config == request.config,
-                    })
-                }
+                // the folder it had is there: the new daemon goes on managing what is in it,
+                // if the checks below let it
+                places::Renamed::Unrelated if moved && is_there(&old.tart_home) => Ok(()),
                 places::Renamed::Unrelated => Err(error),
                 how => Err(ServiceError::NotRenamed {
                     old: old.tart_home.clone(),
@@ -1292,7 +1384,24 @@ pub fn install(
     }
     let history = places::read(home, request.uid).ok().flatten();
     has_floor(&new, old.as_ref(), history.as_ref())?;
-    none_being_built(&new, old.as_ref(), request.uid)?;
+    // every check that can refuse comes before anything is written
+    let mut former = Vec::new();
+    if !request.leave_vms {
+        none_being_built(&new, old.as_ref())?;
+        let folders = former_folders(&new, old.as_ref());
+        for folder in &folders {
+            let host = manageable(home, request.uid, folder).map_err(|why| {
+                ServiceError::FormerFolderLost {
+                    old: folder.tart_home.clone(),
+                    why,
+                }
+            })?;
+            former.extend(host.map(|host| (*folder, host)));
+        }
+        if let Some(last) = folders.last() {
+            none_unnamed(last)?;
+        }
+    }
     if let Some(temp) = clear_staged(&plist, old.as_ref())? {
         return Err(ServiceError::Foreign(temp));
     }
@@ -1302,6 +1411,14 @@ pub fn install(
     let made_record_dir = make_dir(record_dir, 0o700)?;
     let made_log_dir = make_dir(log.parent().unwrap_or(home), 0o700)?;
     let made_agents_dir = make_dir(&agents_dir(home), 0o755)?;
+    for (folder, host) in former {
+        places::note_former(home, request.uid, folder, &host).map_err(|e| {
+            ServiceError::FormerFolderNotListed {
+                old: folder.tart_home.clone(),
+                why: e.to_string(),
+            }
+        })?;
+    }
     let before = |made: fn(&Record) -> bool| old.as_ref().is_some_and(made);
     let mut daemons = old
         .as_ref()

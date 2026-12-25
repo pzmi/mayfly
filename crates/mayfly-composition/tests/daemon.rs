@@ -52,7 +52,9 @@ use mayfly_composition::daemon::{
 };
 use mayfly_composition::manifest::{Manifest, resolve};
 use mayfly_composition::paths::{self, Places, PlatformEnv, Whereabouts};
+use mayfly_composition::service::launchctl::{LaunchctlError, Launchd};
 use mayfly_composition::service::places;
+use mayfly_composition::service::{self, Request};
 use mayfly_composition::supervise::{Seams, SessionCut, Shutdown, Stops, UnsavedObservations};
 use mayfly_composition::trusted_file::effective_uid;
 use mayfly_control::journal::Journal as _;
@@ -6881,6 +6883,146 @@ mod placement {
             new,
             _leash: leash,
         }
+    }
+
+    /// The job of the service as launchd would run it: the daemon of the plist placed, in this
+    /// test's world.
+    struct AgentOf<'w> {
+        world: &'w World,
+        running: Option<Daemon>,
+        stopped_with: Vec<Option<i32>>,
+    }
+
+    impl Launchd for AgentOf<'_> {
+        fn loaded(&mut self, _label: &str) -> Result<bool, LaunchctlError> {
+            Ok(self.running.is_some())
+        }
+
+        fn bootstrap(&mut self, plist: &Path) -> Result<(), LaunchctlError> {
+            let text = std::fs::read_to_string(plist).expect("the plist");
+            let mut lines = text.lines().map(str::trim);
+            lines
+                .by_ref()
+                .find(|line| *line == "<string>--installed-tart-home</string>")
+                .expect("the argument");
+            let value = lines.next().expect("its value");
+            let value = value
+                .trim_start_matches("<string>")
+                .trim_end_matches("</string>");
+            let daemon = start_installed(self.world, Path::new(value));
+            daemon.ready();
+            self.running = Some(daemon);
+            Ok(())
+        }
+
+        fn bootout(&mut self, _plist: &Path) -> Result<(), LaunchctlError> {
+            let daemon = self.running.take().expect("loaded");
+            self.stopped_with.push(daemon.terminate());
+            Ok(())
+        }
+
+        fn pause(&mut self) {}
+    }
+
+    /// `service install` of the world's configuration, its programs stand-ins beside the
+    /// launchers: what launchd would start is the world's daemon ([`AgentOf`]).
+    fn install_request(world: &World) -> Request {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::create_dir_all(world.path("home")).expect("the user's home");
+        let prefix = world.path("service");
+        let bin = prefix.join("bin");
+        std::fs::create_dir_all(&bin).expect("the programs' folder");
+        for name in ["mayflyd", "mayfly", "tart"] {
+            let program = bin.join(name);
+            std::fs::write(&program, "").expect("a program");
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+                .expect("its mode");
+        }
+        let launchers = prefix.join(mayfly_composition::guest_launchers::FOLDER);
+        mayfly_testkit_shared::world::shipped_launchers(&launchers).expect("launchers");
+        Request {
+            home: world.path("home"),
+            // the service refuses root, and root's files are any user's to run
+            uid: match effective_uid() {
+                0 => 501,
+                own => own,
+            },
+            config: world.config(),
+            mayflyd: bin.join("mayflyd"),
+            tart: bin.join("tart"),
+            replace: false,
+            start_looks: 3,
+            leave_vms: false,
+        }
+    }
+
+    #[test]
+    fn should_finish_the_job_in_the_former_folder_when_the_service_is_replaced_without_a_drain() {
+        // given: the service installed, a job running
+        let started = std::time::Instant::now();
+        let (image, registry) = registry();
+        let github = ServedGithub::start(daemon_knobs());
+        let mut world = serving(&registry, &image, true);
+        world.serve_github(&github);
+        world.key_in_file();
+        let repository = format!("{}/{IMAGE_NAME}", registry.host());
+        std::fs::write(world.tart_home().join("faults.toml"), runner_rule(3_000))
+            .expect("the rule");
+        let _reaped = Reaped(&world);
+        let former = world.tart_home();
+        let mut request = install_request(&world);
+        let env = PlatformEnv {
+            home: Some(world.path("home")),
+            ..PlatformEnv::default()
+        };
+        let mut agent = AgentOf {
+            world: &world,
+            running: None,
+            stopped_with: Vec::new(),
+        };
+        let installed = service::install(&request, &env, &mut agent, &service::ask_vms);
+        assert!(installed.is_ok(), "{installed:?}");
+        let host = host_of(&world);
+        let (old_run, old_job) = job_taken(&world, &github, &host, 9, &[], started);
+
+        // when: replaced for another `tart_home`, the job still running
+        let new = edit_tart_home(&world);
+        private_dir(&new);
+        mayfly_testkit_shared::world::guests_without_launcher(&new).expect("guests");
+        let _leash = mayfly_testkit_shared::world::leash(&new).expect("the leash");
+        seed_tart_home(&new, &repository, &image).expect("fake-tart's registry");
+        std::fs::write(new.join("faults.toml"), runner_rule(3_000)).expect("the rule");
+        let _stopped = StoppedIn(&world, new.clone());
+        request.replace = true;
+        let replaced = service::install(&request, &env, &mut agent, &service::ask_vms);
+
+        // then: it went through, and the job's VM runs on in the former folder
+        assert!(replaced.is_ok(), "{replaced:?}");
+        assert_eq!(agent.stopped_with, [Some(0)]);
+        assert!(world.names_in(&former).contains(&old_run.vm));
+
+        // when: the job ends
+        finished(&world, &github, &host, &old_run, old_job, started);
+
+        // then: its VM is deleted there
+        assert!(!world.names_in(&former).contains(&old_run.vm));
+
+        // when: a job is offered. A VM prepared before the replacement may take it, or one
+        // prepared since; the former folder held one such VM at most.
+        let at_replace = world.names_in(&former);
+        let (mut next, mut next_job) =
+            job_taken(&world, &github, &host, 10, &[old_run.attempt], started);
+        if at_replace.contains(&next.vm) {
+            finished(&world, &github, &host, &next, next_job, started);
+            let done = [old_run.attempt, next.attempt];
+            (next, next_job) = job_taken(&world, &github, &host, 11, &done, started);
+        }
+        let _ = next_job;
+
+        // then: it runs in the folder in use
+        assert!(world.names_in(&new).contains(&next.vm));
+        let daemon = agent.running.take().expect("running");
+        assert_eq!(daemon.terminate(), Some(0));
     }
 
     #[test]

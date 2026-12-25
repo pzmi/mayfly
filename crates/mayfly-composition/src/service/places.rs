@@ -372,6 +372,96 @@ fn found(tart_home: &Path, uid: u32) -> Result<Option<HomeId>, HistoryError> {
     }))
 }
 
+/// Whether `history` lists the folder now at the `TART_HOME` of `at` under its id; refuses when
+/// it lists the path under another.
+fn listed(history: &History, uid: u32, at: &Whereabouts, host: &str) -> Result<bool, HistoryError> {
+    let here = found(&at.tart_home, uid)?;
+    let listed: Vec<&HomeId> = history
+        .places
+        .iter()
+        .filter(|used| {
+            used.state_dir == at.state_dir && used.tart_home == at.tart_home && of_host(used, host)
+        })
+        .filter_map(|used| used.home.as_ref())
+        .collect();
+    if let Some(here) = &here
+        && listed.iter().any(|home| home.id == here.id)
+    {
+        return Ok(true);
+    }
+    if !listed.is_empty() {
+        return Err(refused(
+            &at.tart_home.join(HOME_ID_FILE),
+            "is not the id mayflyd recorded for this folder, so another folder is there",
+            "Put the folder mayflyd used back at this path".to_owned(),
+        ));
+    }
+    Ok(false)
+}
+
+/// The part of [`note_former`] that refuses without writing anything.
+///
+/// # Errors
+/// Why the folder could not be listed.
+pub(crate) fn check_former(
+    home: &Path,
+    uid: u32,
+    at: &Whereabouts,
+    host: &str,
+) -> Result<(), HistoryError> {
+    let history = read(home, uid)?.unwrap_or_default();
+    listed(&history, uid, at, host).map(drop)
+}
+
+/// Makes sure the history under `home` lists the `TART_HOME` of `at` with the id it holds, so
+/// that a `mayflyd` started elsewhere goes on looking there; an id is made for a folder that
+/// has none. Called for the folder a replacement leaves. Pinned by
+/// `tests/service.rs::should_list_the_former_folder_when_its_replacement_finds_it_unrecorded`
+/// and `should_refuse_the_replacement_when_another_folder_took_the_former_ones_path`.
+///
+/// # Errors
+/// Why it cannot be listed.
+pub(crate) fn note_former(
+    home: &Path,
+    uid: u32,
+    at: &Whereabouts,
+    host: &str,
+) -> Result<(), HistoryError> {
+    let path = history_path(home);
+    let mut looks = 0;
+    let _writing = loop {
+        if let Some(writing) = Writing::take(home)? {
+            break writing;
+        }
+        looks += 1;
+        if looks >= LOCK_LOOKS {
+            return Err(io_at(&path)(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "another run holds the history of places",
+            )));
+        }
+        std::thread::sleep(LOCK_PAUSE);
+    };
+    let mut history = read(home, uid)?.unwrap_or_else(|| History {
+        v: VERSION,
+        ..History::default()
+    });
+    if listed(&history, uid, at, host)? {
+        return Ok(());
+    }
+    if found(&at.tart_home, uid)?.is_none() {
+        mint(&at.tart_home)?;
+    }
+    let here = found(&at.tart_home, uid)?;
+    let mut used = enter(&mut history, at, here, host);
+    see_floor(&mut used);
+    // the latest used stays last
+    history.places.insert(0, used);
+    let bytes =
+        serde_json::to_vec_pretty(&history).map_err(|e| io_at(&path)(io::Error::other(e)))?;
+    replace(&path, &bytes)
+}
+
 /// The id of the `TART_HOME` at `tart_home`, `None` when the folder has none that reads.
 pub(crate) fn home_id(tart_home: &Path, uid: u32) -> Option<String> {
     found(tart_home, uid).ok().flatten().map(|home| home.id)
