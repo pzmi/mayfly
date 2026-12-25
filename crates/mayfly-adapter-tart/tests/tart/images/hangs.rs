@@ -10,7 +10,8 @@ use crate::witness;
 fn build(rules: &str) -> (ImageTartWorld, BaseName, Result<(), VmError>, String) {
     let mut images = image_config();
     images.deadlines.install = Duration::from_secs(2);
-    let world = ImageTartWorld::configured(images, "launcher = \"absent\"\nuid = 0\n");
+    let guest = "launcher = \"absent\"\nuid = 0\n";
+    let world = ImageTartWorld::over(Fake::hurried(), images, guest);
     let digest = world.publish(b"hangs", GuestOs::Macos);
     let base = base_name(&digest, RUNNER).expect("a base name");
     let runtime = ImageTartWorld::runtime();
@@ -42,8 +43,10 @@ fn hang(command: &str, more: &str) -> String {
     )
 }
 
-/// `Definite` says that no base is there. A limit that ran out never shows that by itself: a complete
-/// listing does, after the half-made base was deleted.
+/// `Definite` says that this call left nothing. Where something was made, a limit that ran out never
+/// shows that by itself: a complete listing does, after the half-made base was deleted. What an
+/// earlier call left (it answered `Ambiguous`) can still be there when the first look of this one
+/// runs out of time: its record stays, and a later call removes it.
 #[test]
 fn should_say_that_no_base_is_there_only_when_that_was_seen() {
     // given
@@ -80,6 +83,32 @@ fn should_say_that_no_base_is_there_only_when_that_was_seen() {
             threads.spawn(move || check(case));
         }
     });
+}
+
+/// A build that was refused is unknown while nothing shows that its half-made base is gone.
+#[test]
+fn should_keep_a_refused_base_and_build_it_later_when_the_look_before_its_delete_hangs() {
+    // given: the second command in the guest is refused, and then a listing hangs, after the one
+    // before the clone
+    let refuse = "[[rule]]\nid = \"no\"\ncommand = \"exec\"\nskip = 1\ntimes = 1\n\
+                  action = \"fail_before_effect\"\n";
+    let rules = format!("{refuse}{}", hang("list", "skip = 1\n"));
+
+    // when
+    let (world, base, answer, _said) = build(&rules);
+    let left = (world.exists(base.as_str()), world.entry(base.as_str()));
+    let digest = world.publish(b"hangs", GuestOs::Macos);
+    let again = ImageTartWorld::runtime().block_on(world.store.materialise(&digest, &base, RUNNER));
+
+    // then
+    let lost = VmError::Ambiguous(Ambiguity::ProcessLost);
+    assert_eq!(answer, Err(lost));
+    assert_eq!(left.0, Some(false), "there, stopped");
+    assert_eq!(
+        left.1.map(|entry| entry.state),
+        Some(BaseState::Customizing)
+    );
+    assert_eq!(again, Ok(()));
 }
 
 #[test]

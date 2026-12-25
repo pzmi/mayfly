@@ -62,7 +62,7 @@ pub fn world() -> ImageTartWorld {
         install: PATIENT,
         halt: PATIENT,
     };
-    let world = ImageTartWorld::over(Fake::patient(), images, "launcher = \"real\"\n");
+    let world = ImageTartWorld::over(Fake::new(), images, "launcher = \"real\"\n");
     enter_a_session(&world.fake.home());
 
     guest_programs(&world.fake.home().join("image-root"), &package).expect("the guests' programs");

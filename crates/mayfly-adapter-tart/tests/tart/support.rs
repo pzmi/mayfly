@@ -57,11 +57,27 @@ pub fn sibling(name: &str) -> PathBuf {
 }
 
 /// Longer than any call takes on a loaded machine: a test that passes never waits this long.
-#[cfg(target_os = "linux")]
 pub const PATIENT: Duration = Duration::from_secs(60);
 
-/// Deadlines short enough for a hang case to end quickly, long enough for the fake.
-pub fn deadlines() -> Deadlines {
+/// The deadlines of every world but a [`hurried`] one: no call of theirs is meant to run out of
+/// time, however long the machine takes for it.
+fn patient_deadlines() -> Deadlines {
+    Deadlines {
+        probe: PATIENT,
+        list: PATIENT,
+        get: PATIENT,
+        clone: PATIENT,
+        set: PATIENT,
+        start: PATIENT,
+        stop: PATIENT,
+        delete: PATIENT,
+        settle: PATIENT,
+    }
+}
+
+/// Deadlines short enough for a call that hangs to end quickly. Only for a call the test makes
+/// hang: any other may take longer than this on a loaded machine.
+fn hurried_deadlines() -> Deadlines {
     let call = Duration::from_secs(2);
     Deadlines {
         probe: call,
@@ -88,11 +104,19 @@ pub fn config(home: &Path, shims: &Path) -> TartConfig {
             args: vec!["vm-shim".into()],
         },
         environment: std::env::vars_os().collect::<Vec<(OsString, OsString)>>(),
-        deadlines: deadlines(),
+        deadlines: patient_deadlines(),
         output_limit: 1 << 20,
         run_log_limit: 1 << 16,
         poll: Duration::from_millis(20),
         redact: Vec::new(),
+    }
+}
+
+/// `config` with the short deadlines of a call that the test makes hang.
+pub fn hurried(config: TartConfig) -> TartConfig {
+    TartConfig {
+        deadlines: hurried_deadlines(),
+        ..config
     }
 }
 
@@ -168,29 +192,17 @@ impl LinkedDir {
 /// failed test or not.
 pub struct Fake {
     pub dir: LinkedDir,
-    /// The limits of the adapters over it.
-    limits: Deadlines,
+    /// Whether its adapters' calls end soon.
+    hurried: bool,
     /// Ends its VMs with this process, however it ends.
     _leash: std::fs::File,
 }
 
 impl Fake {
-    /// A fake whose adapters wait [`PATIENT`] for a call: for a world whose guests run real programs,
-    /// in which no call hangs.
-    #[cfg(target_os = "linux")]
-    pub fn patient() -> Self {
+    /// A fake whose adapters' calls end soon, for a test that makes one hang ([`hurried`]).
+    pub fn hurried() -> Self {
         let mut fake = Self::new();
-        fake.limits = Deadlines {
-            probe: PATIENT,
-            list: PATIENT,
-            get: PATIENT,
-            clone: PATIENT,
-            set: PATIENT,
-            start: PATIENT,
-            stop: PATIENT,
-            delete: PATIENT,
-            settle: PATIENT,
-        };
+        fake.hurried = true;
         fake
     }
 
@@ -203,7 +215,7 @@ impl Fake {
         let leash = mayfly_testkit_shared::world::leash(&home).expect("the leash");
         Self {
             dir,
-            limits: deadlines(),
+            hurried: false,
             _leash: leash,
         }
     }
@@ -217,9 +229,11 @@ impl Fake {
     }
 
     pub fn config(&self) -> TartConfig {
-        TartConfig {
-            deadlines: self.limits,
-            ..config(&self.home(), &self.shims())
+        let config = config(&self.home(), &self.shims());
+        if self.hurried {
+            hurried(config)
+        } else {
+            config
         }
     }
 
@@ -358,6 +372,10 @@ impl Drop for Fake {
 pub struct FakeTartWorld {
     fake: Fake,
     provider: TartProvider,
+    /// The provider the call after [`ProviderWorld::hang_next`] goes to: it alone gives up soon.
+    hurried: TartProvider,
+    /// Whether the next call is one that hangs.
+    hangs: Cell<bool>,
     rules: RefCell<String>,
     next_rule: Cell<u32>,
 }
@@ -366,9 +384,12 @@ impl FakeTartWorld {
     pub fn new() -> Self {
         let fake = Fake::new();
         let provider = fake.provider();
+        let hurried = TartProvider::new(hurried(fake.config()), fake.records());
         Self {
             fake,
             provider,
+            hurried,
+            hangs: Cell::new(false),
             rules: RefCell::new(String::new()),
             next_rule: Cell::new(0),
         }
@@ -394,7 +415,11 @@ impl ProviderWorld for FakeTartWorld {
     type Provider = TartProvider;
 
     fn provider(&self) -> &TartProvider {
-        &self.provider
+        if self.hangs.take() {
+            &self.hurried
+        } else {
+            &self.provider
+        }
     }
 
     fn restart(&mut self) {
@@ -423,6 +448,7 @@ impl ProviderWorld for FakeTartWorld {
             Op::Delete => "delete",
         };
         self.rule(&format!("command = \"{command}\"\naction = \"hang\""));
+        self.hangs.set(true);
     }
 
     fn fail_next_listing(&self, fault: ListingFault) {

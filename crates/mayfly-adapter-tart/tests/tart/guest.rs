@@ -26,7 +26,7 @@ use mayfly_testkit_data::guest_contract::{
 use mayfly_testkit_data::provider_contract::vm;
 use serde_json::Value;
 
-use crate::support::Fake;
+use crate::support::{Fake, PATIENT};
 
 #[cfg(target_os = "linux")]
 mod real;
@@ -34,8 +34,8 @@ mod real;
 /// The longest runner log the world exports.
 const DIAGNOSTICS_LIMIT: usize = 4096;
 
-/// How long the emulated launcher may take for a call.
-const CALL: Duration = Duration::from_secs(5);
+/// How long the emulated launcher may take for a call: none is meant to run out of time.
+const CALL: Duration = PATIENT;
 
 fn guest_config(fake: &Fake) -> GuestConfig {
     guest_config_within(fake, CALL)

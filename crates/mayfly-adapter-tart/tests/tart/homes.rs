@@ -2,6 +2,7 @@
 //! of `tart_home` left behind, each a `TART_HOME` of its own `mayfly-fake-tart`, under one shim
 //! directory.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,7 +23,7 @@ use mayfly_testkit_data::provider_contract::{
 use mayfly_testkit_data::{MemorySecrets, Op};
 
 use crate::guest::guests_in_an_older_home;
-use crate::support::{Fake, FakeTartWorld, config};
+use crate::support::{Fake, FakeTartWorld, config, hurried};
 
 const CURRENT: &str = "0000000000000000000000000000000c";
 const OLDER: &str = "0000000000000000000000000000000d";
@@ -33,6 +34,14 @@ fn home(fake: &Fake, shims: &Fake, id: &str) -> Home {
     Home {
         id: Some(id.to_owned()),
         provider: TartProvider::new(config(&fake.home(), &shims.shims()), fake.records()),
+    }
+}
+
+/// [`home`] of `fake`'s own shims, for a test that makes one of its calls hang.
+fn hurried_home(fake: &Fake, id: &str) -> Home {
+    Home {
+        provider: TartProvider::new(hurried(fake.config()), fake.records()),
+        ..home(fake, fake, id)
     }
 }
 
@@ -456,11 +465,24 @@ struct CompositeWorld {
     world: FakeTartWorld,
     older: Option<Fake>,
     provider: HomesProvider,
+    /// The provider the call after [`ProviderWorld::hang_next`] goes to: it alone gives up soon.
+    hurried: HomesProvider,
+    /// Whether the next call is one that hangs.
+    hangs: Cell<bool>,
 }
 
 fn composite(current: &Fake, older: Option<&Fake>) -> HomesProvider {
+    composite_over(home(current, current, CURRENT), current, older)
+}
+
+/// [`composite`], whose current home gives up a call soon.
+fn hurried_composite(current: &Fake, older: Option<&Fake>) -> HomesProvider {
+    composite_over(hurried_home(current, CURRENT), current, older)
+}
+
+fn composite_over(first: Home, current: &Fake, older: Option<&Fake>) -> HomesProvider {
     let older = older.map(|older| home(older, current, OLDER));
-    let homes = Homes::new(home(current, current, CURRENT), older.into_iter().collect());
+    let homes = Homes::new(first, older.into_iter().collect());
     HomesProvider::new(Arc::new(homes))
 }
 
@@ -468,10 +490,13 @@ impl CompositeWorld {
     fn new(older: Option<Fake>) -> Self {
         let world = FakeTartWorld::new();
         let provider = composite(world.fake(), older.as_ref());
+        let hurried = hurried_composite(world.fake(), older.as_ref());
         Self {
             world,
             older,
             provider,
+            hurried,
+            hangs: Cell::new(false),
         }
     }
 }
@@ -480,7 +505,11 @@ impl ProviderWorld for CompositeWorld {
     type Provider = HomesProvider;
 
     fn provider(&self) -> &HomesProvider {
-        &self.provider
+        if self.hangs.take() {
+            &self.hurried
+        } else {
+            &self.provider
+        }
     }
 
     fn restart(&mut self) {
@@ -503,6 +532,7 @@ impl ProviderWorld for CompositeWorld {
 
     fn hang_next(&self, op: Op) {
         self.world.hang_next(op);
+        self.hangs.set(true);
     }
 
     fn fail_next_listing(&self, fault: ListingFault) {
@@ -707,7 +737,7 @@ fn should_delete_in_the_older_home_when_the_current_homes_vms_hang() {
     // returns
     let two = Two::new();
     let id = cloned_in(&two.older, 1);
-    let mut current = home(&two.current, &two.current, CURRENT);
+    let mut current = hurried_home(&two.current, CURRENT);
     current.provider = current
         .provider
         .with_vms_check(|_| Box::pin(std::future::pending()));

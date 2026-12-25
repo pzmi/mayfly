@@ -34,7 +34,7 @@ use mayfly_testkit_data::provider_contract::vm;
 use mayfly_testkit_shared::child_env::cleared;
 use serde_json::{Value, json};
 
-use crate::support::{Fake, LinkedDir, config};
+use crate::support::{Fake, LinkedDir, PATIENT, config};
 
 mod hangs;
 mod inject;
@@ -78,9 +78,9 @@ fn image_config_with(pins: BTreeMap<RunnerPlatform, String>) -> ImageConfig {
         deployment_id: "deployment-under-test".to_owned(),
         signature: mayfly_adapter_tart::bases::SignaturePolicy::DigestOnly,
         deadlines: ImageDeadlines {
-            pull: Duration::from_secs(5),
-            launcher: Duration::from_secs(20),
-            install: Duration::from_secs(5),
+            pull: PATIENT,
+            launcher: PATIENT,
+            install: PATIENT,
             halt: Duration::from_secs(2),
         },
     }
@@ -1882,7 +1882,8 @@ fn should_keep_the_record_when_there_is_no_readable_floor_file() {
 #[test]
 fn should_keep_a_half_built_bases_record_when_it_vanishes_without_a_floor_file() {
     for marked in [false, true] {
-        // given: the base's VM goes while it is built, as with a disk lost mid-build
+        // given: the base's VM goes while it is built, as with a disk lost mid-build: at the
+        // second command in the guest, as the first is asked again until its time is up
         let world = ImageTartWorld::new();
         let runtime = ImageTartWorld::runtime();
         if marked {
@@ -1893,7 +1894,7 @@ fn should_keep_a_half_built_bases_record_when_it_vanishes_without_a_floor_file()
         runtime.block_on(world.store.pull(&digest)).expect("pull");
         world.fake.faults(&format!(
             "[[rule]]\nid = \"lost\"\ncommand = \"exec\"\nvm = \"{base}\"\n\
-             action = \"vanish_before_effect\"\ntimes = 1\n",
+             action = \"vanish_before_effect\"\nskip = 1\ntimes = 1\n",
             base = base.as_str()
         ));
 

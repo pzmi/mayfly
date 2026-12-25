@@ -288,7 +288,11 @@ fn should_report_incomplete_when_the_get_of_a_listed_vm_fails_any_other_way() {
     ];
 
     for (what, action, reason) in failures {
-        let fake = Fake::new();
+        let fake = if reason == InventoryGap::Deadline {
+            Fake::hurried()
+        } else {
+            Fake::new()
+        };
         assert!(fake.tart(&["create", "foreign-a"]).status.success());
         assert!(fake.tart(&["create", "foreign-b"]).status.success());
         fake.faults(&format!(

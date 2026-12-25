@@ -140,6 +140,25 @@ fn should_wait_for_the_guests_agent_when_it_is_not_up_yet() {
     }
 }
 
+/// A machine under load answers late, which is no failure: the refusal stays one. The delay is
+/// longer than any limit of a world whose calls hang (`support::hurried`).
+#[test]
+fn should_still_refuse_when_the_clean_up_after_a_refusal_is_slow() {
+    // given: the second command in the guest is refused, and the listing after it is slow
+    let world = world("uid = 0\n");
+    world.fake.faults(
+        "[[rule]]\nid = \"no\"\ncommand = \"exec\"\nskip = 1\ntimes = 1\n\
+         action = \"fail_before_effect\"\n\
+         [[rule]]\nid = \"slow\"\ncommand = \"list\"\nskip = 1\ntimes = 1\ndelay_ms = 2500\n",
+    );
+
+    // when
+    let (base, made) = materialise(&world);
+
+    // then
+    assert_refused(&world, &base, made, "a slow clean-up");
+}
+
 #[test]
 fn should_make_no_base_and_try_afresh_when_any_step_fails() {
     // given: the eleven commands of a guest whose agent is root; the first is asked again
