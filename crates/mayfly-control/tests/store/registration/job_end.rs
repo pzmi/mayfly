@@ -902,6 +902,63 @@ fn should_serve_a_drain_only_after_the_job_when_an_orphaned_handles_runner_runs_
     );
 }
 
+/// The run `epoch` starts: its session opens and it adopts attempt 1.
+fn adopted_by(w: &Fixture, command_id: u128, epoch: Epoch) {
+    w.h.sessions.open(
+        HostId::sample(),
+        HostSession {
+            epoch,
+            mode: Mode::Normal,
+        },
+    );
+    let adopt = AttemptCommand::Adopt {
+        inventory_ref: EventId::from_u128(0x77),
+    };
+    w.apply(1, command_id, epoch, adopt);
+}
+
+#[test]
+fn should_finish_the_retirement_in_the_next_runs_pass_when_the_run_died_before_withdrawing_it() {
+    // given: a drain of an orphaned handle's runner, GitHub's answer that a job runs on it recorded,
+    // and the run killed before it withdrew the retirement
+    let w = fixture();
+    let (runner, listener) = orphaned_runner_with_a_job(&w);
+    let registry = Watched::over(&w);
+    let reason = RetireReason::Drain;
+    w.apply(
+        1,
+        0x9701,
+        RESTARTED,
+        AttemptCommand::RequestRetirement { reason },
+    );
+    let refused = block_on(manager(&w, &registry).step(attempt(1)));
+    let left = (
+        w.attempt(1).retirement_requested,
+        w.registration(1).busy_refused.len(),
+        w.registration(1).deregistration,
+    );
+
+    // when: the next run reads the job's end first, and its consumer is given nothing, since the dead
+    // run still leases the streams
+    adopted_by(&w, 0x9702, Epoch::new(3));
+    w.api
+        .complete_job(runner, JobResult::Succeeded)
+        .unwrap_or_else(|e| panic!("{e}"));
+    read_as_restarted(&w, &listener);
+    let completed = w.registration(1).phase;
+    let passed = block_on(manager(&w, &registry).pass());
+
+    // then: withdrawn, the runner removed, and the attempt retired
+    assert_eq!(refused, Ok(Step::Waiting("runner_busy")));
+    assert_eq!(
+        (left, completed),
+        ((Some(reason), 1, None), Phase::Completed)
+    );
+    assert_eq!(passed.moved, vec![attempt(1)], "{passed:?}");
+    assert!(w.api.runner(runner).is_none());
+    assert_eq!(w.attempt(1).phase, AttemptPhase::Retiring);
+}
+
 #[test]
 fn should_not_repeat_a_drains_busy_answer_when_the_runner_is_leaked() {
     // given: an orphaned runner under its job, which a drain asks to retire

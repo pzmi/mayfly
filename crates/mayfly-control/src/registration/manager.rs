@@ -637,16 +637,18 @@ where
     /// to confirm, nothing to retire and no end of its job missing, so the pass stays the safety
     /// net of a consumer that failed): P10's listing by name for an unknown issue, then its
     /// steps (a removal GitHub did not answer, a busy runner's backoff, the online deadline, a
-    /// pending retirement, P12's grace). The supervision tree runs it at most once a minute
-    /// (RT-07).
+    /// pending retirement, P12's grace). The supervision tree runs it when a run recovered, then
+    /// once a minute (RT-07).
     ///
     /// It reads only the registrations not settled (the `open_registrations` projection) and
     /// the attempts in a phase whose retirement may still wait on a settled registration
     /// (`attempts` rows activating, listening, busy, backing off, finished or quarantined), never
-    /// every registration stream ever written (RT-07, CP-05's note); an attempt with no
-    /// registration stream is left to the consumer, as before. The store must keep the control
-    /// projections (`crate::projection::control`). Pinned by
-    /// `tests/store/registration.rs::should_skip_a_settled_registration_when_its_attempt_needs_nothing`.
+    /// every registration stream ever written (RT-07, CP-05's note). An activating attempt with no
+    /// registration stream is asked for here too, since a killed run may still lease its stream
+    /// from the consumer. The store must keep the control projections
+    /// (`crate::projection::control`). Pinned by
+    /// `tests/store/registration.rs::should_skip_a_settled_registration_when_its_attempt_needs_nothing`
+    /// and `::should_mint_once_in_the_pass_when_no_registration_was_asked_for_before_the_run_died`.
     pub async fn pass(&self) -> PassReport
     where
         J: ProjectionStore,
@@ -665,8 +667,15 @@ where
                 .load_with_head::<RunnerRegistration>(&attempt.to_string())
                 .await
             {
-                // no registration stream: the consumer's, as before the projection
-                Ok((_, None)) => continue,
+                // not asked for yet: only an attempt that waits for its registration is the pass's
+                Ok((_, None)) => match self.store.load::<Attempt>(&attempt.to_string()).await {
+                    Ok(a) if a.phase == AttemptPhase::Activating => {}
+                    Ok(_) => continue,
+                    Err(_) => {
+                        report.failed.push((attempt, "attempt_unreadable"));
+                        continue;
+                    }
+                },
                 Ok((r, _)) if settled(r.phase) => {
                     match self.store.load::<Attempt>(&attempt.to_string()).await {
                         Ok(a)

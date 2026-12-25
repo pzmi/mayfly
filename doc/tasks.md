@@ -236,6 +236,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | ES-15 | The copy before a migration is whole, checked and never trusted blindly | ES-02 | opus | |
 | ES-16 | The journal in crates of its own that know nothing of runners or VMs; after the first release | ES-08, OPS-08 | opus | |
 | ES-17 | The store as a library of its own, published | ES-09, ES-10, ES-16 | opus | ⛳ |
+| ES-18 | A new process ends the leases of the dead one, model first; before HW-03 | LNK-01, ES-13 | opus | |
 | CP-01 | Commands and queries (CQRS rule live), operator use cases | ES-04, KER-05 | sonnet | |
 | CP-02 | Attempt saga and directive relay as durable consumers | ES-05, KER-04, KER-02 | opus | |
 | CP-03 | Reconciler: desired vs reported capacity, admission, retirement | CP-02, KER-07 | opus | |
@@ -369,7 +370,7 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | HW-01 | (owner) Run `cargo xtask hw01` on the owner's Mac and send the report | HW-01X | sonnet | |
 | GH-00 | (owner) Live remainder of the scale-set spec, folded into HW-02 | GH-00R, GH-03 | sonnet | |
 | HW-02 | (owner) Live GitHub scale set on a disposable organisation | GH-04, HW-01, GH-00, IMG-01 | sonnet | |
-| HW-03 | (owner) Canary next to Tartelet, then cutover | E2E-02, HW-02, OPS-03, OPS-12, CP-11, CP-16, CP-17, CP-19, CP-20, CP-21, CP-23, CP-26, CP-27, CP-30; CP-06 and CP-12 before the cutover | sonnet | |
+| HW-03 | (owner) Canary next to Tartelet, then cutover | E2E-02, HW-02, OPS-03, OPS-12, CP-11, CP-16, CP-17, CP-19, CP-20, CP-21, CP-23, CP-26, CP-27, CP-30, ES-18; CP-06 and CP-12 before the cutover | sonnet | |
 
 ## Tasks
 
@@ -1189,6 +1190,39 @@ locks or named statements are relied on, pinned by a run of the contracts throug
 server and no second storage layout.
 Accept: **the owner decides** whether it is published, its name, its repository and its licence.
 mayfly builds against the published version with every gate green, or the card is closed with the reason.
+
+#### ES-18 A new process ends the leases of the dead one
+Cites: `doc/event-store.md` §4.5, §5; ADRs 0091, 0093; ES-13; LNK-01's note. The orchestrator's card
+(2026-12-25); before HW-03. A killed `mayflyd` leaves its consumers' leases: the next one is given
+nothing of those streams until they end, up to 30 s, and up to 241 s for the registration manager's,
+because one call to GitHub may take that long. The manager's pass at a run's start covers what was left
+undone (`placement::should_release_the_slot_without_waiting_for_the_killed_managers_lease_when_mayflyd_restarts`),
+but an event that comes later, a job's end for one, waits for the next pass, up to a minute; and that
+test's drained VM waited almost 30 s for the relay's lease before it was stopped.
+Change: under the state-dir lock, before any consumer starts, a new process ends every lease of the
+store. The lengths stay as they are.
+What was checked in the code (2026-12-25), and nothing speaks against it on SQLite:
+- *Split roles*: only the process that holds the control plane's lock opens the ledger; `--role data`
+  takes another lock and opens no journal.
+- *Another holder in the same process*: done once per process, right after the lock and never at a
+  run's start, so no worker exists yet. A run that ends in order releases its own (ES-13).
+- *A holder that is alive after all*: the fence stays and rises with the next claim, so its `renew`,
+  `advance` and `release` are refused, as after any takeover. An effect already in flight may happen
+  twice, which every consumer must bear already (§5, "What the lease fences").
+- *A call to GitHub the dead process had sent*: it may still take effect. A mint is recorded before it is
+  sent and never sent again; its runner is found by name, and absent only after two empty listings with
+  the grace between them, which does not depend on the lease. A removal may be asked twice.
+- *PostgreSQL*: a session's advisory lock can be lost while its process lives, so it proves no death.
+The ledger port gets one operation for it, which a store without an exclusive owner refuses; there the
+leases run out as today. It also ends the wait a wall clock set back between two runs would lengthen.
+Model first: `formal/event_store.qnt` gets the step (every lease ended at once, fences kept), possible
+only when no worker of the process before it is left, and a scenario with the dead worker's late
+`advance` refused.
+Accept: contract cases for the memory and SQLite ledgers (a lease ended is claimed at once with a higher
+fence; the old claim is refused; marks, checkpoints and backoffs unchanged) and one for a ledger that
+refuses; a daemon test in which an event that comes after a kill's restart is handled at once although
+the dead manager's lease had minutes left; the two daemon tests that place such leases
+(LNK-01's and the one above) keep proving what they prove, by the pass or the wake alone.
 
 ### Phase 3 — the two planes and the walking skeleton
 
@@ -3717,7 +3751,7 @@ tick) and the `ReaperDesk`; each run (`GithubRun`) drives, once recovery reporte
 per pool under a local lease with the reconciler's kicks (closed on the run's end, bounded at
 10 s; a fenced one stops), `JobFacts` and the `RegistrationManager` as durable consumers on their
 own workers (the manager's handle deadline is the mint's call budget plus a minute, its lease a
-third longer), the pass once a minute, and the sweeps: at run start once every pool's scale set
+third longer), the pass once a minute (from 2026-12-25 also at the run's start, see ES-18), and the sweeps: at run start once every pool's scale set
 is journaled, daily, after a session opens following 15 minutes or more without one, and on
 `doctor` (a new additive `reaper` request; `doctor`'s `reaper` check lists unrecognised runners).
 At most one listing an hour across the process's runs: each listing asked is kept on the reaper's

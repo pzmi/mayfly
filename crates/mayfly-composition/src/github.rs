@@ -37,7 +37,8 @@
 //!   gives it a few seconds, then cuts it, and releases its stream either way
 //!   ([`crate::consume::until_stopped`]), so the next run takes the event up at once. Pinned by
 //!   `tests/daemon.rs::placement::should_leave_no_lease_when_a_run_ends_while_github_is_slow`.
-//! - **The pass** (`RegistrationManager::pass`) once a minute, and **the sweep** (P14): at run
+//! - **The pass** (`RegistrationManager::pass`) once the run recovered and then once a minute
+//!   ([`at_once_and_every`]), and **the sweep** (P14): at run
 //!   start once every pool's scale set is journaled, daily, when a session opens after an
 //!   outage of [`LONG_OUTAGE`] or more, and when `doctor` asks; at most one listing an hour
 //!   whatever asks, counted across the process's runs: each listing asked (answered or not) is
@@ -105,7 +106,7 @@ type Manager<'r> =
 type PoolListener<'r> = Listener<'r, Journal, SystemClock, OsRng, Notifier, Client>;
 
 /// The least time between two passes of the registration manager (CP-05: at most once a
-/// minute).
+/// minute, the one at a run's start aside).
 pub const PASS_EVERY: Duration = Duration::from_secs(60);
 
 /// How often the daily sweep comes.
@@ -610,6 +611,25 @@ async fn unless_cancelled<T>(
     }
 }
 
+/// Runs `pass` at once, then again `every` after each one ended, until `cancel`, which drops a pass
+/// under way ([`unless_cancelled`]). At once, because a killed run may still lease the streams it was
+/// handling: the consumer is given nothing of them until the lease ends, up to four minutes for
+/// [`registration_delivery`]'s, and a slot would wait for the first pass with them. Pinned by
+/// `tests::should_pass_at_once_and_then_once_an_interval_when_a_run_recovered`.
+async fn at_once_and_every<F: Future<Output = ()>>(
+    every: Duration,
+    mut cancel: ShutdownSignal,
+    pass: impl Fn() -> F,
+) {
+    loop {
+        if unless_cancelled(&mut cancel, pass()).await.is_none()
+            || sleep_or(&mut cancel, every).await
+        {
+            return;
+        }
+    }
+}
+
 /// Waits until recovery reported a mode; `false` when the run ended first.
 async fn recovered(
     recovered: &mut watch::Receiver<Option<Mode>>,
@@ -975,22 +995,18 @@ impl<'r> GithubRun<'r> {
             .await;
     }
 
-    /// The manager's level-triggered pass, at most once a minute.
+    /// The manager's level-triggered pass ([`at_once_and_every`]).
     async fn pass(&self, mut recovery: watch::Receiver<Option<Mode>>, mut cancel: ShutdownSignal) {
         if !recovered(&mut recovery, &mut cancel).await {
             return;
         }
-        loop {
-            if sleep_or(&mut cancel, self.pace.pass_every).await {
-                return;
-            }
-            let Some(report) = unless_cancelled(&mut cancel, self.manager.pass()).await else {
-                return;
-            };
+        at_once_and_every(self.pace.pass_every, cancel, || async {
+            let report = self.manager.pass().await;
             if !report.failed.is_empty() {
                 tracing::warn!(failed = report.failed.len(), "registration_pass_failed");
             }
-        }
+        })
+        .await;
     }
 
     /// P14's sweeps (module docs).
@@ -1107,6 +1123,28 @@ mod tests {
             check_fork_pr_setting: false,
             job_end_grace: Duration::from_secs(90),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn should_pass_at_once_and_then_once_an_interval_when_a_run_recovered() {
+        // given
+        let shutdown = crate::supervise::Shutdown::new();
+        let started = tokio::time::Instant::now();
+        let passes = Mutex::new(Vec::new());
+
+        // when: three passes, the last of which ends the run
+        at_once_and_every(PASS_EVERY, shutdown.signal(), || async {
+            let mut passes = passes.lock().unwrap_or_else(PoisonError::into_inner);
+            passes.push(started.elapsed());
+            if passes.len() == 3 {
+                shutdown.cancel();
+            }
+        })
+        .await;
+
+        // then: the first at once
+        let passes = passes.into_inner().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(passes, [Duration::ZERO, PASS_EVERY, 2 * PASS_EVERY]);
     }
 
     #[test]

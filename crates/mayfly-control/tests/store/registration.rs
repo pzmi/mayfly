@@ -439,6 +439,27 @@ fn should_find_the_runner_by_name_on_the_second_listing_when_the_first_lagged() 
 }
 
 #[test]
+fn should_mint_once_in_the_pass_when_no_registration_was_asked_for_before_the_run_died() {
+    // given: an attempt that waits for its registration, its events leased by a run that died
+    let w = fixture();
+    w.activating(1);
+    let m = w.manager();
+
+    // when
+    let first = block_on(m.pass());
+    let second = block_on(m.pass());
+
+    // then
+    assert_eq!(first.moved, vec![attempt(1)], "{first:?}");
+    assert!(
+        second.moved.is_empty() && second.failed.is_empty(),
+        "{second:?}"
+    );
+    assert_eq!(w.registration(1).phase, Phase::Issued);
+    assert_eq!(w.runners_named(&w.vm_name(1)), 1);
+}
+
+#[test]
 fn should_skip_a_settled_registration_when_its_attempt_needs_nothing() {
     // given: attempt 1's lost mint found by name and removed (settled, its attempt retiring),
     // and attempt 2 minted (open)

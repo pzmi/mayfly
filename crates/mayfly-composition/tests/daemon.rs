@@ -4134,36 +4134,92 @@ mod placement {
     }
 
     /// Leaves in the stopped daemon's journal what a `mayflyd` killed while its attempt saga
-    /// handled an event of `stream` leaves: the saga's live lease on the stream, for `ttl` from
-    /// now, and nothing advanced under it. Taken through the ledger's own claim, by a saga that
-    /// starts over (registered and bootstrapped again, so the stream is marked whatever the
-    /// killed one had delivered: a repeated event is judged against where its attempt is now).
+    /// handled an event of `stream` leaves ([`hold_leases`]).
     fn hold_the_sagas_lease(
         world: &World,
         stream: &mayfly_control::journal::StreamId,
         ttl: Millis,
     ) {
+        hold_leases(
+            world,
+            mayfly_control::saga::SAGA,
+            std::slice::from_ref(stream),
+            ttl,
+        );
+    }
+
+    /// Leaves in the stopped daemon's journal what a `mayflyd` killed while `consumer` handled an
+    /// event of each of `streams` leaves: the consumer's live lease on them, for `ttl` from now, and
+    /// nothing advanced under it. Taken through the ledger's own claim, by a consumer that starts
+    /// over (registered and bootstrapped again, so the streams are marked whatever the killed one had
+    /// delivered: a repeated event is judged against where its attempt is now).
+    fn hold_leases(
+        world: &World,
+        consumer: &str,
+        streams: &[mayfly_control::journal::StreamId],
+        ttl: Millis,
+    ) {
         use mayfly_control::delivery::{ConsumerName, DeliveryLedger as _};
         let ledger = open_journal(world)
             .ledger(mayfly_composition::clocks::AnchoredStoreClock::now_anchored());
-        let saga = ConsumerName::new(mayfly_control::saga::SAGA).expect("the saga's name");
+        let consumer = ConsumerName::new(consumer).expect("a consumer's name");
         block_on(async {
-            ledger.retire(&saga).await.expect("retired");
-            ledger.register(&saga).await.expect("registered");
+            ledger.retire(&consumer).await.expect("retired");
+            ledger.register(&consumer).await.expect("registered");
             let mut after = None;
             while let Some(last) = ledger
-                .bootstrap(&saga, after.as_ref(), 256)
+                .bootstrap(&consumer, after.as_ref(), 256)
                 .await
                 .expect("a bootstrap page")
             {
                 after = Some(last);
             }
-            let claims = ledger
-                .claim(&saga, ttl, 1, Some(stream))
-                .await
-                .expect("a claim");
-            assert_eq!(claims.len(), 1, "the saga's lease on {stream}");
+            for stream in streams {
+                let claims = ledger
+                    .claim(&consumer, ttl, 1, Some(stream))
+                    .await
+                    .expect("a claim");
+                assert_eq!(claims.len(), 1, "the lease on {stream}");
+            }
         });
+    }
+
+    /// Leaves the registration manager's leases on `attempt`'s two streams, as a `mayflyd` killed
+    /// while the manager handled them does, for as long as the daemon's own last.
+    fn hold_the_managers_leases(world: &World, attempt: AttemptId) {
+        let instance = attempt.to_string();
+        let streams = [
+            stream_of::<Attempt>(&instance).expect("the attempt's stream"),
+            stream_of::<mayfly_control_domain::registration::RunnerRegistration>(&instance)
+                .expect("the registration's stream"),
+        ];
+        hold_leases(
+            world,
+            mayfly_control::registration::REGISTRATION_MANAGER,
+            &streams,
+            mayfly_composition::github::registration_delivery().lease_ttl,
+        );
+    }
+
+    /// Applies `body` to `instance` of `A` in the stopped daemon's journal, as the registration
+    /// manager of the run `epoch` that was killed right after it.
+    fn left_by_the_manager<A>(world: &World, epoch: Epoch, instance: &str, id: u128, body: A::Body)
+    where
+        A: mayfly_control_domain::Aggregate,
+    {
+        let store = AggregateStore::new::<ControlAggregates>(
+            open_journal(world),
+            FakeClock::at(Millis::new(1)),
+            SeededRng::new(1),
+            NoNotifier,
+        )
+        .expect("a store");
+        let actor = Actor::Automation {
+            policy: mayfly_control::registration::REGISTRATION_MANAGER,
+        };
+        let command = Command::new(CommandId::from_u128(id), Millis::new(1), epoch, actor, body);
+        let saved = block_on(store.execute::<A>(SaveRequest::new(instance, command)));
+        assert!(matches!(saved, Ok(Outcome::Accepted { .. })), "{saved:?}");
     }
 
     /// LNK-01 (E2E-02's finding 5): a `mayflyd` SIGKILLed while its attempt saga holds its
@@ -6025,19 +6081,76 @@ mod placement {
             |e| matches!(e, AttemptEvent::RunnerExited(_)),
         );
 
-        // then: the slot is released before the manager's first pass could stand in for a
-        // consumer that waits for a lease
+        // then: the slot is released before the manager's second pass could stand in for a
+        // consumer that waits for a lease (its first ran at recovery, before the exit)
         mayfly_testkit_shared::poll::wait_until(
-            BEFORE_THE_FIRST_PASS.saturating_sub(ready.elapsed()),
+            BEFORE_THE_SECOND_PASS.saturating_sub(ready.elapsed()),
             "the finished attempt's slot released",
             || released(&open_journal(&world), &host, launched.attempt),
         );
         assert_eq!(daemon.terminate(), Some(0));
     }
 
-    /// Under the manager's pass (60 s after a run's recovery), which alone would otherwise
-    /// finish an attempt whose stream is leased (for about four minutes).
-    const BEFORE_THE_FIRST_PASS: Duration = Duration::from_secs(45);
+    /// Longer than the 30 s that the other consumers' leases of a killed run may still hold the VM's
+    /// stop up. Under the manager's second pass (60 s after the one at a run's recovery), which alone would
+    /// otherwise finish an attempt whose stream is leased (for about four minutes).
+    const BEFORE_THE_SECOND_PASS: Duration = Duration::from_secs(45);
+
+    /// A drain of a runner that waits for its job, asked for and recorded; `mayflyd` is SIGKILLed
+    /// while its registration manager handles that request, so the runner's removal was never asked
+    /// and the manager's leases on both streams go on for four minutes.
+    #[test]
+    fn should_release_the_slot_without_waiting_for_the_killed_managers_lease_when_mayflyd_restarts()
+    {
+        // given
+        let started = std::time::Instant::now();
+        let (image, registry) = registry();
+        let github = ServedGithub::start(daemon_knobs());
+        let mut world = serving(&registry, &image, true);
+        world.serve_github(&github);
+        let _reaped = Reaped(&world);
+        std::fs::write(
+            world.tart_home().join("faults.toml"),
+            runner_rule(3_600_000),
+        )
+        .expect("the rule");
+        github.fake.queue_job(pool_job(9));
+        let first = world.start();
+        let epoch = first.ready();
+        let host = host_of(&world);
+        let launched = await_attempt(&world, &host, left(started), "a runner launched", |e| {
+            matches!(e, AttemptEvent::RunnerLaunched(_))
+        });
+        let runner = runner_named(&github, &launched.vm);
+        first.kill();
+        left_by_the_manager::<Attempt>(
+            &world,
+            epoch,
+            &launched.attempt.to_string(),
+            0xCA5F,
+            AttemptCommand::RequestRetirement {
+                reason: RetireReason::Drain,
+            },
+        );
+        hold_the_managers_leases(&world, launched.attempt);
+
+        // when
+        let next = world.start();
+        next.ready();
+
+        // then: the manager's pass at the run's start removes the runner; the VM goes after it
+        mayfly_testkit_shared::poll::wait_until(
+            BEFORE_THE_SECOND_PASS,
+            "the drained attempt's slot released",
+            || released(&open_journal(&world), &host, launched.attempt),
+        );
+        assert!(!github.fake.world().runners.contains_key(&runner));
+        assert_eq!(next.terminate(), Some(0));
+        assert!(
+            leased_for(&world, mayfly_control::registration::REGISTRATION_MANAGER).is_some(),
+            "the killed manager's leases outlive the run"
+        );
+    }
 
     #[test]
     fn should_finish_delete_and_release_when_a_launched_runner_exits_after_its_job() {

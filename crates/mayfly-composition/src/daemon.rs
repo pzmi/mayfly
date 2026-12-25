@@ -130,7 +130,7 @@
 //! GitHub (RT-07, `crate::github`): one client over `[github]`, its App key asked of a provider
 //! built here ([`UriSecretProvider::from_process`], which withholds every `env:` name from
 //! children); each run drives one listener per pool, the job facts and the registration manager
-//! as durable consumers, the manager's pass once a minute and the reaper's sweeps (at run start
+//! as durable consumers, the manager's pass at its start and once a minute, and the reaper's sweeps (at run start
 //! once the scale sets are journaled, daily, after a long outage, on `doctor`). Recovery is
 //! still handed no GitHub view, so every runner reads `unreachable` (never `absent`) and a held
 //! cleanup stays held (CP-04H; RT-08 draws it from the registrations and a listing); the data
