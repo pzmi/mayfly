@@ -19,7 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,6 +36,7 @@ use mayfly_testkit_data::Op;
 use mayfly_testkit_data::provider_contract::{
     ListingFault, ProviderCase, ProviderWorld, check_case,
 };
+use mayfly_testkit_shared::child_env::cleared;
 
 #[path = "tart/witness.rs"]
 mod witness;
@@ -115,9 +116,8 @@ impl RealTart {
 
     /// Real Tart, without the wrapper's log.
     fn ask(&self, args: &[&str]) -> Result<Output, String> {
-        let mut command = Command::new(on_path("tart"));
+        let mut command = cleared(on_path("tart"));
         command
-            .env_clear()
             .env("TART_HOME", home())
             .env("TART_NO_AUTO_PRUNE", "1")
             .args(args);

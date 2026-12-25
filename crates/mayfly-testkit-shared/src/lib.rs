@@ -7,7 +7,8 @@
 //! - [`poll`]: the bounded wait for a real-OS condition, the only place test support may sleep
 //!   (`ARCH-test-sleep`).
 //! - [`child_env`]: the probe that a child got a cleared environment, for any contract whose
-//!   port runs a child (ADR 0058).
+//!   port runs a child (ADR 0058), and the only place a test clears a child's environment
+//!   (`ARCH-test-child-profile`).
 //! - [`fixtures`]: reads a tree of golden fixtures for a crate whose tests may not touch the
 //!   file system (the protocol's golden harness, ver section 4).
 //! - [`world`]: the private temporary directory a test's world lives in, and the leash that ends

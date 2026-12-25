@@ -128,7 +128,7 @@ rules! {
         ["unsafe-block"];
     MissingSelector => "ARCH-missing-selector", "FND-02",
         "A crate the semantic rules name is missing and not listed in [semantic] absent, or absent lists a member or a crate no rule names, or the shared test kit lacks the poll helper file the test-sleep exemption names.",
-        ["missing-selector", "poll-helper-missing"];
+        ["missing-selector", "poll-helper-missing", "child-helper-missing"];
     LintConfig => "ARCH-lint-config", "FND-02",
         "A lint or source policy is relaxed outside source: a member's [lints] is not workspace = true, a workspace lint is allowed, rustflags allow or cap lints or pass -Z, clippy.toml allows, or any .cargo/config.toml in the repository replaces a package source, swaps or wraps rustc, sets a build-steering [env] variable (CLIPPY_*, RUSTC_*, RUSTFLAGS, CARGO_BUILD_*, ..), has [unstable], paths or a target runner, or an alias other than the pinned xtask one.",
         ["cargo-config-alias-shadows-clippy", "cargo-config-rustc-wrapper", "cargo-config-steering-env", "cargo-config-z-flag", "cargo-source-replacement", "clippy-toml-allow", "member-lints-override", "rustflags-allow"];
@@ -144,6 +144,9 @@ rules! {
     TestSleep => "ARCH-test-sleep", "FND-02",
         "Test code sleeps outside the bounded poll helper mayfly-testkit-shared/src/poll.rs, or a test-only crate waits in real time in a file no [[exceptions.lints]] entry (lint = \"test_sleep\") approves.",
         ["sleep-in-test", "test-sleep-exception-in-test-file"];
+    TestChildProfile => "ARCH-test-child-profile", "ARCH-08",
+        "Test code clears a child's environment outside mayfly-testkit-shared/src/child_env.rs, whose helper passes LLVM_PROFILE_FILE on, in a file no [[exceptions.lints]] entry (lint = \"test_env_clear\") approves.",
+        ["env-clear-in-test"];
     TestName => "ARCH-test-name", "FND-02",
         "A test function's name does not match should_<outcome>_when_<condition>, or a macro hides a test.",
         ["badly-named-proptest", "test-without-should"];

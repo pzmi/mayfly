@@ -9,6 +9,7 @@ use std::process::{Command, Output};
 
 use mayfly_composition::manifest::Manifest;
 use mayfly_fake_registry::{FakeRegistry, GuestOs, Images, TartImage};
+use mayfly_testkit_shared::child_env::cleared;
 
 const NAME: &str = "acme/mac";
 const SHA256: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
@@ -62,11 +63,7 @@ impl World {
 /// `mayfly` with an empty environment, but for where a coverage run wants its profile: else it is
 /// written into the crate's folder.
 fn mayfly() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_mayfly"));
-    command
-        .env_clear()
-        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)));
-    command
+    cleared(env!("CARGO_BIN_EXE_mayfly"))
 }
 
 fn image(content: &[u8]) -> TartImage {

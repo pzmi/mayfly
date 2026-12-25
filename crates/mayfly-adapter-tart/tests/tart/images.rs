@@ -31,6 +31,7 @@ use mayfly_domain::{ImageDigest, OwnedVmName};
 use mayfly_testkit_data::image_contract::{ImageCase, ImageWorld, check_case};
 use mayfly_testkit_data::images::{REPOSITORY, RUNNER, RUNNER_SHA256};
 use mayfly_testkit_data::provider_contract::vm;
+use mayfly_testkit_shared::child_env::cleared;
 use serde_json::{Value, json};
 
 use crate::support::{Fake, LinkedDir, config};
@@ -1482,9 +1483,7 @@ fn should_stop_delete_and_rebuild_when_a_crash_left_the_base_booted() {
     let runtime = ImageTartWorld::runtime();
     let base = world.ready_base(&runtime, b"booted");
     let first = world.entry(base.as_str()).expect("an entry");
-    let mut run = std::process::Command::new(crate::support::sibling("tart"))
-        .env_clear()
-        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
+    let mut run = cleared(crate::support::sibling("tart"))
         .env("TART_HOME", world.fake.home())
         .args(["run", base.as_str(), "--no-graphics"])
         .stdin(std::process::Stdio::null())

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use mayfly_fake_github::{FakeConfig, FakeGithub, FakeServer, Flow, JobSpec, JobState, Scope};
 use mayfly_fake_registry::{FakeRegistry, GuestOs, Images, TartImage, seed_tart_home};
+use mayfly_testkit_shared::child_env::cleared;
 use mayfly_testkit_shared::poll;
 use serde_json::Value;
 
@@ -99,12 +100,6 @@ pub fn private_dir(path: &Path) {
         .mode(0o700)
         .create(path)
         .expect("a private directory");
-}
-
-/// The coverage profile's location, passed through the cleared environments when a coverage
-/// run set it, so the children's lines are counted.
-pub fn profile_env() -> Option<(&'static str, std::ffi::OsString)> {
-    std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v))
 }
 
 // ---- the fake GitHub ------------------------------------------------------------------------
@@ -516,10 +511,8 @@ max_running = {max_running}
 
     /// The fake `tart` over the world's `TART_HOME`, as an operator's own would be run.
     pub fn tart(&self, args: &[&str]) {
-        let ran = Command::new(sibling("tart"))
-            .env_clear()
+        let ran = cleared(sibling("tart"))
             .env("TART_HOME", self.tart_home())
-            .envs(profile_env())
             .args(args)
             .output()
             .expect("run the fake tart");
@@ -557,11 +550,9 @@ max_running = {max_running}
             .append(true)
             .open(log)
             .expect("the daemon's log");
-        let mut command = Command::new(assert_cmd::cargo::cargo_bin("mayflyd"));
+        let mut command = cleared(assert_cmd::cargo::cargo_bin("mayflyd"));
         command
-            .env_clear()
             .env("PATH", self.path("bin"))
-            .envs(profile_env())
             .arg("--config")
             .arg(self.config())
             .arg("--guest-launchers")
@@ -594,9 +585,7 @@ max_running = {max_running}
 
     /// `mayfly --config <config> <args>` (the built binary), with a cleared environment.
     pub fn mayfly(&self, args: &[&str]) -> std::process::Output {
-        Command::new(assert_cmd::cargo::cargo_bin("mayfly"))
-            .env_clear()
-            .envs(profile_env())
+        cleared(assert_cmd::cargo::cargo_bin("mayfly"))
             .arg("--config")
             .arg(self.config())
             .args(args)
@@ -718,10 +707,8 @@ max_running = {max_running}
 
     /// Every VM `tart list` shows now, the image base included.
     pub fn all_vms(&self) -> BTreeSet<String> {
-        let listed = Command::new(sibling("tart"))
-            .env_clear()
+        let listed = cleared(sibling("tart"))
             .env("TART_HOME", self.tart_home())
-            .envs(profile_env())
             .args(["list", "--format", "json"])
             .output()
             .expect("run the fake tart");
@@ -781,10 +768,8 @@ pub struct Reaped<'w>(pub &'w World);
 impl Drop for Reaped<'_> {
     fn drop(&mut self) {
         let tart = |args: &[&str]| {
-            Command::new(sibling("tart"))
-                .env_clear()
+            cleared(sibling("tart"))
                 .env("TART_HOME", self.0.tart_home())
-                .envs(profile_env())
                 .args(args)
                 .output()
         };

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 use std::time::Duration;
 
+use mayfly_testkit_shared::child_env::cleared;
 use mayfly_testkit_shared::poll::{try_wait_until, wait_until};
 use mayfly_testkit_shared::world::private_tempdir;
 use rustix::process::{getegid, geteuid};
@@ -345,12 +346,10 @@ exec /usr/bin/env -u PWD -u OLDPWD -u SHLVL -u _ "$0" "$@"
 /// profile path. The only place these tests clear an environment: an instrumented launcher without
 /// that path writes its profile into the directory the test runs in, which is the source tree.
 fn bare_command(program: &Path) -> Command {
-    let mut command = Command::new("/bin/bash");
+    let mut command = cleared("/bin/bash");
     command
         .args(["--norc", "--noprofile", "-c", WITHOUT_DESCRIPTORS])
         .arg(program)
-        .env_clear()
-        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

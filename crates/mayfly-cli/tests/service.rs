@@ -7,13 +7,10 @@ use std::path::{Path, PathBuf};
 use assert_cmd::Command;
 use mayfly_cli::service::{self, Platform};
 use mayfly_composition::paths::PlatformEnv;
+use mayfly_testkit_shared::child_env::cleared;
 
 fn command(bin: &str) -> Command {
-    let mut command = Command::cargo_bin(bin).expect("the binary");
-    command
-        .env_clear()
-        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)));
-    command
+    Command::from_std(cleared(assert_cmd::cargo::cargo_bin(bin)))
 }
 
 fn stderr(output: &std::process::Output) -> String {
@@ -515,11 +512,9 @@ fn should_leave_only_the_files_hw01_removes_when_the_service_is_gone() {
 
     // when
     let (code, said) = service.install(false);
-    let mut mayflyd = std::process::Command::new(env!("CARGO_BIN_EXE_mayflyd"))
-        .env_clear()
+    let mut mayflyd = cleared(env!("CARGO_BIN_EXE_mayflyd"))
         .env("PATH", folder.join("bin"))
         .env("HOME", folder.join("home"))
-        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
         .args(arguments(&service.plist()))
         .arg("--guest-launchers")
         .arg(folder.join(mayfly_composition::guest_launchers::FOLDER))

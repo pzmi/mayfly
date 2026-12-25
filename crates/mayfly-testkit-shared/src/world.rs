@@ -6,6 +6,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::Command;
 
+use crate::child_env::cleared;
 use tempfile::TempDir;
 
 /// The leash's file in a `TART_HOME`, which `mayfly-fake-tart` looks for.
@@ -90,11 +91,7 @@ pub fn guests_without_launcher(tart_home: &Path) -> io::Result<()> {
 /// # Errors
 /// Any I/O error of writing the files, or a program that does not answer `version`.
 pub fn real_launcher(folder: &Path, tart_home: &Path, program: &Path) -> io::Result<()> {
-    let said = Command::new(program)
-        .arg("version")
-        .env_clear()
-        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
-        .output()?;
+    let said = cleared(program).arg("version").output()?;
     let said: serde_json::Value = serde_json::from_slice(&said.stdout)?;
     let file = folder.join("linux-arm64/launcher");
     std::fs::create_dir_all(folder.join("linux-arm64"))?;

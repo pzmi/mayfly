@@ -559,7 +559,7 @@ fn selector_crates() -> BTreeSet<String> {
 /// `ARCH-missing-selector`: each crate the rules name must be a workspace member unless
 /// `[semantic] absent` lists it (fixtures with part of the topology), an `absent` entry
 /// must name a crate a rule names and must not name a member, and, once
-/// [`rules_hygiene::POLL_HELPER_REQUIRED`] is set, the poll helper's file must exist.
+/// [`rules_hygiene::POLL_HELPER_REQUIRED`] is set, the files of the poll and the child helper must exist.
 fn selector_problems(root: &Path, metadata: &Metadata, policy: &Policy) -> Vec<Diagnostic> {
     let members: BTreeMap<String, &Package> = metadata
         .workspace_packages()
@@ -595,17 +595,24 @@ fn selector_problems(root: &Path, metadata: &Metadata, policy: &Policy) -> Vec<D
             ));
         }
     }
-    let (helper, file) = rules_hygiene::POLL_HELPER;
-    if rules_hygiene::POLL_HELPER_REQUIRED
-        && let Some(package) = members.get(helper)
-        && let Some(dir) = package.manifest_path.parent()
-        && !dir.as_std_path().join(file).is_file()
-    {
-        out.push(Diagnostic::new(
-            Rule::MissingSelector,
-            format!("the test-sleep exemption names `{file}` in {helper}, which does not exist"),
-            relative(root, &dir.as_std_path().join(file)),
-        ));
+    let helpers = [
+        ("test-sleep", rules_hygiene::POLL_HELPER),
+        ("test-child-profile", rules_hygiene::CHILD_HELPER),
+    ];
+    for (exemption, (helper, file)) in helpers {
+        if rules_hygiene::POLL_HELPER_REQUIRED
+            && let Some(package) = members.get(helper)
+            && let Some(dir) = package.manifest_path.parent()
+            && !dir.as_std_path().join(file).is_file()
+        {
+            out.push(Diagnostic::new(
+                Rule::MissingSelector,
+                format!(
+                    "the {exemption} exemption names `{file}` in {helper}, which does not exist"
+                ),
+                relative(root, &dir.as_std_path().join(file)),
+            ));
+        }
     }
     out
 }

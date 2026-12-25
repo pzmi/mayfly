@@ -27,6 +27,7 @@ use mayfly_data::{BaseName, Shim};
 use mayfly_domain::{ImageDigest, Sample};
 use mayfly_testkit_data::Op;
 use mayfly_testkit_data::provider_contract::{ListingFault, ProviderWorld};
+use mayfly_testkit_shared::child_env::cleared;
 use mayfly_testkit_shared::poll::try_wait_until;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -277,10 +278,8 @@ impl Fake {
 
     /// [`Fake::tart`] not yet run, nothing on its stdin.
     pub fn tart_command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(sibling("tart"));
+        let mut command = cleared(sibling("tart"));
         command
-            .env_clear()
-            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
             .env("TART_HOME", self.home())
             .args(args)
             .stdin(Stdio::null());

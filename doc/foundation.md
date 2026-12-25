@@ -225,6 +225,10 @@ No allowlist ever admits `TRACEPARENT`, `TRACESTATE`, `OTEL_*` or `SENTRY_DSN`: 
 exports a trace of each command, argv included (ADR 0036; pinned by `mayfly-adapter-tart`'s
 `config::tests::should_never_pass_tracing_variables_when_the_daemon_has_them`).
 
+**A test's child** (`ARCH-test-child-profile`, ADR 0058) starts from
+`mayfly_testkit_shared::child_env::cleared`: an empty environment but for `LLVM_PROFILE_FILE`. An
+instrumented program without it writes its profile into the source tree, and the stage `coverage` fails.
+
 **Application crates** (`mayfly-control`, `mayfly-data`) may use `tokio` with the `sync`
 feature, `tokio-util` (cancellation, task tracking), `tracing` and `thiserror`. They reach time
 only through the `Clock` port and processes, files, sockets and SQL only through ports. They name
@@ -426,6 +430,7 @@ the same table). Path rules read production code unless the row says otherwise.
 | `ARCH-ignored-test` | `#[ignore]` | FND-02 |
 | `ARCH-lint-suppression` | `#[allow]`, `#[expect]` or `coverage(off)` without a matching `[[exceptions.lints]]` row citing an ADR; a stale row; an attribute in a macro's tokens named by a metavariable (`#[$level(..)]`, also in `cfg_attr`), which no row can approve | FND-02 (metavariables from ARCH-03) |
 | `ARCH-test-sleep` | a sleep in test code outside `mayfly-testkit-shared/src/poll.rs` | FND-02 |
+| `ARCH-test-child-profile` | `env_clear` in test code (a test-only crate's own code included) outside `mayfly-testkit-shared/src/child_env.rs`, whose `cleared` passes `LLVM_PROFILE_FILE` on, without an `[[exceptions.lints]]` row (`lint = "test_env_clear"`); by the method's name. Not seen: a program that a script or another child starts with an environment of its own | ARCH-08 |
 | `ARCH-test-name`, `ARCH-test-structure` | a test not named `should_<outcome>_when_<condition>`; missing `// given`, `// when`, `// then` in order | FND-02 |
 | `ARCH-platform-branch` | `cfg!(target_os…)` runtime branches under `crates/*/src` | FND-02 |
 | `ARCH-command-isolation`, `ARCH-query-purity` (CQRS) | `mayfly-control` command code naming `crate::queries` or HTTP types; query code naming `crate::commands` or mutating state | FND-02 |
@@ -884,7 +889,7 @@ steers the build (`CLIPPY_CONF_DIR`, `RUSTC_WRAPPER`, `RUSTFLAGS` other than `-D
 | `cargo xtask adr index [--fix]` | check (or rewrite) the ADR index against the files | FND-02 |
 | `cargo xtask land <ref>… (--push R B \| --no-push)` | cherry-pick onto a clean, current `main`, run `check`, fast-forward and push only on green | FND-02 |
 | `cargo xtask test [--only <stage>]` | test stages alone (unit and integration under nextest's `ci` profile, doctests, e2e, platform-tests) | FND-02, FND-05 |
-| `cargo xtask coverage [--changed-since <rev>]` | llvm-cov over in-process suites vs `coverage-floor.toml`; changed-line gate | FND-05 |
+| `cargo xtask coverage [--changed-since <rev>]` | llvm-cov over in-process suites vs `coverage-floor.toml`; changed-line gate. `--leftovers <package>…` runs only those packages' instrumented tests and fails when they leave a file in the tree (ARCH-08) | FND-05 |
 | `cargo xtask formal-typecheck` / `formal-test` | typecheck every `.qnt`; run Quint scenario tests | FND-06 |
 | `cargo xtask conformance [--model M] [--seed S] [--traces K] [--steps N]` | generate seeded traces with `quint run --mbt` and replay them, with the regression traces, through the drivers; `conformance-replay` is this at the gate's budget | VER-01 |
 | `cargo xtask formal-verify [--model <name> [--step <relation>]]` | Apalache bounded verification of every model's `allInvariants` (or one model's, or one of its relations') plus long multi-seed simulation (FND-06; `--model`, DEC-05); VER-07 adds the negative controls | FND-06, VER-07 |

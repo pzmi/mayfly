@@ -534,27 +534,19 @@ fn measure(root: &Path) -> Result<String, String> {
         Err(e) => return Err(format!("cannot remove {STAMP_PATH}: {e}")),
     }
     let stamp = stamp_of(root, &tree_fingerprint(root)?);
-    leaving_no_files(root, || instrumented_tests(root))?;
+    let whole = ["--workspace", "--lcov", "--output-path", LCOV_PATH].map(str::to_owned);
+    leaving_no_files(root, || instrumented_tests(root, &whole))?;
     std::fs::write(root.join(STAMP_PATH), stamp)
         .map_err(|e| format!("cannot write {STAMP_PATH}: {e}"))?;
     std::fs::read_to_string(root.join(LCOV_PATH))
         .map_err(|e| format!("cannot read {LCOV_PATH}: {e}"))
 }
 
-/// `cargo llvm-cov nextest` over the workspace, its report at [`LCOV_PATH`].
-fn instrumented_tests(root: &Path) -> Result<(), String> {
+/// `cargo llvm-cov nextest` with `args`.
+fn instrumented_tests(root: &Path, args: &[String]) -> Result<(), String> {
     let status = Command::new("cargo")
-        .args([
-            "llvm-cov",
-            "nextest",
-            "--workspace",
-            "--locked",
-            "--profile",
-            "ci",
-            "--lcov",
-            "--output-path",
-            LCOV_PATH,
-        ])
+        .args(["llvm-cov", "nextest", "--locked", "--profile", "ci"])
+        .args(args)
         .current_dir(root)
         .env(
             "PROPTEST_CASES",
@@ -671,9 +663,54 @@ pub fn command(changed_since: Option<&str>) -> i32 {
     i32::from(floors_code != 0 || changed_code != 0)
 }
 
+/// What [`leftovers`] gives `cargo llvm-cov nextest`: the tests of `packages`, and no report.
+fn leftovers_args(packages: &[String]) -> Vec<String> {
+    let mut args = vec!["--no-report".to_owned()];
+    for package in packages {
+        args.extend(["--package".to_owned(), package.clone()]);
+    }
+    args
+}
+
+/// `cargo xtask coverage --leftovers <package>`: the instrumented tests of `packages` only, which fails
+/// when they leave a file in the tree, as the `coverage` stage would at the end of the gate. It judges
+/// no floor. Pinned by
+/// `tests::should_test_only_the_named_packages_when_only_leftovers_are_looked_for` and
+/// `tests::should_fail_and_name_the_files_when_a_run_leaves_some_in_the_tree`.
+pub fn leftovers(packages: &[String]) -> i32 {
+    let root = repo::root();
+    let result = tools::require("cargo-nextest")
+        .and_then(|_| tools::require("cargo-llvm-cov"))
+        .and_then(|_| {
+            leaving_no_files(&root, || {
+                instrumented_tests(&root, &leftovers_args(packages))
+            })
+        })
+        .map(|()| {
+            (
+                "the instrumented tests left no file in the tree\n".to_owned(),
+                true,
+            )
+        });
+    conclude(result, "")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn should_test_only_the_named_packages_when_only_leftovers_are_looked_for() {
+        // given
+        let packages = ["mayfly-cli", "mayfly-fake-tart"].map(str::to_owned);
+
+        // when
+        let args = leftovers_args(&packages);
+
+        // then
+        let wanted = "--no-report --package mayfly-cli --package mayfly-fake-tart";
+        assert_eq!(args.join(" "), wanted);
+    }
 
     const LCOV: &str = "\
 SF:/r/crates/mayfly-domain/src/a.rs

@@ -2,8 +2,9 @@
 //! manifest fixtures of `mayfly-composition` (`tests/fixtures/manifest/`), its output and its
 //! exit codes: 0 valid, 78 invalid or unreadable, 64 for a command line that does not parse.
 
+use mayfly_testkit_shared::child_env::cleared;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::Output;
 
 fn fixture(family: &str, name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -13,10 +14,10 @@ fn fixture(family: &str, name: &str) -> PathBuf {
 }
 
 fn mayfly(args: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_mayfly"));
-    command.env_clear().args(args);
-    command.envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)));
-    command.output().expect("run mayfly")
+    cleared(env!("CARGO_BIN_EXE_mayfly"))
+        .args(args)
+        .output()
+        .expect("run mayfly")
 }
 
 #[test]

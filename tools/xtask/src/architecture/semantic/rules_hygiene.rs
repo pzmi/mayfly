@@ -21,12 +21,24 @@ pub const MACRO_EXPORT: &str = "macro_export";
 /// honoured only in that crate's production code; a `tests/` file or a test module never gets it.
 pub const TEST_SLEEP: &str = "test_sleep";
 
+/// The `lint` an `[[exceptions.lints]]` entry names to approve clearing a child's environment in one
+/// file of test code: a crate that cannot use [`CHILD_HELPER`], or a child that must have no profile
+/// path.
+pub const TEST_ENV_CLEAR: &str = "test_env_clear";
+
+/// The one place test code clears a child's environment: package, and file inside it. It passes a
+/// coverage run's `LLVM_PROFILE_FILE` on.
+pub const CHILD_HELPER: (&str, &str) = ("mayfly-testkit-shared", "src/child_env.rs");
+
 /// Macros that mark unfinished code, with the clippy lint an exception names.
 const UNFINISHED: &[(&str, &str)] = &[
     ("todo", "clippy::todo"),
     ("unimplemented", "clippy::unimplemented"),
     ("dbg", "clippy::dbg_macro"),
 ];
+
+/// `Command::env_clear`, of `std`, Tokio and `assert_cmd` alike.
+const ENV_CLEAR: &str = "env_clear";
 
 /// Calls that block a test on wall-clock time: sleeps, timed parks and receives, and tokio's
 /// timers. A method call on a value (`rx.recv_timeout(..)`) is not type-resolved; only the
@@ -81,6 +93,7 @@ impl<'a> Hygiene<'a> {
         self.unfinished(facts, &mut out);
         self.suppressions(facts, &mut out);
         self.macro_exports(facts, &mut out);
+        self.test_children(facts, &mut out);
         self.sleeps(facts, &mut out);
         tests(facts, &mut out);
         platform_branches(facts, &mut out);
@@ -624,6 +637,54 @@ fn rustflags(config: &toml::Table, rel: &str, out: &mut Vec<Diagnostic>) {
 }
 
 impl Hygiene<'_> {
+    /// `ARCH-test-child-profile`. Test code, test-only crates included, clears a child's environment
+    /// only in [`CHILD_HELPER`] or in a file an `[[exceptions.lints]]` entry (`lint =
+    /// "test_env_clear"`) approves. By the method's name, whatever it is called on, and by a path that
+    /// ends in it. Pinned by
+    /// `should_report_a_cleared_environment_when_test_code_clears_it_outside_the_helper`.
+    fn test_children(&mut self, facts: &Facts, out: &mut Vec<Diagnostic>) {
+        let test_crate = self
+            .policy
+            .workspace
+            .test_only
+            .as_ref()
+            .is_some_and(|t| t.contains(&facts.package));
+        let calls = facts
+            .method_calls
+            .iter()
+            .filter(|call| call.name == ENV_CLEAR)
+            .map(|call| &call.site);
+        let paths = facts
+            .references
+            .iter()
+            .filter(|reference| {
+                let named = |path: &Vec<String>| {
+                    path.len() > 1 && path.last().is_some_and(|l| l == ENV_CLEAR)
+                };
+                reference.resolved.iter().any(named)
+            })
+            .map(|reference| &reference.site);
+        for site in calls.chain(paths) {
+            let test = test_crate || site.context != Context::Production;
+            let helper =
+                facts.package == CHILD_HELPER.0 && facts.in_package(site) == CHILD_HELPER.1;
+            if !test || helper {
+                continue;
+            }
+            if let Err(reason) = self.excepted(site, TEST_ENV_CLEAR) {
+                out.push(Diagnostic::new(
+                    Rule::TestChildProfile,
+                    format!(
+                        "{} test code calls `{ENV_CLEAR}`: build the child with `{}::child_env::cleared`, which passes a coverage run's `LLVM_PROFILE_FILE` on; without it an instrumented program writes its profile into the source tree and `coverage` fails; where the helper cannot be used, {reason}",
+                        facts.package,
+                        CHILD_HELPER.0.replace('-', "_"),
+                    ),
+                    site.at(),
+                ));
+            }
+        }
+    }
+
     /// `ARCH-test-sleep`. A test-only crate's production code may wait in real time only in a file
     /// an `[[exceptions.lints]]` entry (`lint = "test_sleep"`) approves with an existing ADR.
     /// Pinned by `should_report_sleep_when_exception_is_missing_or_not_for_that_file`.
@@ -1021,6 +1082,83 @@ mod tests {
         assert_eq!(got.len(), 1, "{got:?}");
         assert!(got[0].contains("mayfly-fake-github"), "{got:?}");
         assert!(hygiene.finish().is_empty(), "{:?}", hygiene.finish());
+    }
+
+    #[test]
+    fn should_report_a_cleared_environment_when_test_code_clears_it_outside_the_helper() {
+        // given: a call in a chain, one on a variable, Tokio's, one inside a macro and one by its path
+        let calls = [
+            "let _ = std::process::Command::new(\"x\").env_clear().status();",
+            "let mut c = std::process::Command::new(\"x\"); c.env_clear();",
+            "let _ = tokio::process::Command::new(\"x\").env_clear();",
+            "println!(\"{:?}\", std::process::Command::new(\"x\").env_clear());",
+            "std::process::Command::env_clear(&mut std::process::Command::new(\"x\"));",
+        ];
+        let sources = calls.map(|call| format!("pub fn go() {{ {call} }}\n"));
+        let mut policy = super::super::testing::policy();
+        let test_only = policy.workspace.test_only.get_or_insert_default();
+        test_only.extend(["mayfly-testkit", CHILD_HELPER.0].map(str::to_owned));
+        let adr_exists = |_: &str| true;
+        let reported = |package: &str, file: &str, source: &str| {
+            let root = if file == "src/child_env.rs" {
+                "pub mod child_env;\n"
+            } else {
+                ""
+            };
+            let files = [("src/lib.rs", root), (file, source)];
+            let files = if root.is_empty() { &files[1..] } else { &files };
+            let facts = super::super::testing::facts_for(package, files);
+            super::super::testing::rendered(&Hygiene::new(&policy, &adr_exists).check(&facts))
+                .into_iter()
+                .filter(|d| d.starts_with("ARCH-test-child-profile"))
+                .count()
+        };
+
+        // when
+        let kit = sources
+            .each_ref()
+            .map(|s| reported("mayfly-testkit", "src/lib.rs", s));
+        let in_test = reported(
+            "mayfly-control",
+            "src/lib.rs",
+            &format!("#[cfg(test)]\nmod tests {{ {} }}\n", sources[0]),
+        );
+        let production = reported("mayfly-control", "src/lib.rs", &sources[0]);
+        let helper = reported(CHILD_HELPER.0, CHILD_HELPER.1, &sources[0]);
+        let beside = reported(CHILD_HELPER.0, "src/lib.rs", &sources[0]);
+
+        // then
+        assert_eq!(kit, [1; 5]);
+        assert_eq!((in_test, production, helper, beside), (1, 0, 0, 1));
+    }
+
+    #[test]
+    fn should_report_an_unused_exception_when_the_excepted_test_clears_nothing() {
+        // given
+        let source = "pub fn go() { let _ = std::process::Command::new(\"x\").env_clear(); }\n";
+        let facts = |source| {
+            super::super::testing::facts_for("mayfly-fake-tart", &[("src/lib.rs", source)])
+        };
+        let mut policy = super::super::testing::policy();
+        policy.exceptions.lints.push(LintException {
+            path: "crates/mayfly-fake-tart/src/lib.rs".to_owned(),
+            lint: TEST_ENV_CLEAR.to_owned(),
+            adr: "0001".to_owned(),
+        });
+        let adr_exists = |adr: &str| adr == "0001";
+
+        // when
+        let left = [source, "pub fn go() {}\n"].map(|source| {
+            let mut hygiene = Hygiene::new(&policy, &adr_exists);
+            let found = super::super::testing::rendered(&hygiene.check(&facts(source)))
+                .into_iter()
+                .filter(|d| d.starts_with("ARCH-test-child-profile"))
+                .count();
+            (found, hygiene.finish().len())
+        });
+
+        // then
+        assert_eq!(left, [(0, 0), (0, 1)]);
     }
 
     #[test]

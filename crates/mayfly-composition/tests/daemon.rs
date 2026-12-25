@@ -67,6 +67,7 @@ use mayfly_control_domain::pool::{Pool, PoolEvent, terms};
 use mayfly_domain::{Epoch, EventId, ImageDigest, Millis};
 use mayfly_testkit::block_on;
 use mayfly_testkit::clock::{FakeClock, SeededRng};
+use mayfly_testkit_shared::child_env::cleared;
 use serde_json::Value;
 
 /// The value of the daemon's `env:` secret: it must reach no child (ADR 0058).
@@ -323,10 +324,8 @@ max_running = 2
 
     /// The fake run directly, as an operator's own `tart` with this home would.
     fn tart(&self, args: &[&str]) -> std::process::Output {
-        Command::new(sibling("tart"))
-            .env_clear()
+        cleared(sibling("tart"))
             .env("TART_HOME", self.tart_home())
-            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
             .args(args)
             .output()
             .expect("run the fake tart")
@@ -359,9 +358,7 @@ max_running = 2
 
     /// `mayfly --config <config> <args>` against the running daemon.
     fn mayfly(&self, args: &[&str]) -> std::process::Output {
-        Command::new(sibling("mayfly"))
-            .env_clear()
-            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
+        cleared(sibling("mayfly"))
             .args(["--config", &self.config().display().to_string()])
             .args(args)
             .output()
@@ -407,12 +404,10 @@ max_running = 2
     }
 
     fn mayflyd(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(sibling("mayflyd"));
+        let mut command = cleared(sibling("mayflyd"));
         command
-            .env_clear()
             .env("PATH", self.path("bin"))
             .env("MAYFLY_APP_KEY", self.app_key.as_deref().unwrap_or(SECRET))
-            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
             .envs(self.trust.as_ref().map(|ca| ("SSL_CERT_FILE", ca)))
             .arg("--guest-launchers")
             .arg(self.launchers())
@@ -596,9 +591,7 @@ impl Drop for Daemon {
 
 /// [`World::doctor`] for the config at `config`, from any thread.
 fn doctor_of(config: &Path) -> Value {
-    let output = Command::new(sibling("mayfly"))
-        .env_clear()
-        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
+    let output = cleared(sibling("mayfly"))
         .args([
             "--config",
             &config.display().to_string(),

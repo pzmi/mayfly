@@ -6,7 +6,8 @@ Date: 2026-11-10
 
 Accepted (owner, 2026-11-11). Amends D1 (ADR 0002) as plan §3.4 states it: one control-plane
 module may spawn. The owner: "If we need secrets in control plane that's ok, just need to do it
-reasonably." (DEC-07)
+reasonably." (DEC-07) Amendment proposed 2026-12-25 (planner, ARCH-08): the children of tests; see the
+end.
 
 ## Context
 
@@ -106,3 +107,13 @@ hardware lane (D14).
 - Capturing stderr with redaction: the runner cannot know every shape a secret takes.
 - Removing `env:` variables from the daemon's environment after capture: `unsafe` in Rust 2024
   (`std::env::remove_var`), and still racy with a thread that spawns.
+
+## Amended 2026-12-25 (planner, ARCH-08): the children of tests (proposed)
+
+Rule 2 is about production code. A test's child gets a cleared environment too, with one variable more:
+`LLVM_PROFILE_FILE`, where a coverage run has set it. Without it an instrumented program writes its
+profile into its working directory, the source tree, and the stage `coverage` fails at the end of the
+gate. `mayfly_testkit_shared::child_env::cleared` does both, and `ARCH-test-child-profile` refuses
+`env_clear` elsewhere in test code. An exception names its file and this record: the fake `tart`, which
+gives a guest's program no profile path on purpose, and xtask's tests, which use no crate of mayfly's.
+The rule sees no program that a script starts, or a child's child.

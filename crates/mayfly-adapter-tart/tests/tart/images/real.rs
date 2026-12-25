@@ -3,8 +3,7 @@
 //! `install-runner` run there for real. Only what is outside the guest is made up: `curl` hands
 //! out a package of the world's, whose runner is a shell script.
 
-use std::process::Command;
-
+use mayfly_testkit_shared::child_env::cleared;
 use mayfly_testkit_shared::world::{guest_programs, runner_package};
 
 use super::*;
@@ -25,10 +24,8 @@ exec tail --pid=@TEST@ -f /dev/null
 
 /// The launcher's revision, as it says itself: `version` is the verb it answers outside a guest.
 fn revision() -> u32 {
-    let said = Command::new(sibling("launcher"))
+    let said = cleared(sibling("launcher"))
         .arg("version")
-        .env_clear()
-        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
         .output()
         .expect("the launcher runs");
     let said: serde_json::Value = serde_json::from_slice(&said.stdout).expect("its answer");

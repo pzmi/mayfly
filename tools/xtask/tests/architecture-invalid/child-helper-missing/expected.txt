@@ -1,0 +1,4 @@
+rule: ARCH-missing-selector
+at: crates/mayfly-testkit-shared/src/child_env.rs
+contains: the test-child-profile exemption names `src/child_env.rs` in mayfly-testkit-shared, which does not exist
+only: true

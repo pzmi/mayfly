@@ -589,6 +589,10 @@ of a landing, after more than an hour. It happened to one landing, and a second 
 Accept: a negative fixture for a chained call, one through a variable and one on Tokio's `Command`, each
 refused with the helper's name; the positive fixture with the helper; no `env_clear` left in tests
 outside the helpers and the named exceptions, and an exception that is not used any more fails.
+Landed in the ARCH-08 commit: `child_env::cleared` (Tokio's and `assert_cmd`'s commands are made from
+it), the rule, and rows for the fake `tart` and xtask's tests in `architecture.toml` instead of names in
+the rule, so that a stale one fails; the other fakes clear nothing. The command for one crate is
+`cargo xtask coverage --leftovers <package>…`.
 
 #### ARCH-04 Architecture rules behind the event shape tracer; KER-03G leftovers
 Cites: ADR 0018 (amended 2026-11-09, ARCH-04), fnd §3.3. The tracer passes, by design, what serde

@@ -12,6 +12,7 @@ use mayfly_adapter_tart::TartProvider;
 use mayfly_data::{Shim, VmError, VmProvider};
 use mayfly_domain::{Millis, ProviderInstanceId};
 use mayfly_testkit_data::provider_contract::{START_MEMORY, base, proof, vm};
+use mayfly_testkit_shared::child_env::cleared;
 use mayfly_testkit_shared::poll::{try_wait_until, wait_until};
 use mayfly_testkit_shared::world;
 
@@ -327,10 +328,8 @@ fn should_end_the_fake_vm_when_the_holder_of_its_leash_is_killed() {
             .expect("a process that holds the leash"),
     );
     let tart = |args: &[&str]| {
-        let mut command = Command::new(sibling("tart"));
+        let mut command = cleared(sibling("tart"));
         command
-            .env_clear()
-            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
             .env("TART_HOME", &home)
             .args(args)
             .stdin(Stdio::null());

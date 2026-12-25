@@ -14,6 +14,7 @@ use mayfly_cli::Target;
 use mayfly_composition::operator::doctor::{Check, Report, Verdict as HostVerdict};
 use mayfly_composition::operator::host_checks::SystemHost;
 use mayfly_composition::paths::PlatformEnv;
+use mayfly_testkit_shared::child_env::cleared;
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -167,11 +168,8 @@ max_running = 2
         if let Some((socket, json)) = doctor {
             return doctor_in_process(Some(self.config()), socket, json, &self.path("bin"));
         }
-        Command::cargo_bin("mayfly")
-            .expect("the mayfly binary")
-            .env_clear()
+        Command::from_std(cleared(assert_cmd::cargo::cargo_bin("mayfly")))
             .env("PATH", self.path("bin"))
-            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
             .arg("--config")
             .arg(self.config())
             .args(args)
@@ -181,11 +179,9 @@ max_running = 2
 
     /// Starts `mayflyd` and waits for its ready line.
     fn start(&self) -> Daemon {
-        let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("mayflyd"))
-            .env_clear()
+        let mut child = cleared(assert_cmd::cargo::cargo_bin("mayflyd"))
             .env("PATH", self.path("bin"))
             .env("MAYFLY_APP_KEY", "a-test-secret-never-resolved")
-            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
             .arg("--config")
             .arg(self.config())
             .arg("--guest-launchers")
@@ -729,10 +725,7 @@ fn should_say_there_was_nothing_to_check_when_doctor_has_no_config() {
     let world = World::new();
 
     // when
-    let doctor = Command::cargo_bin("mayfly")
-        .expect("the mayfly binary")
-        .env_clear()
-        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
+    let doctor = Command::from_std(cleared(assert_cmd::cargo::cargo_bin("mayfly")))
         .args(["--socket"])
         .arg(world.path("no.sock"))
         .arg("doctor")
@@ -757,10 +750,7 @@ fn should_exit_69_when_no_daemon_answers() {
     // when
     let status = world.mayfly(&["status"]);
     let doctor = world.mayfly(&["doctor"]);
-    let elsewhere = Command::cargo_bin("mayfly")
-        .expect("the mayfly binary")
-        .env_clear()
-        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
+    let elsewhere = Command::from_std(cleared(assert_cmd::cargo::cargo_bin("mayfly")))
         .args([
             "--socket",
             "/nonexistent/mayfly.sock",
@@ -848,11 +838,8 @@ fn should_start_with_hw01s_configuration_when_its_port_is_free() {
     set_mode(&world.path("app.pem"), 0o600);
 
     // when
-    let refused = Command::cargo_bin("mayflyd")
-        .expect("the mayflyd binary")
-        .env_clear()
+    let refused = Command::from_std(cleared(assert_cmd::cargo::cargo_bin("mayflyd")))
         .env("PATH", world.path("bin"))
-        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
         .arg("--config")
         .arg(world.config())
         .arg("--launchd")

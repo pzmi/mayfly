@@ -103,6 +103,11 @@ pub enum Command {
         /// `origin/main`, or the last commit when `HEAD` is that base on a clean tree).
         #[arg(long, value_name = "REV")]
         changed_since: Option<String>,
+        /// Only run the instrumented tests of these packages, and fail when they leave a file in the
+        /// tree: a test that starts an instrumented program without `LLVM_PROFILE_FILE`. Name the
+        /// packages whose programs the tests start too. It judges no floor.
+        #[arg(long, value_name = "PACKAGE", num_args = 1.., conflicts_with = "changed_since")]
+        leftovers: Vec<String>,
     },
     /// Dependency policy, secret scan and action pins.
     Security,

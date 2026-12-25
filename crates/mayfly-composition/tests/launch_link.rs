@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,6 +41,7 @@ use mayfly_protocol::{
     Welcome,
 };
 use mayfly_testkit_data::guest_contract::sha256_hex;
+use mayfly_testkit_shared::child_env::cleared;
 use mayfly_testkit_shared::poll::try_wait_until;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -148,9 +149,7 @@ impl World {
 
     /// Runs the fake `tart` with only `TART_HOME` (and a coverage run's `LLVM_PROFILE_FILE`).
     fn tart(&self, args: &[&str]) -> Output {
-        Command::new(sibling("tart"))
-            .env_clear()
-            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
+        cleared(sibling("tart"))
             .env("TART_HOME", self.home())
             .args(args)
             .stdin(Stdio::null())

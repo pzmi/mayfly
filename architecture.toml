@@ -332,6 +332,19 @@ path = "crates/mayfly-fake-github/src/wait.rs"
 lint = "test_sleep"
 adr = "0023"
 
+# Test code clears a child's environment only in the shared kit's helper, which passes a coverage run's
+# `LLVM_PROFILE_FILE` on (ARCH-08, ADR 0058). The fake `tart` gives a guest's program no profile path on
+# purpose, and xtask's tests use no crate of mayfly's.
+[[exceptions.lints]]
+path = "crates/mayfly-fake-tart/src/inside.rs"
+lint = "test_env_clear"
+adr = "0058"
+
+[[exceptions.lints]]
+path = "tools/xtask/src/hw01/tests.rs"
+lint = "test_env_clear"
+adr = "0058"
+
 [[exceptions.lints]]
 path = "crates/mayfly-control-domain/src/event.rs"
 lint = "macro_export"

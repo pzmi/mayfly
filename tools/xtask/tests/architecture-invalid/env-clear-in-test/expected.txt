@@ -1,0 +1,4 @@
+rule: ARCH-test-child-profile
+at: crates/mayfly-control/tests/child.rs:11
+contains: `mayfly_testkit_shared::child_env::cleared`
+only: true

@@ -66,6 +66,7 @@ use mayfly_adapter_tart::{
 use mayfly_data::{BaseName, GuestOs, VmError, VmProvider};
 use mayfly_domain::{ImageDigest, OwnedVmName};
 use mayfly_testkit_data::image_contract::{ImageCase, ImageWorld, check_case};
+use mayfly_testkit_shared::child_env::cleared;
 use mayfly_testkit_shared::poll::try_wait_until;
 use serde_json::Value;
 
@@ -341,9 +342,8 @@ impl RealImageWorld {
 
     /// Real Tart against this world's home, without the wrapper's log.
     fn tart_command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(on_path("tart"));
+        let mut command = cleared(on_path("tart"));
         command
-            .env_clear()
             .env("TART_HOME", self.dir.join("home"))
             .env("TART_NO_AUTO_PRUNE", "1")
             .args(args);

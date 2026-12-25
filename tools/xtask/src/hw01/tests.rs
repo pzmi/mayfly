@@ -39,15 +39,20 @@ fn fake_tart() -> PathBuf {
     path
 }
 
-/// The fake against `home`, directly. A coverage run's `LLVM_PROFILE_FILE` is passed through
-/// (test harness only), so the instrumented fake writes its profile where coverage collects it
-/// and never into the working directory.
+/// A command for `program` with an empty environment, but for where a coverage run wants its profile.
+/// These tests' own, since xtask uses none of mayfly's crates (`ARCH-test-child-profile`).
+fn cleared(program: &Path) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env_clear()
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)));
+    command
+}
+
+/// The fake against `home`, directly.
 fn tart_in(home: &Path, args: &[&str]) -> std::process::Output {
-    let mut command = Command::new(fake_tart());
-    command.env_clear().env("TART_HOME", home).args(args);
-    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
-        command.env("LLVM_PROFILE_FILE", profile);
-    }
+    let mut command = cleared(&fake_tart());
+    command.env("TART_HOME", home).args(args);
     if let Some(parent) = home.parent() {
         command.current_dir(parent);
     }
@@ -512,6 +517,7 @@ fn should_pass_the_profile_file_on_when_the_stand_in_starts_with_an_empty_enviro
     programs(&root, Path::new("/usr/bin/env"), Some("/profiles/%p"));
 
     // when
+    // cleared here on purpose: not even a coverage run's variable may come from outside
     let done = Command::new(root.join("bin/tart"))
         .env_clear()
         .env("TART_HOME", root.join("tmp/mayfly-hw01-0a1b2c3d/home"))

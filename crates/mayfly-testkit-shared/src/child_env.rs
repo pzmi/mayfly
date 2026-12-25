@@ -6,6 +6,28 @@
 //! ([`inherited_variable`]), runs [`probe_script`] as the child's `/bin/sh` body, and expects
 //! [`NOT_INHERITED`] on its stdout. Pinned by `mayfly-adapter-secrets/tests/contract.rs`
 //! (`ShellExecProvider`, which inherits the environment, fails EX-04).
+//!
+//! And [`cleared`], with which a test starts a child of its own.
+
+use std::ffi::OsStr;
+use std::process::Command;
+
+/// The variable that says where an instrumented program writes its coverage profile.
+const PROFILE: &str = "LLVM_PROFILE_FILE";
+
+/// A command for `program` with an empty environment, but for where a coverage run wants its
+/// profile: an instrumented program without it writes into its working directory, which is the
+/// source tree, and the stage `coverage` fails. The only place test code clears an environment
+/// (`ARCH-test-child-profile`). Tokio's and `assert_cmd`'s commands are made from this one. Pinned by
+/// `tests::should_leave_only_the_profile_path_when_a_command_is_cleared`.
+#[must_use]
+pub fn cleared(program: impl AsRef<OsStr>) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env_clear()
+        .envs(std::env::var_os(PROFILE).map(|path| (PROFILE, path)));
+    command
+}
 
 /// What [`probe_script`] prints when the variable did not reach the child.
 pub const NOT_INHERITED: &str = "not-inherited";
@@ -68,6 +90,20 @@ pub fn probe_script(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn should_leave_only_the_profile_path_when_a_command_is_cleared() {
+        // given
+        let wanted = std::env::var(PROFILE).map(|path| format!("{PROFILE}={path}"));
+
+        // when
+        let done = cleared("/usr/bin/env").output().expect("env runs");
+
+        // then
+        let said = String::from_utf8(done.stdout).expect("text");
+        let lines: Vec<&str> = said.lines().collect();
+        assert_eq!(lines, wanted.iter().map(String::as_str).collect::<Vec<_>>());
+    }
 
     #[test]
     fn should_pick_a_plain_name_the_shell_does_not_set_when_the_environment_has_one() {

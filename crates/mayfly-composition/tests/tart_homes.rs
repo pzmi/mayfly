@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,6 +30,7 @@ use mayfly_testkit_data::{
     FakeClock, FakeGuest, FakeHostProbe, FakeImageStore, GuestScript, MemoryFloor, SequentialIds,
     StaticWelcome, directives, observations,
 };
+use mayfly_testkit_shared::child_env::cleared;
 use tempfile::TempDir;
 
 const EPOCH: Epoch = Epoch::new(5);
@@ -126,9 +127,7 @@ impl TwoHomes {
 
     /// Makes the VM in home `index`, as `tart` alone would.
     fn create(&self, index: usize) {
-        let made = Command::new(tart())
-            .env_clear()
-            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
+        let made = cleared(tart())
             .env("TART_HOME", self.home(index))
             .args(["create", &vm().to_string()])
             .stdin(Stdio::null())
