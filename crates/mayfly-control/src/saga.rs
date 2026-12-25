@@ -88,6 +88,14 @@ pub fn again_of(unanswered: DirectiveId) -> CommandId {
     CommandId::from_u128(derive(b"ask-again\n", unanswered.as_u128()))
 }
 
+/// The id of the `GiveUpVerification` after `unanswered`, the last question (CP-17): one per
+/// directive, as [`again_of`]. Pinned by
+/// `tests/store/saga.rs::should_derive_the_golden_ids_when_an_event_id_is_given`.
+#[must_use]
+pub fn given_up_of(unanswered: DirectiveId) -> CommandId {
+    CommandId::from_u128(derive(b"give-up\n", unanswered.as_u128()))
+}
+
 /// The id of the `RecordDirectiveSent` for `directive_id`: one per directive, so every relay
 /// worker that sends it records it under the one command (a second send is a receipt replay or,
 /// under another deadline, `CommandIdReused`: recorded before).

@@ -52,7 +52,7 @@ pub const MODELS: &[Model] = &[
     },
     Model {
         file: "lifecycle.qnt",
-        steps: &["step", "serveStep", "activationStep"],
+        steps: &["step", "serveStep", "activationStep", "giveUpStep"],
     },
     Model {
         file: "link.qnt",

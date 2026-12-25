@@ -428,7 +428,9 @@ Rules (each pinned by a test and by `formal/lifecycle.qnt`):
 4. `Unknown` leaves only on an observation (inventory, launcher status, GitHub runner state);
    timeouts never convert it to success or to `Deleted`, and there is no operator assertion
    (I10, ADR 0025). A provider that cannot answer leaves it `Unknown`, reported as a provider
-   limitation.
+   limitation. One exception (owner, 2026-12-25, ADR 0025 as amended): a VM whose guest answers none
+   of the checks before a launch is given up, stopped and deleted with proof; how the check ended
+   stays unknown.
 5. **Activation** requires a Host grant (no grant while host or pool terms are closed, I26) and a
    fresh guest verification of this attempt in the current epoch; the JIT config is minted after
    both and delivered at most once (I22).

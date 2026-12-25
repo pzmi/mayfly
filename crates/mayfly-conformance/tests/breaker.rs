@@ -133,6 +133,7 @@ fn should_replay_every_committed_breaker_trace_when_the_policy_conforms() {
         "anAnsweredLeakDoesNotCount",
         "aCountStandsWhenReadLate",
         "oldOnesDoNotTrip",
+        "hungGuestsTrip",
     ] {
         // given: a committed script
 

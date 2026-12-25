@@ -502,6 +502,71 @@ pub fn held_delete_not_applied() -> Vec<Step> {
     path
 }
 
+/// Past the deadline of every question [`silent`] asks.
+pub const LONG_OVER: u64 = 900_000;
+
+fn timed(epoch: u64, at_ms: u64, body: AttemptCommand) -> Step {
+    Command::new(
+        CommandId::from_u128(0xC5),
+        Millis::new(at_ms),
+        Epoch::new(epoch),
+        SAGA,
+        body,
+    )
+}
+
+/// `path`, where a read can be issued next, with that read asked `asked` times under run epoch `epoch`,
+/// each sent and unanswered at its deadline: directives 30, 31 and so on, a minute each.
+pub fn silent(mut path: Vec<Step>, epoch: u64, asked: u32) -> Vec<Step> {
+    for n in 0..asked {
+        let id = directive(30 + u128::from(n));
+        let now = 60_000 * u64::from(n);
+        path.push(if n == 0 {
+            timed(epoch, now, issue(30))
+        } else {
+            timed(
+                epoch,
+                now,
+                AttemptCommand::AskAgain {
+                    unanswered: directive(29 + u128::from(n)),
+                    directive_id: id,
+                    deadline: Deadline::at(Millis::new(now + 60_000)),
+                },
+            )
+        });
+        path.push(timed(
+            epoch,
+            now,
+            AttemptCommand::RecordDirectiveSent {
+                directive_id: id,
+                deadline: Deadline::at(Millis::new(now + 60_000)),
+            },
+        ));
+        path.push(timed(
+            epoch,
+            now + 60_000,
+            AttemptCommand::RecordDirectiveTimeout { directive_id: id },
+        ));
+    }
+    path
+}
+
+/// A first verification asked `asked` times, none answered.
+pub fn spent_verification(asked: u32) -> Vec<Step> {
+    silent(verifying(), 1, asked)
+}
+
+/// `GiveUpVerification` of directive `unanswered`, long after its deadline.
+pub fn give_up(epoch: u64, unanswered: u128) -> Step {
+    timed(
+        epoch,
+        LONG_OVER,
+        AttemptCommand::GiveUpVerification {
+            unanswered: directive(unanswered),
+        },
+    )
+}
+
 pub fn unknown(path: Vec<Step>, n: u128) -> Vec<Step> {
     then(
         path,
@@ -538,6 +603,7 @@ pub fn matrix_states() -> Vec<(&'static str, AttemptState)> {
             "verifying/unknown",
             unknown(then(verifying(), [issue(3)]), 3),
         ),
+        ("verifying/spent", spent_verification(3)),
         ("prepared", prepared()),
         ("activating", activating()),
         ("activating/in_flight", then(activating(), [issue(4)])),
@@ -855,6 +921,18 @@ pub fn stimuli(state: &AttemptState) -> Vec<(&'static str, Step)> {
                     unanswered: answered,
                     directive_id: directive(0x77),
                     deadline: Deadline::at(Millis::new(120_000)),
+                },
+            ),
+        ),
+        (
+            "give_up_verification",
+            Command::new(
+                CommandId::from_u128(0xC0),
+                Millis::new(LONG_OVER),
+                Epoch::new(epoch),
+                SAGA,
+                AttemptCommand::GiveUpVerification {
+                    unanswered: answered,
                 },
             ),
         ),

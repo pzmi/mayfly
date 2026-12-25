@@ -80,6 +80,10 @@ pub enum AttemptRejection {
     /// A timeout for a directive the relay has not sent: held unsent, nothing happened, and
     /// its deadline does not run (ADR 0025).
     DirectiveNotSent,
+    /// `GiveUpVerification` with questions left: the guest is asked again first (CP-17).
+    QuestionsLeft,
+    /// `AskAgain` of a verification that was asked its last question (CP-17).
+    QuestionsSpent,
     /// The cleanup is held for inspection (CP-04C): nothing is issued until it is released.
     CleanupHeld,
     /// `HoldCleanup` outside `Deleting`, or on a cleanup already held: only a pending delete's
@@ -124,6 +128,8 @@ impl Rejection for AttemptRejection {
         "deadline_not_reached",
         "directive_not_pending",
         "directive_not_sent",
+        "questions_left",
+        "questions_spent",
         "cleanup_held",
         "no_cleanup_to_hold",
         "cleanup_not_held",
@@ -163,6 +169,8 @@ impl Rejection for AttemptRejection {
             Self::DeadlineNotReached => "deadline_not_reached",
             Self::DirectiveNotPending => "directive_not_pending",
             Self::DirectiveNotSent => "directive_not_sent",
+            Self::QuestionsLeft => "questions_left",
+            Self::QuestionsSpent => "questions_spent",
             Self::CleanupHeld => "cleanup_held",
             Self::NoCleanupToHold => "no_cleanup_to_hold",
             Self::CleanupNotHeld => "cleanup_not_held",

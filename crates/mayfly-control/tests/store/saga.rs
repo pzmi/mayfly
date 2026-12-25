@@ -9,7 +9,7 @@ use mayfly_control::delivery::{
 use mayfly_control::journal::Journal;
 use mayfly_control::saga::{
     AttemptSaga, DirectiveTimeouts, SagaConfig, again_of, command_for_event, directive_of,
-    timeout_of,
+    given_up_of, timeout_of,
 };
 use mayfly_control::sessions::{HostSession, HostSessions};
 use mayfly_control::store::Clock as _;
@@ -63,12 +63,14 @@ fn should_derive_the_golden_ids_when_an_event_id_is_given() {
     let directive = directive_of(command);
     let timeout = timeout_of(directive);
     let again = again_of(directive);
+    let given_up = given_up_of(directive);
 
     // then
     assert_eq!(command.to_string(), "ec1ff3de2ca55fb07a35e30160a03a50");
     assert_eq!(directive.to_string(), "26d618adf56ed4f9412b46ef9443dbe4");
     assert_eq!(timeout.to_string(), "14ff708f45310448fa96092ea302a86b");
     assert_eq!(again.to_string(), "1d1857b217b7ba72285566f414fffde0");
+    assert_eq!(given_up.to_string(), "e46661af088f52b92e9f6c4a9be84d35");
 }
 
 #[test]

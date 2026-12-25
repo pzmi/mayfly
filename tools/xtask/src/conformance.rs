@@ -25,8 +25,8 @@ use crate::formal::{BACKEND, echo, fail, formal_dir, in_parallel, output_of, req
 use crate::process::Stage;
 use crate::repo;
 
-/// Traces per step relation of each driven model in the gate: three relations of the
-/// lifecycle model make the 30 traces of 25 steps per model of verification.md section 6.2.
+/// Traces per step relation of each driven model in the gate: with three relations a
+/// model has the 30 traces of 25 steps per model of verification.md section 6.2.
 pub const GATE_TRACES: u32 = 10;
 /// Steps per generated trace in the gate.
 pub const GATE_STEPS: u32 = 25;
@@ -48,7 +48,7 @@ pub const DRIVEN: &[Driven] = &[
     Driven {
         name: "lifecycle",
         init: "init",
-        steps: &["step", "serveStep", "activationStep"],
+        steps: &["step", "serveStep", "activationStep", "giveUpStep"],
     },
     Driven {
         name: "breaker",
@@ -482,6 +482,33 @@ mod tests {
             args,
             "run --backend typescript --main lifecycle --init init --step serveStep --invariant allInvariants --mbt --seed 0x2a --max-steps 7 --max-samples 3 --n-traces 3 --out-itf out/lifecycle-serveStep_{seq}.itf.json formal/lifecycle.qnt"
         );
+    }
+
+    /// The step relations a model file defines: `step` and every `<name>Step`, as
+    /// `tests/actions.rs` of `mayfly-conformance` reads them too.
+    fn relations(model: &str) -> Vec<&str> {
+        let defined = model
+            .lines()
+            .filter_map(|line| line.strip_prefix("  action "));
+        defined
+            .filter_map(|rest| rest.split(|c: char| !c.is_ascii_alphanumeric()).next())
+            .filter(|name| *name == "step" || name.ends_with("Step"))
+            .collect()
+    }
+
+    #[test]
+    fn should_replay_every_step_relation_when_a_model_has_a_driver() {
+        for driven in DRIVEN {
+            // given: the model as it stands
+            let path = formal_dir().join(format!("{}.qnt", driven.name));
+            let model = std::fs::read_to_string(&path).expect("a driven model is readable");
+
+            // when
+            let defined = relations(&model);
+
+            // then: a relation left out would never be replayed, and nothing else says so
+            assert_eq!(defined, driven.steps, "{}", driven.name);
+        }
     }
 
     #[test]

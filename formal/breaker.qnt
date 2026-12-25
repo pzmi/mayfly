@@ -4,7 +4,9 @@
  * §7; owner, 2026-12-22 for the unbound exit, and 2026-12-23 for what the host declined, a failed
  * launch, a launch of unknown outcome that served no job, a failure read too late and a
  * quarantined VM that vanishes; CP-23 reads two refusals by the same rules: a try whose deadline
- * passed before it started, and a launch whose one-time config the host no longer holds).
+ * passed before it started, and a launch whose one-time config the host no longer holds; CP-17
+ * adds a verification nobody answered: given up by the owner's decision of 2026-12-25, or its VM
+ * seen stopped, the orchestrator's choice).
  *
  * The world writes each attempt's stream (`log`) and its registration's one fact that matters
  * here (`consumed`: a job of this runner is known). The policy is a durable consumer: it reads
@@ -43,6 +45,14 @@ module breaker {
   /// The launch's `DirectiveOutcomeUnknown` (CP-17): nothing answered it, because its deadline
   /// passed or a restart cut it off.
   pure val LAUNCH_UNANSWERED = "launchUnanswered"
+  /// A verification's `DirectiveOutcomeUnknown` (CP-17): it was asked, and its time ran out.
+  pure val VERIFY_UNANSWERED = "verifyUnanswered"
+  /// `AttemptAdopted` beside a verification nobody answered: a new session. It cut the question off,
+  /// or found it unknown already.
+  pure val VERIFY_CUT_OFF = "verifyCutOff"
+  /// `VerificationGivenUp` (owner, 2026-12-25): the guest answered none of the questions. The
+  /// retirement as `stage_failed` that follows is the same failure.
+  pure val GIVEN_UP = "givenUp"
   /// `AttemptRetired{launch_refused}`: the runner's launch did not happen.
   pure val LAUNCH_REFUSED = "launchRefused"
   /// `AttemptRetired{vm_stopped}`, `{jit_presumed_leaked}` and with any other reason.
@@ -68,6 +78,8 @@ module breaker {
   pure val UNHELD = "unheld"
   pure val ORPHANED = "orphaned"
   pure val IN_QUARANTINE = "inQuarantine"
+  /// Its VM was seen stopped while its verification stood unanswered.
+  pure val UNVERIFIED = "unverified"
 
   type Event = { kind: str, by: str, at: int }
 
@@ -87,6 +99,8 @@ module breaker {
     exited: bool,
     // its launch's outcome is unknown, and stays so whatever is read later
     unsure: bool,
+    // its verification was asked, and nobody answered it yet
+    unverified: bool,
     // the checkpoint of the policy on this stream: events handled
     done: int,
   }
@@ -148,6 +162,12 @@ module breaker {
   pure val NO_UNKNOWN = "noUnknown"
   /// Counts no launch that nobody answered.
   pure val NO_UNANSWERED = "noUnanswered"
+  /// Counts no VM seen stopped while its verification stood unanswered.
+  pure val NO_UNVERIFIED = "noUnverified"
+  /// Counts each of them, a restart in between or not.
+  pure val ANY_UNVERIFIED = "anyUnverified"
+  /// Counts no verification given up.
+  pure val NO_GIVING_UP = "noGivingUp"
   /// Counts any attempt whose config is presumed leaked, its launch answered or not.
   pure val ANY_LEAK = "anyLeak"
   /// Counts a quarantined VM that vanished.
@@ -162,6 +182,13 @@ module breaker {
   pure def lastAsked(log: List[Event], i: int): int =
     log.indices().filter(r => r < i and ASKS.contains(log[r].kind))
       .fold(-1, (m, r) => if (r > m) r else m)
+
+  /// Whether a verification ran out of time before event `i` in the session `i` belongs to.
+  pure def ranOutBefore(log: List[Event], i: int): bool = log.indices().exists(e => and {
+    e < i,
+    log[e].kind == VERIFY_UNANSWERED,
+    not(log.indices().exists(r => e < r and r < i and log[r].kind == VERIFY_CUT_OFF)),
+  })
 
   /// Whether event `i` is a pool failure by itself. An unbound exit is told from the other
   /// `vm_stopped` ends by order: the exit comes before the last retirement asked.
@@ -185,6 +212,15 @@ module breaker {
       if (rule == FOLDED) exitedBefore(log, i) else exitedBefore(log, lastAsked(log, i)),
       rule == NO_JOB_CHECK or not(consumed),
     },
+    // the guest let a question run out and its VM stopped: a guest that hangs and shuts itself down.
+    // Not after a restart, which may have stopped the VM and explains the silence
+    and {
+      log[i].kind == RETIRED_STOPPED,
+      log[i].by == UNVERIFIED,
+      rule != NO_UNVERIFIED,
+      rule == ANY_UNVERIFIED or ranOutBefore(log, i),
+    },
+    log[i].kind == GIVEN_UP and rule != NO_GIVING_UP,
     // a launch of unknown outcome that served no job, once its runner is removed: treated like an
     // unbound exit. The launch stays unknown; what counts is that no job ran.
     and {
@@ -236,7 +272,7 @@ module breaker {
     now' = 0,
     attempts' = ATTEMPTS.mapBy(a => {
       digest: digests.get(a), phase: PREPARING, log: [], consumed: false, asked: "",
-      exited: false, unsure: false, done: 0,
+      exited: false, unsure: false, unverified: false, done: 0,
     }),
     breakers' = DIGESTS.mapBy(_ => { failures: Set(), tripped: false }),
     receipts' = Set(),
@@ -275,7 +311,7 @@ module breaker {
   /// The attempt is prepared, activated and its runner listens.
   action serves(a: int): bool = all {
     attempts.get(a).phase == PREPARING,
-    attempts' = attempts.setBy(a, x => { ...x, phase: SERVING }),
+    attempts' = attempts.setBy(a, x => { ...x, phase: SERVING, unverified: false }),
     now' = now, breakers' = breakers, receipts' = receipts, g' = g,
   }
 
@@ -291,6 +327,40 @@ module breaker {
   action hostDeclines(a: int, by: str): bool = {
     val x = attempts.get(a)
     all { x.phase == PREPARING, recordBy(a, { ...x, phase: ENDING }, STAGE_FAILED, by, false) }
+  }
+
+  /// A verification is asked and its time runs out (CP-17), as the stream knows it: its timeout is
+  /// recorded, or another one is asked after it, which is never done before. The first in a session is
+  /// the one that matters, so the model has no more. Any other stimulus of a preparing attempt is its
+  /// late answer, or what follows one.
+  action verifyTimesOut(a: int): bool = {
+    val x = attempts.get(a)
+    all {
+      x.phase == PREPARING,
+      not(ranOutBefore(x.log, x.log.length())),
+      record(a, { ...x, unverified: true }, VERIFY_UNANSWERED, false),
+    }
+  }
+
+  /// mayfly, or the whole Mac, restarts while a verification waits or stands unanswered: once for an
+  /// attempt, as a second restart does what the first did.
+  action verifyCutOff(a: int): bool = {
+    val x = attempts.get(a)
+    all {
+      x.phase == PREPARING,
+      not(x.log.indices().exists(e => x.log[e].kind == VERIFY_CUT_OFF)),
+      record(a, { ...x, unverified: true }, VERIFY_CUT_OFF, false),
+    }
+  }
+
+  /// The guest answered none of the questions and is given up (owner, 2026-12-25), which is one
+  /// failure. How many questions that takes is `formal/lifecycle.qnt`'s.
+  action givesUp(a: int): bool = {
+    val x = attempts.get(a)
+    all {
+      x.phase == PREPARING, x.unverified,
+      record(a, { ...x, phase: ENDING }, GIVEN_UP, true),
+    }
   }
 
   /// The runner's launch is tried and fails: it is not tried again.
@@ -451,12 +521,20 @@ module breaker {
 
   /// The provider reports the VM of a runner that never exited stopped: retired at once. Not one whose
   /// launch nobody answered: that is only recorded, since GitHub may still hold a runner of it, and its
-  /// attempt retires on the removal like any presumed leak (CP-17).
+  /// attempt retires on the removal like any presumed leak (CP-17). One seen stopped while its
+  /// verification stands unanswered retires too, and is a failure when a question ran out of time in
+  /// this session: a hung guest that shut itself down. An operator's `tart stop` looks the same and
+  /// is one failure as well; a restart of the Mac is none.
   action vmSeenStopped(a: int): bool = {
     val x = attempts.get(a)
     all {
-      x.phase == SERVING, not(x.exited), x.asked == "", not(x.consumed),
-      if (x.log.indices().exists(e => x.log[e].kind == LAUNCH_UNANSWERED)) all {
+      or {
+        x.phase == PREPARING and x.unverified,
+        x.phase == SERVING and not(x.exited) and x.asked == "" and not(x.consumed),
+      },
+      if (x.phase == PREPARING) recordBy(a, { ...x, phase: ENDING }, RETIRED_STOPPED, UNVERIFIED,
+        ranOutBefore(x.log, x.log.length()))
+      else if (x.log.indices().exists(e => x.log[e].kind == LAUNCH_UNANSWERED)) all {
         attempts' = attempts, breakers' = breakers, receipts' = receipts, g' = g, now' = now,
       } else record(a, { ...x, phase: ENDING }, RETIRED_STOPPED, false),
     }
@@ -515,6 +593,9 @@ module breaker {
       serves(a),
       stageFails(a),
       hostDeclines(a, by),
+      verifyTimesOut(a),
+      verifyCutOff(a),
+      givesUp(a),
       launchFails(a),
       launchDeclined(a),
       launchUnheld(a),
@@ -548,6 +629,9 @@ module breaker {
     any {
       tick,
       serves(a),
+      verifyTimesOut(a),
+      verifyCutOff(a),
+      givesUp(a),
       launchUnknown(a),
       launchUnanswered(a),
       launchCutOff(a),
@@ -573,7 +657,8 @@ module breaker {
   val countedAtMostOnce = ATTEMPTS.forall(a => g.counted.get(a) <= 1)
 
   /// onlyPoolFailuresCount: only an attempt that failed is counted: never a job read within the
-  /// grace, a drain's retirement, a VM seen stopped or recovery's retirement of one, a stage or a
+  /// grace, a drain's retirement, a VM seen stopped, unless its guest let a question run out in the
+  /// same session, or recovery's retirement of one, a stage or a
   /// launch the host declined or whose deadline passed first, a launch whose config an earlier
   /// session took with it, a launch of unknown outcome with a job known, a leaked config whose
   /// launch was answered or cut off by a restart, or a quarantined VM that vanished.
@@ -799,6 +884,47 @@ module breaker {
       .expect(breakers.get(1).failures == Set() and allInvariants)
   }
 
+  // the guest hangs past its time and its VM stops: a guest that shuts itself down at each boot
+  run guestsThatHangAndStopTripTest = {
+    oneImage.then(verifyTimesOut(1)).then(vmSeenStopped(1))
+      .then(verifyTimesOut(2)).then(vmSeenStopped(2))
+      .then(deliver(1)).then(deliver(1)).expect(g.counted.get(1) == 1)
+      .then(deliver(2)).then(deliver(2))
+      .expect(breakers.get(1).tripped and allInvariants)
+  }
+
+  // the Mac restarts: its VMs are seen stopped, whatever their guests had left unanswered
+  run aRestartThatStopsTheVmsDoesNotCountTest = {
+    oneImage.then(verifyCutOff(1)).then(vmSeenStopped(1))
+      .then(verifyTimesOut(2)).then(verifyCutOff(2)).then(vmSeenStopped(2))
+      .then(deliver(1)).then(deliver(1))
+      .then(deliver(2)).then(deliver(2)).then(deliver(2))
+      .expect(breakers.get(1).failures == Set() and allInvariants)
+  }
+
+  // asked again after the restart, the guest hangs again before its VM stops
+  run aGuestThatHangsAfterTheRestartCountsTest = {
+    oneImage.then(verifyCutOff(1)).then(verifyTimesOut(1)).then(vmSeenStopped(1))
+      .then(deliver(1)).then(deliver(1)).then(deliver(1))
+      .expect(g.counted.get(1) == 1 and allInvariants)
+  }
+
+  // it answered after all: its VM seen stopped later is no failure
+  run aGuestThatAnsweredLateDoesNotCountTest = {
+    oneImage.then(verifyTimesOut(1)).then(serves(1)).then(vmSeenStopped(1))
+      .then(deliver(1)).then(deliver(1))
+      .expect(breakers.get(1).failures == Set() and allInvariants)
+  }
+
+  // given up, and its VM vanishes while it is cleaned up: one failure, a restart before or not
+  run aGuestGivenUpCountsOnceTest = {
+    oneImage.then(verifyTimesOut(1)).then(verifyCutOff(1)).then(givesUp(1)).then(vmVanishes(1))
+      .then(deliver(1)).then(deliver(1)).then(deliver(1)).then(deliver(1))
+      .expect(g.counted.get(1) == 1 and not(breakers.get(1).tripped) and allInvariants)
+      .then(verifyTimesOut(2)).then(givesUp(2)).then(deliver(2)).then(deliver(2))
+      .expect(breakers.get(1).tripped and allInvariants)
+  }
+
   // a stage failed, its breaker reset, and then the VM vanishes while it is cleaned up: one failure
   run aFailedAttemptThatVanishesLaterCountsOnceTest = {
     oneImage.then(stageFails(1)).then(guestRejected(2)).then(deliver(1)).then(deliver(2))
@@ -901,6 +1027,27 @@ module breaker {
       .expect(not(everyWindowTrips))
   }
 
+  run ignoringAHungGuestThatStopsIsCaughtTest = {
+    oneImage.then(verifyTimesOut(1)).then(vmSeenStopped(1)).then(verifyTimesOut(2))
+      .then(vmSeenStopped(2))
+      .then(deliverBy(1, NO_UNVERIFIED, false, true)).then(deliverBy(1, NO_UNVERIFIED, false, true))
+      .then(deliverBy(2, NO_UNVERIFIED, false, true)).then(deliverBy(2, NO_UNVERIFIED, false, true))
+      .expect(not(everyWindowTrips))
+  }
+
+  run countingAStopARestartExplainsIsCaughtTest = {
+    oneImage.then(verifyTimesOut(1)).then(verifyCutOff(1)).then(vmSeenStopped(1))
+      .then(deliver3By(1, ANY_UNVERIFIED))
+      .expect(not(onlyPoolFailuresCount))
+  }
+
+  run ignoringAGuestGivenUpIsCaughtTest = {
+    oneImage.then(verifyTimesOut(1)).then(givesUp(1)).then(verifyTimesOut(2)).then(givesUp(2))
+      .then(deliverBy(1, NO_GIVING_UP, false, true)).then(deliverBy(1, NO_GIVING_UP, false, true))
+      .then(deliverBy(2, NO_GIVING_UP, false, true)).then(deliverBy(2, NO_GIVING_UP, false, true))
+      .expect(not(everyWindowTrips))
+  }
+
   run countingEveryLeakIsCaughtTest = {
     oneImage.then(serves(1)).then(leakAsks(1)).then(retires(1))
       .then(deliverBy(1, ANY_LEAK, false, true)).then(deliverBy(1, ANY_LEAK, false, true))
@@ -995,6 +1142,13 @@ module breaker_traces {
     s("launchUnanswered", 1), s("vmSeenStopped", 1), s("leakAsks", 1), s("retires", 1),
     s("launchUnanswered", 2), s("leakAsks", 2), s("runnerExits", 2), s("retires", 2),
   ].concat(three(3)).concat(three(1)).concat(three(2)).concat([s("deliver", 2)])
+  // CP-17: guests that let a question run out: one after a restart, one before it, which with its
+  // stop is no failure, and one given up
+  pure val HUNG_GUESTS = [
+    s("verifyTimesOut", 3), s("verifyCutOff", 3), s("vmSeenStopped", 3),
+    s("verifyCutOff", 1), s("verifyTimesOut", 1), s("vmSeenStopped", 1),
+    s("verifyTimesOut", 2), s("givesUp", 2), s("vmVanishes", 2),
+  ].concat(three(3)).concat(three(1)).concat(three(2))
   // a restart orphaned the handle of a launch that was answered
   pure val ANSWERED_LEAK = [
     s("serves", 1), s("leakAsks", 1), s("retires", 1), s("deliver", 1), s("deliver", 1),
@@ -1026,6 +1180,9 @@ module breaker_traces {
         Set("hostDeclined", "hostMixed", "hostExpired").contains(st.kind),
         B::hostDeclines(a, by),
       },
+      all { st.kind == "verifyTimesOut", B::verifyTimesOut(a) },
+      all { st.kind == "verifyCutOff", B::verifyCutOff(a) },
+      all { st.kind == "givesUp", B::givesUp(a) },
       all { st.kind == "launchFails", B::launchFails(a) },
       all { st.kind == "launchDeclined", B::launchDeclined(a) },
       all { st.kind == "launchUnheld", B::launchUnheld(a) },
@@ -1063,6 +1220,7 @@ module breaker_traces {
   action unknownLaunchesTrip = script(UNKNOWN_LAUNCHES)
   action unansweredLaunchesTrip = script(UNANSWERED_LAUNCHES)
   action cutOffLaunchesTrip = script(CUT_OFF_LAUNCHES)
+  action hungGuestsTrip = script(HUNG_GUESTS)
   action anAnsweredLeakDoesNotCount = script(ANSWERED_LEAK)
   action aCountStandsWhenReadLate = script(READ_TOO_LATE)
   action oldOnesDoNotTrip = script(OLD_ONES_DO_NOT_TRIP)

@@ -12,8 +12,8 @@ use mayfly_composition::operator::host_checks::SystemHost;
 use mayfly_composition::operator::wire::{
     self, Answer, AttemptStatus, Desync, EventLine, FailingListing, Following, HostStatus, Lagged,
     OpenCase, PoolList, PoolOnHost, PoolStatus, ProviderLimited, QuarantineList,
-    QuarantineResolution, QuarantinedVm, Reaper, Request, Reset, RunStatus, SizingValue, Status,
-    Sweep, Tripped, Trust, UnrecognisedRunner, Value, Vm, VmList,
+    QuarantineResolution, QuarantinedVm, Reaper, Request, Reset, RunStatus, SilentGuest,
+    SizingValue, Status, Sweep, Tripped, Trust, UnrecognisedRunner, Value, Vm, VmList,
 };
 use mayfly_composition::paths::PlatformEnv;
 
@@ -171,6 +171,16 @@ fn status() -> Status {
                 since: 7,
                 note: "no answer".to_owned(),
             }],
+            silent_guests: vec![SilentGuest {
+                attempt: "a4".to_owned(),
+                pool: "mac".to_owned(),
+                vm: "mf-4".to_owned(),
+                asked: 2,
+                never_began: 0,
+                gives_up_after: 3,
+                given_up: false,
+                note: "asked 2 times".to_owned(),
+            }],
         },
         metrics: Some("127.0.0.1:9464".to_owned()),
     }
@@ -268,6 +278,7 @@ fn should_print_each_answer_for_a_person_when_the_daemon_serves_it() {
         "host h1: images listing failing for 90 s; recovery waits for it: see `mayfly doctor`\n",
         "attempts: none; unknown effects 1\n",
         "desync: attempt a1 (pool mac, vm mf-1): vanished\n",
+        "no answer: attempt a4 (pool mac, vm mf-4): asked 2 times\n",
         "sizing: vm_slots=unknown (measured, cpus_unreadable), macos_guests=2 (apple_limit)\n",
         "sizing: image sha256:ab not measured (its disk is unknown)\n",
         "metrics: http://127.0.0.1:9464/metrics (loopback only)\n",
@@ -485,7 +496,8 @@ fn should_report_each_check_when_doctor_meets_a_daemon_in_trouble() {
          warn desync: 1 VM(s) vanished outside mayfly: a desync; send the diagnostics bundle\n\
          warn quarantine: 1 quarantined VM(s) kept until you resolve them: `mayfly quarantine \
          list`\n\
-         warn provider: 1 effect(s) whose outcome the provider cannot tell: each keeps its slot; \
+         warn provider: 1 effect(s) whose outcome the provider cannot tell: each keeps its slot, \
+         but a VM whose guest does not answer is given up in the end; \
          see `mayfly status`\n\
          ok   metrics: served at http://127.0.0.1:9464/metrics (loopback only)\n\
          warn reaper: 1 runner(s) of mayfly's name shape that no registration recorded: \

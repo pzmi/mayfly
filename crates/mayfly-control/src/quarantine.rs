@@ -32,7 +32,7 @@ use std::collections::BTreeMap;
 
 use mayfly_control_domain::attempt::{
     Attempt, AttemptCommand, AttemptQuarantined, AttemptState, GuestOs, Phase, QuarantineReason,
-    VmCondition, VmObservedStopped, VmStopped,
+    VmCondition, says_stopped,
 };
 use mayfly_control_domain::host::{Host, HostCommand};
 use mayfly_control_domain::operations::quarantine::{
@@ -125,7 +125,7 @@ impl<J: Journal, C: Clock, R: Rng, N: StoreNotifier> Consumer for QuarantinePoli
         };
         let kind = event.kind.event_type.as_str();
         let quarantined = kind == AttemptQuarantined::EVENT_TYPE;
-        if !quarantined && ![VmStopped::EVENT_TYPE, VmObservedStopped::EVENT_TYPE].contains(&kind) {
+        if !quarantined && !says_stopped(kind) {
             return Ok(());
         }
         let attempt = self

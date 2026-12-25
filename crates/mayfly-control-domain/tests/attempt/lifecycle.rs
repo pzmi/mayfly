@@ -3,8 +3,9 @@
 
 use mayfly_control_domain::attempt::{
     AttemptCommand, AttemptEvent, AttemptRejection, AttemptState, DiagnosticsLoss, DirectiveKind,
-    Fact, Jit, Outcome, Phase, QuarantineReason, RefusalReason, RetireReason, RunnerRequestId,
-    SagaStep, Stage, StopDeregistration, VanishDiscovery, VmCondition, VmVanished, next_step,
+    Fact, Jit, Outcome, Pending, Phase, QuarantineReason, RefusalReason, RetireReason,
+    RunnerRequestId, SagaStep, Stage, StopDeregistration, VanishDiscovery, VmCondition, VmVanished,
+    next_step,
 };
 use mayfly_control_domain::{Actor, Rejection};
 
@@ -58,6 +59,7 @@ fn issued_kind(events: &[AttemptEvent]) -> Option<DirectiveKind> {
         | AttemptEvent::CleanupHeld(..)
         | AttemptEvent::CleanupReleased(..)
         | AttemptEvent::StaleObservationIgnored(..)
+        | AttemptEvent::VerificationGivenUp(..)
         | AttemptEvent::AttemptClosed(..) => None,
     })
 }
@@ -163,7 +165,7 @@ fn should_leave_unknown_only_on_an_observation_when_every_command_is_tried() {
         })),
     );
     // then
-    assert_eq!(after_commands.len(), 21);
+    assert_eq!(after_commands.len(), 22);
     assert!(
         after_commands.iter().all(|(_, unknown)| *unknown),
         "{after_commands:?}"
@@ -1306,7 +1308,7 @@ fn ask_again_at(epoch: u64, at_ms: u64, unanswered: u128, n: u128) -> Step {
 }
 
 #[test]
-fn should_ask_a_read_again_without_end_when_nobody_answers_it() {
+fn should_ask_a_read_again_when_nobody_answers_it() {
     // given: a verification and an export of diagnostics whose deadlines passed unanswered
     let exporting = then(
         prepared(),
@@ -1321,15 +1323,15 @@ fn should_ask_a_read_again_without_end_when_nobody_answers_it() {
     verifying.push(saga(sent(3, 60_000)));
     let exporting = then(exporting, [sent(3, 60_000)]);
 
-    let asked = [verifying, exporting].map(|path| {
+    let asked = [(verifying, 2_u128), (exporting, 20)].map(|(path, asks)| {
         let (state, _) = reach(&path);
         let (mut state, _) =
             apply(&state, timeout_at(60_000, 3)).unwrap_or_else(|r| panic!("{r:?}"));
         let before = state.clone();
         let mut spent = Vec::new();
 
-        // when: each further question is as lost as the one before
-        for n in 0..20_u128 {
+        // when: each further question is as lost as the one before, a verification's to its last one
+        for n in 0..asks {
             let at_ms = 100_000 * (u64::try_from(n).unwrap_or(0) + 1);
             let (issued, events) = apply(&state, ask_again_at(1, at_ms, 3 + n, 4 + n))
                 .unwrap_or_else(|r| panic!("{r:?}"));
@@ -1353,15 +1355,18 @@ fn should_ask_a_read_again_without_end_when_nobody_answers_it() {
     for (before, spent, _) in &asked {
         let outcome = before.pending.map(|p| (p.outcome, true));
         assert!(matches!(outcome, Some((Outcome::Unknown { .. }, _))));
-        assert_eq!(spent, &vec![(before.phase, before.tries, outcome); 20]);
+        assert_eq!(
+            spent,
+            &vec![(before.phase, before.tries, outcome); spent.len()]
+        );
     }
     let [(_, _, verifying), (_, _, exporting)] = asked;
     let verified = |n| Fact::GuestVerified {
         directive_id: directive(n),
         facts: facts(),
     };
-    let late = apply(&verifying, saga(observe(verified(22)))).map(|(s, _)| s.phase);
-    let answered = apply(&verifying, saga(observe(verified(23)))).map(|(s, _)| s.phase);
+    let late = apply(&verifying, saga(observe(verified(4)))).map(|(s, _)| s.phase);
+    let answered = apply(&verifying, saga(observe(verified(5)))).map(|(s, _)| s.phase);
     let lost = apply(
         &exporting,
         saga(observe(Fact::DiagnosticsLost {
@@ -1420,9 +1425,16 @@ fn should_keep_an_unanswered_verification_unknown_when_a_later_one_never_began()
     let first = apply(&in_flight, refuse(3, RefusalReason::DeadlineExpired));
     let lost = apply(&export, refuse(4, RefusalReason::DeadlineExpired));
 
-    // then: nothing recorded, nothing spent, and it can be asked again
+    // then: only that it never began is recorded, nothing is spent, and it can be asked again
+    let never_asked = AttemptState {
+        pending: question.pending.map(|pending| Pending {
+            not_begun: true,
+            ..pending
+        }),
+        ..question.clone()
+    };
     for decided in kept {
-        assert_eq!(decided, Ok((question.clone(), Vec::new())));
+        assert_eq!(decided.map(|(state, _)| state), Ok(never_asked.clone()));
     }
     assert!(asked_next.is_ok());
     // one that was tried, or never unanswered, is answered; an export is lost and its stop goes on

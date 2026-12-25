@@ -1,11 +1,12 @@
 //! `evolve` for the attempt: total, since a recorded event happened. Every match is explicit
 //! (`ARCH-exhaustive-transition`).
 
-use super::events::AttemptEvent;
+use super::events::{AttemptEvent, VmObservedStopped, VmStopped};
 use super::state::{
     AttemptState, Diagnostics, DirectiveTag, Identity, Jit, Outcome, Pending, Phase,
-    QuarantineReason, Stage, StopDeregistration, VmCondition,
+    QuarantineReason, Stage, StopDeregistration, VmCondition, never_began, questions,
 };
+use crate::event::DomainEvent as _;
 
 /// Applies one event to the state.
 #[must_use]
@@ -30,16 +31,16 @@ pub fn evolve(state: AttemptState, event: &AttemptEvent) -> AttemptState {
             let tag = e.kind.tag();
             // a read of unknown outcome asked again (CP-17): unknown since the same instant, and no
             // new try; no other directive is issued while one is pending
-            let unanswered = s
-                .pending
-                .map(|pending| pending.outcome)
-                .filter(|outcome| *outcome != Outcome::InFlight);
+            let silent = s.pending.filter(|p| p.outcome != Outcome::InFlight);
             s.pending = Some(Pending {
                 directive_id: e.directive_id,
                 tag,
-                outcome: unanswered.unwrap_or(Outcome::InFlight),
+                outcome: silent.map_or(Outcome::InFlight, |p| p.outcome),
                 deadline: e.deadline,
                 sent: false,
+                not_begun: false,
+                earlier: silent.as_ref().map_or(0, questions),
+                unbegun: silent.as_ref().map_or(0, never_began),
             });
             let counted = match tag {
                 DirectiveTag::CloneVm
@@ -49,7 +50,7 @@ pub fn evolve(state: AttemptState, event: &AttemptEvent) -> AttemptState {
                 | DirectiveTag::DeleteVm => true,
                 DirectiveTag::LaunchRunner | DirectiveTag::ExportDiagnostics => false,
             };
-            if counted && unanswered.is_none() {
+            if counted && silent.is_none() {
                 s.tries = s.tries.saturating_add(1);
             }
             s.phase = evolve_issued_phase(s.phase, tag);
@@ -73,6 +74,7 @@ pub fn evolve(state: AttemptState, event: &AttemptEvent) -> AttemptState {
         AttemptEvent::DirectiveOutcomeUnknown(e) => {
             s.pending = s.pending.map(|pending| Pending {
                 outcome: Outcome::Unknown { since: e.since },
+                not_begun: e.not_begun,
                 ..pending
             });
         }
@@ -93,7 +95,9 @@ pub fn evolve(state: AttemptState, event: &AttemptEvent) -> AttemptState {
             s.fresh_verification = s.phase == Phase::Activating;
             s.tries = 0;
         }
-        AttemptEvent::GuestRejected(..) => s.pending = None,
+        AttemptEvent::GuestRejected(..) | AttemptEvent::VerificationGivenUp(..) => {
+            s.pending = None;
+        }
         AttemptEvent::RunnerLaunched(..) => {
             s.pending = None;
             s.phase = Phase::Listening;
@@ -295,6 +299,15 @@ const fn evolve_exited_phase(phase: Phase) -> Phase {
         | Phase::Quarantined { .. }
         | Phase::Closed => phase,
     }
+}
+
+/// Whether an event of type `event_type` says that a VM stopped, a quarantined one too, whose lease then
+/// holds no memory (the quarantine policy reads only these beside the quarantine itself). It says what
+/// [`evolve`] does with them: pinned by
+/// `mayfly-control`'s `tests/store/quarantine.rs::should_name_the_events_that_stop_a_quarantined_vm_when_each_kind_is_folded`.
+#[must_use]
+pub fn says_stopped(event_type: &str) -> bool {
+    [VmStopped::EVENT_TYPE, VmObservedStopped::EVENT_TYPE].contains(&event_type)
 }
 
 /// A quarantined VM that stops is recorded as stopped; no other phase changes on a stop.

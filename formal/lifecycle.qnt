@@ -32,6 +32,8 @@ module lifecycle {
   /// GitHub job request ids.
   pure val JOBS = Set(1, 2)
   pure val NONE = 0
+  /// Questions a verification is asked, carried out and unanswered, before its VM is given up (CP-17).
+  pure val QUESTIONS = 3
 
   // Phases (`vm_state` of dm §6.4, plus the stream's end).
   pure val RESERVED = "Reserved"
@@ -75,6 +77,14 @@ module lifecycle {
     // the relay put the pending directive on the link (`DirectiveSent`, CP-02): only then does
     // its deadline run, so a directive held unsent never times out
     sent: bool,
+    // the questions of the pending verification that were carried out and stayed unanswered before
+    // the one asked last, and whether that one counts too: it was sent, and no answer said that it
+    // never began (CP-17)
+    earlier: int,
+    counted: bool,
+    // an answer said of the question asked last that it never began. It may overtake the record that the
+    // question was sent, which then counts it no more
+    notBegun: bool,
     name: int,
     generation: int,
     // recorded from VmCloned; NONE before
@@ -176,6 +186,19 @@ module lifecycle {
     concludedFromIncomplete: bool,
     // the saga issued, or the relay sent, a directive while the cleanup was held (CP-04C)
     actedWhileHeld: bool,
+    // the questions of the pending verification that began: counted when the relay sends one, taken
+    // back when it is refused before it began
+    begunQuestions: int,
+    lastBegun: bool,
+    // a verification was given up (`giveUp`, CP-17)
+    gaveUp: bool,
+    // given up: something else than a verification, after a launch was issued, or with fewer than
+    // `QUESTIONS` questions that began
+    gaveUpWrongly: bool,
+    // a launch was issued after the attempt had given up
+    launchedAfterGivingUp: bool,
+    // a VM seen stopped retired the attempt while the answer to its directive could still come
+    stopCutAnAnswerOff: bool,
   }
 
   var a: Attempt
@@ -485,7 +508,7 @@ module lifecycle {
     all {
       a' = {
         phase: RESERVED, stage: "clone", tries: 0, pending: NO_DIRECTIVE, unknown: false,
-        sent: false,
+        sent: false, earlier: 0, counted: false, notBegun: false,
         name: name, generation: generation, instance: NONE, vmRunning: false, epoch: 1,
         granted: false, freshEpoch: NONE, jit: "none", jitLeaked: false, job: NONE,
         retireRequested: false,
@@ -501,7 +524,8 @@ module lifecycle {
         operatorResolved: false, autoDelete: false, providerInstances: Set(),
         runnerMayLive: false, deregistered: false, stopBeforeDeregister: false,
         vanishedEver: false, actedAfterVanish: false, concludedFromIncomplete: false,
-        actedWhileHeld: false,
+        actedWhileHeld: false, begunQuestions: 0, lastBegun: false, gaveUp: false,
+        gaveUpWrongly: false, launchedAfterGivingUp: false, stopCutAnAnswerOff: false,
       },
     }
   }
@@ -525,6 +549,9 @@ module lifecycle {
           pending: d,
           unknown: false,
           sent: false,
+          earlier: 0,
+          counted: false,
+          notBegun: false,
           phase:
             if (a.phase == RESERVED) CLONING
             else if (a.phase == BACKOFF) stagePhase(a.stage)
@@ -545,6 +572,9 @@ module lifecycle {
             or (d == DELETE_VM and g.quarantined and not(g.operatorResolved)),
           actedAfterVanish: g.actedAfterVanish or g.vanishedEver,
           runnerMayLive: g.runnerMayLive or d == LAUNCH_RUNNER,
+          begunQuestions: 0,
+          lastBegun: false,
+          launchedAfterGivingUp: g.launchedAfterGivingUp or (g.gaveUp and d == LAUNCH_RUNNER),
         }),
     }
   }
@@ -632,14 +662,16 @@ module lifecycle {
   /// nothing of the earlier one, whose outcome stays unknown: it settles nothing, spends no try, and the
   /// verification is asked again. The first question's own refusal, when it comes after its timeout was
   /// recorded, is read the same. A refused export stays lost (`replyRefused`). `settles` is false, but for a
-  /// negative control. Its kind is its own, as it is no observation of the outcome (I10).
-  action replyNotBegunOf(settles: bool): bool = all {
+  /// negative control. Its kind is its own, as it is no observation of the outcome (I10). The question is
+  /// not one of those after which the VM is given up; `counts` says so, but for a negative control.
+  action replyNotBegunOf(settles: bool, counts: bool): bool = all {
     a.pending == VERIFY_GUEST,
     a.unknown,
     not(w.applied),
-    commit("notBegun", if (settles) notApplied(a) else a, g),
+    commit("notBegun", if (settles) notApplied(a) else { ...a, counted: a.counted and counts, notBegun: true },
+      { ...g, begunQuestions: g.begunQuestions - (if (g.lastBegun) 1 else 0), lastBegun: false }),
   }
-  action replyNotBegun = replyNotBegunOf(false)
+  action replyNotBegun = replyNotBegunOf(false, false)
 
   /// `DirectiveRefused{proof_mismatch}` for a stop, a delete, a launch or a start whose
   /// target's instance id differs from the recorded one: quarantine (ADR 0026, ADR 0038); inside
@@ -744,19 +776,31 @@ module lifecycle {
     not(x.hold),
   }
 
-  /// `AskAgain` (CP-17): a read nobody answered is asked once more, under a new directive id, for as
-  /// long as nobody does. Its outcome stays unknown, so I10 holds as it stands: only the answer to the
-  /// question asked last, an observation, ends it. No try of the stage is spent. One asked and not
-  /// sent yet is not asked again. When it is due (P19's pace, and never before the last one's deadline)
-  /// is time, which this model does not have. `kinds` is `READS`, but for a negative control.
+  /// The questions of the pending verification that were carried out, the last one included.
+  pure def questions(x: Attempt): int = x.earlier + (if (x.counted) 1 else 0)
+
+  /// Whether the pending read may be asked once more: an export for as long as nobody answers, a
+  /// verification until `QUESTIONS` were carried out (`giveUp`).
+  pure def canAskAgain(x: Attempt, kinds: Set[str]): bool = and {
+    kinds.contains(x.pending),
+    x.unknown,
+    x.sent,
+    not(x.hold),
+    x.pending != VERIFY_GUEST or questions(x) < QUESTIONS,
+  }
+
+  /// `AskAgain` (CP-17): a read nobody answered is asked once more, under a new directive id. Its outcome
+  /// stays unknown, so I10 holds as it stands: only the answer to the question asked last, an
+  /// observation, ends it. No try of the stage is spent. One asked and not sent yet is not asked again.
+  /// When it is due (P19's pace, and never before the last one's deadline) is time, which this model
+  /// does not have. `kinds` is `READS`, but for a negative control.
   action askAgainOf(kinds: Set[str]): bool = all {
-    kinds.contains(a.pending),
-    a.unknown,
-    a.sent,
-    not(a.hold),
-    commitWorld("command", { ...a, sent: false }, { ...w, applied: false },
+    canAskAgain(a, kinds),
+    commitWorld("command", { ...a, sent: false, earlier: questions(a), counted: false, notBegun: false },
+      { ...w, applied: false },
       {
         ...g,
+        lastBegun: false,
         launches: if (a.pending == LAUNCH_RUNNER) g.launches + 1 else g.launches,
         doubleIssue: g.doubleIssue or not(READS.contains(a.pending)),
       }),
@@ -766,10 +810,44 @@ module lifecycle {
   /// `DirectiveSent`: the relay put the pending directive on the link and recorded it (CP-02);
   /// from now on its deadline runs. A held directive (safe mode, no session, not adopted, a
   /// held cleanup) is not sent, so it never reaches its timeout.
-  action relaySend = all {
+  /// The answer that a question never began may come before this record: the question counts for nothing
+  /// then either; `counts` is false, but for a negative control.
+  action relaySendOf(counts: bool): bool = all {
     canRelaySend(a),
-    commit("relay", { ...a, sent: true }, g),
+    val began = a.pending == VERIFY_GUEST and not(a.notBegun)
+    commit("relay", { ...a, sent: true, counted: began or (counts and a.pending == VERIFY_GUEST) },
+      { ...g, begunQuestions: g.begunQuestions + (if (began) 1 else 0), lastBegun: began }),
   }
+  action relaySend = relaySendOf(false)
+
+  /// `GiveUpVerification` (CP-17, the owner's decision of 2026-12-25): a guest that answered none of
+  /// `QUESTIONS` questions is waited for no longer. That is a decision about the attempt and says nothing
+  /// of the guest: no outcome is recorded, and an answer that comes later is stale. The attempt retires
+  /// as after a spent budget: at once, or, holding a registration (a handle a restart orphaned; no launch
+  /// was ever issued), once GitHub answered its removal. The usual cleanup follows, each step with its
+  /// proof. When it is due (past the last question's deadline) is time, which this model does not have.
+  /// `kinds` and `least` are a verification's and `QUESTIONS`, but for the negative controls.
+  pure def canGiveUp(x: Attempt, kinds: Set[str], least: int): bool = and {
+    kinds.contains(x.pending),
+    x.unknown,
+    x.sent,
+    not(x.hold),
+    questions(x) >= least,
+  }
+  action giveUpOf(kinds: Set[str], least: int): bool = all {
+    canGiveUp(a, kinds, least),
+    commit("giveUp",
+      if (a.jit == "none") retire(a)
+      else { ...a, phase: BACKOFF, stage: pendingStage(a), pending: NO_DIRECTIVE, unknown: false,
+             retireRequested: true },
+      {
+        ...g,
+        gaveUp: true,
+        gaveUpWrongly: g.gaveUpWrongly or a.pending != VERIFY_GUEST or g.launches > 0
+          or g.begunQuestions < QUESTIONS,
+      }),
+  }
+  action giveUp = giveUpOf(Set(VERIFY_GUEST), QUESTIONS)
 
   /// Whether the saga's timer may time the pending directive out: only once it was sent.
   pure def canTimeOut(x: Attempt): bool = and { not(idle(x)), x.sent, not(x.unknown) }
@@ -907,20 +985,31 @@ module lifecycle {
   /// What the attempt makes of its VM seen stopped, not by our directive (`VmObservedStopped`): a
   /// serving attempt is retired, and so is one whose verification nobody answered, as the guest of a
   /// stopped VM never will: the observation makes the question pointless. With any other directive
-  /// pending, or an answer that may still come, the fact is only recorded.
-  pure def seenStopped(x: Attempt): Attempt =
+  /// pending, or an answer that may still come, the fact is only recorded. `early` is the negative
+  /// control: it does not wait for that answer.
+  pure def seenStoppedBy(early: bool, x: Attempt): Attempt =
     val stopped = { ...x, vmRunning: false }
-    if ((idle(x) or verificationUnanswered(x))
+    if ((idle(x) or verificationUnanswered(x) or (early and x.pending == VERIFY_GUEST))
       and Set(VERIFYING, PREPARED, ACTIVATING, LISTENING, BUSY).contains(x.phase))
       retire(stopped)
     else stopped
 
+  pure def seenStopped(x: Attempt): Attempt = seenStoppedBy(false, x)
+
   /// The VM stops, not by our directive, and the provider reports it.
-  action vmObservedStopped = all {
-    w.running,
-    not(terminal(a)),
-    commitWorld("observation", seenStopped(a), { ...w, running: false }, g),
+  action vmObservedStoppedBy(early: bool): bool = {
+    val seen = seenStoppedBy(early, a)
+    all {
+      w.running,
+      not(terminal(a)),
+      commitWorld("observation", seen, { ...w, running: false }, {
+        ...g,
+        stopCutAnAnswerOff: g.stopCutAnAnswerOff
+          or (not(idle(a)) and not(a.unknown) and idle(seen)),
+      }),
+    }
   }
+  action vmObservedStopped = vmObservedStoppedBy(false)
 
   /// A complete listing shows our VM stopped while its verification is unanswered: it stopped before the
   /// outcome was unknown, so its stop was only recorded then, or no report of it came.
@@ -1175,6 +1264,7 @@ module lifecycle {
     relaySend,
     directiveTimeout,
     askAgain,
+    giveUp,
     replyLaunchUnknown,
     inventoryPresent,
     inventoryAbsent,
@@ -1307,6 +1397,80 @@ module lifecycle {
     adopt,
   }
 
+  /// A verification asked twice and unanswered, at once from `Reserved`: the first one, or the fresh
+  /// one of an activation, which may hold a handle a restart orphaned. A shortcut for `giveUpStep`
+  /// only, as `prepareAtOnce` is for `activationStep`: the stimuli before it are twelve or more.
+  action unansweredAtOnceWith(activated: bool, orphaned: bool): bool = all {
+    a.phase == RESERVED,
+    idle(a),
+    not(w.exists),
+    activated or not(orphaned),
+    commitWorld("command",
+      {
+        ...a,
+        phase: if (activated) ACTIVATING else VERIFYING,
+        instance: 1,
+        vmRunning: true,
+        tries: 1,
+        granted: activated,
+        epoch: if (orphaned) a.epoch + 1 else a.epoch,
+        freshEpoch: if (orphaned) a.epoch else NONE,
+        jit: if (orphaned) "orphaned" else "none",
+        jitLeaked: orphaned,
+        pending: VERIFY_GUEST,
+        unknown: true,
+        sent: true,
+        earlier: 1,
+        counted: true,
+        notBegun: false,
+      },
+      { ...w, exists: true, instance: 1, running: true, applied: false },
+      {
+        ...g,
+        cloneTargets: g.cloneTargets.union(Set((a.name, a.generation))),
+        clones: g.clones + 1,
+        providerInstances: g.providerInstances.union(Set(1)),
+        leaked: orphaned,
+        begunQuestions: 2,
+        lastBegun: true,
+      }),
+  }
+
+  action unansweredAtOnce = {
+    nondet activated = Set(true, false).oneOf()
+    nondet orphaned = Set(true, false).oneOf()
+    unansweredAtOnceWith(activated, orphaned)
+  }
+
+  /// A verification near its last question: whatever may answer it, stop the VM, replace it or restart
+  /// the daemon before and after it is given up (CP-17). No other relation gets that far within
+  /// Apalache's depth.
+  action giveUpStep = any {
+    unansweredAtOnce,
+    issueNext,
+    replySucceeded,
+    replyRefused,
+    replyNotBegun,
+    replyProofRefused,
+    replyGuestRejected,
+    replyLost,
+    relaySend,
+    directiveTimeout,
+    askAgain,
+    giveUp,
+    inventoryPresent,
+    inventoryAbsent,
+    vmObservedStopped,
+    stoppedVmListed,
+    vmReplacedOrRemoved,
+    recordJitHandle,
+    runnerDeregistered,
+    requestRetirement,
+    confirmRetirement,
+    withdrawRetirement,
+    adopt,
+  }
+
   // ---- invariants ---------------------------------------------------------------------------
 
   /// I06: a completed attempt never serves a new job, and a retired one never activates.
@@ -1316,9 +1480,22 @@ module lifecycle {
   val busyNeverWarm = g.served implies a.phase != PREPARED
 
   /// I10: `Unknown` leaves only on an observation: no command, no saga step, no timeout, and no refusal
-  /// of a verification that never began.
+  /// of a verification that never began. One decision stops the waiting without an answer: a verification
+  /// is given up (`giveUp`, the owner's decision), which claims none (`givenUpOnlyUnanswered`).
   val i10UnknownLeavesOnlyOnObservation =
-    (g.prevUnknown and not(a.unknown)) implies g.lastKind == "observation"
+    (g.prevUnknown and not(a.unknown)) implies Set("observation", "giveUp").contains(g.lastKind)
+
+  /// CP-17: only a verification is given up, before any launch, and only after `QUESTIONS` questions that
+  /// began and nobody answered; and what it leaves is a retirement, never a verified guest: no launch
+  /// follows it.
+  val givenUpOnlyUnanswered = and {
+    not(g.gaveUpWrongly),
+    not(g.launchedAfterGivingUp),
+    g.lastKind == "giveUp" implies (a.phase == RETIRING or (a.phase == BACKOFF and a.retireRequested)),
+  }
+
+  /// CP-17: a VM seen stopped retires no attempt while the answer to its directive may still come.
+  val aStopWaitsForTheAnswer = not(g.stopCutAnAnswerOff)
 
   /// CP-02: a directive times out only after the relay sent it; one held unsent has a known
   /// outcome (nothing happened) and never becomes `Unknown` by its deadline.
@@ -1472,6 +1649,8 @@ module lifecycle {
     i06CompletedNeverServesAgain,
     busyNeverWarm,
     i10UnknownLeavesOnlyOnObservation,
+    givenUpOnlyUnanswered,
+    aStopWaitsForTheAnswer,
     timeoutOnlyAfterSend,
     timeoutNeverAdvances,
     i13NoDuplicateClones,
@@ -2081,7 +2260,7 @@ module lifecycle {
     toVerification.then(relaySend).then(directiveTimeoutWith(1, false))
       .expect(not(canIssueNext(a)))
       .then(askAgain).expect(and { a.unknown, not(a.sent), a.tries == 1, not(canTimeOut(a)) })
-      .then(relaySend).then(askAgain).then(adopt).expect(a.unknown and canRelaySend(a))
+      .then(adopt).expect(a.unknown and canRelaySend(a))
       .then(relaySend).then(askAgain).then(relaySend).expect(a.tries == 1 and allInvariants)
       .then(replySucceededWith(1, 3))
       .expect(and { a.phase == PREPARED, idle(a), not(a.unknown), allInvariants })
@@ -2093,7 +2272,8 @@ module lifecycle {
     toVerification.then(relaySend).then(directiveTimeoutWith(1, false)).then(replyNotBegun)
       .then(askAgain).then(relaySend).then(replyNotBegun)
       .then(askAgain).then(relaySend).then(replyNotBegun)
-      .expect(and { a.phase == VERIFYING, a.unknown, a.sent, a.tries == 1, allInvariants })
+      .expect(and { a.phase == VERIFYING, a.unknown, a.sent, a.tries == 1, questions(a) == 0,
+                    allInvariants })
       .then(askAgain).then(relaySend).then(replyRefused)
       .expect(and { idle(a), not(a.unknown), canIssueNext(a) })
       .then(issueNext).then(relaySend).then(directiveTimeoutWith(1, false)).then(replyNotBegun)
@@ -2117,6 +2297,12 @@ module lifecycle {
       .expect(and { a.phase == RETIRING, idle(a), nextDirective(a) == DELETE_VM, allInvariants })
   }
 
+  // negative control: retired at once, the attempt would drop an answer on its way
+  run retiringOnAStopWhileTheAnswerMayComeIsCaughtTest = {
+    toVerification.then(relaySend).then(vmObservedStoppedBy(true))
+      .expect(not(aStopWaitsForTheAnswer))
+  }
+
   // another VM under its name is no such observation: it is quarantined, never deleted
   run anotherVmIsNoStoppedVmTest = {
     toVerification.then(relaySend).then(directiveTimeoutWith(1, false))
@@ -2126,8 +2312,104 @@ module lifecycle {
 
   // negative control: read as an answer, "not begun" would end what nobody answered, and give up its VM
   run aVerificationThatNeverBeganReadAsAnAnswerIsCaughtTest = {
-    toVerification.then(relaySend).then(directiveTimeoutWith(1, false)).then(replyNotBegunOf(true))
+    toVerification.then(relaySend).then(directiveTimeoutWith(1, false)).then(replyNotBegunOf(true, false))
       .expect(not(i10UnknownLeavesOnlyOnObservation))
+  }
+
+  /// A question the relay sends and nobody answers, after one that nobody answered.
+  action oneMore: bool = askAgain.then(relaySend)
+  action allUnanswered: bool =
+    toVerification.then(relaySend).then(directiveTimeoutWith(1, false)).then(oneMore).then(oneMore)
+
+  pure def givesUp(x: Attempt): bool = canGiveUp(x, Set(VERIFY_GUEST), QUESTIONS)
+
+  // CP-17, the owner's decision: the third question stays unanswered, and the VM is given up, stopped
+  // and deleted; a restart in between neither resets the count nor adds to it
+  run aGuestThatNeverAnswersIsGivenUpTest = {
+    toVerification.then(relaySend).then(adopt).expect(questions(a) == 1)
+      .then(oneMore).expect(questions(a) == 2 and not(givesUp(a)))
+      .then(askAgain).then(adopt).expect(questions(a) == 2 and not(givesUp(a)))
+      .then(relaySend).expect(givesUp(a) and not(canAskAgain(a, READS)))
+      .then(giveUp)
+      .expect(and { a.phase == RETIRING, idle(a), nextDirective(a) == EXPORT_DIAGNOSTICS, allInvariants })
+      .then(issueNext).then(replyRefused).then(issueNext).expect(a.pending == STOP_VM).then(ok)
+      .then(issueNext).expect(a.pending == DELETE_VM).then(ok).then(close)
+      .expect(a.phase == CLOSED and allInvariants)
+  }
+
+  // a question that never began is not one of the three
+  run aQuestionThatNeverBeganGivesNothingUpTest = {
+    allUnanswered.then(replyNotBegun).expect(questions(a) == 2 and not(givesUp(a)))
+      .then(oneMore).then(giveUp).expect(a.phase == RETIRING and allInvariants)
+  }
+
+  // nor when the answer that it never began overtakes the record that it was sent
+  run aQuestionThatNeverBeganIsNotCountedOnceRecordedSentTest = {
+    refusedBeforeItWasRecordedSent.then(relaySend)
+      .expect(and { questions(a) == 2, g.begunQuestions == 2, not(givesUp(a)), allInvariants })
+      .then(oneMore).then(giveUp).expect(a.phase == RETIRING and allInvariants)
+  }
+  action refusedBeforeItWasRecordedSent: bool =
+    initWith(1, 1).then(unansweredAtOnceWith(false, false)).then(askAgain).then(replyNotBegun)
+
+  // the answer to the last question still counts: nothing is given up
+  run theLastQuestionsAnswerPreparesTheVmTest = {
+    allUnanswered.then(ok).expect(a.phase == PREPARED and allInvariants)
+  }
+
+  // what an answered verification left unanswered before is not carried into the next one: after a failure,
+  // or in the activation, the guest is asked as often as at first
+  run aNewVerificationIsAskedFromTheStartTest = {
+    initWith(1, 1).then(unansweredAtOnceWith(false, false)).expect(questions(a) == 2)
+      .then(replyRefused).then(issueNext).expect(a.pending == VERIFY_GUEST and questions(a) == 0)
+      .then(relaySend).then(directiveTimeoutWith(1, false))
+      .expect(and { questions(a) == 1, g.begunQuestions == 1, not(givesUp(a)) })
+      .then(oneMore).then(ok).expect(a.phase == PREPARED)
+      .then(beginActivation).then(issueNext).expect(a.pending == VERIFY_GUEST and questions(a) == 0)
+      .then(relaySend).then(directiveTimeoutWith(1, false)).then(oneMore)
+      .expect(and { questions(a) == 2, not(givesUp(a)), allInvariants })
+      .then(oneMore).expect(givesUp(a))
+  }
+
+  // given up while a handle waits that a restart orphaned: GitHub's answer to the removal comes first
+  run aVerificationGivenUpHoldingARegistrationWaitsForItsRemovalTest = {
+    initWith(1, 1).then(unansweredAtOnceWith(true, true)).then(oneMore).then(giveUp)
+      .expect(and { a.phase == BACKOFF, a.retireRequested, not(canIssueNext(a)), allInvariants })
+      .then(runnerDeregistered).then(confirmRetirement).expect(a.phase == RETIRING and allInvariants)
+  }
+
+  // given up, its stop is refused again and again: quarantine, as for any VM
+  run aVmGivenUpWhoseStopFailsIsQuarantinedTest = {
+    allUnanswered.then(giveUp).then(issueNext).then(replyRefused)
+      .then(issueNext).then(replyRefused).then(issueNext).then(replyRefused)
+      .expect(a.phase == QUARANTINED and allInvariants)
+  }
+
+  // negative controls: a launch that may have started a runner is never given up; nor is a verification
+  // with fewer questions, or with one that never began among the three; and giving up is no answer: read
+  // as one, a launch would follow it
+  run givingUpALaunchIsCaughtTest = {
+    toUnansweredLaunch(true).then(giveUpOf(Set(VERIFY_GUEST, LAUNCH_RUNNER), 0))
+      .expect(not(givenUpOnlyUnanswered))
+  }
+  run givingUpAfterTwoQuestionsIsCaughtTest = {
+    initWith(1, 1).then(unansweredAtOnceWith(false, false)).then(giveUpOf(Set(VERIFY_GUEST), 2))
+      .expect(not(givenUpOnlyUnanswered))
+  }
+  run countingAQuestionThatNeverBeganIsCaughtTest = {
+    allUnanswered.then(replyNotBegunOf(false, true)).then(giveUp).expect(not(givenUpOnlyUnanswered))
+  }
+  run countingItOnceRecordedSentIsCaughtTest = {
+    refusedBeforeItWasRecordedSent.then(relaySendOf(true)).then(giveUp).expect(not(givenUpOnlyUnanswered))
+  }
+  run aLaunchAfterGivingUpIsCaughtTest = {
+    initWith(1, 1).then(unansweredAtOnceWith(true, false)).then(oneMore)
+      .then(commit("giveUp",
+        { ...a, pending: NO_DIRECTIVE, unknown: false, freshEpoch: a.epoch, tries: 0 },
+        { ...g, gaveUp: true }))
+      .expect(not(givenUpOnlyUnanswered))
+      .then(recordJitHandle).then(issueNext)
+      .expect(a.pending == LAUNCH_RUNNER and g.launchedAfterGivingUp)
   }
 
   // the same of an export, which holds the stop back until it is answered
@@ -2765,6 +3047,26 @@ module lifecycle_traces {
     ISSUE, OK, ISSUE, OK, ISSUE, SENT, timedOut(false), s("askAgain"), s("adopt"), SENT,
     s("replyNotBegun"), s("askAgain"), SENT, OK,
   ]
+  /// CP-17: a verification nobody answers is given up after three questions that were carried out; one
+  /// refused before it began is none of them, and a restart changes nothing of the count.
+  pure val VERIFICATION_GIVEN_UP = [
+    ISSUE, OK, ISSUE, OK, ISSUE, SENT, timedOut(false), s("askAgain"), SENT, s("adopt"),
+    s("askAgain"), SENT, s("replyNotBegun"), s("askAgain"), SENT, s("giveUp"),
+    ISSUE, s("replyRefused"), ISSUE, OK, ISSUE, OK, s("close"),
+  ]
+  /// CP-17: the answer that a question never began overtakes the record that it was sent, twice: it is none
+  /// of the three, whatever is recorded afterwards.
+  pure val VERIFICATION_REFUSED_BEFORE_RECORDED_SENT = [
+    ISSUE, OK, ISSUE, OK, ISSUE, SENT, timedOut(false), s("askAgain"), s("replyNotBegun"), SENT,
+    s("askAgain"), SENT, s("adopt"), s("askAgain"), s("replyNotBegun"), SENT, s("askAgain"), SENT,
+    s("giveUp"), ISSUE,
+  ]
+  /// CP-17: the same while it holds a registration: GitHub's answer comes before the retirement.
+  pure val VERIFICATION_GIVEN_UP_REGISTERED = [
+    prepare(true), s("recordJitHandle"), s("adopt"), ISSUE, SENT, timedOut(false),
+    s("askAgain"), SENT, s("askAgain"), SENT, s("giveUp"),
+    s("runnerDeregistered"), s("confirmRetirement"), ISSUE,
+  ]
   /// CP-17: a VM that stopped while its verification was in flight retires once that is unanswered and a
   /// listing shows the VM stopped; it is deleted without a stop.
   pure val STOPPED_VM_LISTED = [
@@ -2885,6 +3187,7 @@ module lifecycle_traces {
       all { x.kind == "relaySend", L::relaySend },
       all { x.kind == "directiveTimeout", L::directiveTimeoutWith(fresh, applied) },
       all { x.kind == "askAgain", L::askAgain },
+      all { x.kind == "giveUp", L::giveUp },
       all { x.kind == "replyLaunchUnknown", L::replyLaunchUnknown },
       all { x.kind == "inventoryPresent", L::inventoryPresent },
       all { x.kind == "inventoryAbsent", L::inventoryAbsent },
@@ -2949,6 +3252,9 @@ module lifecycle_traces {
   action exitSettlesAnUnansweredLaunch = script(EXIT_SETTLES_AN_UNANSWERED_LAUNCH)
   action verificationAskedAgain = script(VERIFICATION_ASKED_AGAIN)
   action exportAskedAgain = script(EXPORT_ASKED_AGAIN)
+  action verificationGivenUp = script(VERIFICATION_GIVEN_UP)
+  action verificationRefusedBeforeRecordedSent = script(VERIFICATION_REFUSED_BEFORE_RECORDED_SENT)
+  action verificationGivenUpRegistered = script(VERIFICATION_GIVEN_UP_REGISTERED)
   action stoppedVmListedRetires = script(STOPPED_VM_LISTED)
   action cloneAnsweredAfterRemoval = script(CLONE_ANSWERED_AFTER_REMOVAL)
   action requarantineAfterResolution = script(REQUARANTINE_AFTER_RESOLUTION)

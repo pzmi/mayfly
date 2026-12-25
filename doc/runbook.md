@@ -651,6 +651,57 @@ Once GitHub has removed the runner, mayfly deletes the VM and frees its slot. If
 one failure of the image. If `mayfly doctor` then says that a pool's breaker is tripped and the cause was a
 restart, not the image, run `mayfly pool reset-breaker <pool>`.
 
+## A VM waits on `verify_guest (outcome unknown)`
+
+<!-- Pinned by:
+  what `mayfly vm list` and `mayfly status` say:
+    crates/mayfly-composition/src/operator/status.rs::should_say_what_becomes_of_a_vm_when_its_guest_does_not_answer
+  asked three times, then given up and deleted:
+    crates/mayfly-control/tests/store/unknown.rs::should_give_the_vm_up_after_the_third_question_when_the_guest_never_answers
+  a VM stopped by hand gives its slot back:
+    crates/mayfly-control/tests/store/unknown.rs::should_give_the_slot_back_when_the_stopped_vm_of_an_unanswered_verification_is_listed
+  what the breaker counts:
+    crates/mayfly-control-domain/tests/attempt/failures.rs::should_count_a_guest_given_up_once_when_its_attempt_retires,
+    should_count_a_hung_guest_seen_stopped_when_its_time_ran_out_in_the_session,
+    should_count_nothing_when_no_question_to_the_stopped_guest_began
+    and should_count_nothing_when_a_restart_explains_the_silence_and_the_stop
+  a check that never began does not count towards the giving up:
+    crates/mayfly-control-domain/tests/attempt/giving_up.rs::should_count_only_the_questions_that_began_when_a_guest_never_answers
+  three such VMs trip the breaker of a pool that runs one VM at a time:
+    crates/mayfly-composition/src/attention.rs::should_trip_the_breaker_at_the_third_hung_guest_when_the_pool_runs_one_vm
+  That a `tart stop` during a check ends in quarantine is read from the code; no test and no real Tart shows it yet.
+-->
+
+mayfly asked the VM whether it is ready and got no answer. No job runs in it yet. `mayfly vm list` says how
+often mayfly has asked.
+
+**Nothing to do.** mayfly gives the VM up and deletes it after three checks with no answer. That is usually about
+6 minutes after the first one ran out. A waiting job gets another VM. `mayfly vm list` and `mayfly status` say so
+until the VM is gone.
+
+**It can take longer.** A check that never began does not count, for example because the Mac was too busy to start
+it in time. mayfly then asks again, after up to 15 minutes, and there is no limit to that. `mayfly vm list` says how
+many checks never began. If that number grows, the Mac is overloaded or mayfly is in safe mode: see
+`mayfly doctor`. After 15 minutes without an answer, `mayfly status` lists the VM, and `mayfly doctor` counts it, among the
+effects the provider cannot answer; it is still given up after three unanswered checks.
+
+If you do not want to wait, stop the VM yourself, with mayfly's `TART_HOME`:
+`TART_HOME='<tart_home>' tart stop <the VM's name>`. mayfly sees that within a minute and deletes it. If a check
+was running in the VM at that moment, mayfly may quarantine the VM instead. Then decide the case with
+`mayfly quarantine resolve <attempt> --delete`.
+
+Each such VM counts as one failure of the image, whether mayfly gave it up or you stopped it. After three
+within 30 minutes mayfly starts no more VMs of that image, and `mayfly doctor` says that the pool's breaker is
+tripped. Then the image probably does not start properly: start a VM of it by hand and look. If the image is fine
+and the Mac was only too busy, run `mayfly pool reset-breaker <pool>`. After a restart of mayfly or of the Mac, a
+VM that is found stopped does not count, nor does one you stop when none of its checks began.
+
+**The breaker may not trip** although every VM hangs, if the pool runs one VM at a time and each takes long: three
+failures must fall within 30 minutes. That fails when deleting a VM and starting the next one takes more than about
+4 minutes, or when a check never begins in every round. mayfly then goes on starting VMs one after the other. If
+`mayfly vm list` keeps showing new VMs of a pool that do not answer, stop the pool with
+`mayfly pool pause <pool>` and look at the image.
+
 ## `mayflyd` refuses its configuration or an image manifest
 
 <!-- Pinned by:

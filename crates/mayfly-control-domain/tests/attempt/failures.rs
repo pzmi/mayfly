@@ -3,15 +3,17 @@
 
 use mayfly_control_domain::Actor;
 use mayfly_control_domain::attempt::{
-    AttemptCommand, AttemptEvent, Fact, GuestRejection, RefusalReason, RetireReason, Stage,
+    AttemptCommand, AttemptEvent, Fact, GuestRejection, QUESTIONS, RefusalReason, RetireReason,
+    Stage,
 };
 use mayfly_control_domain::pool::{FailureCause, PoolFailure, first_failure};
 use mayfly_domain::{Deadline, Millis};
 
 use crate::support::{
     SAGA, Step, activating, apply, at, backoff_holding_registration, booting, busy, directive,
-    event, facts, finished_without_a_job, handle, issue, jit_issued, listening, observe,
-    observe_in, prepared, quarantined, reach, retiring, started, then, vanished, verifying,
+    event, facts, finished_without_a_job, give_up, handle, issue, jit_issued, listening, observe,
+    observe_in, prepared, quarantined, reach, retiring, saga, spent_verification, started, then,
+    vanished, verifying,
 };
 
 fn history(path: &[Step]) -> Vec<AttemptEvent> {
@@ -642,4 +644,152 @@ fn should_name_only_the_first_failure_when_an_attempt_fails_twice() {
     assert_eq!(unknown.map(|f| f.cause), Some(FailureCause::UnboundExit));
     assert_eq!(known.map(|f| f.cause), Some(FailureCause::VmVanished));
     assert!(unknown.map(|f| f.at) < known.map(|f| f.at));
+}
+
+/// `path` with its VM seen stopped under run epoch `epoch`.
+fn seen_stopped(mut path: Vec<Step>, epoch: u64) -> Vec<Step> {
+    path.push(at(epoch, SAGA, observe_in(epoch, Fact::VmObservedStopped)));
+    path
+}
+
+/// `path` adopted by run 2.
+fn adopted(mut path: Vec<Step>) -> Vec<Step> {
+    path.push(at(
+        2,
+        Actor::Startup,
+        AttemptCommand::Adopt {
+            inventory_ref: event(3),
+        },
+    ));
+    path
+}
+
+#[test]
+fn should_count_a_guest_given_up_once_when_its_attempt_retires() {
+    // given: given up at the last question, once with a decline before the silence
+    let mut given_up = spent_verification(QUESTIONS);
+    given_up.push(give_up(1, 32));
+    let gone = then(given_up.clone(), [observe(Fact::VmAbsent)]);
+    let mut declined = then(
+        verifying(),
+        [issue(20), refused_for(20, RefusalReason::SafeMode)],
+    );
+    declined.extend(spent_verification(QUESTIONS).split_off(verifying().len()));
+    declined.push(give_up(1, 32));
+
+    // when
+    let (at_once, later) = (
+        first_failure(&history(&given_up), false),
+        first_failure(&history(&gone), false),
+    );
+
+    // then: whatever becomes of its VM is the same failure
+    assert_eq!(
+        at_once.map(|f| (f.cause, f.stage)),
+        Some((FailureCause::StageFailed, Stage::Verify))
+    );
+    assert_eq!(at_once, later);
+    assert!(history(&gone).len() > history(&given_up).len());
+    assert_eq!(
+        counted(&declined),
+        Some((FailureCause::StageFailed, Stage::Verify))
+    );
+}
+
+#[test]
+fn should_count_a_hung_guest_seen_stopped_when_its_time_ran_out_in_the_session() {
+    // given: seen stopped after one timeout and after two; asked again, and refused before it began;
+    // and stopped with the answer still due
+    let once = seen_stopped(spent_verification(1), 1);
+    let twice = seen_stopped(spent_verification(2), 1);
+    let mut refused = spent_verification(2);
+    refused.pop();
+    refused.push(saga(refused_for(31, RefusalReason::DeadlineExpired)));
+    let refused = seen_stopped(refused, 1);
+    let mut due = spent_verification(1);
+    due.pop();
+    let due = seen_stopped(due, 1);
+
+    // when
+    let found = [once, twice, refused].map(|path| counted(&path));
+
+    // then
+    assert_eq!(found, [Some((FailureCause::StageFailed, Stage::Verify)); 3]);
+    assert_eq!(counted(&due), None);
+}
+
+#[test]
+fn should_count_nothing_when_no_question_to_the_stopped_guest_began() {
+    // given: timed out first, as the refusal comes late: the first question never began, nor did the
+    // second; the same with one that ran out before; and with one after, before and after another is asked
+    let never_began = |mut path: Vec<Step>, n| {
+        path.push(saga(refused_for(n, RefusalReason::DeadlineExpired)));
+        path
+    };
+    let once = never_began(spent_verification(1), 30);
+    let after = |path: &[Step]| {
+        let further = spent_verification(2).split_off(spent_verification(1).len());
+        [path, &further].concat()
+    };
+    let twice = never_began(after(&once), 31);
+    let one_ran_out_before = never_began(spent_verification(2), 31);
+    let one_after = after(&once);
+    let mut another = one_after.clone();
+    another.extend(spent_verification(3).split_off(spent_verification(2).len()));
+
+    // when
+    let found = [once, twice, one_ran_out_before, one_after, another]
+        .map(|path| counted(&seen_stopped(path, 1)));
+
+    // then: what ran out while the outcome was unknown already is proven by the question after it
+    let hung = Some((FailureCause::StageFailed, Stage::Verify));
+    assert_eq!(found, [None, None, hung, None, hung]);
+}
+
+#[test]
+fn should_count_nothing_when_a_restart_explains_the_silence_and_the_stop() {
+    // given: a question cut off by a restart, and one that had run out before it; then the first asked
+    // again in the new session, and the one after that
+    let mut waiting = spent_verification(1);
+    waiting.pop();
+    let cut_off = seen_stopped(adopted(waiting.clone()), 2);
+    let ran_out_before = seen_stopped(adopted(spent_verification(1)), 2);
+    let question = |n: u128, at_ms: u64| {
+        let step = |body| {
+            let mut step = give_up(2, n);
+            step.issued_at = Millis::new(at_ms);
+            step.body = body;
+            step
+        };
+        let deadline = Deadline::at(Millis::new(at_ms + 60_000));
+        [
+            step(AttemptCommand::AskAgain {
+                unanswered: directive(n - 1),
+                directive_id: directive(n),
+                deadline,
+            }),
+            step(AttemptCommand::RecordDirectiveSent {
+                directive_id: directive(n),
+                deadline,
+            }),
+        ]
+    };
+    let mut asked = adopted(waiting);
+    asked.extend(question(31, 60_000));
+    let first = seen_stopped(asked.clone(), 2);
+    asked.extend(question(32, 120_000));
+    let second = seen_stopped(asked, 2);
+
+    // when
+    let found = [&cut_off, &ran_out_before, &first, &second].map(|path| counted(path));
+
+    // then: only the second question of the new session proves that its first ran out
+    let hung = Some((FailureCause::StageFailed, Stage::Verify));
+    assert_eq!(found, [None, None, None, hung]);
+    for path in [&cut_off, &first] {
+        assert!(matches!(
+            history(path).last(),
+            Some(AttemptEvent::AttemptRetired(e)) if e.reason == RetireReason::VmStopped
+        ));
+    }
 }

@@ -23,6 +23,15 @@
 //!   whose registration knows no job (owner, 2026-12-23): treated like the unbound exit below.
 //!   The launch stays recorded as unknown; what counts is that the attempt served no job. One
 //!   that was answered, its handle orphaned by a restart, does not count;
+//! - `VerificationGivenUp`: the guest answered none of the questions mayfly asked it, and was given up
+//!   (owner, 2026-12-25). It counts whatever an earlier refusal said, and the retirement that follows
+//!   is the same failure;
+//! - `AttemptRetired{vm_stopped}` of an attempt whose verification nobody answered, once a question ran
+//!   out of time in the session the stop was seen in (CP-17, the orchestrator's choice): a guest that
+//!   hangs and shuts itself down at each boot. An operator's `tart stop` on such a VM looks the same,
+//!   so it is one failure too. A restart, of mayfly or of the Mac, explains both the silence and the
+//!   stop, so what ran out before it does not count; asked again afterwards, it does once that question
+//!   is known to have run out ([`Silence`]);
 //! - `GuestRejected`: the guest failed its identity challenge;
 //! - `VmVanished`: a VM mayfly did not delete is gone (DEC-07), unless the attempt was
 //!   quarantined: someone may have removed it by hand (owner, 2026-12-23);
@@ -42,13 +51,16 @@
 use mayfly_domain::DirectiveId;
 
 use crate::attempt::{
-    AttemptEvent, AttemptState, DirectiveTag, Phase, RefusalReason, RetireReason, Stage, evolve,
+    AttemptBackedOff, AttemptEvent, AttemptRetired, AttemptState, DirectiveTag, GuestRejected,
+    Phase, RefusalReason, RetireReason, Stage, VerificationGivenUp, VmVanished, evolve,
+    verification_unanswered,
 };
+use crate::event::{DomainEvent as _, EventSet as _};
 
 /// Why an attempt counts as a failure of its pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureCause {
-    /// A stage failed with its retry budget spent.
+    /// A stage failed with its retry budget spent, or its guest answered no verification.
     StageFailed,
     /// The runner's launch failed.
     LaunchFailed,
@@ -74,6 +86,21 @@ pub struct PoolFailure {
     pub stage: Stage,
 }
 
+/// Whether an event of type `event_type` can be a pool failure: the breaker policy passes the others
+/// without a read. [`first_failure`] asks this too, so one missing here counts nowhere, not only in the
+/// policy (pinned by `tests/attempt/failures.rs`, one test per cause).
+#[must_use]
+pub fn may_fail(event_type: &str) -> bool {
+    [
+        AttemptBackedOff::EVENT_TYPE,
+        AttemptRetired::EVENT_TYPE,
+        GuestRejected::EVENT_TYPE,
+        VerificationGivenUp::EVENT_TYPE,
+        VmVanished::EVENT_TYPE,
+    ]
+    .contains(&event_type)
+}
+
 /// The first pool failure in `history`, an attempt's stream from its first event, or `None`.
 /// `job_known` says whether the attempt's registration recorded a job (`RegistrationConsumed`):
 /// at a `vm_stopped` or `jit_presumed_leaked` retirement the registration is settled, so no later
@@ -84,14 +111,72 @@ pub struct PoolFailure {
 pub fn first_failure(history: &[AttemptEvent], job_known: bool) -> Option<PoolFailure> {
     let mut state = AttemptState::initial();
     let mut stage = Stage::Clone;
+    let mut silence = Silence::default();
     for (at, event) in history.iter().enumerate() {
         stage = entered(state.phase, stage);
-        if let Some(cause) = cause(&state, &history[..at], event, job_known) {
+        let hung = silence.ran_out() && verification_unanswered(&state);
+        if may_fail(event.kind().event_type)
+            && let Some(cause) = cause(&state, &history[..at], event, job_known, hung)
+        {
             return Some(PoolFailure { at, cause, stage });
         }
+        silence = silence.after(&state, event);
         state = evolve(state, event);
     }
     None
+}
+
+/// What the stream says of the verification nobody answered yet.
+#[derive(Debug, Clone, Copy, Default)]
+struct Silence {
+    /// A question before the pending one was carried out and ran out of time in the current session.
+    earlier: bool,
+    /// The pending one did: its timeout was recorded. Taken back when the data plane says later that it
+    /// never began. One asked while the outcome was unknown already, by a restart or since the one before
+    /// it never began, is not known to have run out until another is asked after it, which is never done
+    /// before its deadline.
+    last: bool,
+    /// A restart came since the last question was sent.
+    cut_off: bool,
+}
+
+impl Silence {
+    /// Whether a question that began ran out in the current session.
+    const fn ran_out(self) -> bool {
+        self.earlier || self.last
+    }
+
+    /// After `event`, which happened to an attempt in `state`. Pinned by
+    /// `tests/attempt/failures.rs::should_count_a_hung_guest_seen_stopped_when_its_time_ran_out_in_the_session`,
+    /// `should_count_nothing_when_no_question_to_the_stopped_guest_began` and
+    /// `should_count_nothing_when_a_restart_explains_the_silence_and_the_stop`.
+    fn after(self, state: &AttemptState, event: &AttemptEvent) -> Self {
+        let asked = state
+            .pending
+            .is_some_and(|p| p.tag == DirectiveTag::VerifyGuest && p.sent && !p.not_begun);
+        match event {
+            AttemptEvent::AttemptAdopted(_) => Self {
+                earlier: false,
+                last: false,
+                cut_off: true,
+            },
+            AttemptEvent::DirectiveSent(_) => Self {
+                cut_off: false,
+                ..self
+            },
+            AttemptEvent::DirectiveOutcomeUnknown(e) => Self {
+                last: !e.not_begun && (self.last || (asked && !self.cut_off)),
+                ..self
+            },
+            AttemptEvent::DirectiveIssued(_) => Self {
+                earlier: verification_unanswered(state)
+                    && (self.ran_out() || (asked && !self.cut_off)),
+                last: false,
+                ..self
+            },
+            _ => self,
+        }
+    }
 }
 
 fn cause(
@@ -99,6 +184,7 @@ fn cause(
     before: &[AttemptEvent],
     event: &AttemptEvent,
     job_known: bool,
+    hung: bool,
 ) -> Option<FailureCause> {
     match event {
         AttemptEvent::AttemptBackedOff(e) => state
@@ -113,6 +199,7 @@ fn cause(
             RetireReason::LaunchRefused => {
                 (!host_declined(before)).then_some(FailureCause::LaunchFailed)
             }
+            RetireReason::VmStopped if hung => Some(FailureCause::StageFailed),
             RetireReason::VmStopped => {
                 (!job_known && exit_asked(before)).then_some(FailureCause::UnboundExit)
             }
@@ -127,6 +214,7 @@ fn cause(
             | RetireReason::JitLost
             | RetireReason::QuarantineResolved => None,
         },
+        AttemptEvent::VerificationGivenUp(_) => Some(FailureCause::StageFailed),
         AttemptEvent::GuestRejected(_) => Some(FailureCause::GuestRejected),
         AttemptEvent::VmVanished(_) => {
             (!quarantined(state.phase)).then_some(FailureCause::VmVanished)

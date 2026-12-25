@@ -101,7 +101,7 @@ use mayfly_control_domain::attempt::{
     Attempt, AttemptCommand, AttemptEvent, AttemptState, Diagnostics, DirectiveTag, Fact,
     GuestFacts, GuestOs, GuestRejection, Jit, Observation as Seen, Outcome as PendingOutcome,
     Phase, QuarantineReason, RefusalReason, RetireReason, RunnerRequestId, SagaStep, Stage,
-    StartAttempt, StopDeregistration, next_step,
+    StartAttempt, StopDeregistration, next_step, questions,
 };
 use mayfly_control_domain::{Actor, Aggregate, Command, ControlAggregates, Rejection};
 use mayfly_domain::{
@@ -203,6 +203,12 @@ pub fn expected(state: &State) -> Result<Observation, DriverError> {
     o.set("pending", text("pending")?);
     o.set("unknown", flag("unknown")?);
     o.set("sent", flag("sent")? && text("pending")? != "none");
+    // the count that gives a verification up (CP-17): compared at every step, since a wrong one would show
+    // only in the few traces that go on to the giving up
+    let questions = int("earlier")? + i128::from(flag("counted")?);
+    let verifying = text("pending")? == "VerifyGuest";
+    o.set("questions", if verifying { questions } else { 0 });
+    o.set("not_begun", verifying && flag("notBegun")?);
     o.set("name", int("name")?);
     o.set("generation", int("generation")?);
     o.set("instance", none_or(int("instance")?));
@@ -287,6 +293,9 @@ pub fn observe_with(
             .is_some_and(|p| matches!(p.outcome, PendingOutcome::Unknown { .. })),
     );
     o.set("sent", state.pending.is_some_and(|p| p.sent));
+    let verification = state.pending.filter(|p| p.tag == DirectiveTag::VerifyGuest);
+    o.set("questions", verification.as_ref().map_or(0, questions));
+    o.set("not_begun", verification.is_some_and(|p| p.not_begun));
     let (name, generation) = state.identity.as_ref().map_or_else(
         || ("-".to_owned(), "-".to_owned()),
         |i| (i.slot.get().to_string(), i.generation.get().to_string()),
@@ -592,15 +601,11 @@ impl<A: AttemptLike> LifecycleDriver<A> {
         Ok(())
     }
 
-    fn prepare_at_once(&mut self, step: &Step<'_>) -> Result<(), DriverError> {
-        let instance = instance_id(pick_int(step, "instance")?);
-        let activated = step
-            .pick("activated")?
-            .as_bool()
-            .ok_or_else(|| DriverError::BadRead("activated is not a boolean".to_owned()))?;
-        let claim = guest_facts(1);
+    /// The clone and the boot of `instance`, and the first verification issued; `false` once the
+    /// aggregate refused one of them, which the comparison then shows.
+    fn boot_at_once(&mut self, instance: ProviderInstanceId) -> Result<bool, DriverError> {
         if !self.issue_next()? {
-            return Ok(());
+            return Ok(false);
         }
         let (directive_id, _) = self.pending()?;
         if !self.observation(Fact::VmCloned {
@@ -608,35 +613,134 @@ impl<A: AttemptLike> LifecycleDriver<A> {
             instance_id: instance,
         })? || !self.issue_next()?
         {
-            return Ok(());
+            return Ok(false);
         }
         let (directive_id, _) = self.pending()?;
-        if !self.observation(Fact::VmBooted { directive_id })? || !self.issue_next()? {
-            return Ok(());
-        }
+        Ok(self.observation(Fact::VmBooted { directive_id })? && self.issue_next()?)
+    }
+
+    /// The guest answers the pending verification.
+    fn guest_answers(&mut self) -> Result<bool, DriverError> {
         let (directive_id, _) = self.pending()?;
-        if !self.observation(Fact::GuestVerified {
+        self.observation(Fact::GuestVerified {
             directive_id,
-            facts: claim,
-        })? || !activated
-        {
-            return Ok(());
-        }
+            facts: guest_facts(1),
+        })
+    }
+
+    /// The Host's grant, and the fresh verification issued.
+    fn activation_begins(&mut self) -> Result<bool, DriverError> {
         let grant = self.mint();
-        if !self.send(
+        Ok(self.send(
             POLICY,
             AttemptCommand::BeginActivation {
                 grant_ref: EventId::from_u128(0xE000_0000 + grant),
             },
-        )? || !self.issue_next()?
+        )? && self.issue_next()?)
+    }
+
+    fn prepare_at_once(&mut self, step: &Step<'_>) -> Result<(), DriverError> {
+        let instance = instance_id(pick_int(step, "instance")?);
+        let activated = pick_bool(step, "activated")?;
+        if self.boot_at_once(instance)?
+            && self.guest_answers()?
+            && activated
+            && self.activation_begins()?
         {
+            self.guest_answers()?;
+        }
+        Ok(())
+    }
+
+    /// Two questions of a verification, both unanswered: the first one's, a fresh one's, or that of
+    /// an activation whose handle a restart orphaned.
+    fn unanswered_at_once(&mut self, step: &Step<'_>) -> Result<(), DriverError> {
+        let activated = pick_bool(step, "activated")?;
+        let orphaned = pick_bool(step, "orphaned")?;
+        let mut accepted = self.boot_at_once(instance_id(1))?;
+        if accepted && activated {
+            accepted = self.guest_answers()? && self.activation_begins()?;
+        }
+        if accepted && orphaned {
+            accepted = self.guest_answers()?;
+            self.record_jit_handle()?;
+            self.adopt()?;
+            accepted = accepted && self.issue_next()?;
+        }
+        if !accepted {
             return Ok(());
         }
+        self.relay_sends()?;
+        self.time_runs_out()?;
+        self.ask_again()?;
+        self.relay_sends()?;
+        Ok(())
+    }
+
+    /// The relay's record that the pending directive went out (CP-02).
+    fn relay_sends(&mut self) -> Result<(), DriverError> {
         let (directive_id, _) = self.pending()?;
-        self.observation(Fact::GuestVerified {
-            directive_id,
-            facts: claim,
-        })?;
+        self.send(
+            RELAY,
+            AttemptCommand::RecordDirectiveSent {
+                directive_id,
+                deadline: Deadline::at(DEADLINE),
+            },
+        )?;
+        Ok(())
+    }
+
+    /// The saga's timer, past the deadline the relay recorded (CP-02).
+    fn time_runs_out(&mut self) -> Result<(), DriverError> {
+        let (directive_id, _) = self.pending()?;
+        self.send_at(
+            SAGA,
+            AttemptCommand::RecordDirectiveTimeout { directive_id },
+            DEADLINE,
+        )?;
+        Ok(())
+    }
+
+    /// The watch over unknown outcomes, past the last question's deadline (CP-17).
+    fn ask_again(&mut self) -> Result<(), DriverError> {
+        let (unanswered, _) = self.pending()?;
+        let id = self.mint();
+        self.send_at(
+            Actor::Automation {
+                policy: "unknown_watch",
+            },
+            AttemptCommand::AskAgain {
+                unanswered,
+                directive_id: DirectiveId::from_u128(0xD000_0000 + id),
+                deadline: Deadline::at(DEADLINE),
+            },
+            DEADLINE,
+        )?;
+        Ok(())
+    }
+
+    fn record_jit_handle(&mut self) -> Result<(), DriverError> {
+        let id = self.mint();
+        self.send(
+            POLICY,
+            AttemptCommand::RecordJitHandle {
+                handle_id: SecretHandleId::from_u128(0x5EC0_0000 + id),
+                registration_ref: EventId::from_u128(0xE100_0000 + id),
+            },
+        )?;
+        Ok(())
+    }
+
+    /// The next run's start adopts the attempt.
+    fn adopt(&mut self) -> Result<(), DriverError> {
+        self.run_epoch += 1;
+        let id = self.mint();
+        self.send(
+            Actor::Startup,
+            AttemptCommand::Adopt {
+                inventory_ref: EventId::from_u128(0xE200_0000 + id),
+            },
+        )?;
         Ok(())
     }
 }
@@ -671,6 +775,12 @@ fn pick_int(step: &Step<'_>, name: &str) -> Result<i128, DriverError> {
     step.pick(name)?
         .as_int()
         .ok_or_else(|| DriverError::BadRead(format!("pick {name} is not an integer")))
+}
+
+fn pick_bool(step: &Step<'_>, name: &str) -> Result<bool, DriverError> {
+    step.pick(name)?
+        .as_bool()
+        .ok_or_else(|| DriverError::BadRead(format!("pick {name} is not a boolean")))
 }
 
 /// The model action an `mbt::actionTaken` names: the scripts of `lifecycle_traces` start with
@@ -793,39 +903,17 @@ impl<A: AttemptLike> crate::replay::Driver for LifecycleDriver<A> {
                 let (directive_id, _) = self.pending()?;
                 self.observation(Fact::OutcomeUnknown { directive_id })?;
             }
-            // the relay's record that the pending directive went out (CP-02)
-            "relaySend" => {
-                let (directive_id, _) = self.pending()?;
-                self.send(
-                    RELAY,
-                    AttemptCommand::RecordDirectiveSent {
-                        directive_id,
-                        deadline: Deadline::at(DEADLINE),
-                    },
-                )?;
-            }
-            // the saga's timer, past the deadline the relay recorded (CP-02)
-            "directiveTimeout" => {
-                let (directive_id, _) = self.pending()?;
-                self.send_at(
-                    SAGA,
-                    AttemptCommand::RecordDirectiveTimeout { directive_id },
-                    DEADLINE,
-                )?;
-            }
+            "relaySend" => self.relay_sends()?,
+            "directiveTimeout" => self.time_runs_out()?,
             // the watch over unknown outcomes, past the last question's deadline (CP-17)
-            "askAgain" => {
+            "askAgain" => self.ask_again()?,
+            "giveUp" => {
                 let (unanswered, _) = self.pending()?;
-                let id = self.mint();
                 self.send_at(
                     Actor::Automation {
                         policy: "unknown_watch",
                     },
-                    AttemptCommand::AskAgain {
-                        unanswered,
-                        directive_id: DirectiveId::from_u128(0xD000_0000 + id),
-                        deadline: Deadline::at(DEADLINE),
-                    },
+                    AttemptCommand::GiveUpVerification { unanswered },
                     DEADLINE,
                 )?;
             }
@@ -875,16 +963,7 @@ impl<A: AttemptLike> crate::replay::Driver for LifecycleDriver<A> {
                     },
                 )?;
             }
-            "recordJitHandle" => {
-                let id = self.mint();
-                self.send(
-                    POLICY,
-                    AttemptCommand::RecordJitHandle {
-                        handle_id: SecretHandleId::from_u128(0x5EC0_0000 + id),
-                        registration_ref: EventId::from_u128(0xE100_0000 + id),
-                    },
-                )?;
-            }
+            "recordJitHandle" => self.record_jit_handle()?,
             "bindJob" => {
                 let request_id = RunnerRequestId(job(step)?);
                 self.send(POLICY, AttemptCommand::BindJob { request_id })?;
@@ -910,16 +989,7 @@ impl<A: AttemptLike> crate::replay::Driver for LifecycleDriver<A> {
                     },
                 )?;
             }
-            "adopt" => {
-                self.run_epoch += 1;
-                let id = self.mint();
-                self.send(
-                    Actor::Startup,
-                    AttemptCommand::Adopt {
-                        inventory_ref: EventId::from_u128(0xE200_0000 + id),
-                    },
-                )?;
-            }
+            "adopt" => self.adopt()?,
             // start-up recovery's hold of a delete whose runner GitHub shows active, and its
             // release once GitHub reports the runner offline or gone (CP-04C)
             // start-up holds under the next run's epoch, before it adopts (`adopt` moves the
@@ -942,6 +1012,7 @@ impl<A: AttemptLike> crate::replay::Driver for LifecycleDriver<A> {
                 self.send(POLICY, AttemptCommand::Close)?;
             }
             "prepareAtOnce" => self.prepare_at_once(step)?,
+            "unansweredAtOnce" => self.unanswered_at_once(step)?,
             other => return Err(DriverError::UnknownAction(other.to_owned())),
         }
         Ok(())

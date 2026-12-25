@@ -188,6 +188,13 @@ fn status(s: &Status, out: &mut dyn Write) {
             limited.attempt, limited.pool, limited.directive, limited.note
         );
     }
+    for guest in &s.attempts.silent_guests {
+        let _ = writeln!(
+            out,
+            "no answer: attempt {} (pool {}, vm {}): {}",
+            guest.attempt, guest.pool, guest.vm, guest.note
+        );
+    }
     let sizing: Vec<String> = s
         .sizing
         .iter()

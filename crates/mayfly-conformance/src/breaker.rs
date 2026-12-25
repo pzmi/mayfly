@@ -25,6 +25,11 @@
 //!   and `launchUnheld` `launch_config_absent`; `launchOrphaned` answers the last in the epoch of
 //!   a run that adopted the attempt since its config was issued. A stale epoch is not replayed: `tests/attempt/failures.rs` in
 //!   `mayfly-control-domain` pins every reason.
+//! - `verifyTimesOut` is the timeout of the first verification or, when a restart made that unknown
+//!   already, another question that runs out: the event is then the question asked after it, which
+//!   says so. `verifyCutOff`'s event is the adoption. `givesUp` leaves the last of the questions
+//!   unanswered and gives the guest up; the retirement that follows stands for its one event. An
+//!   attempt that goes on from there got the late answer first.
 //! - `launchUnknown` answers `RunnerLaunchUnknown` and presumes the registration leaked.
 //! - `quarantines` writes nothing in the model's log; the next delivery hands its events over.
 //! - `graceOver`'s other reason is `guest_died`, `drainAsks`' is `drain`. The grace and the
@@ -38,7 +43,7 @@ use mayfly_control::breaker::BreakerPolicy;
 use mayfly_control::delivery::Consumer;
 use mayfly_control::store::NoNotifier;
 use mayfly_control_domain::attempt::{
-    AttemptCommand, AttemptEvent, Fact, RefusalReason, RetireReason,
+    AttemptCommand, AttemptEvent, DirectiveKind, Fact, RefusalReason, RetireReason,
 };
 use mayfly_control_domain::pool::PoolEvent;
 use mayfly_domain::Millis;
@@ -90,6 +95,9 @@ struct Progress {
 pub struct BreakerDriver<P> {
     world: FailingAttempts,
     progress: [Progress; 3],
+    /// Where in each stream a verification ran out, or a restart cut it off: the positions of the
+    /// events that stand for `verifyTimesOut` and `verifyCutOff`.
+    silences: [BTreeSet<usize>; 3],
     /// Attempts a job was read for: what the grace's reason depends on.
     jobs: BTreeSet<u8>,
     policy: std::marker::PhantomData<P>,
@@ -100,19 +108,21 @@ impl<P: PolicyLike> Default for BreakerDriver<P> {
         Self {
             world: FailingAttempts::new(THRESHOLD),
             progress: [Progress::default(); 3],
+            silences: std::array::from_fn(|_| BTreeSet::new()),
             jobs: BTreeSet::new(),
             policy: std::marker::PhantomData,
         }
     }
 }
 
-/// Whether the model writes this event: those whose order P15 reads, one per model step.
+/// Whether the model writes this event: those whose order P15 reads, one per model step. A silent
+/// guest's are known by their place instead (`silences`).
 fn modelled(event: &AttemptEvent) -> bool {
     matches!(
         event,
         AttemptEvent::RunnerExited(_)
             | AttemptEvent::RunnerLaunchUnknown(_)
-            // in this world only a launch goes unanswered
+            // a launch's; a verification's is at a place of `silences`
             | AttemptEvent::DirectiveOutcomeUnknown(_)
             | AttemptEvent::RetirementRequested(_)
             | AttemptEvent::AttemptRetired(_)
@@ -156,10 +166,19 @@ impl<P: PolicyLike> BreakerDriver<P> {
         let events = self.world.stream(&attempt_stream(u128::from(n)));
         let mut left = progress.done + 1;
         let mut through = None;
+        let mut launching = false;
         for (position, event) in events.iter().enumerate() {
             let decoded = mayfly_control::store::decode_event::<AttemptEvent>(event)
                 .map_err(|e| DriverError::Harness(format!("{e:?}")))?;
-            left -= usize::from(modelled(&decoded));
+            if let AttemptEvent::DirectiveIssued(issued) = &decoded {
+                launching = matches!(issued.kind, DirectiveKind::LaunchRunner { .. });
+            }
+            let stands = match &decoded {
+                AttemptEvent::DirectiveOutcomeUnknown(_) if !launching => false,
+                other => modelled(other),
+            };
+            let silence = self.silences[index].contains(&position);
+            left -= usize::from(stands || silence);
             if left == 0 {
                 through = Some(position);
                 break;
@@ -281,6 +300,16 @@ impl<P: PolicyLike> Driver for BreakerDriver<P> {
             "launchCutOff" => w.cut_launch_off(n),
             "leakAsks" => w.ask(n, RetireReason::JitPresumedLeaked),
             "quarantines" => w.quarantine(n),
+            "verifyTimesOut" | "verifyCutOff" => {
+                if action == "verifyTimesOut" {
+                    w.leave_guest_unanswered(n);
+                } else {
+                    w.cut_verification_off(n);
+                }
+                let last = w.stream(&attempt_stream(n)).len() - 1;
+                self.silences[usize::from(a) - 1].insert(last);
+            }
+            "givesUp" => w.give_guest_up(n),
             "guestRejected" => w.reject_guest(n),
             "vmVanishes" => w.observe(n, Fact::VmAbsent),
             "runnerExits" => w.observe(n, Fact::RunnerExited { code: 1 }),

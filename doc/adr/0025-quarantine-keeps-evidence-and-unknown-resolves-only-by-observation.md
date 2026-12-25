@@ -7,7 +7,9 @@ Date: 2026-11-09
 Accepted (owner, 2026-11-09). Amended by ADR 0076 (owner, 2026-11-10): the stop of decision 1
 waits for the deregistration of a runner that may be registered in the VM. Amended
 2026-12-21, recording the owner's decision of that day (DP-08, decision B): when an outcome
-becomes `Unknown` for a placement directive sent in an earlier run (below).
+becomes `Unknown` for a placement directive sent in an earlier run (below). Amended 2026-12-25,
+recording the owner's decision of that day (CP-17): a VM whose guest answers none of the checks
+before a launch is given up and deleted with proof, an exception to decision 5 (below).
 
 ## Context
 
@@ -93,8 +95,38 @@ mean that the removed runner's config starts no runner later, which HW-02 has ye
 verification that nobody answers, the inventory is that observation when it shows the VM stopped: a
 complete listing that does retires the attempt, since the guest of a stopped VM never answers. It
 makes the question pointless and does not say how the verification ended. While the VM runs, the
-verification stays `Unknown` and its slot held. An export of diagnostics that nobody answers is asked
+verification stays `Unknown` and its slot held, until its VM is given up (the amendment below, of the same day).
+An export of diagnostics that nobody answers is asked
 again until it is answered or lost.
+
+## Amendment (2026-12-25, the owner's decision: a guest that never answers is given up)
+
+**Decided by the owner, 2026-12-25:** a VM that does not answer mayfly's check before the launch, even
+after repeated questions, is given up and deleted, with proof that it is mayfly's own. Decision 5 kept
+the slot of an effect of unknown outcome held for as long as nobody could say how it ended; for this
+one case it no longer does. Launches, stops, deletes and quarantined VMs keep their rules, and decision
+5's other half holds here too: nothing asserts how the verification ended. Giving up is a decision about
+the attempt, recorded as such (`VerificationGivenUp`), and a later answer is stale.
+
+It is safe where the same for a launch would not be: before the launch no runner and no job was ever in
+the VM, and none can come, since the attempt retires.
+
+**The orchestrator's choices, not the owner's** (CP-17): given up after three questions that were carried
+out, the first and two more at P19's pace, usually about 6 minutes after the first ran out; one refused
+before it began does not count, and one a restart cut off counts if it was sent, both read from the
+journal; the attempt retires as `stage_failed`, its VM is stopped and deleted with the full proof,
+re-observed right before; if one of those goes unanswered, its own rules hold; the breaker counts it once.
+
+Three and not four, so that the breaker stops an image whose guests all hang: a pool that runs one VM at a
+time needs about 10 minutes for each, beside the delete, the clone and the boot, and three failures count
+only within 30 minutes. With four it would take about 14.
+
+What it costs: a guest that is only very slow, more than about 6 minutes, loses its VM, and its job starts
+again in another. Questions that never begin put the giving up off without a limit, and so may keep the
+breaker from tripping; `status` and `vm list` say how many there were. Pinned by `mayfly-control-domain`'s
+`tests/attempt/giving_up.rs::should_retire_without_an_outcome_when_the_last_question_went_unanswered` and
+`mayfly-control`'s
+`tests/store/unknown.rs::should_give_the_vm_up_after_the_third_question_when_the_guest_never_answers`.
 
 ## Alternatives considered
 

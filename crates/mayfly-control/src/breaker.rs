@@ -33,9 +33,11 @@
 //! The model is `formal/breaker.qnt`; `mayfly-conformance`'s `breaker` driver runs this consumer.
 
 use mayfly_control_domain::attempt::{Attempt, AttemptEvent};
-use mayfly_control_domain::pool::{FailureCause, Pool, PoolCommand, PoolRejection, first_failure};
+use mayfly_control_domain::pool::{
+    FailureCause, Pool, PoolCommand, PoolRejection, first_failure, may_fail,
+};
 use mayfly_control_domain::registration::RunnerRegistration;
-use mayfly_control_domain::{Actor, Aggregate, Command, DomainEvent as _};
+use mayfly_control_domain::{Actor, Aggregate, Command};
 use mayfly_domain::{CommandId, Epoch, EventId};
 
 use crate::delivery::{Consumer, ConsumerError, Delivery};
@@ -68,20 +70,6 @@ impl<J, C, R, N> std::fmt::Debug for BreakerPolicy<'_, J, C, R, N> {
             .field("run_epoch", &self.run_epoch)
             .finish_non_exhaustive()
     }
-}
-
-/// Whether an event of this type can be a pool failure: the rest pass without a read.
-fn may_fail(event: &RecordedEvent) -> bool {
-    use mayfly_control_domain::attempt::{
-        AttemptBackedOff, AttemptRetired, GuestRejected, VmVanished,
-    };
-    [
-        AttemptBackedOff::EVENT_TYPE,
-        AttemptRetired::EVENT_TYPE,
-        GuestRejected::EVENT_TYPE,
-        VmVanished::EVENT_TYPE,
-    ]
-    .contains(&event.kind.event_type.as_str())
 }
 
 /// Whether a failure of this cause is one only while no job of the runner is known.
@@ -138,7 +126,7 @@ impl<J: Journal, C: Clock, R: Rng, N: StoreNotifier> Consumer for BreakerPolicy<
         let Some(instance) = event.stream.as_str().strip_prefix("attempt-") else {
             return Ok(());
         };
-        if !may_fail(event) {
+        if !may_fail(&event.kind.event_type) {
             return Ok(());
         }
         let history = self.history(event).await?;

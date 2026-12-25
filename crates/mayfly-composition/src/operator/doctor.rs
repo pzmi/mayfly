@@ -278,8 +278,8 @@ pub fn run(
             "provider",
             Verdict::Warn,
             format!(
-                "{n} effect(s) whose outcome the provider cannot tell: each keeps its slot; \
-                 see `mayfly status`"
+                "{n} effect(s) whose outcome the provider cannot tell: each keeps its slot, \
+                 but a VM whose guest does not answer is given up in the end; see `mayfly status`"
             ),
         ),
     });

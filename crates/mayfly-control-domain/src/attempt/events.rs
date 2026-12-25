@@ -134,10 +134,32 @@ pub struct DirectiveOutcomeUnknown {
     pub directive_id: DirectiveId,
     /// When it became unknown.
     pub since: Millis,
+    /// The data plane refused the question before it began, while the outcome was unknown already
+    /// (CP-17): it is as unknown as before, since the same instant, and this question does not count
+    /// towards giving up. Absent when it was carried out, or nobody knows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_begun: bool,
 }
 
 impl DomainEvent for DirectiveOutcomeUnknown {
     const EVENT_TYPE: &'static str = "directive_outcome_unknown";
+    const SCHEMA_VERSION: u32 = 1;
+}
+
+/// The guest answered none of `questions` verifications, and mayfly waits for it no longer (CP-17;
+/// owner, 2026-12-25): a decision about the attempt, whose retirement follows, and no claim that the
+/// verification failed. Its outcome stays unknown, and an answer that comes later is stale.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct VerificationGivenUp {
+    /// The last question.
+    pub directive_id: DirectiveId,
+    /// How many were carried out.
+    pub questions: u32,
+}
+
+impl DomainEvent for VerificationGivenUp {
+    const EVENT_TYPE: &'static str = "verification_given_up";
     const SCHEMA_VERSION: u32 = 1;
 }
 
@@ -613,6 +635,8 @@ event_set! {
         DirectiveRefused(DirectiveRefused),
         /// See [`DirectiveOutcomeUnknown`].
         DirectiveOutcomeUnknown(DirectiveOutcomeUnknown),
+        /// See [`VerificationGivenUp`].
+        VerificationGivenUp(VerificationGivenUp),
         /// See [`DirectiveObservedNotApplied`].
         DirectiveObservedNotApplied(DirectiveObservedNotApplied),
         /// See [`VmCloned`].

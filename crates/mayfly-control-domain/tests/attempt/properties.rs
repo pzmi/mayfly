@@ -4,7 +4,7 @@
 
 use mayfly_control_domain::attempt::{
     AttemptCommand, AttemptEvent, AttemptState, DirectiveKind, DirectiveTag, Jit, Outcome, Phase,
-    RetireReason, read_of,
+    QUESTIONS, RetireReason, questions, read_of,
 };
 
 use super::support::{apply, matrix_states, stimuli};
@@ -42,7 +42,11 @@ fn broken(
         before.phase,
         Phase::Listening | Phase::Busy | Phase::Finished
     );
-    if was_unknown && !is_unknown && !observed {
+    // giving a verification up says nothing of how it ended (CP-17)
+    let given_up = events
+        .iter()
+        .any(|e| matches!(e, AttemptEvent::VerificationGivenUp(..)));
+    if was_unknown && !is_unknown && !observed && !given_up {
         return Some("I10: Unknown left without an observation");
     }
     // the one exception: a read nobody answered, asked again as the same read (CP-17)
@@ -69,6 +73,13 @@ fn broken(
     }
     if bound && !matches!(before.jit, Jit::Taken(..)) {
         return Some("I22: a job bound to a runner whose JIT is presumed leaked");
+    }
+    if given_up
+        && !before.pending.is_some_and(|p| {
+            was_unknown && p.tag == DirectiveTag::VerifyGuest && questions(&p) >= QUESTIONS
+        })
+    {
+        return Some("givenUpOnlyUnanswered: given up with questions left, or no verification");
     }
     if bound && before.job_binding.is_some() {
         return Some("I14: a second job");

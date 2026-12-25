@@ -31,6 +31,8 @@ code observation_mismatch
 code operator_only
 code outcome_unknown
 code quarantined
+code questions_left
+code questions_spent
 code stale_run
 code startup_only
 code terminal
@@ -82,6 +84,7 @@ case exit_settles_an_unanswered_launch accepted
 case expired_clone_backs_off accepted
   directive_refused/v1 {"directive_id":"0000000000000000000000000000d001","reason":"deadline_expired"}
   attempt_backed_off/v1 {"stage":"clone","n":1}
+case guest_is_not_given_up_with_questions_left refused questions_left
 case guest_rejected_quarantines accepted
   guest_rejected/v1 {"directive_id":"0000000000000000000000000000d003","reason":"challenge_failed"}
   attempt_quarantined/v1 {"reason":"guest_identity_refused","vm":"running"}
@@ -189,6 +192,9 @@ case startup_only refused startup_only
 case terminal refused terminal
 case timeout_makes_unknown accepted
   directive_outcome_unknown/v1 {"directive_id":"0000000000000000000000000000d001","since":60000}
+case unanswered_guest_is_given_up accepted
+  verification_given_up/v1 {"directive_id":"0000000000000000000000000000d005","questions":3}
+  attempt_retired/v1 {"reason":"stage_failed"}
 case unanswered_launch_is_not_asked_again refused outcome_unknown
 case unanswered_launch_is_not_confirmed_by_a_command refused outcome_unknown
 case unanswered_launch_retires_on_the_removals_answer accepted
@@ -200,10 +206,12 @@ case unknown_left_by_inventory accepted
 case vanished_vm_closes accepted
   directive_refused/v1 {"directive_id":"0000000000000000000000000000d002","reason":"target_absent"}
   vm_vanished/v1 {"discovered_by":"start_vm","instance_id":"0a:00:00:00:00:01","vm":"stopped"}
+case verification_has_no_fourth_question refused questions_spent
 case verification_prepares accepted
   guest_verified/v1 {"nonce_ref":"0000000000000000000000000000d003","facts":{"os":"macos","uptime":30000}}
   attempt_prepared/v1 {}
 case verification_that_never_began_settles_nothing accepted
+  directive_outcome_unknown/v1 {"directive_id":"0000000000000000000000000000d004","since":60000,"not_begun":true}
 case withdraw_retirement_of_a_busy_attempt accepted
   retirement_withdrawn/v1 {}
 case withdraw_retirement_when_github_says_busy accepted

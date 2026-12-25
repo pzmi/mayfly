@@ -173,6 +173,30 @@ impl HeldAttempts {
         directive_id
     }
 
+    /// The unanswered read of attempt `n` is asked again, and that one's time runs out too.
+    ///
+    /// # Panics
+    /// When nothing is pending.
+    pub fn ask_again_in_vain(&mut self, n: u128) {
+        let deadline = Deadline::at(self.now());
+        let unanswered = self.pending(n).directive_id;
+        self.observations += 1;
+        let directive_id = DirectiveId::from_u128(0xD1D0_0000 + self.observations);
+        for body in [
+            AttemptCommand::AskAgain {
+                unanswered,
+                directive_id,
+                deadline,
+            },
+            AttemptCommand::RecordDirectiveSent {
+                directive_id,
+                deadline,
+            },
+        ] {
+            self.world.attempt(n, body);
+        }
+    }
+
     /// The guest of attempt `n` answers its pending verification after all.
     ///
     /// # Panics

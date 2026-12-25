@@ -9,7 +9,8 @@ use mayfly_control_domain::attempt::{
     DirectiveObservedNotApplied, DirectiveOutcomeUnknown, DirectiveRefused, DirectiveSent,
     DirectiveTag, GuestRejected, GuestVerified, Outcome, Phase, QuarantineReason, RefusalReason,
     RetireReason, RunnerLaunchUnknown, RunnerLaunched, RunnerRequestId, Stage, VanishDiscovery,
-    VmBooted, VmCloned, VmDeleted, VmStopped, VmVanished,
+    VerificationGivenUp, VmBooted, VmCloned, VmDeleted, VmStopped, VmVanished, never_began,
+    questions, verification_unanswered,
 };
 use mayfly_control_domain::host::ReleaseEvidence;
 use mayfly_domain::{
@@ -86,6 +87,18 @@ pub struct AttemptRow {
     /// (CP-03F). Absent from rows written before version 4, read as none.
     #[serde(default)]
     pub retirement_requested: Option<RetireReason>,
+    /// How often its verification was asked, while nobody has answered it (CP-17). Absent from rows
+    /// written before version 8, read as none.
+    #[serde(default)]
+    pub unanswered: Option<u32>,
+    /// After how many unanswered verifications mayfly gave its VM up, kept from then on (CP-17).
+    /// Absent from rows written before version 8, read as none.
+    #[serde(default)]
+    pub given_up: Option<u32>,
+    /// How often the pending read was refused before it began, in the same silence: those do not count
+    /// towards the giving up. Absent from rows written before version 8, read as none.
+    #[serde(default)]
+    pub never_began: u32,
     /// When the attempt became Prepared (its `AttemptPrepared`'s `recorded_at`), while it is:
     /// the reconciler grants the oldest prepared attempt first (P9, CP-09). A preference, not an
     /// order the journal relies on (ADR 0020). Absent from rows written before version 5, read
@@ -116,9 +129,9 @@ impl ProjectionSpec for Attempts {
     /// 2: the row's `desync` (DEC-07); 3: `refused` and `vm_gone` (CP-03); 4:
     /// `capacity_refused_at` and `retirement_requested` (CP-03F); 5: `prepared_at` (CP-09);
     /// compatible additions; 6: `capacity_refused_at` is also set by a `deadline_expired`
-    /// refusal (CP-23), a change of meaning; 7: `launch_refused_at` (CP-23F), a compatible
-    /// addition.
-    const VERSION: u32 = 7;
+    /// refusal (CP-23), a change of meaning; 7: `launch_refused_at` (CP-23F), 8: `unanswered`,
+    /// `given_up` and `never_began` (CP-17), compatible additions.
+    const VERSION: u32 = 8;
     const SUBSCRIBES: &'static [EventKind] = <AttemptEvent as EventSet>::KINDS;
     type Source = Attempt;
     type Row = AttemptRow;
@@ -137,6 +150,7 @@ impl ProjectionSpec for Attempts {
                 row.capacity_refused_at = capacity_refused_at(before, event, at);
                 row.launch_refused_at = launch_refused_at(before, &row);
                 row.prepared_at = prepared_at(before, event, after.phase, at);
+                row.given_up = given_up(before, event);
                 row
             })
             .map(|row| (String::new(), row))
@@ -186,6 +200,15 @@ fn launch_refused_at(before: Option<&AttemptRow>, row: &AttemptRow) -> Option<u6
         row.capacity_refused_at
     } else {
         before.launch_refused_at
+    }
+}
+
+/// After how many questions the VM was given up, carried from then on. Pinned by
+/// `tests/store/projections.rs::should_show_the_questions_and_the_giving_up_when_a_guest_never_answers`.
+fn given_up(before: Option<&AttemptRow>, event: &AttemptEvent) -> Option<u32> {
+    match event {
+        AttemptEvent::VerificationGivenUp(e) => Some(e.questions),
+        _ => before.and_then(|row| row.given_up),
     }
 }
 
@@ -311,6 +334,13 @@ fn attempt_row(state: &AttemptState, at: EventMeta) -> Option<AttemptRow> {
         capacity_refused_at: None,
         launch_refused_at: None,
         retirement_requested: state.retirement_requested,
+        unanswered: state
+            .pending
+            .as_ref()
+            .filter(|_| verification_unanswered(state))
+            .map(questions),
+        given_up: None,
+        never_began: state.pending.as_ref().map_or(0, never_began),
         prepared_at: None,
         revision: at.revision.get(),
         updated_at: at.recorded_at,
@@ -374,6 +404,10 @@ pub struct PendingEffectRow {
     pub unknown_since: Option<Millis>,
     /// Its deadline.
     pub deadline: Deadline,
+    /// How often this read was asked and carried out with no answer yet (CP-17). Absent from rows
+    /// written before version 3, read as none.
+    #[serde(default)]
+    pub questions: u32,
 }
 
 /// The `pending_effects` projection: at most one row per attempt, the directive it waits on.
@@ -382,8 +416,9 @@ pub struct PendingEffects;
 
 impl ProjectionSpec for PendingEffects {
     const NAME: &'static str = "pending_effects";
-    /// 2: `VmVanished` clears the pending directive (DEC-07), a compatible addition.
-    const VERSION: u32 = 2;
+    /// 2: `VmVanished` clears the pending directive (DEC-07); 3: `questions`, and
+    /// `VerificationGivenUp` clears it (CP-17); compatible additions.
+    const VERSION: u32 = 3;
     /// Every kind that sets, changes or clears the pending directive (`evolve`).
     const SUBSCRIBES: &'static [EventKind] = &[
         EventKind::of::<DirectiveIssued>(),
@@ -395,6 +430,7 @@ impl ProjectionSpec for PendingEffects {
         EventKind::of::<VmBooted>(),
         EventKind::of::<GuestVerified>(),
         EventKind::of::<GuestRejected>(),
+        EventKind::of::<VerificationGivenUp>(),
         EventKind::of::<RunnerLaunched>(),
         EventKind::of::<RunnerLaunchUnknown>(),
         EventKind::of::<AttemptBackedOff>(),
@@ -430,6 +466,7 @@ impl ProjectionSpec for PendingEffects {
                         Outcome::InFlight => None,
                     },
                     deadline: pending.deadline,
+                    questions: questions(&pending),
                 };
                 [(pending.directive_id.to_string(), row)]
                     .into_iter()

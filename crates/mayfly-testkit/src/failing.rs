@@ -11,9 +11,9 @@ use mayfly_control::delivery::{
 use mayfly_control::journal::{Journal as _, RecordedEvent, StreamId};
 use mayfly_control::store::{Clock as _, Outcome, SaveRequest, decode_event, stream_of};
 use mayfly_control_domain::attempt::{
-    Attempt, AttemptCommand, Fact, GuestFacts, GuestOs, GuestRejection, Observation,
-    QuarantineReason, RefusalReason, RetireReason, RunnerRequestId, StartAttempt,
-    launch_unanswered,
+    Attempt, AttemptCommand, AttemptState, Fact, GuestFacts, GuestOs, GuestRejection, Observation,
+    QUESTIONS, QuarantineReason, RefusalReason, RetireReason, RunnerRequestId, StartAttempt,
+    launch_unanswered, questions, verification_unanswered,
 };
 use mayfly_control_domain::pool::{
     Breaker, ConfigurePool, Pool, PoolCommand, PoolEvent, PoolState, TrustTier,
@@ -150,7 +150,12 @@ impl FailingAttempts {
         self.save::<RunnerRegistration>(&instance(n), actor, body);
     }
 
+    /// Attempt `n`'s next directive. A verification nobody answered so far is still that: what is
+    /// observed of it is its late answer.
     fn issue(&mut self, n: u128) -> DirectiveId {
+        if verification_unanswered(&self.state(n)) {
+            return self.pending(n);
+        }
         let directive_id = DirectiveId::from_u128(self.mint());
         let deadline = Deadline::after(self.store.clock().now(), Millis::new(600_000));
         self.attempt(
@@ -322,8 +327,97 @@ impl FailingAttempts {
     }
 
     fn unanswered(&self, n: u128) -> bool {
-        let state = block_on(self.store.load::<Attempt>(&instance(n)));
-        launch_unanswered(&state.unwrap_or_else(|e| panic!("{e}"))).is_some()
+        launch_unanswered(&self.state(n)).is_some()
+    }
+
+    /// Attempt `n` as its stream has it.
+    ///
+    /// # Panics
+    /// When it cannot be read.
+    #[must_use]
+    pub fn state(&self, n: u128) -> AttemptState {
+        block_on(self.store.load::<Attempt>(&instance(n))).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// The first verification of a booted attempt `n` runs out of time in this session, as its stream
+    /// proves it: by its timeout or, unknown already since a restart, by the question after it.
+    pub fn leave_guest_unanswered(&mut self, n: u128) {
+        let known = verification_unanswered(&self.state(n));
+        let directive_id = self.question(n);
+        if known {
+            let _ = self.ask_again(n);
+        } else {
+            self.attempt(n, AttemptCommand::RecordDirectiveTimeout { directive_id });
+        }
+    }
+
+    /// The next run adopts a booted attempt `n` whose first verification was sent and not answered.
+    pub fn cut_verification_off(&mut self, n: u128) {
+        if !verification_unanswered(&self.state(n)) {
+            self.question(n);
+        }
+        self.restart(n);
+    }
+
+    /// Attempt `n`'s guest, which left a question unanswered, leaves the rest unanswered too, and is
+    /// given up.
+    pub fn give_guest_up(&mut self, n: u128) {
+        while self.asked(n) < QUESTIONS {
+            self.question(n);
+        }
+        let unanswered = self.pending(n);
+        self.attempt(n, AttemptCommand::GiveUpVerification { unanswered });
+    }
+
+    fn asked(&self, n: u128) -> u32 {
+        self.state(n).pending.as_ref().map_or(0, questions)
+    }
+
+    /// Asks attempt `n`'s guest once, sent with a deadline that is over at once.
+    fn question(&mut self, n: u128) -> DirectiveId {
+        self.ask_guest(n, Millis::new(0))
+    }
+
+    /// Asks attempt `n`'s guest once, with `time` to answer: a question issued and not sent yet is the
+    /// one sent.
+    pub fn ask_guest(&mut self, n: u128, time: Millis) -> DirectiveId {
+        let directive_id = if self.state(n).pending.is_some_and(|p| p.sent) {
+            self.ask_again(n)
+        } else {
+            self.issue(n)
+        };
+        let deadline = Deadline::after(self.store.clock().now(), time);
+        self.attempt(
+            n,
+            AttemptCommand::RecordDirectiveSent {
+                directive_id,
+                deadline,
+            },
+        );
+        directive_id
+    }
+
+    fn pending(&self, n: u128) -> DirectiveId {
+        let pending = self.state(n).pending;
+        pending.map_or_else(
+            || panic!("attempt {n} waits for nothing"),
+            |p| p.directive_id,
+        )
+    }
+
+    fn ask_again(&mut self, n: u128) -> DirectiveId {
+        let unanswered = self.pending(n);
+        let directive_id = DirectiveId::from_u128(self.mint());
+        let deadline = Deadline::at(self.store.clock().now());
+        self.attempt(
+            n,
+            AttemptCommand::AskAgain {
+                unanswered,
+                directive_id,
+                deadline,
+            },
+        );
+        directive_id
     }
 
     /// GitHub removed attempt `n`'s runner, and its waiting retirement goes on: confirmed, or
@@ -379,9 +473,18 @@ impl FailingAttempts {
     }
 
     /// A booted attempt `n`'s verification refused for `reasons`, its whole budget.
+    ///
+    /// One nobody answered so far is answered late by the first of them, as a try that failed: a
+    /// refusal for want of time or room would settle nothing.
     pub fn refuse_stage(&mut self, n: u128, reasons: [RefusalReason; 2]) {
         for reason in reasons {
+            let late = verification_unanswered(&self.state(n));
             let directive_id = self.issue(n);
+            let reason = if late {
+                RefusalReason::EffectFailed
+            } else {
+                reason
+            };
             self.observe(
                 n,
                 Fact::DirectiveRefused {
@@ -410,7 +513,7 @@ impl FailingAttempts {
     /// # Panics
     /// When the attempt cannot be read.
     pub fn quarantine(&mut self, n: u128) {
-        if self.unanswered(n) {
+        if self.unanswered(n) || verification_unanswered(&self.state(n)) {
             // only an observation is decided beside an unknown outcome: another VM has the name
             self.observe(
                 n,

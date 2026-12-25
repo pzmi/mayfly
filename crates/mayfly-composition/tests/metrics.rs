@@ -64,6 +64,9 @@ fn attempt(id: u128, pool_name: &str, phase: &str) -> AttemptRow {
         capacity_refused_at: None,
         launch_refused_at: None,
         retirement_requested: None,
+        unanswered: None,
+        given_up: None,
+        never_began: 0,
         prepared_at: None,
         revision: 1,
         updated_at: Millis::new(1),
@@ -114,6 +117,7 @@ fn effect(id: u128, unknown_for_ms: Option<u64>) -> PendingEffectRow {
         sent: true,
         unknown_since: unknown_for_ms.map(|age| Millis::new(NOW - age)),
         deadline: Deadline::at(Millis::new(NOW + 60_000)),
+        questions: 0,
     }
 }
 

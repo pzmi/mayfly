@@ -9,7 +9,7 @@ use mayfly_control::projection::views::{AttemptRow, PendingEffectRow, Quarantine
 use mayfly_control::queries::FleetView;
 use mayfly_control::unknown::limited;
 use mayfly_control_domain::Aggregate;
-use mayfly_control_domain::attempt::Reobserve;
+use mayfly_control_domain::attempt::{QUESTIONS, Reobserve};
 use mayfly_control_domain::host::Host;
 use mayfly_control_domain::operations::hostrun::{HostRunState, RunPhase, SafeModeReason};
 use mayfly_control_domain::operations::quarantine::Disposition;
@@ -18,7 +18,7 @@ use mayfly_domain::{AttemptId, Millis};
 
 use super::wire::{
     AttemptStatus, Desync, HostStatus, OpenCase, PoolOnHost, PoolStatus, ProviderLimited,
-    QuarantinedVm, RunStatus, SizingValue, Tripped, Vm, desync_note,
+    QuarantinedVm, RunStatus, SilentGuest, SizingValue, Tripped, Vm, desync_note,
 };
 use crate::sizing::SizingReport;
 
@@ -225,14 +225,68 @@ pub fn attempts(
                 pool: effect.pool.as_str().to_owned(),
                 directive: effect.directive.clone(),
                 since: effect.unknown_since.map_or(0, Millis::get),
-                note: (effect.directive == LAUNCH)
-                    .then(|| launch_note(view, effect.attempt_id))
-                    .flatten()
-                    .unwrap_or(LIMITED_NOTE)
-                    .to_owned(),
+                note: match effect.directive.as_str() {
+                    LAUNCH => launch_note(view, effect.attempt_id).map(str::to_owned),
+                    VERIFICATION => Some(format!(
+                        "this VM's guest does not answer: mayfly asks again by itself and keeps the slot; \
+                         after {QUESTIONS} unanswered checks it gives this VM up and deletes it"
+                    )),
+                    _ => None,
+                }
+                .unwrap_or_else(|| LIMITED_NOTE.to_owned()),
             })
             .collect(),
+        silent_guests: view.attempts.values().filter_map(silent_guest).collect(),
     }
+}
+
+/// What `row`'s guest left unanswered, if it did. Pinned by
+/// `tests::should_say_what_becomes_of_a_vm_when_its_guest_does_not_answer`.
+fn silent_guest(row: &AttemptRow) -> Option<SilentGuest> {
+    let asked = row.given_up.or(row.unanswered)?;
+    Some(SilentGuest {
+        attempt: row.attempt_id.to_string(),
+        pool: row.pool.as_str().to_owned(),
+        vm: row.vm_name.to_string(),
+        asked,
+        never_began: row.never_began,
+        gives_up_after: QUESTIONS,
+        given_up: row.given_up.is_some(),
+        note: silence_note(row)?,
+    })
+}
+
+/// The same in plain words, for `status` and `vm list`: before the VM is given up, how often mayfly
+/// asked, how many checks never began, and when it stops; afterwards, that it did and why. No runner was ever started in such a VM.
+fn silence_note(row: &AttemptRow) -> Option<String> {
+    if NO_VM.contains(&row.phase.as_str()) || row.phase == "lost" {
+        return None;
+    }
+    if let Some(asked) = row.given_up {
+        let then = match row.phase.as_str() {
+            QUARANTINED => "it could not be deleted safely and is in quarantine",
+            "backoff" => "it is deleted once GitHub has removed its runner's registration",
+            _ => "it is being deleted, and a waiting job gets another VM",
+        };
+        return Some(format!(
+            "mayfly gave this VM up: its guest answered none of {asked} checks, and what is wrong in it \
+             is not known; {then}"
+        ));
+    }
+    let asked = match row.unanswered? {
+        0 => "mayfly could not ask this guest yet whether it is ready".to_owned(),
+        1 => "mayfly asked this guest once whether it is ready and has no answer".to_owned(),
+        n => format!("mayfly asked this guest {n} times whether it is ready and has no answer"),
+    };
+    let never_began = match row.never_began {
+        0 => String::new(),
+        1 => "; 1 more check never began and does not count".to_owned(),
+        n => format!("; {n} more checks never began and do not count"),
+    };
+    Some(format!(
+        "{asked}{never_began}; after {QUESTIONS} unanswered checks it gives this VM up and deletes it; no job runs in \
+         it"
+    ))
 }
 
 /// `quarantine list`: every open case, and every resolved one whose VM is still quarantined.
@@ -335,6 +389,9 @@ const LIMITED_NOTE: &str = "the VM provider cannot say whether this took effect:
 /// The launch, as the read side names it.
 const LAUNCH: &str = "launch_runner";
 
+/// mayfly's check of a guest before a launch, as the read side names it.
+const VERIFICATION: &str = "verify_guest";
+
 /// What a launch of unknown outcome waits for (CP-17): GitHub's answer to the removal of its runner,
 /// if its registration is not settled. Each says to leave the VM alone: a job may run in it whatever
 /// GitHub last said, for as long as nothing has said that the runner is gone. Pinned by
@@ -385,6 +442,7 @@ pub fn vms(view: &FleetView) -> Vec<Vm> {
                         .then(|| launch_note(view, row.attempt_id))
                         .flatten()
                         .map(str::to_owned)
+                        .or_else(|| silence_note(row))
                 }),
                 desync,
             }
@@ -463,6 +521,9 @@ mod tests {
             capacity_refused_at: None,
             launch_refused_at: None,
             retirement_requested: None,
+            unanswered: None,
+            given_up: None,
+            never_began: 0,
             prepared_at: None,
             revision: 5,
             updated_at: Millis::new(1),
@@ -632,6 +693,7 @@ mod tests {
             pending(4, "launch_runner"),
             pending(5, "launch_runner"),
             pending(6, "stop_vm"),
+            pending(7, "verify_guest"),
         ];
         let effects = rows.clone().map(|row| PendingEffectRow {
             attempt_id: row.attempt_id,
@@ -642,6 +704,7 @@ mod tests {
             sent: true,
             unknown_since: Some(Millis::new(0)),
             deadline: Deadline::at(Millis::new(0)),
+            questions: 0,
         });
         let removals = [
             None,
@@ -669,7 +732,7 @@ mod tests {
             .collect();
 
         // then: each launch by where the removal stands, with the warning, the same in both; one
-        // without a registration and the stop as before
+        // without a registration and the stop as before, and a guest's check with its own end
         for (n, words) in [
             (0, "about to ask GitHub"),
             (1, "has no answer yet"),
@@ -685,7 +748,71 @@ mod tests {
             assert_eq!(limited[n], note);
         }
         assert_eq!((&listed[4], &listed[5]), (&None, &None));
-        assert_eq!(limited[4..], [LIMITED_NOTE, LIMITED_NOTE]);
+        assert_eq!(limited[4..6], [LIMITED_NOTE, LIMITED_NOTE]);
+        assert!(
+            limited[6].ends_with("after 3 unanswered checks it gives this VM up and deletes it")
+        );
+    }
+
+    #[test]
+    fn should_say_what_becomes_of_a_vm_when_its_guest_does_not_answer() {
+        // given: asked once, and twice with one and with two more that never began; given up, and then quarantined, waiting for GitHub, or gone;
+        // and a VM with nothing to say
+        let row = |n, phase: &str, unanswered, given_up| AttemptRow {
+            unanswered,
+            given_up,
+            ..attempt_row(n, phase)
+        };
+        let never_began = |never_began, row| AttemptRow { never_began, ..row };
+        let rows = [
+            row(1, "verifying", Some(1), None),
+            never_began(1, row(2, "verifying", Some(2), None)),
+            never_began(2, row(3, "verifying", Some(2), None)),
+            row(4, "retiring", None, Some(3)),
+            row(5, "quarantined", None, Some(3)),
+            row(6, "backoff", None, Some(3)),
+            row(7, "lost", None, Some(3)),
+            row(8, "verifying", None, None),
+        ];
+        let fleet = FleetView {
+            attempts: rows.into_iter().map(|r| (r.attempt_id, r)).collect(),
+            ..FleetView::default()
+        };
+
+        // when
+        let status = attempts(&fleet, &[], &BTreeMap::new(), Millis::new(0));
+        let listed: Vec<_> = vms(&fleet).into_iter().map(|vm| vm.note).collect();
+
+        // then: `vm list` says the same
+        let silent = &status.silent_guests;
+        assert_eq!(
+            silent
+                .iter()
+                .map(|s| (s.asked, s.never_began, s.gives_up_after, s.given_up))
+                .collect::<Vec<_>>(),
+            [
+                (1, 0, 3, false),
+                (2, 1, 3, false),
+                (2, 2, 3, false),
+                (3, 0, 3, true),
+                (3, 0, 3, true),
+                (3, 0, 3, true)
+            ]
+        );
+        for (guest, words) in silent.iter().zip([
+            "asked this guest once whether it is ready and has no answer; after 3 unanswered checks",
+            "asked this guest 2 times whether it is ready and has no answer; 1 more check never began and \
+             does not count; after 3",
+            "2 more checks never began and do not count",
+            "answered none of 3 checks, and what is wrong in it is not known; it is being deleted",
+            "is in quarantine",
+            "once GitHub has removed its runner's registration",
+        ]) {
+            assert!(guest.note.contains(words), "{}", guest.note);
+        }
+        let notes: Vec<_> = silent.iter().map(|s| Some(s.note.clone())).collect();
+        assert_eq!(listed[..6], notes);
+        assert_eq!(listed[6..], [None, None]);
     }
 
     #[test]
@@ -705,6 +832,7 @@ mod tests {
             sent: true,
             unknown_since,
             deadline: Deadline::at(Millis::new(5)),
+            questions: 0,
         };
         let effects = [
             effect(3, Some(Millis::new(1))),

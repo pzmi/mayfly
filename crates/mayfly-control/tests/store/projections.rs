@@ -742,6 +742,83 @@ fn should_tell_a_launch_from_a_start_or_cleanup_when_each_is_refused() {
     assert_eq!(cleanup.1, launch.1);
 }
 
+#[test]
+fn should_show_the_questions_and_the_giving_up_when_a_guest_never_answers() {
+    // given: a VM booted, and its verification sent
+    let memory = MemoryJournal::new();
+    let store = store(&memory);
+    let epoch = Epoch::new(1);
+    let mut id = 0;
+    let mut save = |body| {
+        id += 1;
+        let saved = block_on(attempts::save(&store, 1, id, epoch, body));
+        assert!(matches!(saved, Outcome::Accepted { .. }), "{saved:?}");
+        let rows = block_on(queries::all_rows::<Attempts, _>(&memory));
+        let row = rows
+            .unwrap_or_else(|e| panic!("{e}"))
+            .into_iter()
+            .map(|(_, row)| (row.unanswered, row.given_up))
+            .next();
+        let effects = block_on(queries::all_rows::<PendingEffects, _>(&memory));
+        let asked: Vec<_> = effects
+            .unwrap_or_else(|e| panic!("{e}"))
+            .into_iter()
+            .map(|(_, effect)| effect.questions)
+            .collect();
+        (row.unwrap_or_else(|| panic!("no attempts row")), asked)
+    };
+    let directive_id = DirectiveId::from_u128;
+    let deadline = Deadline::at(Millis::new(1));
+    let issue = |n| AttemptCommand::IssueNext {
+        directive_id: directive_id(n),
+        deadline,
+    };
+    let sent = |n| AttemptCommand::RecordDirectiveSent {
+        directive_id: directive_id(n),
+        deadline,
+    };
+    let cloned = Fact::VmCloned {
+        directive_id: directive_id(11),
+        instance_id: ProviderInstanceId::sample(),
+    };
+    let booted = Fact::VmBooted {
+        directive_id: directive_id(12),
+    };
+    for body in [
+        attempts::start(1),
+        issue(11),
+        attempts::observe(11, epoch, cloned),
+        issue(12),
+        attempts::observe(12, epoch, booted),
+        issue(13),
+    ] {
+        let _ = save(body);
+    }
+    let in_flight = save(sent(13));
+
+    // when: it runs out, the next two are asked in vain, and the VM is given up
+    let mut asked = vec![save(AttemptCommand::RecordDirectiveTimeout {
+        directive_id: directive_id(13),
+    })];
+    for n in 14..=15 {
+        let _ = save(AttemptCommand::AskAgain {
+            unanswered: directive_id(n - 1),
+            directive_id: directive_id(n),
+            deadline,
+        });
+        asked.push(save(sent(n)));
+    }
+    let given_up = save(AttemptCommand::GiveUpVerification {
+        unanswered: directive_id(15),
+    });
+
+    // then: the count grows, and the giving up stays on the row while the cleanup waits its turn
+    assert_eq!(in_flight.0, (None, None));
+    assert_eq!(asked, [1, 2, 3].map(|n| ((Some(n), None), vec![n])));
+    assert_eq!(given_up, ((None, Some(3)), vec![]));
+    assert_eq!(save(issue(16)).0, (None, Some(3)));
+}
+
 /// An attempt's row with its clone pending, once the data plane refused that for `reason`, and once
 /// the retry is issued.
 fn rows_of_a_refused_clone(reason: RefusalReason) -> [AttemptRow; 3] {

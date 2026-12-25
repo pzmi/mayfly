@@ -54,6 +54,6 @@ mayfly_vms_vanished_total{pool="mac",discovered_by="stop_vm"} 1
 mayfly_quarantine_cases{level="opened"} 1
 mayfly_quarantine_cases{level="ticket"} 0
 mayfly_quarantine_cases{level="page"} 1
-# HELP mayfly_provider_limited_effects Directives of unknown outcome that no listing has answered for 15 minutes: the provider cannot say, and the slot stays held.
+# HELP mayfly_provider_limited_effects Directives of unknown outcome that no listing has answered for 15 minutes: the provider cannot say, and the slot stays held; for a guest that answers no check, until its VM is given up.
 # TYPE mayfly_provider_limited_effects gauge
 mayfly_provider_limited_effects 1

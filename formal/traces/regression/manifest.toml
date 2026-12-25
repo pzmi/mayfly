@@ -903,6 +903,36 @@ seed = "0x5ce1"
 invariant = "allInvariants"
 
 [[trace]]
+file = "lifecycle-verificationGivenUp.itf.json"
+model = "lifecycle.qnt"
+main = "lifecycle_traces"
+init = "tinit"
+step = "verificationGivenUp"
+max_steps = 23
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "lifecycle-verificationRefusedBeforeRecordedSent.itf.json"
+model = "lifecycle.qnt"
+main = "lifecycle_traces"
+init = "tinit"
+step = "verificationRefusedBeforeRecordedSent"
+max_steps = 20
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "lifecycle-verificationGivenUpRegistered.itf.json"
+model = "lifecycle.qnt"
+main = "lifecycle_traces"
+init = "tinit"
+step = "verificationGivenUpRegistered"
+max_steps = 14
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
 file = "image_store-sentAtRestartListedResolves.itf.json"
 model = "image_store.qnt"
 main = "image_store_traces"
@@ -1069,6 +1099,16 @@ main = "breaker_traces"
 init = "tinit"
 step = "oldOnesDoNotTrip"
 max_steps = 7
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "breaker-hungGuestsTrip.itf.json"
+model = "breaker.qnt"
+main = "breaker_traces"
+init = "tinit"
+step = "hungGuestsTrip"
+max_steps = 18
 seed = "0x5ce1"
 invariant = "allInvariants"
 

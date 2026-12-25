@@ -2,6 +2,8 @@
 //! quarantined attempt, its escalation, and an operator's resolution. F46 is here; the
 //! aggregate's own rules are `mayfly-control-domain`'s `tests/quarantine`.
 
+use std::path::Path;
+
 use mayfly_control::commands::CommandError;
 use mayfly_control::delivery::ConsumerError;
 use mayfly_control::inventories::Inventories;
@@ -11,7 +13,8 @@ use mayfly_control::quarantine::{
 use mayfly_control::queries;
 use mayfly_control::store::{Outcome, SaveRequest};
 use mayfly_control_domain::attempt::{
-    DirectiveKind, GuestOs, Phase, QuarantineReason, RetireReason,
+    AttemptEvent, AttemptQuarantined, AttemptState, DirectiveKind, GuestOs, Phase,
+    QuarantineReason, RetireReason, VmCondition, evolve, says_stopped,
 };
 use mayfly_control_domain::host::{
     ApplyPoolTerms, Holds as LeaseHolds, Host, HostCommand, LeasePhase, ReserveSlot,
@@ -21,7 +24,9 @@ use mayfly_control_domain::operations::quarantine::{
     QuarantineCaseCommand, QuarantineCaseEvent,
 };
 use mayfly_control_domain::pool::TrustTier;
-use mayfly_control_domain::{Actor, Aggregate, Command};
+use mayfly_control_domain::{
+    Actor, Aggregate, Command, DomainEvent as _, EventKind, EventSet as _,
+};
 use mayfly_domain::{
     AttemptId, CommandId, Epoch, HostId, Millis, PoolName, ProviderInstanceId, Resources, Sample,
 };
@@ -29,6 +34,7 @@ use mayfly_testkit::attempts::instance;
 use mayfly_testkit::block_on;
 use mayfly_testkit::failing::attempt_stream;
 use mayfly_testkit::fleet::{EPOCH, GIB};
+use mayfly_testkit::golden;
 use mayfly_testkit::held::{HeldAttempts, OPERATOR, Policy, VM};
 
 const HOUR: Millis = Millis::new(3_600_000);
@@ -740,4 +746,53 @@ fn should_hold_an_attempt_that_was_never_cloned_when_its_ownership_is_in_doubt()
     assert_eq!(resolved, refused("no_proof"));
     assert_eq!(ask(&kit, 1, Resolution::Keep), Ok(()));
     assert!(kit.is_held(1));
+}
+
+#[test]
+fn should_name_the_events_that_stop_a_quarantined_vm_when_each_kind_is_folded() {
+    // given: a sample of each kind but the quarantine itself, and a quarantined VM that runs
+    let samples = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../mayfly-control-domain/tests/fixtures/events");
+    let kinds = || {
+        let kinds = AttemptEvent::KINDS.iter();
+        kinds.filter(|kind| kind.event_type != AttemptQuarantined::EVENT_TYPE)
+    };
+    let sample = |kind: &EventKind| {
+        let version = format!("v{}.", kind.schema_version);
+        let path = std::fs::read_dir(samples.join(kind.event_type))
+            .expect("the kind's samples")
+            .map(|entry| entry.expect("a sample").path())
+            .find(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(&version))
+            })
+            .expect("a sample of the version");
+        let text = std::fs::read_to_string(path).expect("the sample");
+        golden::decode::<AttemptEvent>(kind.event_type, kind.schema_version, &text)
+            .expect("the event")
+    };
+    let held = |vm| AttemptState {
+        phase: Phase::Quarantined {
+            reason: QuarantineReason::GuestIdentityRefused,
+            vm,
+        },
+        ..AttemptState::initial()
+    };
+
+    // when
+    let folded: Vec<_> = kinds()
+        .filter(|kind| {
+            let after = evolve(held(VmCondition::Running), &sample(kind));
+            after.phase == held(VmCondition::Stopped).phase
+        })
+        .map(|kind| kind.event_type)
+        .collect();
+
+    // then: the ones the quarantine policy reads
+    let named: Vec<_> = kinds()
+        .map(|kind| kind.event_type)
+        .filter(|kind| says_stopped(kind))
+        .collect();
+    assert_eq!(folded, named);
+    assert!(!named.is_empty());
 }

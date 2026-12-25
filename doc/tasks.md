@@ -2813,7 +2813,7 @@ The rules, the orchestrator's choice (2026-12-24), not the owner's (`mayfly_cont
   becomes Prepared ends the pool's pace there. A runner launched since does, whenever its VM was started,
   and so do 5 min without a hold, as before;
 - the one VM tried at a time is under way until its runner is launched. One whose launch or verification
-  has an unknown outcome is not waited for: it may stay so for good (CP-17), and the refusals of
+  has an unknown outcome is not waited for: that can take long (CP-17), and the refusals of
   another pool keep the 5 min from passing meanwhile. Nor is one whose retirement was
   requested;
 - the pace limits new VMs only: those that were Prepared by then are all still granted to waiting jobs, at
@@ -2830,8 +2830,8 @@ What it costs a healthy pool:
 - where the outcome of every verification stays unknown, the pool's VMs are tried one after the other,
   each once the last one's outcome is unknown. They stop when such attempts hold every slot the pool may
   have, or number its waiting jobs plus `min_prepared`, whichever is first: that is the limit then, not
-  the pace, and they serve no job. Until CP-17's second half (17B) settles those attempts, this rule so
-  helps only the jobs beyond the number of stuck attempts. A launch of unknown outcome is not such a one,
+  the pace, and they serve no job until their VMs are given up (17B), usually about 6 minutes later. Until then this
+  rule helps only the jobs beyond the number of stuck attempts. A launch of unknown outcome is not such a one,
   answered or not (17A): its attempt retires, and the breaker stops the image after three;
 - without a job nothing is launched, so the pool keeps the one VM it tried, below its `min_prepared` too,
   until 5 min passed without a hold. Every hold of the host begins those 5 min again, whichever pool it
@@ -3084,10 +3084,9 @@ minutes on GitHub), with a test like `should_leave_no_lease_when_cancelled_durin
 stop takes no longer than before.
 
 #### CP-17 A launch nobody answers does not hold its slot for good
-Partly built: the launch (17A), and a verification or an export of diagnostics asked again (17B's first
-half). Open: whether to give a verification up at all, the owner's. Found in
-CP-06's review; before HW-03. Cites: ADR 0025 (and its note of 2026-12-25, proposed); I10, I20, I21;
-plan §6, §10; CP-06's rule 5.
+Built: the launch (17A), and a verification or an export of diagnostics, asked again and, for a
+verification, given up in the end (17B). Found in CP-06's review; before HW-03. Cites: ADR 0025 (its
+amendment of 2026-12-25, and its note of that day, proposed); I10, I20, I21; plan §6, §10; CP-06's rule 5.
 What was wrong, read in the code on 2026-12-23: a launch that was sent and is unanswered at a restart
 (`decide_adopt`) or past its deadline (`RecordDirectiveTimeout`) is `Unknown`. Nothing sends it again, no
 listing settles it, and beside it the attempt refused every retirement. So it held its slot until
@@ -3110,8 +3109,8 @@ a runner lives, and ADR 0025 names its runner state among the observations:
   session;
 - the reconciler no longer counts such an attempt as a waiting job's runner, so the job gets another VM
   at once where the pool and the host have room, else once the slot is free. One whose **verification**
-  is unanswered still counts, since nothing frees its slot yet: a job whose verifications hang holds one
-  VM, not the whole pool;
+  is unanswered still counts, until it is given up (17B): a job whose verifications hang holds one VM at a
+  time, not the whole pool;
 - `mayfly vm list`, and `mayfly status` from 15 minutes on, say what such a launch waits for: GitHub not
   asked yet, asked and no answer, busy with a job, or asked again after busy, and each time not to remove
   the VM, since a job may be running in it. The runbook says the same;
@@ -3164,8 +3163,9 @@ Pinned by `mayfly-control-domain`'s
 `ExportDiagnostics` are not settled by a listing either, but both only read the guest: asked twice, they do
 nothing twice (an export writes its one file again).
 - One of unknown outcome is issued again as a new directive (`AskAgain`, a `DirectiveIssued` as any), at
-  P19's pace (2 minutes, doubling to 15), without end, and never before the last one's deadline and the
-  reply grace are over. A new run asks once at once, then at the pace;
+  P19's pace (2 minutes, doubling to 15), and never before the last one's deadline and the reply grace are
+  over: an export without end, a verification three times in all (below). When the last one was asked is read
+  from its deadline in the journal, so a new run asks no sooner and no later;
 - its outcome stays `Unknown` since the same instant until the answer to the last question, so I10 holds as
   it stands, and the alert and its age go on. No try of the stage is spent. An answer to an earlier question
   is stale, as any for a directive no longer pending. I13 gains this one exception: a read nobody answered
@@ -3176,8 +3176,8 @@ nothing twice (an export writes its one file again).
 **A question that never began settles nothing.** The data plane can refuse a later question before it begins
 (`deadline_expired`, when other work held its places past the deadline; `stale_epoch`, `safe_mode`,
 `insufficient_resources` are read alike). For a verification nobody answered that is no answer: its outcome stays
-`Unknown`, no try is spent, and it is asked again at the pace. Two of them would otherwise have given up a VM that
-never answered, which is the owner's to decide. `effect_failed` stays an answer and spends a try: `tart get`
+`Unknown`, no try is spent, it is asked again at the pace, and it does not count towards giving up (`not_begun` of
+`DirectiveOutcomeUnknown`, a new optional field). `effect_failed` stays an answer and spends a try: `tart get`
 failed, the VM is not there, or the call did not start. Two of those still retire the VM (`stage_failed`). A
 refused export stays lost, whatever the reason: its stop waits for it.
 **What this does for an export:** one from a guest that hangs is `lost`. The call into the guest gets the smaller
@@ -3188,9 +3188,42 @@ one, and past its deadline it is refused, which is lost too. What still leaves o
 the way, a restart, or a wait so long that the next asking replaced it; asking again ends that. So diagnostics
 need no rule for giving up. The 30 s are for reaching the data plane, reaping the hung call, and writing up to
 8 MiB; nothing else runs inside the directive.
-**What it does not do for a verification:** a guest that hangs for good is asked for good, and its VM keeps its
-slot and counts for its job, which has one such VM and not the whole pool (17A's rule).
-**Open, the owner's:** to give a verification up after a budget (`stage_failed`, counted once by the breaker).
+**A verification nobody answers is given up** (a commit of its own). The owner decided it on 2026-12-25: a VM
+that does not answer mayfly's check before the launch, even after repeated questions, is given up and deleted,
+with proof that it is mayfly's own. This changes ADR 0025's decision 5 and P19's "the slot stays held" for this
+case only; a launch, a stop, a delete and a quarantined VM keep their rules. The rest is the orchestrator's:
+- **after three questions** that were carried out and stayed unanswered, the first and two more at the pace.
+  Usually about 6 minutes after the first one ran out. Four were planned at first. But a pool that runs one VM at
+  a time would then have needed about 14 minutes for each hung VM, beside the delete, the clone and the boot, and
+  three failures would hardly ever have fallen within the breaker's 30 minutes; with three it is about 10. One the data plane
+  refused before it began does not count; one a restart cut off counts if it was sent. The number is counted from
+  the journal;
+- the watch issues `GiveUpVerification`, which records `VerificationGivenUp{questions}` and retires the attempt as
+  `stage_failed`, whatever is left of the stage's budget. The stop and the delete follow with the full proof,
+  re-observed right before, and if one of them goes unanswered, its own rules hold, quarantine included. An attempt
+  that holds a registration retires once GitHub answered its removal (I21), as any stage that fails for good;
+- **how the verification ended stays unknown**: giving up is a decision about the attempt and no claim that the
+  check failed (I10). An answer that comes later is stale, and no launch can follow, since the attempt retires and
+  its config, if it had one, is orphaned already;
+- the job that waits gets another VM the usual way, once the reconciler sees the attempt retire;
+- `mayfly status` and `mayfly vm list` say before how often mayfly asked how many checks never
+  began, and that it gives up after the third, and afterwards that it did and why (`silent_guests` of the
+  status, additive). `provider_limited` has a note of its own for such a VM. The runbook has a section.
+
+**The breaker** counts a VM given up once (P15), under the stage it hung in, and never a second time for what
+becomes of its VM. It also counts a VM **seen stopped** while its verification is unanswered, once a question ran
+out of time in the session the stop was seen in: a guest that hangs and then shuts itself down at each boot was
+otherwise started without end. The orchestrator's choice, on the reviewer's suggestion. So **one `tart stop` by hand on
+a VM that hangs is one failure of three**: the two look the same. What ran out before a restart of mayfly or of the
+Mac does not count, since the restart explains the silence and the stop. *Known gap:* asked again after the restart,
+the first question is known to have run out only when the next one is asked, up to 4 minutes later at the first
+instants, 15 at the last; a VM that stops in between is not counted, though it hung. That needs a restart each
+time, so a broken image cannot go round that way. The same holds for a question asked after one that never began.
+A question whose time ran out and that turns out never to have begun is taken back, so a VM stopped before any
+question began does not count.
+*Limit:* questions that never begin in every round, or a Mac that needs more than about 4 minutes to delete a VM and
+start the next, put three failures more than 30 minutes apart in a pool that runs one VM at a time; then the breaker
+does not trip. The runbook says so.
 **A VM seen stopped makes the question pointless** (a commit of its own, the reviewer's L4). A complete listing
 that shows our VM stopped while its verification is unanswered retires the attempt (`vm_stopped`): the guest of a
 stopped VM never answers. That is an observation, as I10 asks, and no giving up; how the verification ended stays
@@ -3205,6 +3238,7 @@ would answer "no agent" and be quarantined.
 - *a suspended VM* should read as not running, and is then retired and deleted, as a prepared one already is.
   Expected, not checked: what real Tart reports while a VM starts, stops or is suspended belongs to HW-01;
 - *a restart of the Mac* is tested as a restart of mayfly whose first listing shows the VM stopped, not on a Mac;
+- *the breaker* counts it only if a question ran out in the same session (below);
 - *an answer that comes late* is stale. An export needs none of this: its own answer comes, and nothing waits
   for a stopped guest longer than the call.
 Pinned by `should_retire_when_the_vm_of_an_unanswered_verification_is_seen_stopped` (`tests/attempt/lifecycle.rs`)
@@ -3214,16 +3248,41 @@ and `should_give_the_slot_back_when_the_stopped_vm_of_an_unanswered_verification
 `aStopSeenBeforeTheTimeoutIsReadFromTheNextListingTest`, `anotherVmIsNoStoppedVmTest`).
 
 **After the first release** a change like this ships as prepare, then activate: an older build reads a question
-asked again as one more try in flight, so after a downgrade the budget looks spent and the alert's age restarts.
-Before it, one commit is enough.
-Model: `formal/lifecycle.qnt` (`askAgain`, `replyNotBegun`; `anUnansweredVerificationIsAskedAgainTest`,
+asked again as one more try in flight, so after a downgrade the budget looks spent and the alert's age restarts;
+and it does not know `verification_given_up` at all. Before it, one commit is enough.
+Model of giving up: `formal/lifecycle.qnt` (`giveUp`, the relation `giveUpStep`, `givenUpOnlyUnanswered`; the
+controls `givingUpALaunchIsCaughtTest`, `givingUpAfterTwoQuestionsIsCaughtTest`,
+`countingAQuestionThatNeverBeganIsCaughtTest`, `aLaunchAfterGivingUpIsCaughtTest`;
+`countingItOnceRecordedSentIsCaughtTest`; `aNewVerificationIsAskedFromTheStartTest`; and, for the VM seen stopped,
+`retiringOnAStopWhileTheAnswerMayComeIsCaughtTest`) and `formal/breaker.qnt` (`verifyTimesOut`, `verifyCutOff`,
+`givesUp`; `guestsThatHangAndStopTripTest`, `aRestartThatStopsTheVmsDoesNotCountTest`,
+`aGuestThatHangsAfterTheRestartCountsTest`, `aGuestThatAnsweredLateDoesNotCountTest`,
+`aGuestGivenUpCountsOnceTest`; the controls `ignoringAHungGuestThatStopsIsCaughtTest`,
+`countingAStopARestartExplainsIsCaughtTest`, `ignoringAGuestGivenUpIsCaughtTest`). Pinned by
+`mayfly-control-domain`'s `tests/attempt/giving_up.rs::should_count_only_the_questions_that_began_when_a_guest_never_answers`,
+`should_not_count_a_question_that_never_began_when_it_is_recorded_sent_afterwards`,
+`should_retire_without_an_outcome_when_the_last_question_went_unanswered`,
+`should_wait_for_the_removal_when_the_attempt_given_up_holds_a_registration`,
+`should_refuse_to_give_up_when_anything_else_than_a_spent_verification_is_pending`,
+`tests/attempt/failures.rs::should_count_a_guest_given_up_once_when_its_attempt_retires`,
+`should_count_a_hung_guest_seen_stopped_when_its_time_ran_out_in_the_session`,
+`should_count_nothing_when_no_question_to_the_stopped_guest_began`,
+`should_count_nothing_when_a_restart_explains_the_silence_and_the_stop`; `mayfly-control`'s
+`tests/store/unknown.rs::should_give_the_vm_up_after_the_third_question_when_the_guest_never_answers` (to the
+delete), `should_give_a_vm_up_at_the_same_pace_when_mayfly_restarts_in_between`,
+`should_give_up_once_when_two_workers_try`; `mayfly-composition`'s
+`src/attention.rs::should_give_a_silent_guest_up_when_its_last_question_ran_out`,
+`should_trip_the_breaker_at_the_third_hung_guest_when_the_pool_runs_one_vm` (the number, with the real pace,
+deadlines and grace), `should_name_a_refusal_once_when_it_is_met_at_every_turn` and
+`src/operator/status.rs::should_say_what_becomes_of_a_vm_when_its_guest_does_not_answer`.
+Model of asking again: `formal/lifecycle.qnt` (`askAgain`, `replyNotBegun`; `anUnansweredVerificationIsAskedAgainTest`,
 `aVerificationThatNeverBeganIsAskedAgainTest`, `anUnansweredExportIsAskedAgainTest`; the controls
 `askingALaunchAgainIsCaughtTest` and `aVerificationThatNeverBeganReadAsAnAnswerIsCaughtTest`).
 Pinned by `mayfly-control-domain`'s
-`tests/attempt/lifecycle.rs::should_ask_a_read_again_without_end_when_nobody_answers_it`,
+`tests/attempt/lifecycle.rs::should_ask_a_read_again_when_nobody_answers_it`,
 `should_refuse_to_ask_again_when_it_is_no_read_or_its_answer_may_still_come`,
 `should_keep_an_unanswered_verification_unknown_when_a_later_one_never_began`; `mayfly-control`'s
-`tests/store/unknown.rs::should_ask_a_verification_again_for_ever_when_the_guest_never_answers` (a day, with a
+`tests/store/unknown.rs::should_ask_an_export_again_for_ever_when_nobody_answers` (a day, with a
 restart), `should_name_a_read_until_it_was_asked_again_when_a_pass_could_not`,
 `tests/store/link_sink.rs::should_send_a_read_asked_again_with_a_fresh_deadline_when_nobody_answered_it`; and
 `mayfly-composition`'s `src/attention.rs::should_issue_a_read_again_once_an_instant_when_it_is_due`, and for the
@@ -6175,6 +6234,7 @@ where it is answered ("planned": no part does it yet):
 | IMG-10 | open question: whether `tart pull` takes the proxy from macOS's settings, which mayfly's own requests do not | by hand, on a Mac with one set |
 | E2E-02 | what one `status` costs at 5, 2 and 1 s with two VMs | `linux` |
 | DP-08 | two pulls of one image at once | `linux` |
+| CP-17 | what a running `tart exec` prints and exits with when `tart stop` ends its VM: mayfly reads a non-zero exit as a guest that failed its check, and quarantines | planned |
 | CP-27 | that a clone that only booted, as a base does, counts against the two macOS guests, and Tart's words then | `macos` |
 
 In detail:

@@ -333,6 +333,29 @@ fn should_bound_the_attempts_when_every_launch_is_of_unknown_outcome() {
 }
 
 #[test]
+fn should_bound_the_attempts_when_every_guest_is_given_up() {
+    // given: an image whose guests answer nothing (CP-17)
+    let mut w = FailingAttempts::new(3);
+
+    // when: attempts start while the breaker is closed, as admission allows
+    let mut started = 0;
+    for n in 1..=8 {
+        if tripped(&w, 1) {
+            break;
+        }
+        w.boot(n, image(1));
+        w.leave_guest_unanswered(n);
+        w.give_guest_up(n);
+        deliver(&w, &[n]);
+        started += 1;
+    }
+
+    // then: each counted once, by the giving up and not again by its retirement
+    assert_eq!(started, 3);
+    assert_eq!(counted(&w), 3);
+}
+
+#[test]
 fn should_trip_at_the_third_launch_when_restarts_cut_them_off_and_no_job_is_known() {
     // given: CP-17, four launches cut off by a restart before their answer; the first runner had a
     // job (rule 5 of CP-06: "a launch that was cut off or timed out counts too")

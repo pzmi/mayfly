@@ -219,6 +219,31 @@ pub struct Pending {
     pub deadline: Deadline,
     /// The relay put it on the link (`DirectiveSent`): only then can it time out.
     pub sent: bool,
+    /// The data plane refused it before it began, its outcome being unknown already (CP-17).
+    pub not_begun: bool,
+    /// The same read asked before it in this silence and carried out ([`questions`]).
+    pub earlier: u32,
+    /// The same read asked before it in this silence and refused before it began ([`never_began`]).
+    pub unbegun: u32,
+}
+
+/// How often the pending read was asked and carried out with no answer yet: one that was sent counts,
+/// unless the data plane refused it before it began (CP-17). Read from the stream, so a restart neither
+/// resets nor adds one. Pinned by
+/// `tests/attempt/giving_up.rs::should_count_only_the_questions_that_began_when_a_guest_never_answers`.
+#[must_use]
+pub fn questions(pending: &Pending) -> u32 {
+    pending
+        .earlier
+        .saturating_add(u32::from(pending.sent && !pending.not_begun))
+}
+
+/// How often the pending read was asked in this silence and refused before it began, which
+/// [`questions`] leaves out: what puts the giving up off (CP-17). Pinned by
+/// `tests/attempt/giving_up.rs::should_count_only_the_questions_that_began_when_a_guest_never_answers`.
+#[must_use]
+pub fn never_began(pending: &Pending) -> u32 {
+    pending.unbegun.saturating_add(u32::from(pending.not_begun))
 }
 
 /// The JIT handle's phase on the attempt (`doc/domain-model.md` §6.4).

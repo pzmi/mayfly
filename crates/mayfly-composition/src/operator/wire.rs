@@ -400,6 +400,32 @@ pub struct AttemptStatus {
     /// 0025). Absent when there is none; an older client ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provider_limited: Vec<ProviderLimited>,
+    /// The VMs whose guest has not answered mayfly's check, or that were given up for it and are not
+    /// gone yet (CP-17). Absent when there is none; an older client ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub silent_guests: Vec<SilentGuest>,
+}
+
+/// A VM whose guest does not answer mayfly's check before a launch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SilentGuest {
+    /// The attempt.
+    pub attempt: String,
+    /// Its pool.
+    pub pool: String,
+    /// Its VM.
+    pub vm: String,
+    /// How often mayfly asked with no answer.
+    pub asked: u32,
+    /// How many more questions never began: the data plane refused them, and they do not count.
+    #[serde(default)]
+    pub never_began: u32,
+    /// After how many unanswered questions the VM is given up.
+    pub gives_up_after: u32,
+    /// Whether it was given up.
+    pub given_up: bool,
+    /// The same in plain words.
+    pub note: String,
 }
 
 /// A quarantine case that waits for an operator: its VM is kept until one resolves it.
@@ -486,7 +512,8 @@ pub struct Vm {
     pub job: Option<u64>,
     /// The desync, when its VM vanished outside mayfly (`inventory`, `stop_vm`, `start_vm`).
     pub desync: Option<String>,
-    /// The desync in plain words, or what a launch of unknown outcome waits for (CP-17).
+    /// The desync in plain words, what a launch of unknown outcome waits for, or how often the guest
+    /// left mayfly's check unanswered and that its VM was given up for it (CP-17).
     pub note: Option<String>,
 }
 

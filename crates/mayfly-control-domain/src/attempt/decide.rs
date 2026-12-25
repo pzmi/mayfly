@@ -18,15 +18,16 @@ use super::events::{
     GuestRejected, GuestVerified, JitHandleIssued, JitHandleOrphaned, JitHandleTaken, JobBound,
     LostEvidence, RetirementRequested, RetirementWithdrawn, RunnerExited, RunnerLaunchUnknown,
     RunnerLaunched, StaleObservationIgnored, Staleness, StopDeregistrationConfirmed,
-    StopDeregistrationRefusedBusy, StopDeregistrationRequested, VmBooted, VmCloned, VmDeleted,
-    VmObservedStopped, VmStopped, VmVanished,
+    StopDeregistrationRefusedBusy, StopDeregistrationRequested, VerificationGivenUp, VmBooted,
+    VmCloned, VmDeleted, VmObservedStopped, VmStopped, VmVanished,
 };
 use super::rejection::AttemptRejection;
 use super::state::{
     AttemptState, Diagnostics, DirectiveKind, DirectiveTag, Jit, Outcome, OwnershipProof, Pending,
     Phase, QuarantineReason, RetireReason, RunnerRequestId, Stage, StopDeregistration,
-    VanishDiscovery, VmCondition,
+    VanishDiscovery, VmCondition, questions,
 };
+use super::unknown::QUESTIONS;
 use crate::command::{Actor, Command};
 
 /// What `decide` returns.
@@ -84,6 +85,7 @@ fn decide_not_started(run_epoch: Epoch, body: AttemptCommand) -> Decision {
         | AttemptCommand::HoldCleanup
         | AttemptCommand::ReleaseCleanup
         | AttemptCommand::ResolveQuarantine
+        | AttemptCommand::GiveUpVerification { .. }
         | AttemptCommand::Close => Err(AttemptRejection::NotStarted),
     }
 }
@@ -131,6 +133,7 @@ fn decide_started(
             | AttemptCommand::RecordDirectiveTimeout { .. }
             | AttemptCommand::RecordDirectiveSent { .. }
             | AttemptCommand::AskAgain { .. }
+            | AttemptCommand::GiveUpVerification { .. }
             | AttemptCommand::BeginActivation { .. }
             | AttemptCommand::RecordJitHandle { .. }
             | AttemptCommand::BindJob { .. }
@@ -188,6 +191,12 @@ fn decide_started(
                 return Err(AttemptRejection::NotAdopted);
             }
             decide_ask_again(state, issued_at, unanswered, directive_id, deadline)
+        }
+        AttemptCommand::GiveUpVerification { unanswered } => {
+            if run_epoch > state.epoch {
+                return Err(AttemptRejection::NotAdopted);
+            }
+            decide_give_up(state, issued_at, unanswered)
         }
         // a retirement waits for GitHub beside an unanswered launch: neither its request nor its
         // withdrawal touches what is pending (CP-17)
@@ -250,6 +259,7 @@ fn decide_command(state: &AttemptState, actor: Actor, body: AttemptCommand) -> D
         | AttemptCommand::RecordDirectiveTimeout { .. }
         | AttemptCommand::RecordDirectiveSent { .. }
         | AttemptCommand::AskAgain { .. }
+        | AttemptCommand::GiveUpVerification { .. }
         | AttemptCommand::HoldCleanup
         | AttemptCommand::ReleaseCleanup => Err(AttemptRejection::ObservationMismatch),
     }
@@ -371,6 +381,7 @@ fn decide_timeout(state: &AttemptState, issued_at: Millis, directive_id: Directi
                         DirectiveOutcomeUnknown {
                             directive_id,
                             since: issued_at,
+                            not_begun: false,
                         },
                     )])
                 } else {
@@ -424,8 +435,9 @@ pub const fn read_of(tag: DirectiveTag) -> Option<DirectiveKind> {
 /// `AskAgain`: the pending read of unknown outcome is issued as a new directive, once the last one
 /// was sent and its deadline is over, so that no answer still due is made stale. Nothing is read into
 /// the silence: the outcome stays `Unknown` since the instant it became so, and no try of the stage is
-/// spent (CP-17). Pinned by
-/// `tests/attempt/lifecycle.rs::should_ask_a_read_again_without_end_when_nobody_answers_it` and
+/// spent (CP-17). An export is asked for as long as nobody answers, a verification up to [`QUESTIONS`]
+/// times, then given up ([`decide_give_up`]). Pinned by
+/// `tests/attempt/lifecycle.rs::should_ask_a_read_again_when_nobody_answers_it` and
 /// `should_refuse_to_ask_again_when_it_is_no_read_or_its_answer_may_still_come`.
 fn decide_ask_again(
     state: &AttemptState,
@@ -434,6 +446,24 @@ fn decide_ask_again(
     directive_id: DirectiveId,
     deadline: Deadline,
 ) -> Decision {
+    let (pending, kind) = unanswered_read(state, issued_at, unanswered)?;
+    if pending.tag == DirectiveTag::VerifyGuest && questions(&pending) >= QUESTIONS {
+        return Err(AttemptRejection::QuestionsSpent);
+    }
+    Ok(vec![AttemptEvent::DirectiveIssued(DirectiveIssued {
+        directive_id,
+        kind,
+        deadline,
+    })])
+}
+
+/// The pending read `unanswered` of unknown outcome, once no answer to it is due any more: it was sent
+/// and its deadline is over.
+fn unanswered_read(
+    state: &AttemptState,
+    issued_at: Millis,
+    unanswered: DirectiveId,
+) -> Result<(Pending, DirectiveKind), AttemptRejection> {
     let pending = state
         .pending
         .filter(|pending| pending.directive_id == unanswered)
@@ -451,11 +481,34 @@ fn decide_ask_again(
     if !pending.deadline.is_expired(issued_at) {
         return Err(AttemptRejection::DeadlineNotReached);
     }
-    Ok(vec![AttemptEvent::DirectiveIssued(DirectiveIssued {
-        directive_id,
-        kind,
-        deadline,
-    })])
+    Ok((pending, kind))
+}
+
+/// `GiveUpVerification`: a guest that answered none of [`QUESTIONS`] questions that were carried out is
+/// waited for no longer (CP-17; owner, 2026-12-25). No launch was ever issued while a verification is
+/// pending, so nothing of a job is in the VM. The attempt retires as `stage_failed`: at once, or, when
+/// a restart left it holding a registration, once GitHub answered its removal (I21). The stop and the
+/// delete follow, each with its proof. The outcome itself stays unknown: no event says the check
+/// failed (I10), and a late answer is stale. Pinned by
+/// `tests/attempt/giving_up.rs::should_retire_without_an_outcome_when_the_last_question_went_unanswered`,
+/// `should_wait_for_the_removal_when_the_attempt_given_up_holds_a_registration` and
+/// `should_refuse_to_give_up_when_anything_else_than_a_spent_verification_is_pending`; the model is
+/// `formal/lifecycle.qnt`'s `giveUp`.
+fn decide_give_up(state: &AttemptState, issued_at: Millis, unanswered: DirectiveId) -> Decision {
+    let (pending, _) = unanswered_read(state, issued_at, unanswered)?;
+    let asked = questions(&pending);
+    if pending.tag != DirectiveTag::VerifyGuest {
+        return Err(AttemptRejection::OutcomeUnknown);
+    }
+    if asked < QUESTIONS {
+        return Err(AttemptRejection::QuestionsLeft);
+    }
+    let mut events = vec![AttemptEvent::VerificationGivenUp(VerificationGivenUp {
+        directive_id: unanswered,
+        questions: asked,
+    })];
+    events.extend(verification_failed(state, true));
+    Ok(events)
 }
 
 const fn stage_directive(stage: Stage) -> DirectiveKind {
@@ -989,6 +1042,7 @@ fn decide_adopt(
                     DirectiveOutcomeUnknown {
                         directive_id,
                         since: issued_at,
+                        not_begun: false,
                     },
                 )),
                 Some(Pending {
@@ -1258,7 +1312,7 @@ fn decide_answer(
             Ok(events)
         }
         Fact::DirectiveRefused { reason, .. } if unanswered_still(pending, *reason) => {
-            Ok(Vec::new())
+            Ok(not_begun(pending))
         }
         Fact::DirectiveRefused { reason, .. } => Ok(refused(state, pending, *reason)),
         Fact::OutcomeUnknown { .. } => match pending.outcome {
@@ -1266,6 +1320,7 @@ fn decide_answer(
                 DirectiveOutcomeUnknown {
                     directive_id,
                     since: issued_at,
+                    not_begun: false,
                 },
             )]),
             Outcome::Unknown { .. } => Ok(Vec::new()),
@@ -1472,27 +1527,9 @@ fn vanished_event(state: &AttemptState, discovered_by: VanishDiscovery) -> Optio
 /// What follows a directive that definitely did not take effect.
 fn not_applied(state: &AttemptState, pending: Pending) -> Vec<AttemptEvent> {
     match pending.tag {
-        DirectiveTag::CloneVm => stage_failed(state, Stage::Clone),
-        DirectiveTag::StartVm => stage_failed(state, Stage::Boot),
-        DirectiveTag::VerifyGuest => match state.phase {
-            Phase::Activating => stage_failed(state, Stage::Activate),
-            Phase::NotStarted
-            | Phase::Reserved
-            | Phase::Cloning
-            | Phase::Booting
-            | Phase::Verifying
-            | Phase::Prepared
-            | Phase::Listening
-            | Phase::Busy
-            | Phase::Finished
-            | Phase::Retiring
-            | Phase::Deleting
-            | Phase::Deleted
-            | Phase::Lost
-            | Phase::Backoff { .. }
-            | Phase::Quarantined { .. }
-            | Phase::Closed => stage_failed(state, Stage::Verify),
-        },
+        DirectiveTag::CloneVm => stage_failed(state, Stage::Clone, false),
+        DirectiveTag::StartVm => stage_failed(state, Stage::Boot, false),
+        DirectiveTag::VerifyGuest => verification_failed(state, false),
         DirectiveTag::LaunchRunner => vec![AttemptEvent::AttemptRetired(AttemptRetired {
             reason: RetireReason::LaunchRefused,
         })],
@@ -1501,6 +1538,30 @@ fn not_applied(state: &AttemptState, pending: Pending) -> Vec<AttemptEvent> {
             reason: DiagnosticsLoss::Refused,
         })],
         DirectiveTag::StopVm | DirectiveTag::DeleteVm => cleanup_refused(state),
+    }
+}
+
+/// What follows a verification that did not succeed: its stage backs off or fails, `for_good` whatever
+/// its budget.
+fn verification_failed(state: &AttemptState, for_good: bool) -> Vec<AttemptEvent> {
+    match state.phase {
+        Phase::Activating => stage_failed(state, Stage::Activate, for_good),
+        Phase::NotStarted
+        | Phase::Reserved
+        | Phase::Cloning
+        | Phase::Booting
+        | Phase::Verifying
+        | Phase::Prepared
+        | Phase::Listening
+        | Phase::Busy
+        | Phase::Finished
+        | Phase::Retiring
+        | Phase::Deleting
+        | Phase::Deleted
+        | Phase::Lost
+        | Phase::Backoff { .. }
+        | Phase::Quarantined { .. }
+        | Phase::Closed => stage_failed(state, Stage::Verify, for_good),
     }
 }
 
@@ -1535,12 +1596,13 @@ fn cleanup_refused(state: &AttemptState) -> Vec<AttemptEvent> {
 }
 
 /// A stage that failed backs off with the same name and generation while its budget lasts,
-/// then retires the attempt (U2). An attempt that holds a registration (a JIT was issued: the
+/// then retires the attempt (U2), as it does at once when the stage failed `for_good`. An attempt
+/// that holds a registration (a JIT was issued: the
 /// activate stage) does not retire at once when its budget is spent: it backs off and requests
 /// its retirement, which waits for the deregistration like a policy's request (I21, KER-04G;
 /// pinned by
 /// `tests/attempt/lifecycle.rs::should_request_the_retirement_when_the_activation_budget_is_spent_holding_a_registration`).
-fn stage_failed(state: &AttemptState, stage: Stage) -> Vec<AttemptEvent> {
+fn stage_failed(state: &AttemptState, stage: Stage, for_good: bool) -> Vec<AttemptEvent> {
     let budget = state
         .identity
         .as_ref()
@@ -1549,7 +1611,7 @@ fn stage_failed(state: &AttemptState, stage: Stage) -> Vec<AttemptEvent> {
         stage,
         n: state.tries,
     });
-    if state.tries < budget {
+    if state.tries < budget && !for_good {
         return vec![backed_off];
     }
     match state.jit {
@@ -1612,6 +1674,24 @@ fn unanswered_still(pending: Pending, reason: RefusalReason) -> bool {
         | RefusalReason::EffectFailed => false,
     };
     never_began && pending.tag == DirectiveTag::VerifyGuest && pending.outcome != Outcome::InFlight
+}
+
+/// Records that the last question never began, once: it does not count towards [`QUESTIONS`], and the
+/// outcome is as unknown as it was, since the same instant. Pinned by
+/// `tests/attempt/giving_up.rs::should_count_only_the_questions_that_began_when_a_guest_never_answers`.
+fn not_begun(pending: Pending) -> Vec<AttemptEvent> {
+    match pending.outcome {
+        Outcome::Unknown { since } if !pending.not_begun => {
+            vec![AttemptEvent::DirectiveOutcomeUnknown(
+                DirectiveOutcomeUnknown {
+                    directive_id: pending.directive_id,
+                    since,
+                    not_begun: true,
+                },
+            )]
+        }
+        Outcome::Unknown { .. } | Outcome::InFlight => Vec::new(),
+    }
 }
 
 /// The runner exited. Seen under an unanswered launch it settles that launch too: a runner that ended

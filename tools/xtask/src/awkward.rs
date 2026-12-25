@@ -794,6 +794,7 @@ mod tests {
     /// only, or run through `but`.
     const TOUCHING: &[(&str, &str)] = &[
         ("mayfly-control", "tests/store/codec.rs"),
+        ("mayfly-control", "tests/store/quarantine.rs"),
         ("mayfly-adapter-github", "tests/client/replay.rs"),
         ("mayfly-fake-github", "src/bin/mayfly-fake-github.rs"),
         ("mayfly-fake-github", "tests/wire/process.rs"),

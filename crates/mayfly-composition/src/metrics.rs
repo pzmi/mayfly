@@ -243,7 +243,7 @@ pub const FAMILIES: &[Family] = &[
     Family {
         name: "mayfly_provider_limited_effects",
         kind: Kind::Gauge,
-        help: "Directives of unknown outcome that no listing has answered for 15 minutes: the provider cannot say, and the slot stays held.",
+        help: "Directives of unknown outcome that no listing has answered for 15 minutes: the provider cannot say, and the slot stays held; for a guest that answers no check, until its VM is given up.",
         labels: &[],
     },
 ];

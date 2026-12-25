@@ -456,6 +456,33 @@ fn asked_again() -> Vec<Step> {
     path
 }
 
+/// Three questions asked and unanswered (CP-17).
+fn spent_verification() -> Vec<Step> {
+    let mut path = unanswered_verification();
+    for n in 4..6_u128 {
+        path.push(late(1, ask_again(n - 1, n)));
+        path.push(late(1, sent(n)));
+    }
+    path
+}
+
+/// `body` under run epoch `epoch`, long after every deadline.
+fn late(epoch: u64, body: AttemptCommand) -> Step {
+    Command::new(
+        CommandId::from_u128(0xC6),
+        Millis::new(900_000),
+        Epoch::new(epoch),
+        SAGA,
+        body,
+    )
+}
+
+fn give_up(n: u128) -> AttemptCommand {
+    AttemptCommand::GiveUpVerification {
+        unanswered: directive(n),
+    }
+}
+
 fn asked_at_the_deadline() -> Step {
     Command::new(
         CommandId::from_u128(0xC1),
@@ -822,6 +849,24 @@ pub(super) fn cases() -> Vec<DeterminismCase<Attempt>> {
                 directive_id: directive(4),
                 reason: RefusalReason::DeadlineExpired,
             }),
+        ),
+        case(
+            "unanswered_guest_is_given_up",
+            spent_verification(),
+            late(1, give_up(5)),
+            Expect::Accepted,
+        ),
+        case(
+            "guest_is_not_given_up_with_questions_left",
+            unanswered_verification(),
+            late(1, give_up(3)),
+            Expect::Refused,
+        ),
+        case(
+            "verification_has_no_fourth_question",
+            spent_verification(),
+            late(1, ask_again(5, 6)),
+            Expect::Refused,
         ),
         refused(
             "unanswered_launch_is_not_asked_again",

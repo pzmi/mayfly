@@ -78,6 +78,11 @@ pub const BOUNDED: &[Bound] = &[
         steps: 8,
     },
     Bound {
+        file: "lifecycle.qnt",
+        step: "giveUpStep",
+        steps: 8,
+    },
+    Bound {
         file: "link.qnt",
         step: "step",
         steps: 10,

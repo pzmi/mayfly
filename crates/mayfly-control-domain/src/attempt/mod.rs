@@ -85,18 +85,18 @@ pub use events::{
     GuestRejected, GuestVerified, JitHandleIssued, JitHandleOrphaned, JitHandleTaken, JobBound,
     LostEvidence, RetirementRequested, RetirementWithdrawn, RunnerExited, RunnerLaunchUnknown,
     RunnerLaunched, StaleObservationIgnored, Staleness, StopDeregistrationConfirmed,
-    StopDeregistrationRefusedBusy, StopDeregistrationRequested, VmBooted, VmCloned, VmDeleted,
-    VmObservedStopped, VmStopped, VmVanished,
+    StopDeregistrationRefusedBusy, StopDeregistrationRequested, VerificationGivenUp, VmBooted,
+    VmCloned, VmDeleted, VmObservedStopped, VmStopped, VmVanished,
 };
-pub use evolve::evolve;
+pub use evolve::{evolve, says_stopped};
 pub use rejection::AttemptRejection;
 pub use saga::{SagaStep, next_step};
 pub use state::{
     AttemptState, Diagnostics, DirectiveKind, DirectiveTag, Identity, Jit, Outcome, OwnershipProof,
     Pending, Phase, QuarantineReason, RetireReason, RunnerRequestId, Stage, StopDeregistration,
-    VanishDiscovery, VmCondition,
+    VanishDiscovery, VmCondition, never_began, questions,
 };
-pub use unknown::{Asks, Reobserve, asks_at, provider_limited};
+pub use unknown::{Asks, QUESTIONS, Reobserve, asks_at, provider_limited};
 
 use crate::aggregate::{Aggregate, DeterminismCase, DeterminismCases};
 use crate::command::Command;

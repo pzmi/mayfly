@@ -1,7 +1,7 @@
 //! The watch over effects of unknown outcome (P19, CP-06; component level): F47, a provider
 //! that never answers, and the pace of the asks.
 
-use mayfly_control::unknown::{UnknownWatch, Watched, ask_again, limited};
+use mayfly_control::unknown::{UnknownWatch, Watched, ask_again, give_up, limited};
 use mayfly_control::{projection::views::PendingEffectRow, queries};
 use mayfly_control_domain::attempt::{
     AttemptCommand, DirectiveKind, DirectiveTag, Fact, Outcome, Phase, QuarantineReason, Reobserve,
@@ -72,7 +72,6 @@ fn ask_what_is_due(kit: &mut HeldAttempts, watch: &UnknownWatch) -> Watched {
     let watched = pass(kit, watch);
     for row in &watched.again {
         block_on(ask_again(kit.store(), EPOCH, row)).unwrap_or_else(|e| panic!("{e}"));
-        watch.asked_again(row, kit.now());
         let directive_id = unknown(kit, 1).unwrap_or_else(|| panic!("no question"));
         assert_ne!(directive_id, row.directive_id);
         let deadline = Deadline::after(kit.now(), Millis::new(2 * MINUTE));
@@ -87,40 +86,142 @@ fn ask_what_is_due(kit: &mut HeldAttempts, watch: &UnknownWatch) -> Watched {
     watched
 }
 
+/// What a pass a minute did about attempt 1, whose guest never answers: the minutes it was asked again,
+/// the minute it was given up, and how often it was reported. A new run takes over at each of `runs`.
+fn left_silent(
+    kit: &mut HeldAttempts,
+    minutes: u64,
+    runs: &[u64],
+) -> (Vec<u64>, Option<u64>, usize) {
+    let mut watch = UnknownWatch::new(Reobserve::default());
+    let (mut asked, mut given_up, mut reported) = (Vec::new(), None, 0);
+    for minute in 1..=minutes {
+        kit.pass_time(Millis::new(MINUTE));
+        if runs.contains(&minute) {
+            watch = UnknownWatch::new(Reobserve::default());
+        }
+        let watched = ask_what_is_due(kit, &watch);
+        if !watched.again.is_empty() {
+            asked.push(minute);
+        }
+        for row in &watched.spent {
+            let done = block_on(give_up(kit.store(), EPOCH, row));
+            assert_eq!((done, given_up.replace(minute)), (Ok(true), None));
+        }
+        reported += watched.newly_limited.len();
+    }
+    (asked, given_up, reported)
+}
+
 #[test]
-fn should_ask_a_verification_again_for_ever_when_the_guest_never_answers() {
+fn should_give_the_vm_up_after_the_third_question_when_the_guest_never_answers() {
     // given
     let mut kit = HeldAttempts::new();
     kit.appear(1);
     kit.lose_the_answer(1);
-    let since = kit.attempt(1).pending.map(|p| p.outcome);
-    let mut watch = UnknownWatch::new(Reobserve::default());
 
-    // when: a day of a pass a minute, with another run after twelve hours and ten minutes
-    let (mut asked, mut reported) = (Vec::new(), 0);
-    for minute in 1..=24 * 60 {
-        kit.pass_time(Millis::new(MINUTE));
-        if minute == 730 {
-            watch = UnknownWatch::new(Reobserve::default());
-        }
-        let watched = ask_what_is_due(&mut kit, &watch);
-        if !watched.again.is_empty() {
-            asked.push(minute);
-        }
-        reported += watched.newly_limited.len();
-    }
-    let silent = kit.attempt(1);
-    kit.answer_late(1);
+    // when: an hour of a pass a minute; then its VM is worked off, and the guest answers after all
+    let watched = left_silent(&mut kit, 60, &[]);
+    let given_up = kit.attempt(1);
+    let done: Vec<_> = kit.work_off(1).iter().map(DirectiveKind::tag).collect();
 
-    // then: never while an answer may still come, at the pace of the listings, once more by the new
-    // run; one effect, reported once a run; and the guest's answer ends it
+    // then: two more questions, never while an answer may still come, and at the pace of the
+    // listings; given up once the last one's time is over, before it would be reported
+    assert_eq!(watched, (vec![2, 5], Some(8), 0));
+    assert_eq!(
+        (given_up.phase, given_up.retire_reason),
+        (Phase::Retiring, Some(RetireReason::StageFailed))
+    );
+    assert_eq!(done.last(), Some(&DirectiveTag::DeleteVm));
+    assert!(!kit.has_vm(1));
+}
+
+#[test]
+fn should_give_a_vm_up_at_the_same_pace_when_mayfly_restarts_in_between() {
+    // given
+    let silent = |runs: &[u64]| {
+        let mut kit = HeldAttempts::new();
+        kit.appear(1);
+        kit.lose_the_answer(1);
+        left_silent(&mut kit, 30, runs)
+    };
+
+    // when: one run throughout, and another run each minute
+    let (one, many) = (silent(&[]), silent(&(1..=30).collect::<Vec<_>>()));
+
+    // then
+    assert_eq!(one, many);
+    assert_eq!(one.1, Some(8));
+}
+
+#[test]
+fn should_ask_an_export_again_for_ever_when_nobody_answers() {
+    // given: an export of a retiring attempt, whose answer was lost
+    let mut kit = HeldAttempts::new();
+    kit.appear(1);
+    kit.world.attempt(
+        1,
+        AttemptCommand::RequestRetirement {
+            reason: RetireReason::Drain,
+        },
+    );
+    kit.lose_the_answer(1);
+
+    // when: a day, with another run after twelve hours and ten minutes
+    let (asked, given_up, reported) = left_silent(&mut kit, 24 * 60, &[730]);
+
+    // then: at the pace, which the new run keeps; reported once a run
     assert_eq!(asked[..6], [2, 5, 8, 16, 31, 46]);
-    assert_eq!(asked.len(), 4 + (24 * 60 - 16) / 15 + 1);
-    assert!(asked.contains(&730));
-    assert_eq!(reported, 2);
-    assert_eq!(silent.pending.map(|p| p.outcome), since);
-    assert_eq!(silent.phase, Phase::Verifying);
-    assert_eq!(kit.attempt(1).phase, Phase::Prepared);
+    assert_eq!(asked.len(), 4 + (24 * 60 - 16) / 15);
+    assert_eq!((given_up, reported), (None, 2));
+}
+
+#[test]
+fn should_wait_for_the_later_of_pace_and_deadline_when_a_read_went_unanswered() {
+    // given: a verification that has just run out, whose next question is due in two minutes
+    let mut kit = HeldAttempts::new();
+    kit.appear(1);
+    kit.lose_the_answer(1);
+    let watch = UnknownWatch::new(Reobserve::default());
+    let lost = kit.now();
+    let due = |kit: &HeldAttempts, watched: Watched| {
+        let named = watched.again.len() + watched.spent.len();
+        let due = watched.next_due.map_or(0, Millis::get);
+        (named, due - kit.now().get())
+    };
+
+    // when: at once; asked at two minutes, with two more to answer; and a second past that time
+    let first = due(&kit, pass(&kit, &watch));
+    kit.pass_time(Millis::new(2 * MINUTE));
+    let _ = ask_what_is_due(&mut kit, &watch);
+    kit.pass_time(Millis::new(2 * MINUTE + 1_000));
+    let answer_may_come = due(&kit, pass(&kit, &watch));
+
+    // then: the pace is waited for while it is the later, not the grace of the last answer; and that
+    // grace, five seconds, while the pace has already come
+    assert_eq!(kit.now(), Millis::new(lost.get() + 4 * MINUTE + 1_000));
+    assert_eq!(first, (0, 2 * MINUTE));
+    assert_eq!(answer_may_come, (0, 4_000));
+}
+
+#[test]
+fn should_give_up_once_when_two_workers_try() {
+    // given: the last question's time is over
+    let mut kit = HeldAttempts::new();
+    kit.appear(1);
+    kit.lose_the_answer(1);
+    let _ = left_silent(&mut kit, 7, &[]);
+    let watch = UnknownWatch::new(Reobserve::default());
+    kit.pass_time(Millis::new(MINUTE));
+    let named = pass(&kit, &watch).spent;
+    let events = kit.world.stream(&attempt_stream(1)).len();
+
+    // when
+    let given_up = [&named[0]; 2].map(|row| block_on(give_up(kit.store(), EPOCH, row)));
+
+    // then: both hear that it was done, and it was done once
+    assert_eq!(given_up, [Ok(true), Ok(true)]);
+    assert_eq!(kit.world.stream(&attempt_stream(1)).len(), events + 2);
 }
 
 #[test]
@@ -136,7 +237,6 @@ fn should_name_a_read_until_it_was_asked_again_when_a_pass_could_not() {
     let named = [pass(&kit, &watch).again, pass(&kit, &watch).again];
     let asked =
         [&named[0][0], &named[1][0]].map(|row| block_on(ask_again(kit.store(), EPOCH, row)));
-    watch.asked_again(&named[0][0], kit.now());
     let after = pass(&kit, &watch).again;
     kit.pass_time(Millis::new(20 * MINUTE));
     let unsent = pass(&kit, &watch).again;

@@ -49,6 +49,13 @@ pub enum AttemptCommand {
         /// Its deadline if it were sent at once.
         deadline: Deadline,
     },
+    /// The watch over unknown outcomes (P19): the guest answered none of
+    /// [`QUESTIONS`](super::QUESTIONS) verifications, and is waited for no longer (CP-17; owner,
+    /// 2026-12-25). The attempt retires; how the verification ended stays unknown.
+    GiveUpVerification {
+        /// The last of the questions nobody answered.
+        unanswered: DirectiveId,
+    },
     /// Activation begins after the Host's grant (policy P9).
     BeginActivation {
         /// The Host's `LeaseActivated` event.
@@ -115,6 +122,7 @@ impl CommandBody for AttemptCommand {
         "close",
         "record_directive_timeout",
         "ask_again",
+        "give_up_verification",
         "record_directive_sent",
         "hold_cleanup",
         "release_cleanup",
@@ -138,6 +146,7 @@ impl CommandBody for AttemptCommand {
             Self::RecordDirectiveTimeout { .. } => "record_directive_timeout",
             Self::RecordDirectiveSent { .. } => "record_directive_sent",
             Self::AskAgain { .. } => "ask_again",
+            Self::GiveUpVerification { .. } => "give_up_verification",
             Self::HoldCleanup => "hold_cleanup",
             Self::ReleaseCleanup => "release_cleanup",
         }

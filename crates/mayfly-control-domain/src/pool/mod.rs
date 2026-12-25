@@ -41,7 +41,7 @@ pub use events::{
     PoolConfigured, PoolDecommissioned, PoolDrainCompleted, PoolDrainStarted, PoolEpochAdvanced,
     PoolEvent, PoolPaused, PoolResumed,
 };
-pub use failures::{FailureCause, PoolFailure, first_failure};
+pub use failures::{FailureCause, PoolFailure, first_failure, may_fail};
 pub use state::{
     Breaker, ConfigurePool, Failure, MIN_PREPARED_DEFAULT, PoolCommand, PoolConfig, PoolMode,
     PoolRejection, PoolState, PoolTerms, TripReason, TrustTier, terms,

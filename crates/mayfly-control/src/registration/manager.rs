@@ -1749,6 +1749,9 @@ mod tests {
             },
             deadline: Deadline::at(Millis::new(0)),
             sent: true,
+            not_begun: false,
+            earlier: 0,
+            unbegun: 0,
         });
         a
     }

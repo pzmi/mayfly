@@ -1,11 +1,20 @@
 //! P19's pace (CP-06): when an effect of unknown outcome is looked at again, and when it is
 //! reported as one the provider cannot answer. Both are read from the journaled instant the
 //! outcome became unknown. Neither says how the effect ended: only an observation does (I10,
-//! ADR 0025), so the re-asking has no end, only gaps that grow to a bound.
+//! ADR 0025), so the re-asking has no end, only gaps that grow to a bound. One exception: a
+//! verification is asked [`QUESTIONS`] times, and then its VM is given up (CP-17).
 
 use mayfly_domain::Millis;
 
 const MINUTE: u64 = 60_000;
+
+/// The questions after which a guest that answered none of them is given up (CP-17; that it is given up
+/// at all is the owner's decision of 2026-12-25, the number the orchestrator's): the first, and two
+/// more at the pace below. The last one runs out about six minutes after the first did, unless one is
+/// refused before it began. With one more, three such VMs in a row would hardly fall within the breaker's
+/// 30 minutes. Pinned by
+/// `crates/mayfly-composition/src/attention.rs::should_trip_the_breaker_at_the_third_hung_guest_when_the_pool_runs_one_vm`.
+pub const QUESTIONS: u32 = 3;
 
 /// The pace of re-observation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +75,8 @@ pub fn asks_at(pace: Reobserve, age: Millis) -> Asks {
 }
 
 /// Whether an effect unknown for `age` is reported as a provider limitation: nothing observed
-/// has answered it for `T_u2`. Its slot stays held, and it is asked about for ever.
+/// has answered it for `T_u2`. Its slot stays held, and it is asked about for ever, but for a
+/// verification, whose VM is given up after [`QUESTIONS`] of them.
 #[must_use]
 pub fn provider_limited(pace: Reobserve, age: Millis) -> bool {
     age >= pace.alert

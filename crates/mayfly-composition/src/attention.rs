@@ -3,11 +3,14 @@
 //! the operator ask for; and the capacity report a host held after a refusal is asked for when none
 //! comes by itself (CP-20, `mayfly_control::holds`).
 //!
-//! One loop, from recovery on and in safe mode too, since it changes no VM: each turn passes
+//! One loop, from recovery on and in safe mode too, since it touches no VM itself: each turn passes
 //! them, asks for at most one listing, issues each read nobody answered as a new directive once it
-//! is due (CP-17), and waits for what is due next, at most
-//! [`crate::daemon::COARSE`]. It reads projections, so it needs no kick: an escalation is hours
-//! away, and an unknown outcome waits minutes for its first ask. Pinned by
+//! is due (CP-17), gives up each VM whose guest answered none of its questions, and waits for what is
+//! due next, at most [`crate::daemon::COARSE`]. Giving up only records that the attempt retires: the
+//! saga, which runs once recovery is through, stops and deletes its VM. An attempt this run did not
+//! adopt, as when recovery failed, refuses both; that is tried again and logged once ([`Refusals`]).
+//! It reads projections, so it needs no kick: an escalation is hours away, and an unknown outcome
+//! waits minutes for its first ask. Pinned by
 //! `tests::should_ask_for_one_listing_and_wait_for_what_is_due_when_an_effect_is_unknown` and
 //! `should_ask_when_the_operator_wants_a_listing`. A link that takes no ask holds a turn for the
 //! deadline of any directive's send, and never the stop: pinned by
@@ -17,6 +20,8 @@
 //! `tests::should_ask_ten_seconds_after_the_hold_began_when_the_loop_was_waiting`. The daemon's own
 //! loops are driven by `tests/daemon.rs::should_ask_a_held_host_when_its_data_plane_reports_nothing_more`.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use mayfly_control::delivery::SinkConfig;
@@ -27,10 +32,10 @@ use mayfly_control::projection::ProjectionStore;
 use mayfly_control::quarantine::Escalation;
 use mayfly_control::reconciler::Reconciler;
 use mayfly_control::store::{AggregateStore, Clock, Rng, StoreNotifier};
-use mayfly_control::unknown::{UnknownWatch, ask_again};
+use mayfly_control::unknown::{UnknownWatch, ask_again, give_up};
 use mayfly_control_domain::attempt::Reobserve;
 use mayfly_control_domain::operations::quarantine::{EscalateAfter, EscalationLevel};
-use mayfly_domain::{Epoch, HostId, Millis};
+use mayfly_domain::{AttemptId, Epoch, HostId, Millis};
 use mayfly_protocol::{Directive, DirectiveSink};
 use tokio::sync::Notify;
 use tokio::time::Instant;
@@ -69,6 +74,26 @@ pub struct Hold<'r> {
     pub began: &'r Notify,
 }
 
+/// The attempts whose read could not be asked again, or whose VM could not be given up, and why: each is
+/// tried again every few seconds, and logged when it begins or its cause changes. Pinned by
+/// `tests::should_name_a_refusal_once_when_it_is_met_at_every_turn`.
+#[derive(Debug, Default)]
+struct Refusals(Mutex<BTreeMap<AttemptId, &'static str>>);
+
+impl Refusals {
+    /// Notes that `attempt` was refused for `cause`; whether that is new.
+    fn begins(&self, attempt: AttemptId, cause: &'static str) -> bool {
+        let mut known = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        known.insert(attempt, cause) != Some(cause)
+    }
+
+    /// Forgets every attempt but `refused`, the ones this turn met.
+    fn keep(&self, refused: &BTreeSet<AttemptId>) {
+        let mut known = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        known.retain(|attempt, _| refused.contains(attempt));
+    }
+}
+
 /// The loop's parts, for one run.
 pub struct Attention<'r, J, C, R, N, D> {
     store: &'r AggregateStore<J, C, R, N>,
@@ -76,6 +101,7 @@ pub struct Attention<'r, J, C, R, N, D> {
     inventories: &'r Inventories,
     directives: D,
     unknown: UnknownWatch,
+    refusals: Refusals,
     hold: Hold<'r>,
     holds: HoldWatch,
     /// What the watch's monotonic time is counted from.
@@ -104,6 +130,7 @@ where
             inventories,
             directives,
             unknown: UnknownWatch::new(Reobserve::default()),
+            refusals: Refusals::default(),
             hold,
             holds: HoldWatch::default(),
             began: Instant::now(),
@@ -167,15 +194,37 @@ where
             }
         }
         let mut retry = None;
+        let mut refused = BTreeSet::new();
         for read in &effects.again {
             match ask_again(self.store, self.epoch, read).await {
-                Ok(()) => self.unknown.asked_again(read, now),
+                Ok(()) => {}
                 Err(cause) => {
-                    tracing::warn!(attempt_id = %read.attempt_id, cause, "read_not_asked_again");
+                    refused.insert(read.attempt_id);
+                    if self.refusals.begins(read.attempt_id, cause) {
+                        tracing::warn!(attempt_id = %read.attempt_id, cause, "read_not_asked_again");
+                    }
                     retry = Some(ASK_AGAIN_RETRY.get());
                 }
             }
         }
+        for read in &effects.spent {
+            match give_up(self.store, self.epoch, read).await {
+                Ok(true) => tracing::warn!(
+                    attempt_id = %read.attempt_id,
+                    questions = read.questions,
+                    "verification_given_up"
+                ),
+                Ok(false) => {}
+                Err(cause) => {
+                    refused.insert(read.attempt_id);
+                    if self.refusals.begins(read.attempt_id, cause) {
+                        tracing::warn!(attempt_id = %read.attempt_id, cause, "verification_not_given_up");
+                    }
+                    retry = Some(ASK_AGAIN_RETRY.get());
+                }
+            }
+        }
+        self.refusals.keep(&refused);
         let held = self.hold.holder.holds(self.inventories.host());
         let elapsed = u64::try_from(self.began.elapsed().as_millis()).unwrap_or(u64::MAX);
         let since_began = Millis::new(elapsed);
@@ -214,14 +263,20 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{Attention, COARSE, Hold, Holder};
+    use super::{Attention, COARSE, Hold, Holder, Refusals};
+    use crate::daemon::GUEST_DEADLINES;
+    use crate::details::STOP_GRACE;
     use crate::supervise::Shutdown;
+    use mayfly_control::breaker::BreakerPolicy;
+    use mayfly_control::inventories::Inventories;
+    use mayfly_control::saga::SagaConfig;
     use mayfly_control::store::{Outcome as Saved, SaveRequest};
-    use mayfly_control_domain::attempt::{Attempt, AttemptCommand, Outcome};
+    use mayfly_control_domain::attempt::{Attempt, AttemptCommand, Outcome, Phase, RetireReason};
     use mayfly_control_domain::{Actor, Command};
-    use mayfly_domain::{CommandId, Deadline, DirectiveId, HostId, Millis};
+    use mayfly_domain::{AttemptId, CommandId, Deadline, DirectiveId, HostId, Millis, Sample as _};
     use mayfly_protocol::{Directive, DirectiveKind, DirectiveSink, LinkError};
     use mayfly_testkit::attempts::instance;
+    use mayfly_testkit::failing::{FailingAttempts, attempt_stream, image};
     use mayfly_testkit::fleet::EPOCH;
     use mayfly_testkit::held::HeldAttempts;
     use mayfly_testkit_shared::poll::within;
@@ -332,7 +387,7 @@ mod tests {
             let _ = attention.turn(false, &mut cancel).await;
             let unsent = kit.attempt(1).pending;
             let asked = first.map(|p| p.directive_id).unwrap_or(unanswered);
-            let deadline = Deadline::after(kit.now(), Millis::new(60_000));
+            let deadline = Deadline::after(kit.now(), Millis::new(120_000));
             let actor = Actor::Automation { policy: "relay" };
             let body = AttemptCommand::RecordDirectiveSent {
                 directive_id: asked,
@@ -347,7 +402,7 @@ mod tests {
             kit.pass_time(Millis::new(100_000));
             let _ = attention.turn(false, &mut cancel).await;
             let early = kit.attempt(1).pending.map(|p| p.directive_id);
-            kit.pass_time(Millis::new(20_000));
+            kit.pass_time(Millis::new(30_000));
             let _ = attention.turn(false, &mut cancel).await;
             let later = kit.attempt(1).pending.map(|p| p.directive_id);
 
@@ -357,10 +412,107 @@ mod tests {
                 && p.outcome != Outcome::InFlight));
             assert_eq!(unsent, first);
             assert!(matches!(recorded, Ok(Saved::Accepted { .. })));
-            // unanswered again, it waits for the next instant (four minutes), and not only for
-            // its own deadline
+            // unanswered again, it is asked after its own time is over, not before
             assert_eq!(early, Some(asked));
             assert!(later.is_some_and(|id| id != asked));
+        });
+    }
+
+    #[test]
+    fn should_give_a_silent_guest_up_when_its_last_question_ran_out() {
+        block_on(async {
+            // given: three questions of a verification, none answered, and the last one's time over
+            let mut kit = HeldAttempts::new();
+            kit.appear(1);
+            kit.lose_the_answer(1);
+            for _ in 0..2 {
+                kit.ask_again_in_vain(1);
+            }
+            kit.pass_time(Millis::new(10_000));
+            let sent = Sent::default();
+            let attention = Attention::new(kit.store(), EPOCH, &kit.inventories, &sent, free());
+            let stop = Shutdown::new();
+            let mut cancel = stop.signal();
+
+            // when
+            let _ = attention.turn(false, &mut cancel).await;
+
+            // then
+            let after = kit.attempt(1);
+            assert_eq!(
+                (after.phase, after.retire_reason),
+                (Phase::Retiring, Some(RetireReason::StageFailed))
+            );
+            assert_eq!(after.pending, None);
+        });
+    }
+
+    #[test]
+    fn should_name_a_refusal_once_when_it_is_met_at_every_turn() {
+        // given
+        let refusals = Refusals::default();
+        let [one, two] = [1, 2].map(AttemptId::from_u128);
+
+        // when: met at two turns, for another cause at the third, not at the fourth, and once more
+        let first = [refusals.begins(one, "a"), refusals.begins(two, "a")];
+        refusals.keep(&[one, two].into());
+        let second = [refusals.begins(one, "a"), refusals.begins(two, "b")];
+        refusals.keep(&[two].into());
+        let later = [refusals.begins(one, "a"), refusals.begins(two, "b")];
+
+        // then
+        assert_eq!(first, [true, true]);
+        assert_eq!(second, [false, true]);
+        assert_eq!(later, [true, false]);
+    }
+
+    #[test]
+    fn should_trip_the_breaker_at_the_third_hung_guest_when_the_pool_runs_one_vm() {
+        block_on(async {
+            // given: the default breaker, and four minutes a round for the delete, the clone and the boot
+            const REST: Millis = Millis::new(4 * 60_000);
+            let mut w = FailingAttempts::new(3);
+            let inventories = Inventories::new(HostId::sample());
+            let sent = Sent::default();
+            let stop = Shutdown::new();
+            let mut cancel = stop.signal();
+            let saga = SagaConfig::default();
+            let verify = saga.timeouts.verify;
+            let export = GUEST_DEADLINES.diagnostics.as_millis();
+            let export = Millis::new(u64::try_from(export).unwrap_or(u64::MAX));
+
+            // when: one VM after the other, each guest silent from its first question to its stop
+            let mut tripped = Vec::new();
+            for n in 1..=3 {
+                w.boot(n, image(1));
+                let directive_id = w.ask_guest(n, verify);
+                w.clock.advance(verify);
+                w.clock.advance(saga.reply_grace);
+                w.attempt(n, AttemptCommand::RecordDirectiveTimeout { directive_id });
+                loop {
+                    let attention = Attention::new(&w.store, EPOCH, &inventories, &sent, free());
+                    let wait = attention.turn(false, &mut cancel).await.as_millis();
+                    let Some(pending) = w.state(n).pending else {
+                        break;
+                    };
+                    if !pending.sent {
+                        let _ = w.ask_guest(n, verify);
+                    }
+                    w.clock
+                        .advance(Millis::new(u64::try_from(wait).unwrap_or(u64::MAX)));
+                }
+                for event in w.stream(&attempt_stream(n)) {
+                    let policy = BreakerPolicy::new(&w.store, EPOCH);
+                    assert_eq!(w.deliver(&policy, &event), Ok(()));
+                }
+                tripped.push(w.breaker(&image(1)).tripped_at.is_some());
+                for past in [export, STOP_GRACE, REST] {
+                    w.clock.advance(past);
+                }
+            }
+
+            // then
+            assert_eq!(tripped, [false, false, true]);
         });
     }
 
