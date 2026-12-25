@@ -1388,7 +1388,11 @@ answer it breaks I10 (`aVerificationThatNeverBeganReadAsAnAnswerIsCaughtTest`). 
 (`askingALaunchAgainIsCaughtTest`: `i13NoDuplicateClones` and
 `i22JitMintedOnceAfterGrantAndVerification`). **Not modelled:** the pace and the deadline before which nothing is
 asked again, which `mayfly-control`'s `tests/store/unknown.rs` pins, and an answer to an earlier question, which
-the aggregate reads as stale. Apalache has not run on `askAgain` yet.
+the aggregate reads as stale. A VM seen stopped while its verification is unanswered retires the attempt, an
+observation as I10 asks (`seenStopped`, `stoppedVmListed`; `aStoppedVmEndsItsUnansweredVerificationTest`,
+`aStopSeenBeforeTheTimeoutIsReadFromTheNextListingTest`, `anotherVmIsNoStoppedVmTest`). **Not modelled** there: a
+listing read before the VM's start, which the data plane discards or sends first. Apalache has not run on
+`askAgain`, `replyNotBegun` or `stoppedVmListed` yet.
 
 After a busy answer the reconciler waits before it asks for another retirement (CP-12): the
 withdrawal starts the wait (`waits`), and `waitElapses`, the world's, or an end of the job ends it.

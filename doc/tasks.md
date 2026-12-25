@@ -3191,6 +3191,28 @@ need no rule for giving up. The 30 s are for reaching the data plane, reaping th
 **What it does not do for a verification:** a guest that hangs for good is asked for good, and its VM keeps its
 slot and counts for its job, which has one such VM and not the whole pool (17A's rule).
 **Open, the owner's:** to give a verification up after a budget (`stage_failed`, counted once by the breaker).
+**A VM seen stopped makes the question pointless** (a commit of its own, the reviewer's L4). A complete listing
+that shows our VM stopped while its verification is unanswered retires the attempt (`vm_stopped`): the guest of a
+stopped VM never answers. That is an observation, as I10 asks, and no giving up; how the verification ended stays
+unknown. A report of the stop from the data plane itself would do the same, but nothing sends one yet, so it takes
+the next complete listing (every 30 s). The VM is then deleted with the usual proof, re-observed right before. So
+`tart stop` on a VM that hangs, or a restart of the Mac, gives its slot back. Asked on instead, the stopped VM
+would answer "no agent" and be quarantined.
+- *A listing older than the VM's start* cannot say it: the data plane discards a listing that a start overlapped,
+  and one sent before it arrives before `vm_booted`. *Another VM under the name* quarantines, as before;
+- *in flight*, the stop is recorded only, and the next listing after the timeout is read again;
+- *started again by hand* right after: the attempt retires all the same, and the delete re-observes its VM;
+- *a suspended VM* should read as not running, and is then retired and deleted, as a prepared one already is.
+  Expected, not checked: what real Tart reports while a VM starts, stops or is suspended belongs to HW-01;
+- *a restart of the Mac* is tested as a restart of mayfly whose first listing shows the VM stopped, not on a Mac;
+- *an answer that comes late* is stale. An export needs none of this: its own answer comes, and nothing waits
+  for a stopped guest longer than the call.
+Pinned by `should_retire_when_the_vm_of_an_unanswered_verification_is_seen_stopped` (`tests/attempt/lifecycle.rs`)
+and `should_give_the_slot_back_when_the_stopped_vm_of_an_unanswered_verification_is_listed`
+(`tests/store/unknown.rs`), `should_retire_at_recovery_when_the_vm_of_a_verification_sent_before_the_crash_stopped`
+(`tests/store/recovery.rs`); model `stoppedVmListed` (`aStoppedVmEndsItsUnansweredVerificationTest`,
+`aStopSeenBeforeTheTimeoutIsReadFromTheNextListingTest`, `anotherVmIsNoStoppedVmTest`).
+
 **After the first release** a change like this ships as prepare, then activate: an older build reads a question
 asked again as one more try in flight, so after a downgrade the budget looks spent and the alert's age restarts.
 Before it, one commit is enough.

@@ -89,8 +89,12 @@ decision 5 names, GitHub's runner state is the one that settles what matters: on
 that it holds the runner no more, that answer, recorded as an observation, lets the attempt retire.
 It does not say how the launch ended, and nothing records it as failed or done. While GitHub answers
 busy, or does not answer, the launch stays `Unknown` and its slot held. The answer is trusted to
-mean that the removed runner's config starts no runner later, which HW-02 has yet to check. A
-verification or an export of diagnostics that nobody answers is not covered.
+mean that the removed runner's config starts no runner later, which HW-02 has yet to check. For a
+verification that nobody answers, the inventory is that observation when it shows the VM stopped: a
+complete listing that does retires the attempt, since the guest of a stopped VM never answers. It
+makes the question pointless and does not say how the verification ended. While the VM runs, the
+verification stays `Unknown` and its slot held. An export of diagnostics that nobody answers is asked
+again until it is answered or lost.
 
 ## Alternatives considered
 

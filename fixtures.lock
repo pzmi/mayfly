@@ -365,7 +365,7 @@ e399264ec6f201f0bd2a099a7018bc6757c8742c82231b7133ea3ac4048eaaff  crates/mayfly-
 88cee32d3e8cfd6480f6181a04c839b22f1e558c69b69092c88925c2ae10e581  crates/mayfly-control-domain/tests/fixtures/events/vm_vanished/v1.json
 6775f2bb652c1ee09430bcb1105d3df898212ee995efffe0e904fa9c9dde343e  crates/mayfly-control-domain/tests/fixtures/events/vm_vanished/v1.start-vm.json
 887158a7dd2a4a034744cef31cd283fb0fe91036d4c49627ec24e8563e20e56b  crates/mayfly-control-domain/tests/fixtures/events/vm_vanished/v1.stop-vm.json
-17f06b0eb2ab17f9b7275f1544ea553b6f4ea5a84d069101ff1762b498a51909  crates/mayfly-control-domain/tests/fixtures/matrix/attempt.txt
+86dd8258cfd0cb1bf579ccd48ecd6781a7b3d74db337c41552f7daf7e621f51c  crates/mayfly-control-domain/tests/fixtures/matrix/attempt.txt
 0a9ee819d61ec499896b50782d9cfb425db7d6cf395ecdb19955d6f2b18854d0  crates/mayfly-control-domain/tests/fixtures/matrix/host.txt
 22ffede7a9cf36f177ce7b0d575f7d8ba820fc609fecd28bb651c0b9b58b9676  crates/mayfly-control-domain/tests/fixtures/matrix/hostrun.txt
 c4dd908ed4c8c574ac7e5cc182d3ddaae01331e85f3f315d674e177d5fae8310  crates/mayfly-control-domain/tests/fixtures/matrix/mode.txt

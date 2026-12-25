@@ -1436,6 +1436,50 @@ fn should_keep_an_unanswered_verification_unknown_when_a_later_one_never_began()
 }
 
 #[test]
+fn should_retire_when_the_vm_of_an_unanswered_verification_is_seen_stopped() {
+    // given: a verification in flight whose VM stops, then unanswered; one unanswered; and one asked again
+    let mut path = then(verifying(), [issue(3)]);
+    path.push(saga(sent(3, 60_000)));
+    let stopped = || saga(observe(Fact::VmObservedStopped));
+    let go = |state: &AttemptState, step| apply(state, step).unwrap_or_else(|r| panic!("{r:?}"));
+    let (in_flight, _) = reach(&path);
+    let (recorded, _) = go(&in_flight, stopped());
+    let (seen_before, _) = go(&recorded, timeout_at(60_000, 3));
+    let (unanswered, _) = go(&in_flight, timeout_at(60_000, 3));
+    let (asked, _) = go(&unanswered, ask_again_at(1, 60_000, 3, 4));
+
+    // when
+    let retired = [&seen_before, &unanswered, &asked].map(|state| go(state, stopped()));
+    let late = apply(
+        &retired[1].0,
+        saga(observe(Fact::GuestVerified {
+            directive_id: directive(3),
+            facts: facts(),
+        })),
+    );
+
+    // then: in flight it is only recorded; unanswered, the attempt retires and its VM is deleted, with
+    // its proof and without a stop; an answer that still comes changes nothing
+    assert_eq!(recorded.phase, Phase::Verifying);
+    assert!(recorded.pending.is_some() && !recorded.vm_running);
+    for (state, events) in &retired {
+        assert!(matches!(
+            events.as_slice(),
+            [
+                AttemptEvent::VmObservedStopped(..),
+                AttemptEvent::AttemptRetired(retired)
+            ] if retired.reason == RetireReason::VmStopped
+        ));
+        assert_eq!(state.pending, None);
+        assert!(matches!(
+            next_step(state),
+            SagaStep::Issue(DirectiveKind::DeleteVm { .. })
+        ));
+    }
+    assert!(late.is_ok_and(|(state, _)| state == retired[1].0));
+}
+
+#[test]
 fn should_refuse_to_ask_again_when_it_is_no_read_or_its_answer_may_still_come() {
     // given
     let (in_flight, _) = reach(&then(verifying(), [issue(3), sent(3, 60_000)]));

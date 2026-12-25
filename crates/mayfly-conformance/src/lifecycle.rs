@@ -851,7 +851,8 @@ impl<A: AttemptLike> crate::replay::Driver for LifecycleDriver<A> {
                 self.observation(Fact::VmAbsent)?;
             }
             "getFailed" => self.listing_incomplete()?,
-            "vmObservedStopped" => {
+            // `stoppedVmListed`: the inbox reads the same fact from a complete listing (CP-17)
+            "vmObservedStopped" | "stoppedVmListed" => {
                 self.observation(Fact::VmObservedStopped)?;
             }
             "runnerExited" => {

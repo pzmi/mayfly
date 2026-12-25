@@ -109,6 +109,7 @@ use std::sync::{Mutex, PoisonError};
 use mayfly_control_domain::attempt::{
     Attempt, AttemptCommand, AttemptState, DiagnosticsLoss, Fact, GuestFacts, GuestOs,
     GuestRejection, Observation as AttemptObservation, Phase, RefusalReason,
+    verification_unanswered,
 };
 use mayfly_control_domain::capacity::ReportedCapacity;
 use mayfly_control_domain::host::{Host, HostCommand};
@@ -742,7 +743,9 @@ async fn read_attempts<J: Journal, C: Clock, R: Rng, N: StoreNotifier>(
 /// What a complete listing says of `state`'s VM, in order: `VmPresent` when it lists the exact
 /// name with a readable instance id (resolving an `Unknown` effect, U1), then
 /// `VmObservedStopped` when the listing shows stopped a VM the attempt records running with no
-/// directive pending (stopped not by us: a serving attempt retires); `VmAbsent` when it does
+/// directive pending (stopped not by us: a serving attempt retires), or the VM of a verification
+/// nobody answered, its stop recorded before or not (CP-17; the listing overlaps no start: the data
+/// plane discards one that does); `VmAbsent` when it does
 /// not list the name; nothing for an attempt with no VM name or a closed stream, or a listed VM
 /// whose instance id is unread. Each fact is its own unit, keyed `<observation>/<attempt>/<n>`.
 #[must_use]
@@ -763,8 +766,8 @@ pub fn inventory_facts(state: &AttemptState, vms: &[VmObservation]) -> Vec<Fact>
                     running: vm.running,
                 }];
                 if !vm.running
-                    && state.vm_running
-                    && state.pending.is_none()
+                    && ((state.vm_running && state.pending.is_none())
+                        || verification_unanswered(state))
                     && state.instance_id.as_ref() == Some(instance_id)
                 {
                     facts.push(Fact::VmObservedStopped);

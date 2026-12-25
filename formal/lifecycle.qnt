@@ -901,19 +901,35 @@ module lifecycle {
       if (removed) { ...w, exists: false, instance: NONE, running: false } else w, g),
   }
 
-  /// The provider reports the VM stopped, not by our directive (`VmObservedStopped`): a
-  /// serving attempt is retired; with a directive pending, the fact is only recorded.
-  action vmObservedStopped = {
-    val x = { ...a, vmRunning: false }
-    val result =
-      if (idle(a) and Set(VERIFYING, PREPARED, ACTIVATING, LISTENING, BUSY).contains(a.phase))
-        retire(x)
-      else x
-    all {
-      w.running,
-      not(terminal(a)),
-      commitWorld("observation", result, { ...w, running: false }, g),
-    }
+  /// A verification that nobody answered (CP-17).
+  pure def verificationUnanswered(x: Attempt): bool = x.pending == VERIFY_GUEST and x.unknown
+
+  /// What the attempt makes of its VM seen stopped, not by our directive (`VmObservedStopped`): a
+  /// serving attempt is retired, and so is one whose verification nobody answered, as the guest of a
+  /// stopped VM never will: the observation makes the question pointless. With any other directive
+  /// pending, or an answer that may still come, the fact is only recorded.
+  pure def seenStopped(x: Attempt): Attempt =
+    val stopped = { ...x, vmRunning: false }
+    if ((idle(x) or verificationUnanswered(x))
+      and Set(VERIFYING, PREPARED, ACTIVATING, LISTENING, BUSY).contains(x.phase))
+      retire(stopped)
+    else stopped
+
+  /// The VM stops, not by our directive, and the provider reports it.
+  action vmObservedStopped = all {
+    w.running,
+    not(terminal(a)),
+    commitWorld("observation", seenStopped(a), { ...w, running: false }, g),
+  }
+
+  /// A complete listing shows our VM stopped while its verification is unanswered: it stopped before the
+  /// outcome was unknown, so its stop was only recorded then, or no report of it came.
+  action stoppedVmListed = all {
+    verificationUnanswered(a),
+    w.exists,
+    w.instance == a.instance,
+    not(w.running),
+    commit("observation", seenStopped(a), g),
   }
 
   /// `RunnerExited{code}`: the runner process ended. An exit under an unanswered launch settles it:
@@ -1166,6 +1182,7 @@ module lifecycle {
     vmVanishedBeforeGet,
     getFailed,
     vmObservedStopped,
+    stoppedVmListed,
     runnerExited,
     vmReplacedOrRemoved,
     beginActivation,
@@ -1204,6 +1221,7 @@ module lifecycle {
     inventoryPresent,
     inventoryAbsent,
     vmObservedStopped,
+    stoppedVmListed,
     runnerExited,
     beginActivation,
     recordJitHandle,
@@ -2084,6 +2102,28 @@ module lifecycle {
       .expect(a.phase == RETIRING and allInvariants)
   }
 
+  // CP-17: someone stops the VM of a guest that hangs: the attempt retires, whether the stop is seen
+  // while the outcome is unknown, asked again or not, or a listing shows it later; no stop is issued, and
+  // the VM is deleted with its proof
+  run aStoppedVmEndsItsUnansweredVerificationTest = {
+    toVerification.then(relaySend).then(directiveTimeoutWith(1, false)).then(askAgain).then(adopt)
+      .then(vmObservedStopped)
+      .expect(and { a.phase == RETIRING, idle(a), nextDirective(a) == DELETE_VM, allInvariants })
+  }
+  run aStopSeenBeforeTheTimeoutIsReadFromTheNextListingTest = {
+    toVerification.then(relaySend).then(vmObservedStopped)
+      .expect(a.phase == VERIFYING and not(a.vmRunning) and not(idle(a)))
+      .then(directiveTimeoutWith(1, false)).then(stoppedVmListed)
+      .expect(and { a.phase == RETIRING, idle(a), nextDirective(a) == DELETE_VM, allInvariants })
+  }
+
+  // another VM under its name is no such observation: it is quarantined, never deleted
+  run anotherVmIsNoStoppedVmTest = {
+    toVerification.then(relaySend).then(directiveTimeoutWith(1, false))
+      .then(vmReplacedOrRemovedWith(2, false)).expect(w.instance != a.instance)
+      .then(inventoryPresent).expect(a.phase == QUARANTINED and allInvariants)
+  }
+
   // negative control: read as an answer, "not begun" would end what nobody answered, and give up its VM
   run aVerificationThatNeverBeganReadAsAnAnswerIsCaughtTest = {
     toVerification.then(relaySend).then(directiveTimeoutWith(1, false)).then(replyNotBegunOf(true))
@@ -2725,6 +2765,12 @@ module lifecycle_traces {
     ISSUE, OK, ISSUE, OK, ISSUE, SENT, timedOut(false), s("askAgain"), s("adopt"), SENT,
     s("replyNotBegun"), s("askAgain"), SENT, OK,
   ]
+  /// CP-17: a VM that stopped while its verification was in flight retires once that is unanswered and a
+  /// listing shows the VM stopped; it is deleted without a stop.
+  pure val STOPPED_VM_LISTED = [
+    ISSUE, OK, ISSUE, OK, ISSUE, SENT, s("vmObservedStopped"), timedOut(false), s("stoppedVmListed"),
+    ISSUE, OK, s("close"),
+  ]
   /// CP-17: an export cut off by a restart is asked again; refused, it lets the stop go on.
   pure val EXPORT_ASKED_AGAIN = [
     ISSUE, OK, ISSUE, OK, ISSUE, OK, s("requestRetirement"), ISSUE, SENT, s("adopt"),
@@ -2846,6 +2892,7 @@ module lifecycle_traces {
       all { x.kind == "vmVanishedBeforeGet", L::vmVanishedBeforeGet },
       all { x.kind == "getFailed", L::getFailedWith(removed) },
       all { x.kind == "vmObservedStopped", L::vmObservedStopped },
+      all { x.kind == "stoppedVmListed", L::stoppedVmListed },
       all { x.kind == "runnerExited", L::runnerExited },
       all { x.kind == "vmReplacedOrRemoved", L::vmReplacedOrRemovedWith(other, removed) },
       all { x.kind == "beginActivation", L::beginActivation },
@@ -2902,6 +2949,7 @@ module lifecycle_traces {
   action exitSettlesAnUnansweredLaunch = script(EXIT_SETTLES_AN_UNANSWERED_LAUNCH)
   action verificationAskedAgain = script(VERIFICATION_ASKED_AGAIN)
   action exportAskedAgain = script(EXPORT_ASKED_AGAIN)
+  action stoppedVmListedRetires = script(STOPPED_VM_LISTED)
   action cloneAnsweredAfterRemoval = script(CLONE_ANSWERED_AFTER_REMOVAL)
   action requarantineAfterResolution = script(REQUARANTINE_AFTER_RESOLUTION)
   action retirementInBackoffWaitsForDeregistration =

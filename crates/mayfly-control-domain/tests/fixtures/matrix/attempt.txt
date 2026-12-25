@@ -439,7 +439,7 @@ verifying/unknown x vm_stopped -> refused observation_mismatch
 verifying/unknown x vm_deleted -> refused observation_mismatch
 verifying/unknown x runner_exited -> refused observation_mismatch
 verifying/unknown x runner_removed -> refused observation_mismatch
-verifying/unknown x vm_observed_stopped -> accepted vm_observed_stopped/v1
+verifying/unknown x vm_observed_stopped -> accepted vm_observed_stopped/v1 attempt_retired/v1
 verifying/unknown x vm_present -> accepted, no event
 verifying/unknown x vm_present_replaced -> accepted attempt_quarantined/v1
 verifying/unknown x vm_absent -> accepted vm_vanished/v1
@@ -603,7 +603,7 @@ activating/unknown x vm_stopped -> refused observation_mismatch
 activating/unknown x vm_deleted -> refused observation_mismatch
 activating/unknown x runner_exited -> refused observation_mismatch
 activating/unknown x runner_removed -> refused observation_mismatch
-activating/unknown x vm_observed_stopped -> accepted vm_observed_stopped/v1
+activating/unknown x vm_observed_stopped -> accepted vm_observed_stopped/v1 attempt_retired/v1
 activating/unknown x vm_present -> accepted, no event
 activating/unknown x vm_present_replaced -> accepted attempt_quarantined/v1
 activating/unknown x vm_absent -> accepted vm_vanished/v1

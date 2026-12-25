@@ -1653,8 +1653,21 @@ fn decide_runner_exited(state: &AttemptState, code: i32) -> Decision {
     }
 }
 
+/// Whether a verification is pending that nobody answered (CP-17).
+#[must_use]
+pub fn verification_unanswered(state: &AttemptState) -> bool {
+    state
+        .pending
+        .is_some_and(|p| p.tag == DirectiveTag::VerifyGuest && p.outcome != Outcome::InFlight)
+}
+
 /// The VM stopped without our directive: a serving attempt is retired; with a directive
-/// pending, the fact is only recorded and the answer decides.
+/// pending, the fact is only recorded and the answer decides. An unanswered verification waits for
+/// none: the guest of a stopped VM never answers, so the observation makes the question pointless and the
+/// attempt retires (I10), which gives the slot back when someone stops a VM that hangs. How the
+/// verification ended stays unknown, and an answer that comes later is stale. Today the fact comes only
+/// from a complete listing: nothing in the data plane reports a stop by itself yet. Pinned by
+/// `tests/attempt/lifecycle.rs::should_retire_when_the_vm_of_an_unanswered_verification_is_seen_stopped`.
 fn decide_vm_observed_stopped(state: &AttemptState) -> Decision {
     let stopped = AttemptEvent::VmObservedStopped(VmObservedStopped {});
     let retire = |reason| {
@@ -1663,7 +1676,7 @@ fn decide_vm_observed_stopped(state: &AttemptState) -> Decision {
             AttemptEvent::AttemptRetired(AttemptRetired { reason }),
         ])
     };
-    if state.pending.is_some() {
+    if state.pending.is_some() && !verification_unanswered(state) {
         return match state.phase {
             Phase::Deleted | Phase::Lost => Ok(Vec::new()),
             Phase::NotStarted => Err(AttemptRejection::NotStarted),

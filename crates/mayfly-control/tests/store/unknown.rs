@@ -3,7 +3,10 @@
 
 use mayfly_control::unknown::{UnknownWatch, Watched, ask_again, limited};
 use mayfly_control::{projection::views::PendingEffectRow, queries};
-use mayfly_control_domain::attempt::{AttemptCommand, Outcome, Phase, QuarantineReason, Reobserve};
+use mayfly_control_domain::attempt::{
+    AttemptCommand, DirectiveKind, DirectiveTag, Fact, Outcome, Phase, QuarantineReason, Reobserve,
+    RetireReason,
+};
 use mayfly_domain::{AttemptId, Deadline, DirectiveId, Millis};
 use mayfly_testkit::block_on;
 use mayfly_testkit::failing::attempt_stream;
@@ -149,6 +152,58 @@ fn should_name_a_read_until_it_was_asked_again_when_a_pass_could_not() {
         .filter(|e| e.kind.event_type.as_str() == "directive_issued")
         .count();
     assert_eq!(issued, 4);
+}
+
+#[test]
+fn should_give_the_slot_back_when_the_stopped_vm_of_an_unanswered_verification_is_listed() {
+    // given: two guests that hang, their VMs stopped by hand: of the first nothing was reported, of the
+    // second it was while its answer could still come
+    let mut kit = HeldAttempts::new();
+    kit.appear(1);
+    kit.lose_the_answer(1);
+    kit.appear(2);
+    let (directive_id, deadline) = (DirectiveId::from_u128(0xF2), Deadline::at(kit.now()));
+    for body in [
+        AttemptCommand::IssueNext {
+            directive_id,
+            deadline,
+        },
+        AttemptCommand::RecordDirectiveSent {
+            directive_id,
+            deadline,
+        },
+    ] {
+        kit.world.attempt(2, body);
+    }
+    kit.world.observe(2, Fact::VmObservedStopped);
+    kit.world
+        .attempt(2, AttemptCommand::RecordDirectiveTimeout { directive_id });
+    kit.halt(1);
+    let watch = UnknownWatch::new(Reobserve::default());
+
+    // when: an incomplete listing, then a complete one; what is left is worked off
+    kit.list(None, false);
+    let after_none = [1, 2].map(|n| kit.attempt(n).phase);
+    kit.list(None, true);
+    let retired = [1, 2].map(|n| (kit.attempt(n).phase, kit.attempt(n).retire_reason));
+    let due = pass(&kit, &watch);
+    let done = [1, 2].map(|n| {
+        kit.work_off(n)
+            .iter()
+            .map(DirectiveKind::tag)
+            .collect::<Vec<_>>()
+    });
+
+    // then: an observation retired them, no longer asked about, and the VMs are deleted, not
+    // quarantined
+    assert_eq!(after_none, [Phase::Verifying; 2]);
+    assert_eq!(
+        retired,
+        [(Phase::Retiring, Some(RetireReason::VmStopped)); 2]
+    );
+    assert_eq!(due.again, []);
+    assert_eq!(done, [[DirectiveTag::DeleteVm], [DirectiveTag::DeleteVm]]);
+    assert!(![1, 2].into_iter().any(|n| kit.has_vm(n)));
 }
 
 #[test]

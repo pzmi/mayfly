@@ -1074,6 +1074,31 @@ fn should_stop_again_at_recovery_when_a_stop_sent_before_the_crash_left_the_vm_r
 }
 
 #[test]
+fn should_retire_at_recovery_when_the_vm_of_a_verification_sent_before_the_crash_stopped() {
+    // given: a verification sent and unanswered when the run died; the Mac restarted with it, so the
+    // first listing shows its VM stopped
+    let mut p = path::verifying(1);
+    p.push(path::issue(1, 3));
+
+    // when it recovers
+    let (kit, recovered) = sent_before_the_crash(p, 3, vec![listed(1, instance(), false)]);
+
+    // then: retired at once, and its VM deleted next with its proof; nothing is left to ask
+    assert_eq!(
+        decision(&recovered),
+        Decision::Retire(RetireReason::VmStopped)
+    );
+    let state = kit.state(1);
+    assert_eq!(state.phase, Phase::Retiring);
+    assert_eq!(state.retire_reason, Some(RetireReason::VmStopped));
+    assert!(matches!(
+        next_step(&state),
+        SagaStep::Issue(DirectiveKind::DeleteVm { .. })
+    ));
+    assert_eq!(unknown_effects(&kit), 0, "nothing left unknown");
+}
+
+#[test]
 fn should_send_a_held_directive_under_the_new_epoch_when_its_attempt_is_adopted() {
     // given: a clone issued and never recorded sent when the run died (the relay held it)
     let kit = kit();

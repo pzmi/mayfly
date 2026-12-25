@@ -55,6 +55,7 @@ pub struct HeldAttempts {
     pub inventories: Inventories,
     /// The VMs the provider has.
     present: BTreeSet<u128>,
+    halted: BTreeSet<u128>,
     /// The last ask, while no listing answered it.
     waiting: Option<Directive>,
     observations: u128,
@@ -102,6 +103,7 @@ impl HeldAttempts {
             world,
             inventories: Inventories::new(host),
             present: BTreeSet::new(),
+            halted: BTreeSet::new(),
             waiting: None,
             observations: 0,
         }
@@ -205,6 +207,12 @@ impl HeldAttempts {
         self.present.remove(&n);
     }
 
+    /// Someone stops the VM of attempt `n`, and no report of it comes: every later listing shows it
+    /// stopped.
+    pub fn halt(&mut self, n: u128) {
+        self.halted.insert(n);
+    }
+
     /// Whether the provider has the VM of attempt `n`.
     #[must_use]
     pub fn has_vm(&self, n: u128) -> bool {
@@ -268,7 +276,7 @@ impl HeldAttempts {
             VmObservation {
                 name: name.unwrap_or_default(),
                 instance_id: Some(ProviderInstanceId::sample()),
-                running: state.vm_running,
+                running: state.vm_running && !self.halted.contains(n),
                 guest: None,
                 memory_bytes: None,
                 disk_bytes: None,
