@@ -39,6 +39,6 @@ pub use observation::{
 };
 pub use version::{
     CURRENT, GUEST_IDENTITY, IMAGE_LISTING, LAUNCH_CONFIG, LAUNCH_CONFIG_ABSENT,
-    MEASURED_BASE_DISK, ProtocolVersion, SUPPORTED, UNKNOWN_FACTS, VersionRefusal, admit_frame,
-    handshake_version, negotiate,
+    MEASURED_BASE_DISK, NOT_BEGUN, ProtocolVersion, SUPPORTED, UNKNOWN_FACTS, VersionRefusal,
+    admit_frame, handshake_version, negotiate,
 };

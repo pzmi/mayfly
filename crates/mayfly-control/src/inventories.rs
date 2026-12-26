@@ -138,6 +138,7 @@ impl Inventories {
         Directive {
             directive_id,
             epoch,
+            issued_in: None,
             attempt: None,
             deadline: Deadline::after(now, INVENTORY_DEADLINE),
             kind: DirectiveKind::ReportInventory,

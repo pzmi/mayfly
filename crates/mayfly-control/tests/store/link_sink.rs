@@ -17,18 +17,18 @@ use mayfly_control::journal::Journal;
 use mayfly_control::recovery::Recovery;
 use mayfly_control::saga::{AttemptSaga, DirectiveTimeouts, SagaConfig};
 use mayfly_control::sessions::{HostSession, HostSessions};
-use mayfly_control::store::Clock as _;
-use mayfly_control::store::decode_event;
+use mayfly_control::store::{Clock as _, Outcome, SaveRequest, decode_event};
 use mayfly_control_domain::attempt::{
-    AttemptEvent, DirectiveKind as Decided, Fact, OwnershipProof,
+    Attempt, AttemptCommand, AttemptEvent, DirectiveKind as Decided, Fact, OwnershipProof,
 };
 use mayfly_control_domain::operations::recovery::GithubView;
+use mayfly_control_domain::{Actor, Command};
 use mayfly_domain::{
-    AttemptId, Deadline, DirectiveId, Epoch, Generation, HostId, Millis, ProviderInstanceId,
-    Sample, SecretHandleId,
+    AttemptId, CommandId, Deadline, DirectiveId, Epoch, EventId, Generation, HostId, Millis,
+    ProviderInstanceId, Sample, SecretHandleId,
 };
 use mayfly_protocol::{AttemptRef, Directive, DirectiveKind, LinkError, Mode};
-use mayfly_testkit::attempts::{FixedDetails, observe, save};
+use mayfly_testkit::attempts::{FixedDetails, instance, observe, save};
 use mayfly_testkit::block_on;
 use mayfly_testkit::clock::{FakeClock, SeededRng};
 use mayfly_testkit::delivery::MemoryLedger;
@@ -145,7 +145,7 @@ fn should_stamp_the_session_epoch_when_a_pending_directive_is_sent() {
     assert_eq!(sent.len(), 2);
     assert_eq!(sent[0], sent[1]);
     assert_eq!(sent[0].directive_id, DirectiveId::from_u128(0xd1));
-    assert_eq!(sent[0].epoch, EPOCH);
+    assert_eq!((sent[0].epoch, sent[0].issued_in), (EPOCH, Some(EPOCH)));
     assert_eq!(
         sent[0].attempt,
         Some(AttemptRef {
@@ -460,6 +460,50 @@ fn should_hold_create_and_destroy_kinds_when_the_session_is_in_safe_mode() {
         ]
     );
     assert_eq!(sink.stats().held, 1);
+}
+
+/// CP-35: an earlier session may have begun it, so no data plane may say that it did not.
+#[test]
+fn should_not_say_where_a_directive_was_issued_when_the_attempt_was_adopted_since() {
+    // given: a clone issued under epoch 1; the next run, epoch 2, adopted the attempt
+    let h = harness();
+    h.start(1);
+    issue(&h, 1, 0xd1);
+    let next = Epoch::new(2);
+    let adopt = Command::new(
+        CommandId::from_u128(0xAD),
+        h.clock.now(),
+        next,
+        Actor::Startup,
+        AttemptCommand::Adopt {
+            inventory_ref: EventId::from_u128(3),
+        },
+    );
+    let attempt = instance(1);
+    let adopted = block_on(
+        h.store
+            .execute::<Attempt>(SaveRequest::new(&attempt, adopt)),
+    );
+    assert!(
+        matches!(adopted, Ok(Outcome::Accepted { .. })),
+        "{adopted:?}"
+    );
+    let sessions = HostSessions::new();
+    let session = HostSession {
+        epoch: next,
+        mode: Mode::Normal,
+    };
+    sessions.open(HostId::sample(), session);
+    let link = Link::default();
+    let sink = sink(&h, &link, &sessions);
+
+    // when: the new session sends it
+    let sent = block_on(sink.send(relayed(&h, 1).remove(0)));
+
+    // then
+    assert_eq!(sent, Ok(()));
+    let frames: Vec<_> = link.sent().iter().map(|d| (d.epoch, d.issued_in)).collect();
+    assert_eq!(frames, [(next, None)]);
 }
 
 #[test]

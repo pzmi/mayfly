@@ -393,6 +393,7 @@ where
         let frame = Directive {
             directive_id: directive.directive_id,
             epoch: session.epoch,
+            issued_in: (!pending.older).then_some(session.epoch),
             attempt: Some(AttemptRef {
                 attempt_id: identity.attempt_id,
                 generation: identity.generation,

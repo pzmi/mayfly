@@ -1406,6 +1406,17 @@ impl TartFolders {
         self.homes.folders()
     }
 
+    /// Whether this run uses more than one.
+    pub(crate) fn several(&self) -> bool {
+        self.homes.count() > 1
+    }
+
+    /// Those the last look could not read; empty when this run uses one folder only.
+    pub(crate) fn unread(&self) -> Vec<PathBuf> {
+        let unread = self.homes.report().unread;
+        unread.into_iter().map(|(folder, _)| folder).collect()
+    }
+
     /// What is wrong with them; `started` says that the run finished starting.
     pub(crate) fn problems(&self, started: bool) -> Vec<crate::operator::wire::TartFolderProblem> {
         crate::tart_folders::problems(
@@ -1843,6 +1854,10 @@ struct Daemon<'a> {
     unnoted: Unnoted,
     /// What `status` says of a journal below the floor, naming this host's folders.
     below_floor: String,
+    /// The configured Tart folder, where new VMs are made.
+    tart_home: PathBuf,
+    /// The Tart folders of the data plane in this process; `None` under `--role control`.
+    folders: Option<&'a TartFolders>,
     /// The GitHub client, the scale-set directory, the reaper's desk and the listeners' leases,
     /// kept across runs (RT-07).
     github: GithubSide,
@@ -2119,6 +2134,8 @@ async fn run_control_plane(
         cleanup: watch::channel(false).0,
         unnoted,
         below_floor: below_floor(state_dir, &loaded.places.tart_home),
+        tart_home: loaded.places.tart_home.clone(),
+        folders: folders.as_ref(),
         github: GithubSide::new(github),
         job_end: seams.job_end,
         unsaved: seams.unsaved.clone(),
@@ -2139,6 +2156,7 @@ async fn run_control_plane(
         cleanup: &daemon.cleanup,
         unnoted: &daemon.unnoted.why,
         below_floor: &daemon.below_floor,
+        tart_home: &daemon.tart_home,
         follow: &daemon.notifier.follow,
         operators: Operators::this_user(),
         reaper: &daemon.github.reaper,
@@ -2311,6 +2329,7 @@ impl Daemon<'_> {
                 &epoch.get().to_be_bytes(),
             ])),
             epoch,
+            issued_in: None,
             attempt: None,
             deadline: Deadline::after(self.store.clock().now(), INVENTORY_DEADLINE),
             kind: DirectiveKind::ReportInventory,
@@ -2774,7 +2793,9 @@ impl Daemon<'_> {
             holder: &reconciler,
             began: &hold_began,
         };
-        let attention = Attention::new(&self.store, epoch, &self.inventories, asks, hold);
+        let seen = || crate::tart_folders::folders(&self.tart_home, self.folders);
+        let attention =
+            Attention::new(&self.store, epoch, &self.inventories, asks, hold).in_folders(&seen);
         reconciler.set_safe_mode(mode == Mode::Safe);
         reconciler.set_closed(self.unnoted.held());
         manager.set_safe_mode(mode == Mode::Safe);

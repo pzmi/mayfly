@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 
 use mayfly_data::redaction::JIT_VARIABLE;
 
-use crate::guest::{MemoryGuests, MemorySecrets, UncheckedLockTransport};
+use crate::guest::{FolderBlindTransport, MemoryGuests, MemorySecrets, UncheckedLockTransport};
 use crate::provider_contract::{CASE_BOUND, CHILD_ALLOWLIST, vm};
 
 /// The JIT config every case delivers: distinctive, so a leak is found by a substring search.
@@ -70,6 +70,12 @@ pub trait GuestWorld {
 
     /// VM `n`'s guest has no guest agent.
     fn without_agent(&self, n: u32);
+
+    /// The folder the VMs are in cannot be read, as when its disk leaves, until [`GuestWorld::disk_back`].
+    fn disk_away(&self);
+
+    /// The folder reads again.
+    fn disk_back(&self);
 
     /// VM `n`'s runner exits with `code` once launched.
     fn runner_exits(&self, n: u32, code: i32);
@@ -142,11 +148,15 @@ pub enum GuestCase {
     /// GT-14: a config held for another VM is not delivered: the launch is `ConfigAbsent` and the
     /// config discarded (ADR 0082).
     ConfigBoundToItsVm,
+    /// GT-15: a verification while the VM's folder cannot be read is `Unseen` and asks nothing, so it
+    /// counts against no guest; a launch then delivers nothing and is never `Unseen`, since it gives no
+    /// try back (CP-35).
+    UnreadFolderUnseen,
 }
 
 impl GuestCase {
     /// Every case, in id order.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::VerifyOwnGuest,
         Self::VerifyRejectsWrongGuest,
         Self::VerifyNeedsAgent,
@@ -161,6 +171,7 @@ impl GuestCase {
         Self::LaunchMisroutedRefused,
         Self::FailureAfterConfigAmbiguous,
         Self::ConfigBoundToItsVm,
+        Self::UnreadFolderUnseen,
     ];
 
     /// The case's id, `GT-01` …
@@ -181,6 +192,7 @@ impl GuestCase {
             Self::LaunchMisroutedRefused => "GT-12",
             Self::FailureAfterConfigAmbiguous => "GT-13",
             Self::ConfigBoundToItsVm => "GT-14",
+            Self::UnreadFolderUnseen => "GT-15",
         }
     }
 }
@@ -286,6 +298,7 @@ async fn run_case<W: GuestWorld>(w: &mut W, case: GuestCase) -> Check {
         GuestCase::LaunchMisroutedRefused => launch_misrouted_refused(w).await,
         GuestCase::FailureAfterConfigAmbiguous => failure_after_config_ambiguous(w).await,
         GuestCase::ConfigBoundToItsVm => config_bound_to_its_vm(w).await,
+        GuestCase::UnreadFolderUnseen => unread_folder_unseen(w).await,
     }
 }
 
@@ -383,6 +396,27 @@ async fn identity_refused<W: GuestWorld>(w: &mut W, break_identity: impl Fn(&W))
     break_identity(w);
     let got = w.transport().launch(&vm(1), &id, handle()).await;
     expect("a launch", &got, &Ok(LaunchAnswer::IdentityRefused))?;
+    expect("deliveries", &w.delivered(1), &Vec::new())
+}
+
+async fn unread_folder_unseen<W: GuestWorld>(w: &mut W) -> Check {
+    let id = w.boot(1).await?;
+    w.hold(handle(), 1, CANARY);
+    w.disk_away();
+    let asked = w.transport().verify(&vm(1), nonce()).await;
+    let launched = w.transport().launch(&vm(1), &id, handle()).await;
+    w.disk_back();
+    expect(
+        "a check with the folder away",
+        &asked,
+        &Err(VmError::Unseen),
+    )?;
+    if !matches!(
+        launched,
+        Err(VmError::Definite) | Ok(LaunchAnswer::IdentityRefused)
+    ) {
+        return Err(format!("a launch with the folder away: got {launched:?}"));
+    }
     expect("deliveries", &w.delivered(1), &Vec::new())
 }
 
@@ -595,6 +629,14 @@ impl MemoryGuestWorld<UncheckedLockTransport> {
     }
 }
 
+impl MemoryGuestWorld<FolderBlindTransport> {
+    /// The broken transport that takes an unread folder for an answer.
+    #[must_use]
+    pub fn folder_blind() -> Self {
+        Self::over(|guests| FolderBlindTransport(guests.reopened()))
+    }
+}
+
 impl<T: GuestTransport> MemoryGuestWorld<T> {
     fn over(build: fn(&MemoryGuests) -> T) -> Self {
         let secrets = MemorySecrets::default();
@@ -661,6 +703,14 @@ impl<T: GuestTransport> GuestWorld for MemoryGuestWorld<T> {
 
     fn without_agent(&self, n: u32) {
         self.guests.without_agent(&vm_of(n));
+    }
+
+    fn disk_away(&self) {
+        self.guests.unread(true);
+    }
+
+    fn disk_back(&self) {
+        self.guests.unread(false);
     }
 
     fn runner_exits(&self, n: u32, code: i32) {

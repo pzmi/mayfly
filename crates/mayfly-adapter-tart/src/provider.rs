@@ -42,11 +42,8 @@
 //! Pinned by the `VmProvider` contract (`tests/tart/contract.rs`, `mayfly-testkit-data`'s
 //! `provider_contract`), `tests/tart/shim.rs` and `tests/tart/calls.rs`.
 
-use std::future::Future;
-use std::path::PathBuf;
-use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use mayfly_data::{
@@ -59,11 +56,10 @@ use tokio::time::Instant;
 use crate::bases::{BaseRecords, CloneDisk};
 use crate::config::TartConfig;
 use crate::parse::{self, VmInfo};
-use crate::process::blocking::blocking;
-use crate::process::gate::Gate;
 use crate::process::launch::Shims;
 use crate::process::vm_shim::{ShimArgs, ShimTarget};
 use crate::proof::{self, NotCloneable};
+use crate::reads::{HomeReads, VmsCheck};
 use crate::shim::{self, ExitRecord, RUN_STDERR, RunRecord, ShimReading};
 use crate::tart::{CallError, TartCli};
 
@@ -83,20 +79,20 @@ pub struct TartProvider {
     shims: Shims,
     runs: AtomicU64,
     bases: Arc<BaseRecords>,
-    vms_check: VmsCheck,
-    /// Set for the current home of several: what bounds its `vms` checks.
-    file_gate: OnceLock<Gate>,
+    reads: Arc<HomeReads>,
 }
-
-/// How a `TART_HOME`'s `vms` is checked: whether a listing of the home says anything of its
-/// VMs.
-pub type VmsCheck = fn(PathBuf) -> Pin<Box<dyn Future<Output = bool> + Send>>;
 
 const MIB: u64 = 1024 * 1024;
 
-/// A read before the effect failed: whatever it was, nothing was done yet.
-pub(crate) const fn before_effect(_: &CallError) -> VmError {
-    VmError::Definite
+/// What listings say of a VM that a delete was told does not exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Listed {
+    /// No home shows it, and every one was read.
+    Nowhere,
+    /// Some home shows it.
+    Somewhere,
+    /// Some home could not be read.
+    Unread,
 }
 
 /// What a failed effect means.
@@ -146,21 +142,6 @@ fn gap(err: &CallError) -> InventoryGap {
             InventoryGap::ListFailed
         }
     }
-}
-
-/// Whether a listing of `home` says anything of its VMs: `vms` is a folder that reads, through a
-/// link too, or is not there (Tart makes it with its first VM). A link to a disk that is not
-/// mounted makes `tart list` list nothing, as would a file in its place; an empty mount point is
-/// not told apart from an empty folder.
-async fn vms_reads(home: PathBuf) -> bool {
-    let vms = home.join("vms");
-    blocking(move || match std::fs::symlink_metadata(&vms) {
-        Ok(_) => std::fs::read_dir(&vms).map(drop),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err),
-    })
-    .await
-    .is_ok()
 }
 
 fn proven(info: &VmInfo, proof: &OwnershipProof) -> bool {
@@ -213,13 +194,13 @@ impl TartProvider {
     /// ADR 0087); the image store that materialises them shares the same record.
     #[must_use]
     pub fn new(config: TartConfig, bases: Arc<BaseRecords>) -> Self {
+        let reads = Arc::new(HomeReads::new(&config.tart_home, config.deadlines.list));
         Self {
             tart: TartCli::new(config),
             shims: Shims::default(),
             runs: AtomicU64::new(0),
             bases,
-            vms_check: |home| Box::pin(vms_reads(home)),
-            file_gate: OnceLock::new(),
+            reads,
         }
     }
 
@@ -227,28 +208,20 @@ impl TartProvider {
     /// hangs instead of failing, which no file system a test can make does.
     #[must_use]
     pub fn with_vms_check(mut self, check: VmsCheck) -> Self {
-        self.vms_check = check;
+        let config = self.config();
+        let (home, bound) = (&config.tart_home, config.deadlines.list);
+        self.reads = Arc::new(HomeReads::checked_by(home, bound, check));
         self
     }
 
-    /// Bounds every `vms` check by the listing's deadline, one at a time through `gate`: the
-    /// current home of several, whose hung disk must not block what is done in another home.
-    /// Without it, as with one home, the check has no bound of its own. Pinned by
-    /// `tests/tart/homes.rs::should_delete_in_the_older_home_when_the_current_homes_vms_hang`.
-    pub(crate) fn bound_file_checks(&self, gate: Gate) {
-        let _set_once = self.file_gate.set(gate);
+    /// What reads this home before anything is done in it, shared with its guest transport.
+    pub(crate) const fn reads(&self) -> &Arc<HomeReads> {
+        &self.reads
     }
 
-    /// Whether `vms` reads; a check that does not end within its bound says it does not.
+    /// [`HomeReads::vms_read`].
     pub(crate) async fn vms_read(&self) -> bool {
-        let check = (self.vms_check)(self.config().tart_home.clone());
-        match self.file_gate.get() {
-            Some(gate) => {
-                let bound = self.config().deadlines.list;
-                gate.ask(bound, Duration::ZERO, check).await == Ok(true)
-            }
-            None => check.await,
-        }
+        self.reads.vms_read().await
     }
 
     pub(crate) fn bases(&self) -> &BaseRecords {
@@ -271,22 +244,20 @@ impl TartProvider {
             .then(|| entries.into_iter().map(|entry| entry.name).collect())
     }
 
-    /// What a delete's "no such VM" comes to: done when a listing bears it out (`listed_nowhere`),
-    /// as absence in the inventory is believed. Otherwise a refusal before anything ran, and
-    /// an unknown outcome after `tart delete` did (`tried`).
-    pub(crate) fn absent(
-        &self,
-        vm: &str,
-        listed_nowhere: bool,
-        tried: bool,
-    ) -> Result<(), VmError> {
-        match (listed_nowhere, tried) {
-            (true, _) => {
+    /// What a delete's "no such VM" comes to: done when a listing bears it out,
+    /// as absence in the inventory is believed. Otherwise an unknown outcome once `tart delete` ran
+    /// (`tried`); before it nothing was done, whether a home was not read or shows the VM after all.
+    pub(crate) fn absent(&self, vm: &str, listed: Listed, tried: bool) -> Result<(), VmError> {
+        match (listed, tried) {
+            (Listed::Nowhere, _) => {
                 self.forget_shim(vm);
                 Ok(())
             }
-            (false, false) => Err(VmError::Definite),
-            (false, true) => Err(VmError::Ambiguous(Ambiguity::ProcessLost)),
+            (Listed::Somewhere | Listed::Unread, true) => {
+                Err(VmError::Ambiguous(Ambiguity::ProcessLost))
+            }
+            (Listed::Somewhere, false) => Err(VmError::Definite),
+            (Listed::Unread, false) => Err(VmError::Unseen),
         }
     }
 
@@ -298,7 +269,7 @@ impl TartProvider {
             Ok(Some(info)) if proven(&info, proof) => {}
             Ok(Some(_)) => return Err(VmError::Definite),
             Ok(None) => return Ok(Removal::NotListed { tried: false }),
-            Err(err) => return Err(before_effect(&err)),
+            Err(err) => return Err(self.reads.before_effect(&err)),
         }
         if let Err(err) = self.tart.delete(&vm).await {
             if !matches!(err, CallError::Refused { .. }) {
@@ -599,8 +570,8 @@ impl VmProvider for TartProvider {
             .ok_or(VmError::Definite)?;
         let base_info = match self.tart.get(base.as_str()).await {
             Ok(Some(info)) => info,
-            Ok(None) => return Err(VmError::Definite),
-            Err(err) => return Err(before_effect(&err)),
+            Ok(None) => return Err(self.reads.not_there().await),
+            Err(err) => return Err(self.reads.before_effect(&err)),
         };
         let home = &self.config().tart_home;
         match proof::ready_for_clone(&entry, &base_info, home, base.as_str()) {
@@ -666,14 +637,16 @@ impl VmProvider for TartProvider {
         self.shims.reap();
         match self.tart.get(&vm).await {
             Ok(Some(info)) if !info.running => {}
-            Ok(_) => return Err(VmError::Definite),
-            Err(err) => return Err(before_effect(&err)),
+            Ok(Some(_)) => return Err(VmError::Definite),
+            Ok(None) => return Err(self.reads.not_there().await),
+            Err(err) => return Err(self.reads.before_effect(&err)),
         }
         let mib = options.resources.memory_bytes.div_ceil(MIB);
         self.tart
             .set_memory(&vm, mib)
             .await
-            .map_err(|err| before_effect(&err))?;
+            // it writes the VM's settings, so something was tried
+            .map_err(|_| VmError::Definite)?;
         self.boot(ShimTarget::Vm(name.clone())).await.map(drop)
     }
 
@@ -682,8 +655,9 @@ impl VmProvider for TartProvider {
         let vm = proof.vm_name.to_string();
         match self.tart.get(&vm).await {
             Ok(Some(info)) if proven(&info, proof) => {}
-            Ok(_) => return Err(VmError::Definite),
-            Err(err) => return Err(before_effect(&err)),
+            Ok(Some(_)) => return Err(VmError::Definite),
+            Ok(None) => return Err(self.reads.not_there().await),
+            Err(err) => return Err(self.reads.before_effect(&err)),
         }
         let grace = Duration::from_millis(grace.get());
         if let Err(err) = self.tart.stop(&vm, grace).await {
@@ -710,8 +684,12 @@ impl VmProvider for TartProvider {
             Removal::Done => Ok(()),
             Removal::NotListed { tried } => {
                 let vm = proof.vm_name.to_string();
-                let nowhere = self.names().await.is_some_and(|names| !names.contains(&vm));
-                self.absent(&vm, nowhere, tried)
+                let listed = match self.names().await {
+                    Some(names) if names.contains(&vm) => Listed::Somewhere,
+                    Some(_) => Listed::Nowhere,
+                    None => Listed::Unread,
+                };
+                self.absent(&vm, listed, tried)
             }
         }
     }

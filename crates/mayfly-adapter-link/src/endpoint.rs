@@ -578,7 +578,7 @@ impl Drop for Taken<'_> {
 
 impl<T: WireTx> DirectiveSink for DirectiveSender<T> {
     /// Writes `directive` down to the session's version
-    /// (`mayfly_protocol::DirectiveKind::written_in`: a launch's instance id from 1.3, ADR 0082)
+    /// (`mayfly_protocol::Directive::written_in`: a launch's instance id from 1.3, ADR 0082)
     /// and sends it stamped with that version; a launch's frame carries its JIT config when the
     /// broker still holds it for this attempt and epoch (1.6, [`DirectiveSender::carried`]). The
     /// config is taken before the send: a send cancelled or failed after the take loses it
@@ -589,10 +589,7 @@ impl<T: WireTx> DirectiveSink for DirectiveSender<T> {
     /// `tests/link_contract.rs::should_pass_the_link_contract_when_the_transport_is_inproc` and
     /// `should_fail_the_config_cases_when_a_link_carries_the_config_on_every_send`.
     async fn send(&self, directive: Directive) -> Result<(), LinkError> {
-        let directive = Directive {
-            kind: directive.kind.written_in(self.version),
-            ..directive
-        };
+        let directive = directive.written_in(self.version);
         let config = self.carried(&directive);
         let mut taken = config.as_ref().map(|_| Taken {
             lost: &self.lost,

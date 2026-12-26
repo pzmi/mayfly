@@ -202,6 +202,8 @@ impl<P: Rules> PaceDriver<P> {
                 launch_refusal: None,
                 unanswered: false,
                 launch_unanswered: false,
+                waits_for_folder: false,
+                takes_retirement: true,
                 retiring: false,
                 prepared_at: None,
             },

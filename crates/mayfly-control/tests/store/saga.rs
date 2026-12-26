@@ -9,7 +9,7 @@ use mayfly_control::delivery::{
 use mayfly_control::journal::Journal;
 use mayfly_control::saga::{
     AttemptSaga, DirectiveTimeouts, SagaConfig, again_of, command_for_event, directive_of,
-    given_up_of, timeout_of,
+    given_up_of, held_after, timeout_of,
 };
 use mayfly_control::sessions::{HostSession, HostSessions};
 use mayfly_control::store::Clock as _;
@@ -64,6 +64,7 @@ fn should_derive_the_golden_ids_when_an_event_id_is_given() {
     let timeout = timeout_of(directive);
     let again = again_of(directive);
     let given_up = given_up_of(directive);
+    let held = held_after(directive);
 
     // then
     assert_eq!(command.to_string(), "ec1ff3de2ca55fb07a35e30160a03a50");
@@ -71,6 +72,7 @@ fn should_derive_the_golden_ids_when_an_event_id_is_given() {
     assert_eq!(timeout.to_string(), "14ff708f45310448fa96092ea302a86b");
     assert_eq!(again.to_string(), "1d1857b217b7ba72285566f414fffde0");
     assert_eq!(given_up.to_string(), "e46661af088f52b92e9f6c4a9be84d35");
+    assert_eq!(held.to_string(), "c3951f30d20975f1b023300424b0e6a1");
 }
 
 #[test]
@@ -479,4 +481,152 @@ fn should_count_a_timeout_moot_when_the_outcome_is_already_unknown() {
     assert_eq!(expired.moot, vec![clone.directive_id]);
     assert!(expired.unknown.is_empty());
     assert_eq!(saga.next_due(), None);
+}
+
+/// Attempt 1's last directive.
+fn last_directive(h: &Harness) -> DirectiveId {
+    let directives = h.directives(1);
+    directives[directives.len() - 1].directive_id
+}
+
+#[test]
+fn should_wait_for_the_folder_no_longer_when_nobody_answers_a_question_asked_again() {
+    // given: a verification whose folder was away, asked again and sent
+    let h = harness();
+    let config = SagaConfig::default();
+    let saga = AttemptSaga::new(&h.store, h.sessions.clone(), config);
+    let catch_up = || {
+        let report = block_on(h.worker.catch_up(&saga)).unwrap_or_else(|e| panic!("{e}"));
+        assert!(report.failed.is_empty(), "{report:?}");
+    };
+    let record = |id: u128, body: AttemptCommand| {
+        let _ = block_on(save(&h.store, 1, id, EPOCH, body));
+    };
+    h.start(1);
+    catch_up();
+    let clone = last_directive(&h);
+    record(0x6001, observe(1, EPOCH, cloned(clone)));
+    catch_up();
+    let directive_id = last_directive(&h);
+    record(0x6002, observe(2, EPOCH, Fact::VmBooted { directive_id }));
+    catch_up();
+    let first = h.directives(1)[2].clone();
+    h.sent(1, &first);
+    let unanswered = first.directive_id;
+    let unseen = Fact::NotBegun {
+        directive_id: unanswered,
+    };
+    record(0x6003, observe(3, EPOCH, unseen));
+    catch_up();
+    let waiting = h.state(1);
+    let idle = saga.next_due();
+    h.clock.advance(Millis::new(10_000_000));
+    let deadline = Deadline::after(h.clock.now(), Millis::new(60_000));
+    let ask = AttemptCommand::AskAgain {
+        unanswered,
+        directive_id: DirectiveId::from_u128(0xd4),
+        deadline,
+    };
+    record(0x6004, ask);
+    h.sent(1, &h.directives(1)[3]);
+    catch_up();
+    let due = saga.next_due();
+
+    // when: its time passes and no answer comes
+    let early = block_on(saga.expire_due());
+    h.clock
+        .advance(Millis::new(60_000 + config.reply_grace.get()));
+    let expired = block_on(saga.expire_due());
+    catch_up();
+
+    // then: unknown since the first question, waiting for the guest and no longer for the folder, and
+    // no timer runs on
+    assert!(waiting.stalled.is_some());
+    assert_eq!(idle, None);
+    let past = Deadline::after(deadline.instant(), config.reply_grace).instant();
+    assert_eq!(due, Some(past));
+    assert_eq!(early, Default::default());
+    assert_eq!(expired.unknown, vec![DirectiveId::from_u128(0xd4)]);
+    let state = h.state(1);
+    assert_eq!(state.stalled, None);
+    let outcome = |s: &mayfly_control_domain::attempt::AttemptState| s.pending.map(|p| p.outcome);
+    assert_eq!(outcome(&state), outcome(&waiting));
+    assert_eq!(saga.next_due(), None);
+}
+
+/// Delivers what is new, then answers the last directive "not begun" and lists no VM, at the clock's now.
+fn hangs(h: &Harness, saga: &Saga<'_>, n: u128) {
+    block_on(h.worker.catch_up(saga)).unwrap_or_else(|e| panic!("{e}"));
+    let directive_id = last_directive(h);
+    for (at, fact) in [Fact::NotBegun { directive_id }, Fact::VmAbsent]
+        .into_iter()
+        .enumerate()
+    {
+        let id = 0x7000 + 2 * n + u128::try_from(at).unwrap_or(0);
+        block_on(save(&h.store, 1, id, EPOCH, observe(1, EPOCH, fact)));
+    }
+}
+
+#[test]
+fn should_issue_a_held_directive_at_its_time_when_no_event_wakes_the_saga() {
+    // given: a clone that never began, its first retry, which the listing brings, and that one neither
+    let h = harness();
+    let config = SagaConfig::default();
+    let first = AttemptSaga::new(&h.store, h.sessions.clone(), config);
+    h.start(1);
+    let begun = h.clock.now();
+    hangs(&h, &first, 0);
+    hangs(&h, &first, 1);
+    let caught = block_on(h.worker.catch_up(&first)).unwrap_or_else(|e| panic!("{e}"));
+    let issued = h.directives(1).len();
+    let due = first.next_due();
+
+    // when: a restart, then its time comes for both sagas
+    let saga = AttemptSaga::new(&h.store, h.sessions.clone(), config);
+    block_on(saga.reconsider(&instance(1))).unwrap_or_else(|e| panic!("{e}"));
+    let due_again = saga.next_due();
+    let early = block_on(saga.expire_due());
+    h.clock.advance(Millis::new(2 * 60_000));
+    let last = h.directives(1)[issued - 1].directive_id;
+    let on_time = block_on(saga.expire_due());
+    let twice = block_on(first.expire_due());
+
+    // then: held for two minutes from the first one that never began, over the restart, and issued once
+    assert!(caught.failed.is_empty(), "{caught:?}");
+    assert_eq!(issued, 2);
+    let two_minutes = Deadline::after(begun, Millis::new(2 * 60_000)).instant();
+    assert_eq!((due, due_again), (Some(two_minutes), Some(two_minutes)));
+    assert_eq!(early, Default::default());
+    assert_eq!(on_time.issued, vec![last]);
+    assert_eq!(twice.failed, Vec::new());
+    let directives = h.directives(1);
+    assert_eq!(directives.len(), 3);
+    assert_eq!(directives[2].directive_id, directive_of(held_after(last)));
+    assert_eq!((saga.next_due(), first.next_due()), (None, None));
+}
+
+#[test]
+fn should_try_a_held_directive_later_when_the_host_has_no_session_at_its_time() {
+    // given: a held clone, and no session
+    let h = harness();
+    let config = SagaConfig::default();
+    let saga = AttemptSaga::new(&h.store, h.sessions.clone(), config);
+    h.start(1);
+    hangs(&h, &saga, 0);
+    hangs(&h, &saga, 1);
+    block_on(h.worker.catch_up(&saga)).unwrap_or_else(|e| panic!("{e}"));
+    h.sessions.close(&HostId::sample());
+    h.clock.advance(Millis::new(2 * 60_000));
+
+    // when
+    let failed = block_on(saga.expire_due());
+
+    // then
+    let last = h.directives(1)[1].directive_id;
+    assert_eq!(failed.failed, vec![(last, "no_session")]);
+    assert_eq!(
+        saga.next_due(),
+        Some(Deadline::after(h.clock.now(), config.reply_grace).instant())
+    );
+    assert_eq!(h.directives(1).len(), 2);
 }

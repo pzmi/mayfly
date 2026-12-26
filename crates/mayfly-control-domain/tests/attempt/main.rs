@@ -5,6 +5,7 @@ mod failures;
 mod giving_up;
 mod lifecycle;
 mod matrix;
+mod not_begun;
 mod properties;
 mod saga;
 mod support;

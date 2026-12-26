@@ -219,12 +219,43 @@ pub struct Pending {
     pub deadline: Deadline,
     /// The relay put it on the link (`DirectiveSent`): only then can it time out.
     pub sent: bool,
-    /// The data plane refused it before it began, its outcome being unknown already (CP-17).
+    /// The data plane proved that it did not begin it: refused before it began, its outcome being unknown
+    /// already (CP-17), or the home of its target unseen (CP-35).
     pub not_begun: bool,
+    /// Issued before the attempt was last adopted, so an earlier session may have begun it: the relay then
+    /// does not say where it was issued (CP-35).
+    pub older: bool,
     /// The same read asked before it in this silence and carried out ([`questions`]).
     pub earlier: u32,
     /// The same read asked before it in this silence and refused before it began ([`never_began`]).
     pub unbegun: u32,
+}
+
+/// The tries that are left counted of `tries` once `pending` is known not to have taken effect: one less
+/// when it never began (CP-35).
+#[must_use]
+pub(super) const fn tries_after(tries: u32, pending: &Pending) -> u32 {
+    if pending.not_begun {
+        tries.saturating_sub(1)
+    } else {
+        tries
+    }
+}
+
+/// The directives of one kind in a row of which the data plane began none (CP-35), as their stream tells
+/// it: what the pace of the next is read from ([`super::held_until`]), and what says that the attempt waits
+/// for a folder. The listing that ends one keeps the row, a directive that began ends it. Pinned by
+/// `tests/attempt/not_begun.rs::should_go_on_waiting_when_only_a_listing_came_between`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stalled {
+    /// Their kind.
+    pub tag: DirectiveTag,
+    /// The last of them: the next one's command is derived from it.
+    pub directive_id: DirectiveId,
+    /// When the first one's outcome became unknown.
+    pub since: Millis,
+    /// When the last one's did; `None` while there is only the first.
+    pub last: Option<Millis>,
 }
 
 /// How often the pending read was asked and carried out with no answer yet: one that was sent counts,
@@ -371,6 +402,8 @@ pub struct AttemptState {
     pub epoch: Epoch,
     /// The one pending directive, if any.
     pub pending: Option<Pending>,
+    /// The directives of one kind in a row of which the data plane began none (CP-35).
+    pub stalled: Option<Stalled>,
     /// Directives issued in the current stage.
     pub tries: u32,
     /// Recorded from `VmCloned`; the ownership proof's instance id.
@@ -414,6 +447,7 @@ impl AttemptState {
             identity: None,
             epoch: Epoch::new(0),
             pending: None,
+            stalled: None,
             tries: 0,
             instance_id: None,
             vm_running: false,

@@ -894,9 +894,12 @@ pub fn fact_of(observation: &Observation) -> Option<Fact> {
                 reason: refusal(*reason),
             })
         }
-        ObservationKind::OutcomeUnknown { .. } => {
-            answer(|directive_id| Fact::OutcomeUnknown { directive_id })
-        }
+        ObservationKind::OutcomeUnknown {
+            not_begun: true, ..
+        } => answer(|directive_id| Fact::NotBegun { directive_id }),
+        ObservationKind::OutcomeUnknown {
+            not_begun: false, ..
+        } => answer(|directive_id| Fact::OutcomeUnknown { directive_id }),
         ObservationKind::Inventory { .. }
         | ObservationKind::InventoryIncomplete { .. }
         | ObservationKind::CapacityReported(..)

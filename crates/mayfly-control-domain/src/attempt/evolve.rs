@@ -1,10 +1,12 @@
 //! `evolve` for the attempt: total, since a recorded event happened. Every match is explicit
 //! (`ARCH-exhaustive-transition`).
 
+use super::decide::read_of;
 use super::events::{AttemptEvent, VmObservedStopped, VmStopped};
 use super::state::{
     AttemptState, Diagnostics, DirectiveTag, Identity, Jit, Outcome, Pending, Phase,
-    QuarantineReason, Stage, StopDeregistration, VmCondition, never_began, questions,
+    QuarantineReason, Stage, Stalled, StopDeregistration, VmCondition, never_began, questions,
+    tries_after,
 };
 use crate::event::DomainEvent as _;
 
@@ -12,6 +14,7 @@ use crate::event::DomainEvent as _;
 #[must_use]
 pub fn evolve(state: AttemptState, event: &AttemptEvent) -> AttemptState {
     let mut s = state;
+    let before = s.pending;
     match event {
         AttemptEvent::AttemptStarted(e) => {
             s.phase = Phase::Reserved;
@@ -39,6 +42,7 @@ pub fn evolve(state: AttemptState, event: &AttemptEvent) -> AttemptState {
                 deadline: e.deadline,
                 sent: false,
                 not_begun: false,
+                older: false,
                 earlier: silent.as_ref().map_or(0, questions),
                 unbegun: silent.as_ref().map_or(0, never_began),
             });
@@ -68,10 +72,26 @@ pub fn evolve(state: AttemptState, event: &AttemptEvent) -> AttemptState {
                 }
             });
         }
-        AttemptEvent::DirectiveRefused(..) | AttemptEvent::DirectiveObservedNotApplied(..) => {
+        AttemptEvent::DirectiveRefused(..) => {
             s.pending = None;
         }
+        AttemptEvent::DirectiveObservedNotApplied(..) => {
+            if let Some(pending) = s.pending.take() {
+                s.tries = tries_after(s.tries, &pending);
+            }
+        }
         AttemptEvent::DirectiveOutcomeUnknown(e) => {
+            if !e.not_begun {
+                s.stalled = None;
+            } else if let Some(pending) = s.pending.filter(|_| e.folder_unseen) {
+                let row = s.stalled.filter(|row| row.tag == pending.tag);
+                s.stalled = Some(Stalled {
+                    tag: pending.tag,
+                    directive_id: e.directive_id,
+                    since: row.map_or(e.since, |row| row.since),
+                    last: row.map(|_| e.since),
+                });
+            }
             s.pending = s.pending.map(|pending| Pending {
                 outcome: Outcome::Unknown { since: e.since },
                 not_begun: e.not_begun,
@@ -225,6 +245,13 @@ pub fn evolve(state: AttemptState, event: &AttemptEvent) -> AttemptState {
         AttemptEvent::AttemptAdopted(e) => {
             s.epoch = e.epoch;
             s.fresh_verification = false;
+            // a read not recorded sent is sent again by this run, so what an answer said of it before the
+            // restart no longer holds (CP-35)
+            s.pending = s.pending.map(|pending| Pending {
+                older: true,
+                not_begun: pending.not_begun && (pending.sent || read_of(pending.tag).is_none()),
+                ..pending
+            });
         }
         AttemptEvent::StopDeregistrationRequested(..) => {
             s.stop_deregistration = StopDeregistration::Requested;
@@ -238,6 +265,35 @@ pub fn evolve(state: AttemptState, event: &AttemptEvent) -> AttemptState {
         AttemptEvent::CleanupHeld(..) => s.cleanup_held = true,
         AttemptEvent::CleanupReleased(..) => s.cleanup_held = false,
         AttemptEvent::AttemptClosed(..) => s.phase = Phase::Closed,
+    }
+    // the row outlasts the listing that gives its try back, and a retirement that drops a question never
+    // asked. It ends with a directive that began, one a listing shows done too, or with the attempt (CP-35)
+    let over = match s.phase {
+        Phase::Deleted | Phase::Lost | Phase::Closed => true,
+        Phase::NotStarted
+        | Phase::Reserved
+        | Phase::Cloning
+        | Phase::Booting
+        | Phase::Verifying
+        | Phase::Prepared
+        | Phase::Activating
+        | Phase::Listening
+        | Phase::Busy
+        | Phase::Finished
+        | Phase::Retiring
+        | Phase::Deleting
+        | Phase::Backoff { .. }
+        | Phase::Quarantined { .. } => false,
+    };
+    let ended = before.filter(|_| s.pending.is_none());
+    let gives_back = matches!(
+        event,
+        AttemptEvent::DirectiveObservedNotApplied(..)
+            | AttemptEvent::AttemptRetired(..)
+            | AttemptEvent::AttemptBackedOff(..)
+    );
+    if over || ended.is_some_and(|pending| !(pending.not_begun && gives_back)) {
+        s.stalled = None;
     }
     s
 }

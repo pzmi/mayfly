@@ -4,7 +4,7 @@
 //! is pinned without a daemon.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use mayfly_control::projection::views::{AttemptRow, PendingEffectRow, QuarantineCaseRow, Removal};
 use mayfly_control::queries::FleetView;
@@ -19,9 +19,11 @@ use mayfly_domain::{AttemptId, Millis};
 
 use super::wire::{
     AttemptStatus, Desync, FolderVms, HostStatus, OpenCase, PoolOnHost, PoolStatus,
-    ProviderLimited, QuarantinedVm, RunStatus, SilentGuest, SizingValue, Tripped, Vm, desync_note,
+    ProviderLimited, QuarantinedVm, RunStatus, SilentGuest, SizingValue, Tripped, UnreadFolder, Vm,
+    desync_note,
 };
 use crate::sizing::SizingReport;
+use crate::tart_folders::{Folders, waited_for};
 
 /// The instance a projection row key of `A`'s streams names (`pool-mac` → `mac`).
 fn instance_of<A: Aggregate>(key: &str) -> Option<&str> {
@@ -181,6 +183,7 @@ pub fn attempts(
     effects: &[PendingEffectRow],
     cases: &BTreeMap<AttemptId, QuarantineCaseRow>,
     now: Millis,
+    folders: &Folders,
 ) -> AttemptStatus {
     let unknown = effects.iter().filter(|e| e.unknown_since.is_some()).count();
     let mut by_phase: BTreeMap<String, u32> = BTreeMap::new();
@@ -237,7 +240,17 @@ pub fn attempts(
                 .unwrap_or_else(|| LIMITED_NOTE.to_owned()),
             })
             .collect(),
-        silent_guests: view.attempts.values().filter_map(silent_guest).collect(),
+        silent_guests: view
+            .attempts
+            .values()
+            .filter(|row| row.home_unseen.is_none())
+            .filter_map(silent_guest)
+            .collect(),
+        unread_folders: view
+            .attempts
+            .values()
+            .filter_map(|row| unread_folder(row, folders))
+            .collect(),
     }
 }
 
@@ -387,6 +400,35 @@ const NO_PROOF_NOTE: &str = "no instance id was recorded, so nothing proves this
 const LIMITED_NOTE: &str = "the VM provider cannot say whether this took effect: mayfly keeps \
      asking and keeps the slot, and assumes neither outcome";
 
+/// What a VM waits for that mayfly could not read through Tart in `folders` (CP-35): "not begun" says that
+/// a read before the effect failed, whatever the reason, so the note names no single one.
+fn unread_note(folders: &[&Path]) -> String {
+    let named: Vec<String> = folders.iter().map(|f| f.display().to_string()).collect();
+    format!(
+        "mayfly could not read this VM through Tart in {}, so it did nothing to it: the disk may not \
+         be mounted, mayflyd's user may not read it, or `tart` itself fails; try `tart list`. \
+         mayfly tries again by itself; until Tart answers, the VM keeps its slot and a job it was \
+         started for waits",
+        named.join(" and ")
+    )
+}
+
+/// `row`'s VM, while it waits for a Tart folder. Pinned by
+/// `tests::should_say_that_a_vm_waits_for_its_tart_folder_when_the_folder_cannot_be_read`.
+fn unread_folder(row: &AttemptRow, folders: &Folders) -> Option<UnreadFolder> {
+    let since = row.home_unseen?.get();
+    let vm = row.vm_name.to_string();
+    let waited = waited_for(folders, &vm);
+    Some(UnreadFolder {
+        attempt: row.attempt_id.to_string(),
+        pool: row.pool.as_str().to_owned(),
+        since,
+        folders: waited.iter().map(|f| f.display().to_string()).collect(),
+        note: unread_note(&waited),
+        vm,
+    })
+}
+
 /// The launch, as the read side names it.
 const LAUNCH: &str = "launch_runner";
 
@@ -423,17 +465,18 @@ const NO_VM: &[&str] = &["not_started", "deleted", "closed"];
 
 /// `vm list`: every attempt whose VM may exist or vanished, by attempt id.
 #[must_use]
-pub fn vms(view: &FleetView) -> Vec<Vm> {
+pub fn vms(view: &FleetView, folders: &Folders) -> Vec<Vm> {
     view.attempts
         .values()
         .filter(|row| !NO_VM.contains(&row.phase.as_str()))
         .map(|row| {
             let desync = row.desync.map(|found| code(&found));
+            let vm = row.vm_name.to_string();
             Vm {
                 attempt: row.attempt_id.to_string(),
                 pool: row.pool.as_str().to_owned(),
                 host: row.host_id.as_str().to_owned(),
-                vm: row.vm_name.to_string(),
+                tart_folder: folders.of_vm.get(&vm).map(|f| f.display().to_string()),
                 phase: row.phase.clone(),
                 pending: row.pending.clone(),
                 pending_unknown: row.pending_unknown,
@@ -443,10 +486,14 @@ pub fn vms(view: &FleetView) -> Vec<Vm> {
                         .then(|| launch_note(view, row.attempt_id))
                         .flatten()
                         .map(str::to_owned)
+                        .or_else(|| {
+                            row.home_unseen
+                                .map(|_| unread_note(&waited_for(folders, &vm)))
+                        })
                         .or_else(|| silence_note(row))
                 }),
                 desync,
-                tart_folder: None,
+                vm,
             }
         })
         .collect()
@@ -516,6 +563,17 @@ mod tests {
         }
     }
 
+    fn folder() -> Folders {
+        Folders {
+            current: "/vms/tart".into(),
+            ..Folders::default()
+        }
+    }
+
+    fn note() -> String {
+        unread_note(&[Path::new("/vms/tart")])
+    }
+
     fn attempt_row(n: u128, phase: &str) -> AttemptRow {
         AttemptRow {
             attempt_id: AttemptId::from_u128(n),
@@ -542,6 +600,8 @@ mod tests {
             unanswered: None,
             given_up: None,
             never_began: 0,
+            home_unseen: None,
+            takes_retirement: true,
             prepared_at: None,
             revision: 5,
             updated_at: Millis::new(1),
@@ -676,8 +736,8 @@ mod tests {
 
         // when
         let (status, listed) = (
-            attempts(&fleet, &[], &BTreeMap::new(), Millis::new(0)),
-            vms(&fleet),
+            attempts(&fleet, &[], &BTreeMap::new(), Millis::new(0), &folder()),
+            vms(&fleet, &folder()),
         );
 
         // then
@@ -723,6 +783,7 @@ mod tests {
             unknown_since: Some(Millis::new(0)),
             deadline: Deadline::at(Millis::new(0)),
             questions: 0,
+            folder_unseen: false,
         });
         let removals = [
             None,
@@ -741,9 +802,12 @@ mod tests {
         };
 
         // when
-        let listed: Vec<_> = vms(&fleet).into_iter().map(|vm| vm.note).collect();
+        let listed: Vec<_> = vms(&fleet, &folder())
+            .into_iter()
+            .map(|vm| vm.note)
+            .collect();
         let now = Millis::new(15 * 60_000);
-        let limited: Vec<_> = attempts(&fleet, &effects, &BTreeMap::new(), now)
+        let limited: Vec<_> = attempts(&fleet, &effects, &BTreeMap::new(), now, &folder())
             .provider_limited
             .into_iter()
             .map(|l| l.note)
@@ -773,6 +837,102 @@ mod tests {
     }
 
     #[test]
+    fn should_say_that_a_vm_waits_for_its_tart_folder_when_the_folder_cannot_be_read() {
+        // given: a VM in cleanup whose folder hangs, and one that has nothing to say
+        let hung = AttemptRow {
+            home_unseen: Some(Millis::new(7)),
+            ..attempt_row(1, "deleting")
+        };
+        let fleet = FleetView {
+            attempts: [hung, attempt_row(2, "deleting")]
+                .into_iter()
+                .map(|r| (r.attempt_id, r))
+                .collect(),
+            ..FleetView::default()
+        };
+
+        // when
+        let status = attempts(&fleet, &[], &BTreeMap::new(), Millis::new(9), &folder());
+        let notes: Vec<_> = vms(&fleet, &folder())
+            .into_iter()
+            .map(|vm| vm.note)
+            .collect();
+
+        // then
+        let [waiting] = status.unread_folders.as_slice() else {
+            panic!("{:?}", status.unread_folders);
+        };
+        assert_eq!(waiting.attempt, AttemptId::from_u128(1).to_string());
+        assert_eq!(waiting.folders, ["/vms/tart"]);
+        assert!(waiting.note.contains("through Tart in /vms/tart,"));
+        assert_eq!((waiting.since, waiting.note.as_str()), (7, note().as_str()));
+        assert_eq!(notes, [Some(note()), None]);
+    }
+
+    #[test]
+    fn should_name_the_vms_own_folder_when_a_former_one_is_away() {
+        // given: a VM in cleanup left in a former folder, whose disk is away
+        let row = AttemptRow {
+            home_unseen: Some(Millis::new(7)),
+            ..attempt_row(1, "deleting")
+        };
+        let vm = row.vm_name.to_string();
+        let fleet = FleetView {
+            attempts: BTreeMap::from([(row.attempt_id, row)]),
+            ..FleetView::default()
+        };
+        let folders = Folders {
+            current: "/vms/tart".into(),
+            several: true,
+            of_vm: BTreeMap::from([(vm, PathBuf::from("/former"))]),
+            unread: vec!["/former".into()],
+        };
+
+        // when
+        let status = attempts(&fleet, &[], &BTreeMap::new(), Millis::new(9), &folders);
+        let listed = vms(&fleet, &folders);
+
+        // then
+        let expected = unread_note(&[Path::new("/former")]);
+        assert!(!expected.contains("/vms/tart"));
+        assert_eq!(status.unread_folders[0].folders, ["/former"]);
+        assert_eq!(status.unread_folders[0].note, expected);
+        assert_eq!(listed[0].tart_folder.as_deref(), Some("/former"));
+        assert_eq!(listed[0].note.as_deref(), Some(expected.as_str()));
+    }
+
+    #[test]
+    fn should_say_that_a_check_waits_for_the_folder_when_the_guest_could_not_be_asked() {
+        // given: a verification asked once and never carried out since, its folder away
+        let row = AttemptRow {
+            pending: Some(VERIFICATION.to_owned()),
+            pending_unknown: true,
+            unanswered: Some(1),
+            never_began: 2,
+            home_unseen: Some(Millis::new(7)),
+            ..attempt_row(1, "verifying")
+        };
+        let fleet = FleetView {
+            attempts: [(row.attempt_id, row)].into_iter().collect(),
+            ..FleetView::default()
+        };
+
+        // when
+        let status = attempts(&fleet, &[], &BTreeMap::new(), Millis::new(9), &folder());
+        let notes: Vec<_> = vms(&fleet, &folder())
+            .into_iter()
+            .map(|vm| vm.note)
+            .collect();
+
+        // then: nothing says that it is given up soon
+        assert_eq!(
+            (status.unread_folders.len(), status.silent_guests.len()),
+            (1, 0)
+        );
+        assert_eq!(notes, [Some(note())]);
+    }
+
+    #[test]
     fn should_say_what_becomes_of_a_vm_when_its_guest_does_not_answer() {
         // given: asked once, and twice with one and with two more that never began; given up, and then quarantined, waiting for GitHub, or gone;
         // and a VM with nothing to say
@@ -798,8 +958,11 @@ mod tests {
         };
 
         // when
-        let status = attempts(&fleet, &[], &BTreeMap::new(), Millis::new(0));
-        let listed: Vec<_> = vms(&fleet).into_iter().map(|vm| vm.note).collect();
+        let status = attempts(&fleet, &[], &BTreeMap::new(), Millis::new(0), &folder());
+        let listed: Vec<_> = vms(&fleet, &folder())
+            .into_iter()
+            .map(|vm| vm.note)
+            .collect();
 
         // then: `vm list` says the same
         let silent = &status.silent_guests;
@@ -851,6 +1014,7 @@ mod tests {
             unknown_since,
             deadline: Deadline::at(Millis::new(5)),
             questions: 0,
+            folder_unseen: false,
         };
         let effects = [
             effect(3, Some(Millis::new(1))),
@@ -860,7 +1024,7 @@ mod tests {
 
         // when
         let now = Millis::new(15 * 60_000 + 1);
-        let status = attempts(&FleetView::default(), &effects, &cases, now);
+        let status = attempts(&FleetView::default(), &effects, &cases, now, &folder());
 
         // then
         assert_eq!(status.unknown_effects, 2);
@@ -904,7 +1068,7 @@ mod tests {
         }
 
         // when
-        let status = attempts(&view, &[], &cases, Millis::new(0));
+        let status = attempts(&view, &[], &cases, Millis::new(0), &folder());
         let listed = quarantined(&view, &cases);
 
         // then

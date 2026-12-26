@@ -76,7 +76,10 @@ pub use command::{
     AttemptCommand, DiagnosticsLoss, Fact, GuestFacts, GuestOs, GuestRejection, Observation,
     RefusalReason, StartAttempt,
 };
-pub use decide::{Decision, decide, issuable, launch_unanswered, read_of, verification_unanswered};
+pub use decide::{
+    Decision, decide, issuable, launch_unanswered, never_asked, read_of, takes_retirement,
+    verification_unanswered,
+};
 pub use events::{
     ActivationStarted, AttemptAdopted, AttemptBackedOff, AttemptClosed, AttemptEvent, AttemptLost,
     AttemptPrepared, AttemptQuarantined, AttemptRetired, AttemptStarted, CleanupHeld,
@@ -90,11 +93,11 @@ pub use events::{
 };
 pub use evolve::{evolve, says_stopped};
 pub use rejection::AttemptRejection;
-pub use saga::{SagaStep, next_step};
+pub use saga::{SagaStep, held_until, next_step};
 pub use state::{
     AttemptState, Diagnostics, DirectiveKind, DirectiveTag, Identity, Jit, Outcome, OwnershipProof,
-    Pending, Phase, QuarantineReason, RetireReason, RunnerRequestId, Stage, StopDeregistration,
-    VanishDiscovery, VmCondition, never_began, questions,
+    Pending, Phase, QuarantineReason, RetireReason, RunnerRequestId, Stage, Stalled,
+    StopDeregistration, VanishDiscovery, VmCondition, never_began, questions,
 };
 pub use unknown::{Asks, QUESTIONS, Reobserve, asks_at, provider_limited};
 

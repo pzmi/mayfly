@@ -134,7 +134,8 @@ struct Silence {
     /// The pending one did: its timeout was recorded. Taken back when the data plane says later that it
     /// never began. One asked while the outcome was unknown already, by a restart or since the one before
     /// it never began, is not known to have run out until another is asked after it, which is never done
-    /// before its deadline.
+    /// before its deadline, or until its own end is recorded, as it is after one whose folder was not
+    /// read (CP-35).
     last: bool,
     /// A restart came since the last question was sent.
     cut_off: bool,

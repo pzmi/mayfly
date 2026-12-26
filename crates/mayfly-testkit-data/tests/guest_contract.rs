@@ -38,3 +38,19 @@ fn should_fail_the_identity_cases_when_the_transport_skips_the_lock_mac_and_gues
         "{report}"
     );
 }
+
+#[test]
+fn should_fail_the_unread_folder_when_the_transport_takes_it_for_an_answer() {
+    // given
+    let make = MemoryGuestWorld::folder_blind;
+
+    // when
+    let report = check_guest_transport_contract(&make);
+
+    // then
+    assert_eq!(
+        report.failed_cases(),
+        BTreeSet::from([GuestCase::UnreadFolderUnseen]),
+        "{report}"
+    );
+}

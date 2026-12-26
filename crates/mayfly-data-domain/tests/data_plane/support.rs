@@ -158,6 +158,7 @@ pub fn directive(id: u128, epoch: Epoch, kind: DirectiveKind) -> Directive {
     Directive {
         directive_id: DirectiveId::from_u128(id),
         epoch,
+        issued_in: None,
         attempt: Some(AttemptRef {
             attempt_id: attempt(1),
             generation: Generation::FIRST,
@@ -282,8 +283,9 @@ pub fn refusal(reason: &RefusalReason) -> String {
 pub fn observation(kind: &ObservationKind) -> String {
     match kind {
         ObservationKind::DirectiveRefused { reason } => format!("refused {}", refusal(reason)),
-        ObservationKind::OutcomeUnknown { reason } => {
-            format!("unknown {}", variant(&format!("{reason:?}")))
+        ObservationKind::OutcomeUnknown { reason, not_begun } => {
+            let proven = if *not_begun { " (not begun)" } else { "" };
+            format!("unknown {}{proven}", variant(&format!("{reason:?}")))
         }
         ObservationKind::RunnerLaunchUnknown => "unknown runner_launch_unknown".to_owned(),
         other => format!("applied {}", variant(&format!("{other:?}"))),

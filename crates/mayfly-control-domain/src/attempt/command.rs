@@ -228,6 +228,13 @@ pub enum Fact {
         /// The directive.
         directive_id: DirectiveId,
     },
+    /// The data plane proved that it did nothing: it could not see the home of the directive's target
+    /// (CP-35). What is there is as unknown as before, and the directive waits for a listing like any
+    /// other whose outcome is unknown.
+    NotBegun {
+        /// The directive.
+        directive_id: DirectiveId,
+    },
     /// The launcher took the JIT config and the runner started.
     RunnerLaunched {
         /// The `LaunchRunner`.
@@ -298,6 +305,7 @@ impl Fact {
             | Self::GuestRejected { directive_id, .. }
             | Self::DirectiveRefused { directive_id, .. }
             | Self::OutcomeUnknown { directive_id }
+            | Self::NotBegun { directive_id }
             | Self::RunnerLaunched { directive_id }
             | Self::RunnerLaunchUnknown { directive_id }
             | Self::DiagnosticsExported { directive_id, .. }

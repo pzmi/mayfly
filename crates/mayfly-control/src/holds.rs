@@ -108,6 +108,7 @@ pub fn ask(host: &HostId, epoch: Epoch, now: Millis) -> Directive {
             ],
         )),
         epoch,
+        issued_in: None,
         attempt: None,
         deadline: Deadline::after(now, ASK_DEADLINE),
         kind: DirectiveKind::ReportCapacity,

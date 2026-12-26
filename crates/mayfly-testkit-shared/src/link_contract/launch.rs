@@ -159,6 +159,7 @@ fn launch(n: u128, epoch: Epoch, checked: bool) -> Result<Directive, String> {
     Ok(Directive {
         directive_id: DirectiveId::from_u128(n),
         epoch,
+        issued_in: None,
         attempt: Some(AttemptRef {
             attempt_id: AttemptId::from_u128(n),
             generation: Generation::FIRST,

@@ -104,6 +104,7 @@ pub fn due(id: u128, kind: DirectiveKind, deadline: Millis) -> Directive {
     Directive {
         directive_id: DirectiveId::from_u128(id),
         epoch: EPOCH,
+        issued_in: None,
         attempt: None,
         deadline: Deadline::at(deadline),
         kind,

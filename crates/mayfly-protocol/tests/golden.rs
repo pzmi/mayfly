@@ -119,7 +119,7 @@ impl Seen {
                         let r = serde_json::to_value(reason).expect("a reason encodes");
                         self.refusals.insert(variant(&r));
                     }
-                    ObservationKind::OutcomeUnknown { reason } => {
+                    ObservationKind::OutcomeUnknown { reason, .. } => {
                         let r = serde_json::to_value(reason).expect("a reason encodes");
                         self.unknowns.insert(variant(&r));
                     }

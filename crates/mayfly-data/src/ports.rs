@@ -39,10 +39,6 @@ pub enum Ambiguity {
     ProcessLost,
     /// The host slept while it ran.
     HostSlept,
-    /// The provider could not see where the target is (a home of several was not read), so
-    /// nothing was done. Not a refusal: a refusal spends a retry at once, and says the target was
-    /// looked at.
-    ListingIncomplete,
 }
 
 impl Ambiguity {
@@ -53,7 +49,6 @@ impl Ambiguity {
             Self::Deadline => UnknownReason::Deadline,
             Self::ProcessLost => UnknownReason::ProcessLost,
             Self::HostSlept => UnknownReason::HostSlept,
-            Self::ListingIncomplete => UnknownReason::ListingIncomplete,
         }
     }
 }
@@ -66,6 +61,12 @@ pub enum VmError {
     /// It may or may not have happened. Answered `Unknown`, never success and never a refusal
     /// (I10, ADR 0025).
     Ambiguous(Ambiguity),
+    /// Nothing was done: the home of the target could not be seen before the effect was tried (CP-35), or
+    /// two looks at the homes disagreed; never one that ran and whose result could not be read. Answered `Unknown{listing_incomplete}`,
+    /// `not_begun` when the directive was issued in this session; a launch, an export and the image
+    /// store answer it as [`VmError::Definite`]. Pinned by
+    /// `tests/executor/main.rs::should_answer_not_begun_when_an_effect_saw_no_home_and_refuse_when_it_failed`.
+    Unseen,
     /// Nothing happened: the hypervisor refused another running macOS guest (a `start` only,
     /// domain-model §9.2). Definite like [`VmError::Definite`], but the host's answer, not the
     /// image's failure: refused `insufficient_resources{macos_guests}`, and the capacity report
@@ -406,7 +407,6 @@ mod tests {
             Ambiguity::Deadline,
             Ambiguity::ProcessLost,
             Ambiguity::HostSlept,
-            Ambiguity::ListingIncomplete,
         ];
 
         // when
@@ -418,8 +418,7 @@ mod tests {
             [
                 UnknownReason::Deadline,
                 UnknownReason::ProcessLost,
-                UnknownReason::HostSlept,
-                UnknownReason::ListingIncomplete,
+                UnknownReason::HostSlept
             ]
         );
     }

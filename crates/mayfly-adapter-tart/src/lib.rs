@@ -41,6 +41,7 @@ pub mod parse;
 pub mod process;
 pub mod proof;
 pub mod provider;
+mod reads;
 pub mod shim;
 pub mod tart;
 pub mod verify;
@@ -56,5 +57,6 @@ pub use homes::{
 pub use images::{ConfigError, ImageConfig, ImageDeadlines, RunnerPlatform, TartImageStore};
 pub use inject::GuestLauncher;
 pub use oci::{FetchError, ManifestSource, RegistryManifests, RegistryProblem};
-pub use provider::{ProbeError, TartProvider, VmsCheck};
+pub use provider::{ProbeError, TartProvider};
+pub use reads::VmsCheck;
 pub use shim::ShimReading;

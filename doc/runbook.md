@@ -521,8 +521,9 @@ in that step, `false` that it was refused.
   `record`, `look_again`, `fingerprint` or `shim_held` (a VM of the base's name still runs from a
   former Tart folder; mayfly makes the base once it has settled that one. A quarantined base it
   never stops, so the build waits: `mayfly status` names it, and you stop it by hand with
-  `TART_HOME='<old>' tart stop <name>`). With `cleanup_step` the half-made base could not be shown to
-  be gone either, so it may still be there (with `check`, one that an earlier try left), and mayfly
+  `TART_HOME='<old>' tart stop <name>`). With `cleanup_step` the half-made
+  base could not be shown to be gone either, so it may still be there (with `check`, one that an earlier
+  try left), and mayfly
   keeps its record. In this release only a restart of `mayflyd` removes it: until then the build counts
   as unanswered, nothing asks for that base again, and no pool gets the image on that host. A restart
   keeps a base that mayfly cannot prove to be its own: see the quarantined entries, above.
@@ -658,6 +659,54 @@ would be lost. mayfly removes the VM itself once GitHub has removed the runner.
 Once GitHub has removed the runner, mayfly deletes the VM and frees its slot. If no job ran, that counts as
 one failure of the image. If `mayfly doctor` then says that a pool's breaker is tripped and the cause was a
 restart, not the image, run `mayfly pool reset-breaker <pool>`.
+
+## `vm not read`: mayfly could not read a VM through Tart
+
+<!-- Pinned by:
+  what `mayfly vm list` and `mayfly status` say:
+    crates/mayfly-composition/src/operator/status.rs::should_say_that_a_vm_waits_for_its_tart_folder_when_the_folder_cannot_be_read
+  the daemon names the folder once a run, and nothing about the provider:
+    crates/mayfly-composition/src/attention.rs::should_name_the_folder_once_a_run_when_a_vm_waits_for_it_for_hours
+    crates/mayfly-composition/src/attention.rs::should_name_each_folder_once_when_a_second_one_goes_away
+  which folder, when there are several:
+    crates/mayfly-composition/src/tart_folders.rs::should_name_the_folder_that_does_not_read_when_a_vm_waits_for_one
+  `doctor` names it:
+    crates/mayfly-composition/src/operator/doctor.rs::should_name_the_folder_when_vms_wait_for_it
+  why a read failed, in the log:
+    crates/mayfly-adapter-tart/tests/tart/calls.rs::should_say_each_reason_once_when_reads_before_effects_fail
+  it costs the VM nothing, however often:
+    crates/mayfly-control-domain/tests/attempt/not_begun.rs::should_cost_a_cleanup_no_try_when_its_home_was_never_seen
+  it is tried again by itself, ever less often:
+    crates/mayfly-control-domain/tests/attempt/not_begun.rs::should_thin_out_the_retries_when_nothing_ever_begins
+-->
+
+mayfly wanted to clone, start, check, stop or delete this VM, could not read it through Tart first, and did nothing.
+The disk hangs or is not mounted, mayflyd's user may not read the folder, or `tart` itself fails: the program is gone, a
+new version answers in another shape, or some VM in the folder does not read, since a listing needs all of them. The VM
+is not in quarantine and its image is not blamed. `mayfly status`,
+`mayfly vm list` and `mayfly doctor` name the folder; the log has one `tart_folder_unread` warning for each folder and
+run of the daemon. When mayfly has used several Tart folders, a new VM, a start and a check need every one of them
+read, so a VM may wait for a folder that is not its own.
+
+**Find out which.** Run `tart list`, then `tart get <vm>`, as mayflyd's user, with the folder as `TART_HOME`. When
+they fail, their message says why; when they answer and the VM is missing, look at the disk. The daemon's log has a
+`tart_read_failed` warning when a read just before an effect failed, with the folder and the reason, each reason once a
+run.
+
+**Mend it.** mayfly tries again by itself: at once after the first time, then after 2, 4, 8 and 16 minutes, and
+every 15 minutes from then on. Until Tart answers, the VM keeps its slot, however long that is.
+
+**After a long outage** a VM that waits for its check may be reported at once as one the provider cannot answer
+(`provider_cannot_answer`), dated from when the outage began, although only one check has reached it since. The
+checks after a long wait come every 15 minutes, so giving such a VM up takes longer than the usual 10 minutes.
+
+A VM that waits for its check (`verify_guest`) is not given up after about 10 minutes while the folder is away:
+only checks that may have reached the VM count.
+
+**During a drain**, a VM that waits for its check is retired at once, unless an earlier check may have reached it
+and got no answer (it did, or a restart left that open): then it waits for the folder, and so does the drain. One
+that waits to be cloned or started is retired once the folder can be read. The folder is also needed to delete
+the VM.
 
 ## A VM waits on `verify_guest (outcome unknown)`
 

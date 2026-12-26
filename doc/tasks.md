@@ -275,6 +275,8 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | CP-32 | The reconciler measures time with a clock that is never set back | CP-30 | opus | |
 | CP-33 | A scale set is not told of prepared VMs that cannot be granted, model first; before HW-03 | CP-09 | opus | |
 | CP-34 | A stop leaves no stream leased: every delivery loop ends the event in hand and releases it | CP-06 | opus | |
+| CP-35 | An effect that did not begin costs no try, model first; with OPS-01C's commits 6 to 8 | CP-17, OPS-01C (5c) | opus | |
+| CP-36 | An unread VM says why | CP-35 | sonnet | |
 | DP-08 | Image listing on the link: resolve `Unknown` placements after a restart | CP-07, VER-09 | opus | |
 | DP-09 | Observe a runner's exit: `RunnerExited` from the guest's runner status | DP-05, LNK-02, RT-07 | opus | |
 | DP-10 | A VM gone between `tart list` and `tart get` is observed absent; the listing stays complete, model first | DP-04, TART-01, DEC-07 | opus | |
@@ -3088,6 +3090,183 @@ middle.
 Accept: each of these loops leaves no lease on a stop, or the card says why one must (a mint may wait
 minutes on GitHub), with a test like `should_leave_no_lease_when_cancelled_during_a_catch_up`; and a
 stop takes no longer than before.
+
+#### CP-35 An effect that did not begin costs no try
+Open; the orchestrator's decision (2026-12-25), from OPS-01C's commits 5c. Cites: ADR 0025, ADR 0053; I10, I25;
+CP-17 (a verification that never began), CP-25. Lands with OPS-01C's commits 6 to 8.
+When the data plane cannot look at the Tart home of a stop's or delete's target, it does nothing and answers
+`Unknown{listing_incomplete}` (OPS-01C, 5c). The try was counted when the directive was issued. The next complete
+listing shows the VM, so the directive did not happen (`DirectiveObservedNotApplied`), and that try stays spent.
+Two separate hangs of a disk within one cleanup so quarantine a finished VM (`delete_refused_repeatedly`), and it
+holds its slot until an operator acts. "Not begun" says nothing about the VM.
+
+**The rule.** An answer that proves nothing was done gives its try back. The outcome stays `Unknown` until an
+observation ends it, as now (I10), and only then is the directive issued again.
+**What proves it.** The reason does not, today: `listing_incomplete` is documented as "an earlier delivery may have
+taken effect", and nothing stops a later adapter from answering it after an effect. So the answer says it itself,
+additively: an optional `not_begun` on the protocol's `OutcomeUnknown`, absent meaning "not proven". The data plane
+sets it where it knows: the look before the effect failed (`Stage::ReObserve`), or the port answered that it
+touched nothing. The port gets a value of its own for that, apart from the ambiguous ones, so an effect that ran
+and whose result could not be read (`deadline`, `process_lost`, `host_slept`, a home unread **after** `tart
+delete` was tried) cannot be mistaken for it. Nor can one cut off by a restart: the adoption makes it `Unknown`
+with nothing proven, and its try stays spent.
+- The fact, the event `DirectiveOutcomeUnknown` and the pending state carry it as an optional field. An older
+  control plane ignores it and spends the try, as today: later at the goal, never less safe, so one commit;
+- `effect_failed` and `proof_mismatch` spend a try as before; the budget of 2, and that a quarantined VM is never
+  deleted by itself, are unchanged. A refusal by the host (no room, safe mode, a stale epoch, the deadline)
+  is CP-25's; whichever comes second uses the other's rule and pace;
+- a stop inside quarantine gets its try back alike.
+**The pace.** A retry needs a complete listing first, so a disk that hangs for hours issues nothing. One that
+answers the listing and hangs at the look would go round with each listing, every 30 s. So the first retry
+comes with the listing that settles the outcome, and those after it at P19's pace (2 minutes, doubling to 15),
+counted from the first answer in a row that began nothing. An effect that began ends the row. The count comes from
+the journal, so a restart does not start it again. `status` shows such a cleanup as waiting for the Tart folder.
+**Clone, start and verification too.** Where their home was not read they answer `effect_failed` today, although
+nothing was tried: that spends a try of the stage, and two retire the attempt (`stage_failed`). They answer
+`Unknown` with `not_begun` instead, by the same rule and at the same pace:
+- a clone or a start is settled by the next complete listing. No listing settles a verification, so it is issued
+  again under a new directive id, as CP-17 asks one again that nobody answered;
+- **the end of the attempt goes first**: once it is retired, nothing is issued again but its cleanup. A
+  retirement is taken as soon as a listing settles the clone or the start; beside a verification **at once, when
+  none of its questions ever began** (the orchestrator's decision): nothing reached the guest, so no outcome is
+  unknown, and no listing would ever end the wait (ADR 0025's note, the orchestrator's reading, proposed);
+- **a limit, accepted** (the orchestrator's decision): when one question began, or a restart left it open whether
+  it did, and the folder is away from then on, CP-17's rule stays. The attempt waits for the folder: later
+  questions do not count towards the giving up, and a retirement is not taken before an answer or the giving up.
+  A question sent again after a restart counts although the guest may never have got it. Its VM could not be
+  deleted before the folder is back either;
+- **somebody has to ask for it.** The reconciler asks no attempt to retire that is still being prepared or
+  activated (`RunnerStage::Preparing` and `Activating` in `reconcile.rs`), as both ended by themselves, within two
+  tries. One that waits for its folder may stay there for ever. The case is told **by what the attempt waits for,
+  not by its stage**: its latest directive began nothing, and none has begun since. The listing that gives its try
+  back does not end the case, or a clone that goes round (home not seen, listing, wait, home not seen) could
+  never be asked; a directive that begins does. A VM that merely takes long to prepare is never meant. Such an
+  attempt is asked to retire
+  - under a drain, of the host or the pool, at once. In `Activating` (prepared, granted, the fresh verification
+    waits) too; one that holds a registration deregisters it first (I21);
+  - when its image was replaced;
+  - as surplus, after the hysteresis like any. `needed` is the jobs that no **other** runner covers, plus
+    `min_prepared`; an attempt that waits in `Activating` is not among those runners. `spare` is the prepared VMs
+    and the waiting attempts (of the current image, in either stage), less `needed`. Waiting ones go first, at
+    most `spare`. Prepared ones go at most as many as today, and at most what is left of `spare`. So a ready VM is
+    never retired in the place of a stuck one, whichever attempt id is higher.
+
+  It is asked only when it can take the request (idle, or `neverAsked`). Each pass plans from the projections, so a
+  request refused or lost comes again by itself, after a restart too. `formal/scheduling.qnt` lets an attempt
+  without a runner retire at any time (`retireUnregistered`);
+- **it goes on serving its job**, and stays the one under way in "one at a time" (CP-30; the orchestrator's
+  decision). A new VM needs every folder read (`HomesProvider::clone_vm`), so another one for the same job would
+  wait for the same disk. `status` and `doctor` say that the job waits for that folder;
+- **a launch stays as it is** (the orchestrator's decision): with its home unread it is refused and retires the
+  attempt. To launch again the data plane would have to keep a configuration, a credential, longer than ADR 0082
+  allows, and a second launch is the one effect where a wrong "not begun" does harm.
+**Not for a frame that may have run before.** `not_begun` speaks for the directive, not for one delivery of it.
+The data plane says it only for the first delivery it saw in its own session, and never for one it cannot rule
+out an earlier delivery of (a frame sent again after a restart or in a new session). Such an answer
+proves nothing and spends its try.
+**How it knows** (intake, 2026-12-25). The table of a session holds every directive the session received, and a
+session is never entered twice (ADR 0042), so within one the first delivery is known. What it cannot know is an
+earlier session, so the frame says it: an optional `issued_in`, the run epoch the directive was issued in, set by
+the relay from the attempt's state (an adoption marks the pending directive as older; no new event). Only
+`issued_in` equal to the session's epoch lets the data plane say `not_begun`. Absent, from an older control plane,
+it says nothing. Both fields are written from protocol 1.8.
+**What it waits for, in the journal.** `DirectiveOutcomeUnknown` has two optional fields: `not_begun`, also set for a
+check that was refused before it began (CP-17: too late, safe mode, no room), and `folder_unseen`, set only from the
+protocol's `not_begun`, so never without the first. Only `folder_unseen` makes `status` say "waits for its Tart
+folder" and the plan count the attempt as waiting. Absent it says nothing.
+**The row ends with a question that began.** A verification whose folder was away is asked again, that question begins
+and the guest is silent: from its end on, as the data plane says or as its deadline shows (the saga's timer), the
+attempt waits for the guest and no longer for the folder. Its outcome stays unknown since the first question
+(`DirectiveOutcomeUnknown` with the old `since`, `not_begun` false), so no new event type. A listing that shows the
+effect done after all (the clone exists, the VM stopped) ends the row too.
+**What the operator sees.** An attempt that waits for its folder is left out of `status`'s list of effects the
+provider cannot answer, of the gauge that counts them and of the `provider_cannot_answer` error: the provider was
+asked nothing. `status`, `vm list` and `doctor` name the folder: the VM's own, or, when that one is read, those that are
+not, since a clone, a start and a check need every folder read. The log says `tart_folder_unread` once for each folder
+and run.
+**The reason is not told.** `not_begun` says that a read before the effect failed, not why: a disk that is away, a
+folder mayflyd's user may not read, a `tart` that is gone or answers in another shape, one other VM that does not
+read. So every text names the folder and the possible reasons, and `tart list` to find out. The data plane logs its
+own reason (`tart_read_failed`, each once a run). To carry it to the operator is CP-36.
+**The same disk before the effect.** Also a failed `tart get` before an effect, or one that says "no such VM" while the
+folder does not read, began nothing (one home or several). `tart set`, before a start, did write: it spends the try.
+**A verification needs no try back**: its outcome stays `Unknown`, and asking again issues it without a new try
+(CP-17). It only must stop answering `effect_failed` when its home was not read. Such a question is none of the
+three after which the VM is given up, so a folder that stays away puts the giving up off without end. `status`,
+`vm list` and the runbook say so: the verification waits for its Tart folder, and which one, and not that the VM
+is given up after about 10 minutes.
+**An older data plane** never sends the field, and keeps today's behaviour: its unread home spends a try, as
+`effect_failed` or as an `Unknown` with nothing proven.
+Model: `formal/lifecycle.qnt`. `replyHomeUnseen` is the answer that began nothing,
+`observedNotApplied` the listing that ends it and gives the try back, and `aTryIsAnEffect` the invariant: a
+directive costs a try exactly when its effect was begun or nobody can say that it was not (a ghost counts
+them by the kind of each directive issued, and afresh at each progress, never from the attempt's own count), so
+both budgets rest on effects. Scenarios `aHomeUnseenCostsNoTryTest`, `aHomeUnseenFailsNoStageTest`,
+`anEffectCutOffSpendsItsTryTest`. Negative controls: `aTrySpentForNothingIsCaughtTest` (the code before: two hangs
+quarantine), `aFailedEffectForgottenIsCaughtTest` (a delete that began and failed is retried for free) and
+`notBegunOfAnOlderFrameIsCaughtTest` (the same of an effect an earlier session began). That "not begun" is never
+said of a directive an earlier session may have had: `noDirectiveOfAnEarlierSessionIsSaidUnbegunTest`,
+`norOneThatNoSessionIsKnownToHaveBegunTest`. The retirement: `aVerificationNeverAskedRetiresTest`,
+`aVerificationNeverAskedHoldingARegistrationWaitsForItsRemovalTest`, `aVerificationAskedOnceWaitsTest`,
+`aRetirementWaitsForTheListingOfACloneUnseenTest`, the invariant `onlyAnUnaskedVerificationIsDropped` and its
+control `droppingAnAskedVerificationIsCaughtTest`. The question count: `aVerificationsHomeUnseenIsNoQuestionTest`,
+`aHomeUnseenBeforeItWasRecordedSentIsNoQuestionTest`. A stop refused of a VM that had stopped by itself spends
+its try (`aStopRefusedOfAStoppedVmSpendsItsTryTest`).
+"Not begun" may come after the time ran out, when the outcome is unknown already: it gives the try back all the same
+(`aHomeUnseenSaidLateCostsNoTryTest`), unless an earlier session may have begun the directive.
+**A restart between the answer and the record that it was sent.** The next run sends the question again, so it is
+really asked. The adoption therefore takes "never began" back for a read that was not recorded sent, in the model
+(`adopted`, `aQuestionSentAgainAfterARestartCountsTest`) and in `evolve`. A journal already written folds to one
+question more there. An older build does not count that question and asks once more before it gives the VM up:
+later, never sooner, so one commit. A projection that stores the number of questions, or whether an attempt waits
+for its folder, gets a new spec version: its old rows would keep the old number (`attempts` 9, `pending_effects` 4).
+**What changes in `i13NoDuplicateClones`.** Its text stays; its ghost `clones` changes its meaning. It was "the
+clones issued"; it is "the clones issued, less those that a listing ended and that in truth never began". What it
+forbids is what it forbade: more clones that may have run than the budget has tries, or one under a second name.
+Twenty hangs issue twenty directives, and none of them ran `tart clone`. The ghost takes a clone out only by what
+happened (`begun`, `applied`), never by what the data plane said, so a wrong "not begun" does not hide one:
+`aCloneThatBeganCountsWhateverWasSaidTest` (said to have begun nothing, it still counts, and the third is caught),
+`aCloneSaidUnbegunTurnsUpTest` (it turns out to exist: the attempt takes it, and no second is cloned) and
+`aCloneSaidUnbegunTurnsUpAfterTheSecondTest` (it turns up under the second: both count, one name). A clone that
+lands late is always an earlier directive's (`onlyAnEarlierCloneLandsLateTest`).
+**What reaches the new actions.** Of the four relations only `step` has `replyHomeUnseen` and `effectBegins`: for a
+clone at step 2, its try back at step 3 and the next clone at step 4; for a delete, after a retirement before the
+boot, at step 5 and the next one at step 7; for a start at step 4; for a verification at step 6, its attempt
+retired at step 7 or asked again at step 8. A retirement of a running VM first exports its diagnostics, so its
+stop and the delete after it lie beyond the 8 steps: scenarios and simulation only. `serveStep`, `activationStep` and
+`giveUpStep` do not have them, but use actions this card changes, so all four are verified again.
+The pace is time, which this model does not have: the Rust tests pin it.
+Accept: two, and twenty, hangs within one cleanup leave the VM in cleanup, and it is deleted once the disk answers;
+two effects that failed still quarantine, with any number of hangs between them; an effect cut off at its
+deadline or by a restart spends its try. Hangs before a clone, a start or a verification retire nothing,
+and the job runs once the disk answers. Under a drain, or when the job goes meanwhile, the attempt retires: at
+once beside a verification that never began, else as soon as a listing settles the clone or start; also when the
+daemon restarted in between, and without anybody asking twice. The same in `Activating`, its registration removed
+first. With one question that began, or that a restart left open, before the folder went, it waits for the folder
+(the limit). Under a drain a clone that goes round, home not seen after each listing, is retired too.
+A preparation that takes longer than the hysteresis, with no job, is left alone. One single "home not seen" with
+`min_prepared` = 1 retires nothing. One job and one attempt that waits for its folder in `Activating` retires nothing.
+One stuck VM, no job and `min_prepared` = 0: it goes after the hysteresis. With one stuck and one ready VM and one
+of them surplus, the stuck one goes, in both orders of their ids. A job whose attempt waits for its folder gets no
+second VM, and `status` and `doctor` name the folder it waits for.
+Tests: the domain's cases and matrix; the data plane's matrix for what sets `not_begun` and what never does; the
+provider contract over several homes with one unread before, and one after, the delete was tried; the
+directive loop over a disk that hangs for a day (a bounded count of directives and events, over a restart);
+an answer without the field, as an older data plane sends it.
+
+#### CP-36 An unread VM says why
+CP-35 lets the data plane say that a read before an effect failed (`not_begun`), and every text then lists what may be
+the reason. The data plane knows it and logs it (`tart_read_failed`); the operator should not have to look there.
+- Protocol: an optional `not_begun_because` on `OutcomeUnknown`, only beside `not_begun`: `folder_unread`,
+  `tart_missing`, `tart_refused`, `tart_unparseable`, `tart_timed_out`, `other_vm_unread`. A code, never Tart's own
+  words. A value an older control plane does not know leaves the answer readable: it is read as "no reason given". The
+  next free protocol minor (1.8 is CP-35's, 1.9 CP-26's).
+- Journal: an optional field of `DirectiveOutcomeUnknown`, which decides nothing: no retry, count or give-up reads it.
+- `status`, `vm list` and `doctor` then say the one reason and what helps with it, and the list of reasons only when
+  none is given. `waiting_vms` names a missing `tart` as that, not as a folder.
+- `VmError::Unseen` carries the reason from the adapter; the contract case VP-20 checks it for each.
+Accept: each reason from the fake `tart` to the text of `status`; an answer without the field, and one with an unknown
+value, give today's text; the golden rows of 1.8 unchanged.
 
 #### CP-17 A launch nobody answers does not hold its slot for good
 Built: the launch (17A), and a verification or an export of diagnostics, asked again and, for a

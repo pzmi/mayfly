@@ -99,6 +99,14 @@ verification stays `Unknown` and its slot held, until its VM is given up (the am
 An export of diagnostics that nobody answers is asked
 again until it is answered or lost.
 
+*Note 2026-12-25 (orchestrator's reading, proposed, not accepted):* how decision 5 reads for a verification that
+never began (CP-35, and CP-17 for the refusals). The data plane says of a question that it did nothing for one
+of these reasons: it could not see the VM's folder; the question's deadline had passed before it began; it
+carried the epoch of an earlier run (fenced); the host was in safe mode; or the host had no room. When that
+holds for every question, nothing reached the guest. There is no outcome to wait for, so a retirement asked
+for meanwhile is taken without one. Nothing is recorded about the guest. As soon as one question began and
+stayed unanswered, or a restart left open whether it began, decision 5 and its amendment below hold.
+
 ## Amendment (2026-12-25, the owner's decision: a guest that never answers is given up)
 
 **Decided by the owner, 2026-12-25:** a VM that does not answer mayfly's check before the launch, even

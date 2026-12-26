@@ -134,11 +134,19 @@ pub struct DirectiveOutcomeUnknown {
     pub directive_id: DirectiveId,
     /// When it became unknown.
     pub since: Millis,
-    /// The data plane refused the question before it began, while the outcome was unknown already
-    /// (CP-17): it is as unknown as before, since the same instant, and this question does not count
-    /// towards giving up. Absent when it was carried out, or nobody knows.
+    /// The data plane proved that it did not begin it. It refused a question before it began, while the
+    /// outcome was unknown already (CP-17): it is as unknown as before, since the same instant, and this
+    /// question does not count towards giving up. Or it could not see the home of the target (CP-35): once
+    /// a listing ends it, it cost no try. Absent when it was carried out, or nobody knows.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub not_begun: bool,
+    /// It did not because it could not see the Tart home of the target: the attempt waits for that folder
+    /// (CP-35). Written from the protocol's `not_begun` alone, so only ever with [`Self::not_begun`], and
+    /// read only beside it. Absent it says nothing: it was refused for another reason, it began, or an
+    /// older build wrote it, which ignores it. Pinned by
+    /// `tests/attempt/not_begun.rs::should_name_the_folder_only_when_the_directive_never_began`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub folder_unseen: bool,
 }
 
 impl DomainEvent for DirectiveOutcomeUnknown {

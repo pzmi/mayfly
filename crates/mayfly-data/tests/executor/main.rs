@@ -97,13 +97,15 @@ fn should_answer_unknown_never_success_when_the_provider_error_is_ambiguous() {
         assert_eq!(
             answers_to(&seen, 1),
             [ObservationKind::OutcomeUnknown {
-                reason: UnknownReason::ProcessLost
+                reason: UnknownReason::ProcessLost,
+                not_begun: false
             }]
         );
         assert_eq!(
             answers_to(&seen, 2),
             [ObservationKind::OutcomeUnknown {
-                reason: UnknownReason::Deadline
+                reason: UnknownReason::Deadline,
+                not_begun: false
             }]
         );
         assert!(fakes.provider.vms().contains_key(&vm(1).to_string()));
@@ -399,7 +401,8 @@ fn should_hold_the_target_and_capacity_when_an_effect_runs_past_its_deadline() {
         assert_eq!(
             answers_to(&seen, 1),
             [ObservationKind::OutcomeUnknown {
-                reason: UnknownReason::Deadline
+                reason: UnknownReason::Deadline,
+                not_begun: false
             }],
             "answered at its deadline, once, never success"
         );
@@ -506,7 +509,8 @@ fn should_never_touch_the_target_when_the_reobservation_cannot_prove_it() {
         assert_eq!(
             answers_to(&seen, 2),
             [ObservationKind::OutcomeUnknown {
-                reason: UnknownReason::ListingIncomplete
+                reason: UnknownReason::ListingIncomplete,
+                not_begun: false
             }]
         );
         assert_eq!(fakes.provider.calls(Op::Delete), 0);
@@ -1002,8 +1006,52 @@ fn should_remember_the_hypervisors_refusal_when_it_comes_after_the_deadline() {
         assert_eq!(
             answers_to(&seen, 1),
             [ObservationKind::OutcomeUnknown {
-                reason: UnknownReason::Deadline
+                reason: UnknownReason::Deadline,
+                not_begun: false
             }]
         );
+    });
+}
+
+#[test]
+fn should_answer_not_begun_when_an_effect_saw_no_home_and_refuse_when_it_failed() {
+    run(async {
+        // given: a provider that fails two clones, the first because it could not see the home
+        let fakes = Fakes::new(probe(4));
+        let mut exec = fakes.open(1).await;
+        let here = |id, n| mayfly_protocol::Directive {
+            issued_in: Some(support::EPOCH),
+            ..directive(id, clone(n))
+        };
+        let (first, second) = (here(1, 1), here(2, 2));
+        let provider = fakes.provider.clone();
+
+        // when
+        let (_, seen) = session(&mut exec, |feed, mut tap| async move {
+            provider.fail_next(Op::Clone, Fault::Unseen);
+            feed.send(first).await;
+            tap.wait_for(answers(1)).await;
+            provider.fail_next(Op::Clone, Fault::Definite);
+            feed.send(second).await;
+            tap.wait_for(answers(2)).await;
+            tap
+        })
+        .await;
+
+        // then
+        assert_eq!(
+            answers_to(&seen, 1),
+            [ObservationKind::OutcomeUnknown {
+                reason: UnknownReason::ListingIncomplete,
+                not_begun: true,
+            }]
+        );
+        assert_eq!(
+            answers_to(&seen, 2),
+            [ObservationKind::DirectiveRefused {
+                reason: RefusalReason::EffectFailed
+            }]
+        );
+        assert!(fakes.provider.vms().is_empty());
     });
 }

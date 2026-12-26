@@ -8,8 +8,8 @@ use mayfly_data_domain::{
 };
 use mayfly_domain::{Deadline, DirectiveId, Epoch, Generation, Millis, ProviderInstanceId, Sample};
 use mayfly_protocol::{
-    DirectiveKind, DirectiveTag, GuestOs, InventoryGap, Mode, ObservationKind, RefusalReason,
-    ResourceDimension, UnknownReason, Welcome,
+    Directive, DirectiveKind, DirectiveTag, GuestOs, InventoryGap, Mode, ObservationKind,
+    ProtocolVersion, RefusalReason, ResourceDimension, UnknownReason, Welcome,
 };
 
 use super::support::{
@@ -82,7 +82,8 @@ fn should_answer_unknown_stale_epoch_and_execute_nothing_when_a_frame_is_of_an_o
     assert_eq!(
         reply.kind,
         ObservationKind::OutcomeUnknown {
-            reason: UnknownReason::StaleEpoch
+            reason: UnknownReason::StaleEpoch,
+            not_begun: false
         }
     );
     assert_eq!(table_len(&dp), 0, "never executed, never recorded");
@@ -214,7 +215,8 @@ fn should_answer_cloned_without_an_effect_when_a_resent_clone_finds_its_vm() {
     assert_eq!(
         progress_kind(&got[4]),
         ObservationKind::OutcomeUnknown {
-            reason: UnknownReason::ListingIncomplete
+            reason: UnknownReason::ListingIncomplete,
+            not_begun: false
         }
     );
 }
@@ -841,6 +843,7 @@ fn should_answer_unknown_never_done_when_a_delete_reobservation_listing_is_incom
         progress_kind(&got),
         ObservationKind::OutcomeUnknown {
             reason: UnknownReason::ListingIncomplete,
+            not_begun: false
         },
         "an incomplete listing says nothing about the target (I25)"
     );
@@ -848,9 +851,96 @@ fn should_answer_unknown_never_done_when_a_delete_reobservation_listing_is_incom
         progress_kind(&got_in_1_0),
         ObservationKind::OutcomeUnknown {
             reason: UnknownReason::Deadline,
+            not_begun: false
         },
         "a 1.0 session reads it as an unknown outcome too"
     );
+}
+
+/// What session `version` answers directive `d` whose target's home it could not see: at the look before
+/// the effect, or, for a kind without one, by the effect itself.
+fn unseen(version: ProtocolVersion, d: &Directive) -> ObservationKind {
+    let mut dp = open_at(version, Mode::Normal, ledger(roomy()));
+    let incomplete = Inventory::Incomplete {
+        reason: InventoryGap::Unparseable,
+    };
+    match dp.receive(V1_0, d, NOW) {
+        Receipt::ReObserve => progress_kind(&dp.reobserved(EPOCH, d.directive_id, &incomplete)),
+        Receipt::Execute => progress_kind(&dp.finish(EPOCH, d.directive_id, Stimulus::Unseen)),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn should_say_not_begun_only_when_the_directive_was_issued_in_this_session() {
+    // given: the kinds that wait for the home of their target
+    let kinds = [
+        clone(1),
+        DirectiveKind::VerifyGuest {
+            vm_name: vm(1),
+            nonce: mayfly_protocol::Nonce::from_u128(1),
+        },
+        stop(1),
+        DirectiveKind::DeleteVm { proof: proof(1) },
+    ];
+    let older = Epoch::new(EPOCH.get() - 1);
+    let of = |kind: &DirectiveKind, issued_in| Directive {
+        issued_in,
+        ..directive(1, EPOCH, kind.clone())
+    };
+
+    for kind in &kinds {
+        // when
+        let here = unseen(mayfly_protocol::NOT_BEGUN, &of(kind, Some(EPOCH)));
+        let earlier = unseen(mayfly_protocol::NOT_BEGUN, &of(kind, Some(older)));
+        let silent = unseen(mayfly_protocol::NOT_BEGUN, &of(kind, None));
+        let below = unseen(
+            mayfly_protocol::LAUNCH_CONFIG_ABSENT,
+            &of(kind, Some(EPOCH)),
+        );
+
+        // then: an earlier session may have begun it, or nobody says that none did
+        let unknown = |not_begun| ObservationKind::OutcomeUnknown {
+            reason: UnknownReason::ListingIncomplete,
+            not_begun,
+        };
+        assert_eq!(here, unknown(true), "{kind:?}");
+        assert_eq!(
+            [earlier, silent, below],
+            [unknown(false), unknown(false), unknown(false)],
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn should_not_say_not_begun_when_the_effect_ran() {
+    // given: a delete of this session, its target seen
+    let delete = Directive {
+        issued_in: Some(EPOCH),
+        ..directive(1, EPOCH, DirectiveKind::DeleteVm { proof: proof(1) })
+    };
+    let mut dp = open_at(mayfly_protocol::NOT_BEGUN, Mode::Normal, ledger(roomy()));
+    dp.receive(V1_0, &delete, NOW);
+    let target = listing(vec![listed_vm(
+        &vm(1).to_string(),
+        Some(ProviderInstanceId::sample()),
+        false,
+    )]);
+    dp.reobserved(EPOCH, delete.directive_id, &target);
+
+    // when: it was cut off, and the same frame comes again
+    let lost = Stimulus::Ambiguous(UnknownReason::ProcessLost);
+    let cut_off = progress_kind(&dp.finish(EPOCH, delete.directive_id, lost));
+    let again = dp.receive(V1_0, &delete, NOW);
+
+    // then
+    let unknown = ObservationKind::OutcomeUnknown {
+        reason: UnknownReason::ProcessLost,
+        not_begun: false,
+    };
+    assert_eq!(cut_off, unknown);
+    assert!(matches!(again, Receipt::Reply(reply) if reply.kind == unknown));
 }
 
 #[test]
@@ -1153,7 +1243,8 @@ fn should_answer_unknown_and_hold_capacity_when_an_effect_is_ambiguous() {
     assert_eq!(
         progress_kind(&clone_unknown),
         ObservationKind::OutcomeUnknown {
-            reason: UnknownReason::Deadline
+            reason: UnknownReason::Deadline,
+            not_begun: false
         }
     );
     assert_eq!(

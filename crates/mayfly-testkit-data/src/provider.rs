@@ -43,6 +43,8 @@ pub enum Fault {
     Definite,
     /// The hypervisor refuses another macOS guest: nothing happened (a start only).
     HypervisorLimit,
+    /// [`VmError::Unseen`]: the home of the target could not be seen, nothing done.
+    Unseen,
     /// It reports an ambiguous error, having applied its effect or not.
     Ambiguous {
         /// What the error says.
@@ -140,6 +142,10 @@ struct State {
     bases: Option<BTreeSet<String>>,
     clone_guest: Option<GuestOs>,
     clone_disk_bytes: Option<u64>,
+    /// The next effect does not see its target's home.
+    unseen: bool,
+    /// The folder the VMs are in cannot be read.
+    away: bool,
 }
 
 /// The fake provider; clones share one state.
@@ -220,6 +226,17 @@ impl FakeVmProvider {
         self.lock().faults.entry(op).or_default().push_back(fault);
     }
 
+    /// The next effect, whichever it is, does not see its target's home ([`Fault::Unseen`]).
+    pub fn unsee_next(&self) {
+        self.lock().unseen = true;
+    }
+
+    /// Whether the folder the VMs are in cannot be read: until it can, no listing is complete and every
+    /// effect is [`VmError::Unseen`].
+    pub fn folder_away(&self, away: bool) {
+        self.lock().away = away;
+    }
+
     /// Holds the next call of `op` not yet held until the returned handle releases it; holds
     /// of one op apply to its calls in order.
     #[must_use]
@@ -270,6 +287,12 @@ impl FakeVmProvider {
         let (held, fault) = self.begin(op);
         let finish = Finish(held);
         Self::wait(finish.0.as_ref()).await;
+        {
+            let mut state = self.lock();
+            if std::mem::take(&mut state.unseen) || state.away {
+                return Err(VmError::Unseen);
+            }
+        }
         match fault {
             None => apply(&mut self.lock()),
             Some(Fault::Ambiguous { cause, applied }) => {
@@ -279,6 +302,7 @@ impl FakeVmProvider {
                 Err(VmError::Ambiguous(cause))
             }
             Some(Fault::HypervisorLimit) => Err(VmError::HypervisorLimit),
+            Some(Fault::Unseen) => Err(VmError::Unseen),
             Some(Fault::Definite | Fault::Incomplete(_)) => Err(VmError::Definite),
         }
     }
@@ -306,14 +330,19 @@ impl VmProvider for FakeVmProvider {
             .collect();
         let finish = Finish(held);
         Self::wait(finish.0.as_ref()).await;
+        if self.lock().away {
+            return Inventory::Incomplete {
+                reason: InventoryGap::ListFailed,
+            };
+        }
         match fault {
             None => Inventory::Complete { vms },
             Some(Fault::Incomplete(reason)) => Inventory::Incomplete { reason },
-            Some(Fault::Definite | Fault::HypervisorLimit | Fault::Ambiguous { .. }) => {
-                Inventory::Incomplete {
-                    reason: InventoryGap::ListFailed,
-                }
-            }
+            Some(
+                Fault::Definite | Fault::HypervisorLimit | Fault::Unseen | Fault::Ambiguous { .. },
+            ) => Inventory::Incomplete {
+                reason: InventoryGap::ListFailed,
+            },
         }
     }
 

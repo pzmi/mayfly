@@ -180,7 +180,8 @@ fn should_answer_unknown_or_discard_when_a_frame_is_not_of_the_session() {
         assert_eq!(
             answers_to(&seen, 1),
             [ObservationKind::OutcomeUnknown {
-                reason: UnknownReason::StaleEpoch
+                reason: UnknownReason::StaleEpoch,
+                not_begun: false
             }]
         );
         assert!(answers_to(&seen, 2).is_empty());

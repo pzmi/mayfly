@@ -351,7 +351,7 @@ pub fn observe_with(
     o.set("hold", state.cleanup_held);
     o.set(
         "issues_while_held",
-        state.cleanup_held && matches!(saga(state), SagaStep::Issue(..)),
+        state.cleanup_held && matches!(saga(state), SagaStep::Issue(..) | SagaStep::IssueAt { .. }),
     );
     o.set("refused", refused.unwrap_or("-"));
     o
@@ -509,7 +509,8 @@ impl<A: AttemptLike> LifecycleDriver<A> {
     /// The saga's `IssueNext`, issued only when its table says so (`next_step` is `Issue`).
     fn issue_next(&mut self) -> Result<bool, DriverError> {
         match A::saga_step(&self.state()?) {
-            SagaStep::Issue(..) => {}
+            // when a retry comes is time, which the model does not have (CP-35)
+            SagaStep::Issue(..) | SagaStep::IssueAt { .. } => {}
             SagaStep::AwaitAnswer { .. } | SagaStep::Close | SagaStep::Idle => {
                 self.refused = Some("saga_idle");
                 return Ok(false);
@@ -903,6 +904,13 @@ impl<A: AttemptLike> crate::replay::Driver for LifecycleDriver<A> {
                 let (directive_id, _) = self.pending()?;
                 self.observation(Fact::OutcomeUnknown { directive_id })?;
             }
+            // `OutcomeUnknown{not_begun}`: the data plane could not see the home of the target (CP-35)
+            "replyHomeUnseen" => {
+                let (directive_id, _) = self.pending()?;
+                self.observation(Fact::NotBegun { directive_id })?;
+            }
+            // the data plane begins the effect: nobody tells the attempt
+            "effectBegins" => {}
             "relaySend" => self.relay_sends()?,
             "directiveTimeout" => self.time_runs_out()?,
             // the watch over unknown outcomes, past the last question's deadline (CP-17)

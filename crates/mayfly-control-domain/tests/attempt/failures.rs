@@ -747,6 +747,32 @@ fn should_count_nothing_when_no_question_to_the_stopped_guest_began() {
 }
 
 #[test]
+fn should_count_a_hung_guest_seen_stopped_when_its_folder_was_away_before() {
+    // given: a question whose folder was away, asked again; the next began, and its answer is still due or
+    // its time ran out
+    let mut asked = spent_verification(1);
+    asked.pop();
+    asked.push(saga(observe(Fact::NotBegun {
+        directive_id: directive(30),
+    })));
+    let further = spent_verification(2).split_off(spent_verification(1).len());
+    let ran_out = seen_stopped([asked.as_slice(), &further].concat(), 1);
+    let due = seen_stopped(
+        [asked.as_slice(), &further[..further.len() - 1]].concat(),
+        1,
+    );
+
+    // when
+    let found = [due, ran_out].map(|path| counted(&path));
+
+    // then: its own end is recorded, so it needs no question after it
+    assert_eq!(
+        found,
+        [None, Some((FailureCause::StageFailed, Stage::Verify))]
+    );
+}
+
+#[test]
 fn should_count_nothing_when_a_restart_explains_the_silence_and_the_stop() {
     // given: a question cut off by a restart, and one that had run out before it; then the first asked
     // again in the new session, and the one after that

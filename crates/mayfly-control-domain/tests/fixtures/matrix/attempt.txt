@@ -21,6 +21,7 @@ not_started x directive_refused -> refused not_started
 not_started x directive_refused_proof -> refused not_started
 not_started x directive_refused_absent -> refused not_started
 not_started x outcome_unknown -> refused not_started
+not_started x not_begun -> refused not_started
 not_started x runner_launched -> refused not_started
 not_started x runner_launch_unknown -> refused not_started
 not_started x diagnostics_exported -> refused not_started
@@ -63,6 +64,7 @@ reserved x directive_refused -> accepted stale_observation_ignored/v1
 reserved x directive_refused_proof -> accepted stale_observation_ignored/v1
 reserved x directive_refused_absent -> accepted stale_observation_ignored/v1
 reserved x outcome_unknown -> accepted stale_observation_ignored/v1
+reserved x not_begun -> accepted stale_observation_ignored/v1
 reserved x runner_launched -> accepted stale_observation_ignored/v1
 reserved x runner_launch_unknown -> accepted stale_observation_ignored/v1
 reserved x diagnostics_exported -> accepted stale_observation_ignored/v1
@@ -105,6 +107,7 @@ cloning/in_flight x directive_refused -> accepted directive_refused/v1 attempt_b
 cloning/in_flight x directive_refused_proof -> accepted directive_refused/v1 attempt_backed_off/v1
 cloning/in_flight x directive_refused_absent -> accepted directive_refused/v1 attempt_backed_off/v1
 cloning/in_flight x outcome_unknown -> accepted directive_outcome_unknown/v1
+cloning/in_flight x not_begun -> accepted directive_outcome_unknown/v1
 cloning/in_flight x runner_launched -> refused observation_mismatch
 cloning/in_flight x runner_launch_unknown -> refused observation_mismatch
 cloning/in_flight x diagnostics_exported -> refused observation_mismatch
@@ -147,6 +150,7 @@ cloning/unknown x directive_refused -> accepted directive_refused/v1 attempt_bac
 cloning/unknown x directive_refused_proof -> accepted directive_refused/v1 attempt_backed_off/v1
 cloning/unknown x directive_refused_absent -> accepted directive_refused/v1 attempt_backed_off/v1
 cloning/unknown x outcome_unknown -> accepted, no event
+cloning/unknown x not_begun -> accepted directive_outcome_unknown/v1
 cloning/unknown x runner_launched -> refused observation_mismatch
 cloning/unknown x runner_launch_unknown -> refused observation_mismatch
 cloning/unknown x diagnostics_exported -> refused observation_mismatch
@@ -189,6 +193,7 @@ cloning/sent x directive_refused -> accepted directive_refused/v1 attempt_backed
 cloning/sent x directive_refused_proof -> accepted directive_refused/v1 attempt_backed_off/v1
 cloning/sent x directive_refused_absent -> accepted directive_refused/v1 attempt_backed_off/v1
 cloning/sent x outcome_unknown -> accepted directive_outcome_unknown/v1
+cloning/sent x not_begun -> accepted directive_outcome_unknown/v1
 cloning/sent x runner_launched -> refused observation_mismatch
 cloning/sent x runner_launch_unknown -> refused observation_mismatch
 cloning/sent x diagnostics_exported -> refused observation_mismatch
@@ -231,6 +236,7 @@ booting x directive_refused -> accepted stale_observation_ignored/v1
 booting x directive_refused_proof -> accepted stale_observation_ignored/v1
 booting x directive_refused_absent -> accepted stale_observation_ignored/v1
 booting x outcome_unknown -> accepted stale_observation_ignored/v1
+booting x not_begun -> accepted stale_observation_ignored/v1
 booting x runner_launched -> accepted stale_observation_ignored/v1
 booting x runner_launch_unknown -> accepted stale_observation_ignored/v1
 booting x diagnostics_exported -> accepted stale_observation_ignored/v1
@@ -273,6 +279,7 @@ booting/in_flight x directive_refused -> accepted directive_refused/v1 attempt_b
 booting/in_flight x directive_refused_proof -> accepted directive_refused/v1 attempt_quarantined/v1
 booting/in_flight x directive_refused_absent -> accepted directive_refused/v1 vm_vanished/v1
 booting/in_flight x outcome_unknown -> accepted directive_outcome_unknown/v1
+booting/in_flight x not_begun -> accepted directive_outcome_unknown/v1
 booting/in_flight x runner_launched -> refused observation_mismatch
 booting/in_flight x runner_launch_unknown -> refused observation_mismatch
 booting/in_flight x diagnostics_exported -> refused observation_mismatch
@@ -315,6 +322,7 @@ booting/unknown x directive_refused -> accepted directive_refused/v1 attempt_bac
 booting/unknown x directive_refused_proof -> accepted directive_refused/v1 attempt_quarantined/v1
 booting/unknown x directive_refused_absent -> accepted directive_refused/v1 vm_vanished/v1
 booting/unknown x outcome_unknown -> accepted, no event
+booting/unknown x not_begun -> accepted directive_outcome_unknown/v1
 booting/unknown x runner_launched -> refused observation_mismatch
 booting/unknown x runner_launch_unknown -> refused observation_mismatch
 booting/unknown x diagnostics_exported -> refused observation_mismatch
@@ -357,6 +365,7 @@ verifying x directive_refused -> accepted stale_observation_ignored/v1
 verifying x directive_refused_proof -> accepted stale_observation_ignored/v1
 verifying x directive_refused_absent -> accepted stale_observation_ignored/v1
 verifying x outcome_unknown -> accepted stale_observation_ignored/v1
+verifying x not_begun -> accepted stale_observation_ignored/v1
 verifying x runner_launched -> accepted stale_observation_ignored/v1
 verifying x runner_launch_unknown -> accepted stale_observation_ignored/v1
 verifying x diagnostics_exported -> accepted stale_observation_ignored/v1
@@ -399,6 +408,7 @@ verifying/in_flight x directive_refused -> accepted directive_refused/v1 attempt
 verifying/in_flight x directive_refused_proof -> accepted directive_refused/v1 attempt_backed_off/v1
 verifying/in_flight x directive_refused_absent -> accepted directive_refused/v1 attempt_backed_off/v1
 verifying/in_flight x outcome_unknown -> accepted directive_outcome_unknown/v1
+verifying/in_flight x not_begun -> accepted directive_outcome_unknown/v1
 verifying/in_flight x runner_launched -> refused observation_mismatch
 verifying/in_flight x runner_launch_unknown -> refused observation_mismatch
 verifying/in_flight x diagnostics_exported -> refused observation_mismatch
@@ -441,6 +451,7 @@ verifying/unknown x directive_refused -> accepted directive_outcome_unknown/v1
 verifying/unknown x directive_refused_proof -> accepted directive_refused/v1 attempt_backed_off/v1
 verifying/unknown x directive_refused_absent -> accepted directive_refused/v1 attempt_backed_off/v1
 verifying/unknown x outcome_unknown -> accepted, no event
+verifying/unknown x not_begun -> accepted directive_outcome_unknown/v1
 verifying/unknown x runner_launched -> refused observation_mismatch
 verifying/unknown x runner_launch_unknown -> refused observation_mismatch
 verifying/unknown x diagnostics_exported -> refused observation_mismatch
@@ -483,6 +494,7 @@ verifying/spent x directive_refused -> accepted directive_outcome_unknown/v1
 verifying/spent x directive_refused_proof -> accepted directive_refused/v1 attempt_backed_off/v1
 verifying/spent x directive_refused_absent -> accepted directive_refused/v1 attempt_backed_off/v1
 verifying/spent x outcome_unknown -> accepted, no event
+verifying/spent x not_begun -> accepted directive_outcome_unknown/v1
 verifying/spent x runner_launched -> refused observation_mismatch
 verifying/spent x runner_launch_unknown -> refused observation_mismatch
 verifying/spent x diagnostics_exported -> refused observation_mismatch
@@ -525,6 +537,7 @@ prepared x directive_refused -> accepted stale_observation_ignored/v1
 prepared x directive_refused_proof -> accepted stale_observation_ignored/v1
 prepared x directive_refused_absent -> accepted stale_observation_ignored/v1
 prepared x outcome_unknown -> accepted stale_observation_ignored/v1
+prepared x not_begun -> accepted stale_observation_ignored/v1
 prepared x runner_launched -> accepted stale_observation_ignored/v1
 prepared x runner_launch_unknown -> accepted stale_observation_ignored/v1
 prepared x diagnostics_exported -> accepted stale_observation_ignored/v1
@@ -567,6 +580,7 @@ activating x directive_refused -> accepted stale_observation_ignored/v1
 activating x directive_refused_proof -> accepted stale_observation_ignored/v1
 activating x directive_refused_absent -> accepted stale_observation_ignored/v1
 activating x outcome_unknown -> accepted stale_observation_ignored/v1
+activating x not_begun -> accepted stale_observation_ignored/v1
 activating x runner_launched -> accepted stale_observation_ignored/v1
 activating x runner_launch_unknown -> accepted stale_observation_ignored/v1
 activating x diagnostics_exported -> accepted stale_observation_ignored/v1
@@ -609,6 +623,7 @@ activating/in_flight x directive_refused -> accepted directive_refused/v1 attemp
 activating/in_flight x directive_refused_proof -> accepted directive_refused/v1 attempt_backed_off/v1
 activating/in_flight x directive_refused_absent -> accepted directive_refused/v1 attempt_backed_off/v1
 activating/in_flight x outcome_unknown -> accepted directive_outcome_unknown/v1
+activating/in_flight x not_begun -> accepted directive_outcome_unknown/v1
 activating/in_flight x runner_launched -> refused observation_mismatch
 activating/in_flight x runner_launch_unknown -> refused observation_mismatch
 activating/in_flight x diagnostics_exported -> refused observation_mismatch
@@ -651,6 +666,7 @@ activating/unknown x directive_refused -> accepted directive_outcome_unknown/v1
 activating/unknown x directive_refused_proof -> accepted directive_refused/v1 attempt_backed_off/v1
 activating/unknown x directive_refused_absent -> accepted directive_refused/v1 attempt_backed_off/v1
 activating/unknown x outcome_unknown -> accepted, no event
+activating/unknown x not_begun -> accepted directive_outcome_unknown/v1
 activating/unknown x runner_launched -> refused observation_mismatch
 activating/unknown x runner_launch_unknown -> refused observation_mismatch
 activating/unknown x diagnostics_exported -> refused observation_mismatch
@@ -693,6 +709,7 @@ activating/launching x directive_refused -> accepted directive_refused/v1 attemp
 activating/launching x directive_refused_proof -> accepted directive_refused/v1 attempt_quarantined/v1 stop_deregistration_requested/v1
 activating/launching x directive_refused_absent -> accepted directive_refused/v1 attempt_retired/v1
 activating/launching x outcome_unknown -> accepted directive_outcome_unknown/v1
+activating/launching x not_begun -> accepted directive_outcome_unknown/v1
 activating/launching x runner_launched -> accepted jit_handle_taken/v1 runner_launched/v1
 activating/launching x runner_launch_unknown -> accepted runner_launch_unknown/v1
 activating/launching x diagnostics_exported -> refused observation_mismatch
@@ -735,6 +752,7 @@ activating/launch_unanswered x directive_refused -> accepted directive_refused/v
 activating/launch_unanswered x directive_refused_proof -> accepted directive_refused/v1 attempt_quarantined/v1 stop_deregistration_requested/v1
 activating/launch_unanswered x directive_refused_absent -> accepted directive_refused/v1 attempt_retired/v1
 activating/launch_unanswered x outcome_unknown -> accepted, no event
+activating/launch_unanswered x not_begun -> accepted, no event
 activating/launch_unanswered x runner_launched -> accepted jit_handle_taken/v1 runner_launched/v1
 activating/launch_unanswered x runner_launch_unknown -> accepted runner_launch_unknown/v1
 activating/launch_unanswered x diagnostics_exported -> refused observation_mismatch
@@ -777,6 +795,7 @@ activating/launch_unanswered_retiring x directive_refused -> accepted directive_
 activating/launch_unanswered_retiring x directive_refused_proof -> accepted directive_refused/v1 attempt_quarantined/v1 stop_deregistration_requested/v1
 activating/launch_unanswered_retiring x directive_refused_absent -> accepted directive_refused/v1 attempt_retired/v1
 activating/launch_unanswered_retiring x outcome_unknown -> accepted, no event
+activating/launch_unanswered_retiring x not_begun -> accepted, no event
 activating/launch_unanswered_retiring x runner_launched -> accepted jit_handle_taken/v1 runner_launched/v1
 activating/launch_unanswered_retiring x runner_launch_unknown -> accepted runner_launch_unknown/v1
 activating/launch_unanswered_retiring x diagnostics_exported -> refused observation_mismatch
@@ -819,6 +838,7 @@ listening x directive_refused -> accepted stale_observation_ignored/v1
 listening x directive_refused_proof -> accepted stale_observation_ignored/v1
 listening x directive_refused_absent -> accepted stale_observation_ignored/v1
 listening x outcome_unknown -> accepted stale_observation_ignored/v1
+listening x not_begun -> accepted stale_observation_ignored/v1
 listening x runner_launched -> accepted stale_observation_ignored/v1
 listening x runner_launch_unknown -> accepted stale_observation_ignored/v1
 listening x diagnostics_exported -> accepted stale_observation_ignored/v1
@@ -861,6 +881,7 @@ listening/leaked x directive_refused -> accepted stale_observation_ignored/v1
 listening/leaked x directive_refused_proof -> accepted stale_observation_ignored/v1
 listening/leaked x directive_refused_absent -> accepted stale_observation_ignored/v1
 listening/leaked x outcome_unknown -> accepted stale_observation_ignored/v1
+listening/leaked x not_begun -> accepted stale_observation_ignored/v1
 listening/leaked x runner_launched -> accepted stale_observation_ignored/v1
 listening/leaked x runner_launch_unknown -> accepted stale_observation_ignored/v1
 listening/leaked x diagnostics_exported -> accepted stale_observation_ignored/v1
@@ -903,6 +924,7 @@ busy x directive_refused -> accepted stale_observation_ignored/v1
 busy x directive_refused_proof -> accepted stale_observation_ignored/v1
 busy x directive_refused_absent -> accepted stale_observation_ignored/v1
 busy x outcome_unknown -> accepted stale_observation_ignored/v1
+busy x not_begun -> accepted stale_observation_ignored/v1
 busy x runner_launched -> accepted stale_observation_ignored/v1
 busy x runner_launch_unknown -> accepted stale_observation_ignored/v1
 busy x diagnostics_exported -> accepted stale_observation_ignored/v1
@@ -945,6 +967,7 @@ busy/retirement_waiting x directive_refused -> accepted stale_observation_ignore
 busy/retirement_waiting x directive_refused_proof -> accepted stale_observation_ignored/v1
 busy/retirement_waiting x directive_refused_absent -> accepted stale_observation_ignored/v1
 busy/retirement_waiting x outcome_unknown -> accepted stale_observation_ignored/v1
+busy/retirement_waiting x not_begun -> accepted stale_observation_ignored/v1
 busy/retirement_waiting x runner_launched -> accepted stale_observation_ignored/v1
 busy/retirement_waiting x runner_launch_unknown -> accepted stale_observation_ignored/v1
 busy/retirement_waiting x diagnostics_exported -> accepted stale_observation_ignored/v1
@@ -987,6 +1010,7 @@ finished x directive_refused -> accepted stale_observation_ignored/v1
 finished x directive_refused_proof -> accepted stale_observation_ignored/v1
 finished x directive_refused_absent -> accepted stale_observation_ignored/v1
 finished x outcome_unknown -> accepted stale_observation_ignored/v1
+finished x not_begun -> accepted stale_observation_ignored/v1
 finished x runner_launched -> accepted stale_observation_ignored/v1
 finished x runner_launch_unknown -> accepted stale_observation_ignored/v1
 finished x diagnostics_exported -> accepted stale_observation_ignored/v1
@@ -1029,6 +1053,7 @@ finished/without_a_job x directive_refused -> accepted stale_observation_ignored
 finished/without_a_job x directive_refused_proof -> accepted stale_observation_ignored/v1
 finished/without_a_job x directive_refused_absent -> accepted stale_observation_ignored/v1
 finished/without_a_job x outcome_unknown -> accepted stale_observation_ignored/v1
+finished/without_a_job x not_begun -> accepted stale_observation_ignored/v1
 finished/without_a_job x runner_launched -> accepted stale_observation_ignored/v1
 finished/without_a_job x runner_launch_unknown -> accepted stale_observation_ignored/v1
 finished/without_a_job x diagnostics_exported -> accepted stale_observation_ignored/v1
@@ -1071,6 +1096,7 @@ retiring x directive_refused -> accepted stale_observation_ignored/v1
 retiring x directive_refused_proof -> accepted stale_observation_ignored/v1
 retiring x directive_refused_absent -> accepted stale_observation_ignored/v1
 retiring x outcome_unknown -> accepted stale_observation_ignored/v1
+retiring x not_begun -> accepted stale_observation_ignored/v1
 retiring x runner_launched -> accepted stale_observation_ignored/v1
 retiring x runner_launch_unknown -> accepted stale_observation_ignored/v1
 retiring x diagnostics_exported -> accepted stale_observation_ignored/v1
@@ -1113,6 +1139,7 @@ retiring/in_flight x directive_refused -> accepted directive_refused/v1 diagnost
 retiring/in_flight x directive_refused_proof -> accepted directive_refused/v1 diagnostics_lost/v1
 retiring/in_flight x directive_refused_absent -> accepted directive_refused/v1 diagnostics_lost/v1
 retiring/in_flight x outcome_unknown -> accepted directive_outcome_unknown/v1
+retiring/in_flight x not_begun -> accepted directive_outcome_unknown/v1
 retiring/in_flight x runner_launched -> refused observation_mismatch
 retiring/in_flight x runner_launch_unknown -> refused observation_mismatch
 retiring/in_flight x diagnostics_exported -> accepted diagnostics_exported/v1
@@ -1155,6 +1182,7 @@ retiring/unknown x directive_refused -> accepted directive_refused/v1
 retiring/unknown x directive_refused_proof -> accepted directive_refused/v1 attempt_quarantined/v1
 retiring/unknown x directive_refused_absent -> accepted directive_refused/v1 vm_vanished/v1
 retiring/unknown x outcome_unknown -> accepted, no event
+retiring/unknown x not_begun -> accepted directive_outcome_unknown/v1
 retiring/unknown x runner_launched -> refused observation_mismatch
 retiring/unknown x runner_launch_unknown -> refused observation_mismatch
 retiring/unknown x diagnostics_exported -> refused observation_mismatch
@@ -1197,6 +1225,7 @@ deleting x directive_refused -> accepted stale_observation_ignored/v1
 deleting x directive_refused_proof -> accepted stale_observation_ignored/v1
 deleting x directive_refused_absent -> accepted stale_observation_ignored/v1
 deleting x outcome_unknown -> accepted stale_observation_ignored/v1
+deleting x not_begun -> accepted stale_observation_ignored/v1
 deleting x runner_launched -> accepted stale_observation_ignored/v1
 deleting x runner_launch_unknown -> accepted stale_observation_ignored/v1
 deleting x diagnostics_exported -> accepted stale_observation_ignored/v1
@@ -1239,6 +1268,7 @@ deleting/in_flight x directive_refused -> accepted directive_refused/v1
 deleting/in_flight x directive_refused_proof -> accepted directive_refused/v1 attempt_quarantined/v1
 deleting/in_flight x directive_refused_absent -> accepted directive_refused/v1
 deleting/in_flight x outcome_unknown -> accepted directive_outcome_unknown/v1
+deleting/in_flight x not_begun -> accepted directive_outcome_unknown/v1
 deleting/in_flight x runner_launched -> refused observation_mismatch
 deleting/in_flight x runner_launch_unknown -> refused observation_mismatch
 deleting/in_flight x diagnostics_exported -> refused observation_mismatch
@@ -1281,6 +1311,7 @@ deleting/unknown x directive_refused -> accepted directive_refused/v1
 deleting/unknown x directive_refused_proof -> accepted directive_refused/v1 attempt_quarantined/v1
 deleting/unknown x directive_refused_absent -> accepted directive_refused/v1
 deleting/unknown x outcome_unknown -> accepted, no event
+deleting/unknown x not_begun -> accepted directive_outcome_unknown/v1
 deleting/unknown x runner_launched -> refused observation_mismatch
 deleting/unknown x runner_launch_unknown -> refused observation_mismatch
 deleting/unknown x diagnostics_exported -> refused observation_mismatch
@@ -1323,6 +1354,7 @@ deleting/held x directive_refused -> accepted stale_observation_ignored/v1
 deleting/held x directive_refused_proof -> accepted stale_observation_ignored/v1
 deleting/held x directive_refused_absent -> accepted stale_observation_ignored/v1
 deleting/held x outcome_unknown -> accepted stale_observation_ignored/v1
+deleting/held x not_begun -> accepted stale_observation_ignored/v1
 deleting/held x runner_launched -> accepted stale_observation_ignored/v1
 deleting/held x runner_launch_unknown -> accepted stale_observation_ignored/v1
 deleting/held x diagnostics_exported -> accepted stale_observation_ignored/v1
@@ -1365,6 +1397,7 @@ deleting/held_in_flight x directive_refused -> accepted directive_refused/v1
 deleting/held_in_flight x directive_refused_proof -> accepted directive_refused/v1 attempt_quarantined/v1
 deleting/held_in_flight x directive_refused_absent -> accepted directive_refused/v1
 deleting/held_in_flight x outcome_unknown -> accepted directive_outcome_unknown/v1
+deleting/held_in_flight x not_begun -> accepted directive_outcome_unknown/v1
 deleting/held_in_flight x runner_launched -> refused observation_mismatch
 deleting/held_in_flight x runner_launch_unknown -> refused observation_mismatch
 deleting/held_in_flight x diagnostics_exported -> refused observation_mismatch
@@ -1407,6 +1440,7 @@ deleting/held_unknown x directive_refused -> accepted directive_refused/v1
 deleting/held_unknown x directive_refused_proof -> accepted directive_refused/v1 attempt_quarantined/v1
 deleting/held_unknown x directive_refused_absent -> accepted directive_refused/v1
 deleting/held_unknown x outcome_unknown -> accepted, no event
+deleting/held_unknown x not_begun -> accepted, no event
 deleting/held_unknown x runner_launched -> refused observation_mismatch
 deleting/held_unknown x runner_launch_unknown -> refused observation_mismatch
 deleting/held_unknown x diagnostics_exported -> refused observation_mismatch
@@ -1449,6 +1483,7 @@ deleted x directive_refused -> accepted stale_observation_ignored/v1
 deleted x directive_refused_proof -> accepted stale_observation_ignored/v1
 deleted x directive_refused_absent -> accepted stale_observation_ignored/v1
 deleted x outcome_unknown -> accepted stale_observation_ignored/v1
+deleted x not_begun -> accepted stale_observation_ignored/v1
 deleted x runner_launched -> accepted stale_observation_ignored/v1
 deleted x runner_launch_unknown -> accepted stale_observation_ignored/v1
 deleted x diagnostics_exported -> accepted stale_observation_ignored/v1
@@ -1491,6 +1526,7 @@ lost x directive_refused -> accepted stale_observation_ignored/v1
 lost x directive_refused_proof -> accepted stale_observation_ignored/v1
 lost x directive_refused_absent -> accepted stale_observation_ignored/v1
 lost x outcome_unknown -> accepted stale_observation_ignored/v1
+lost x not_begun -> accepted stale_observation_ignored/v1
 lost x runner_launched -> accepted stale_observation_ignored/v1
 lost x runner_launch_unknown -> accepted stale_observation_ignored/v1
 lost x diagnostics_exported -> accepted stale_observation_ignored/v1
@@ -1533,6 +1569,7 @@ backoff x directive_refused -> accepted stale_observation_ignored/v1
 backoff x directive_refused_proof -> accepted stale_observation_ignored/v1
 backoff x directive_refused_absent -> accepted stale_observation_ignored/v1
 backoff x outcome_unknown -> accepted stale_observation_ignored/v1
+backoff x not_begun -> accepted stale_observation_ignored/v1
 backoff x runner_launched -> accepted stale_observation_ignored/v1
 backoff x runner_launch_unknown -> accepted stale_observation_ignored/v1
 backoff x diagnostics_exported -> accepted stale_observation_ignored/v1
@@ -1575,6 +1612,7 @@ backoff/registered x directive_refused -> accepted stale_observation_ignored/v1
 backoff/registered x directive_refused_proof -> accepted stale_observation_ignored/v1
 backoff/registered x directive_refused_absent -> accepted stale_observation_ignored/v1
 backoff/registered x outcome_unknown -> accepted stale_observation_ignored/v1
+backoff/registered x not_begun -> accepted stale_observation_ignored/v1
 backoff/registered x runner_launched -> accepted stale_observation_ignored/v1
 backoff/registered x runner_launch_unknown -> accepted stale_observation_ignored/v1
 backoff/registered x diagnostics_exported -> accepted stale_observation_ignored/v1
@@ -1617,6 +1655,7 @@ backoff/retirement_waiting x directive_refused -> accepted stale_observation_ign
 backoff/retirement_waiting x directive_refused_proof -> accepted stale_observation_ignored/v1
 backoff/retirement_waiting x directive_refused_absent -> accepted stale_observation_ignored/v1
 backoff/retirement_waiting x outcome_unknown -> accepted stale_observation_ignored/v1
+backoff/retirement_waiting x not_begun -> accepted stale_observation_ignored/v1
 backoff/retirement_waiting x runner_launched -> accepted stale_observation_ignored/v1
 backoff/retirement_waiting x runner_launch_unknown -> accepted stale_observation_ignored/v1
 backoff/retirement_waiting x diagnostics_exported -> accepted stale_observation_ignored/v1
@@ -1659,6 +1698,7 @@ quarantined x directive_refused -> accepted stale_observation_ignored/v1
 quarantined x directive_refused_proof -> accepted stale_observation_ignored/v1
 quarantined x directive_refused_absent -> accepted stale_observation_ignored/v1
 quarantined x outcome_unknown -> accepted stale_observation_ignored/v1
+quarantined x not_begun -> accepted stale_observation_ignored/v1
 quarantined x runner_launched -> accepted stale_observation_ignored/v1
 quarantined x runner_launch_unknown -> accepted stale_observation_ignored/v1
 quarantined x diagnostics_exported -> accepted stale_observation_ignored/v1
@@ -1701,6 +1741,7 @@ quarantined/in_flight x directive_refused -> accepted directive_refused/v1
 quarantined/in_flight x directive_refused_proof -> accepted directive_refused/v1
 quarantined/in_flight x directive_refused_absent -> accepted directive_refused/v1 vm_vanished/v1
 quarantined/in_flight x outcome_unknown -> accepted directive_outcome_unknown/v1
+quarantined/in_flight x not_begun -> accepted directive_outcome_unknown/v1
 quarantined/in_flight x runner_launched -> refused observation_mismatch
 quarantined/in_flight x runner_launch_unknown -> refused observation_mismatch
 quarantined/in_flight x diagnostics_exported -> refused observation_mismatch
@@ -1743,6 +1784,7 @@ quarantined/unknown x directive_refused -> accepted directive_refused/v1
 quarantined/unknown x directive_refused_proof -> accepted directive_refused/v1
 quarantined/unknown x directive_refused_absent -> accepted directive_refused/v1 vm_vanished/v1
 quarantined/unknown x outcome_unknown -> accepted, no event
+quarantined/unknown x not_begun -> accepted directive_outcome_unknown/v1
 quarantined/unknown x runner_launched -> refused observation_mismatch
 quarantined/unknown x runner_launch_unknown -> refused observation_mismatch
 quarantined/unknown x diagnostics_exported -> refused observation_mismatch
@@ -1785,6 +1827,7 @@ quarantined/doubted x directive_refused -> accepted stale_observation_ignored/v1
 quarantined/doubted x directive_refused_proof -> accepted stale_observation_ignored/v1
 quarantined/doubted x directive_refused_absent -> accepted stale_observation_ignored/v1
 quarantined/doubted x outcome_unknown -> accepted stale_observation_ignored/v1
+quarantined/doubted x not_begun -> accepted stale_observation_ignored/v1
 quarantined/doubted x runner_launched -> accepted stale_observation_ignored/v1
 quarantined/doubted x runner_launch_unknown -> accepted stale_observation_ignored/v1
 quarantined/doubted x diagnostics_exported -> accepted stale_observation_ignored/v1
@@ -1827,6 +1870,7 @@ quarantined/deregistering x directive_refused -> accepted stale_observation_igno
 quarantined/deregistering x directive_refused_proof -> accepted stale_observation_ignored/v1
 quarantined/deregistering x directive_refused_absent -> accepted stale_observation_ignored/v1
 quarantined/deregistering x outcome_unknown -> accepted stale_observation_ignored/v1
+quarantined/deregistering x not_begun -> accepted stale_observation_ignored/v1
 quarantined/deregistering x runner_launched -> accepted stale_observation_ignored/v1
 quarantined/deregistering x runner_launch_unknown -> accepted stale_observation_ignored/v1
 quarantined/deregistering x diagnostics_exported -> accepted stale_observation_ignored/v1
@@ -1869,6 +1913,7 @@ quarantined/busy x directive_refused -> accepted stale_observation_ignored/v1
 quarantined/busy x directive_refused_proof -> accepted stale_observation_ignored/v1
 quarantined/busy x directive_refused_absent -> accepted stale_observation_ignored/v1
 quarantined/busy x outcome_unknown -> accepted stale_observation_ignored/v1
+quarantined/busy x not_begun -> accepted stale_observation_ignored/v1
 quarantined/busy x runner_launched -> accepted stale_observation_ignored/v1
 quarantined/busy x runner_launch_unknown -> accepted stale_observation_ignored/v1
 quarantined/busy x diagnostics_exported -> accepted stale_observation_ignored/v1
@@ -1911,6 +1956,7 @@ lost/vanished_on_start x directive_refused -> accepted stale_observation_ignored
 lost/vanished_on_start x directive_refused_proof -> accepted stale_observation_ignored/v1
 lost/vanished_on_start x directive_refused_absent -> accepted stale_observation_ignored/v1
 lost/vanished_on_start x outcome_unknown -> accepted stale_observation_ignored/v1
+lost/vanished_on_start x not_begun -> accepted stale_observation_ignored/v1
 lost/vanished_on_start x runner_launched -> accepted stale_observation_ignored/v1
 lost/vanished_on_start x runner_launch_unknown -> accepted stale_observation_ignored/v1
 lost/vanished_on_start x diagnostics_exported -> accepted stale_observation_ignored/v1
@@ -1953,6 +1999,7 @@ lost/doubt_released x directive_refused -> accepted stale_observation_ignored/v1
 lost/doubt_released x directive_refused_proof -> accepted stale_observation_ignored/v1
 lost/doubt_released x directive_refused_absent -> accepted stale_observation_ignored/v1
 lost/doubt_released x outcome_unknown -> accepted stale_observation_ignored/v1
+lost/doubt_released x not_begun -> accepted stale_observation_ignored/v1
 lost/doubt_released x runner_launched -> accepted stale_observation_ignored/v1
 lost/doubt_released x runner_launch_unknown -> accepted stale_observation_ignored/v1
 lost/doubt_released x diagnostics_exported -> accepted stale_observation_ignored/v1
@@ -1995,6 +2042,7 @@ closed x directive_refused -> refused closed
 closed x directive_refused_proof -> refused closed
 closed x directive_refused_absent -> refused closed
 closed x outcome_unknown -> refused closed
+closed x not_begun -> refused closed
 closed x runner_launched -> refused closed
 closed x runner_launch_unknown -> refused closed
 closed x diagnostics_exported -> refused closed

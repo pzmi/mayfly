@@ -74,6 +74,11 @@ module lifecycle {
     // the pending overlay: kind and whether its outcome is Unknown
     pending: str,
     unknown: bool,
+    // its answer proved that the data plane did nothing (`not_begun`): its outcome is `Unknown` all the same,
+    // until a listing ends it, which then gives its try back (CP-35). A verification's question is counted
+    // then neither before nor after the record that it was sent, which the answer may overtake (CP-17).
+    // Read only while it is pending
+    notBegun: bool,
     // the relay put the pending directive on the link (`DirectiveSent`, CP-02): only then does
     // its deadline run, so a directive held unsent never times out
     sent: bool,
@@ -82,9 +87,6 @@ module lifecycle {
     // never began (CP-17)
     earlier: int,
     counted: bool,
-    // an answer said of the question asked last that it never began. It may overtake the record that the
-    // question was sent, which then counts it no more
-    notBegun: bool,
     name: int,
     generation: int,
     // recorded from VmCloned; NONE before
@@ -133,8 +135,10 @@ module lifecycle {
   /// (`RegistrationDeregistered`), GitHub holds the attempt's runner no more. GitHub refuses the
   /// removal of a runner that runs a job, so no job runs on it from then on; that is
   /// `registration.qnt`'s to show (`deregisteredRunsNoJob`), and is taken as given here.
+  /// `older`: the pending directive was issued in an earlier run, whose data-plane session may have had it
+  /// (CP-35): the frame says in which run it was issued, and a session is never entered twice (ADR 0042).
   type World = { exists: bool, instance: int, running: bool, applied: bool, jobOver: bool,
-    runnerGone: bool }
+    runnerGone: bool, older: bool }
 
   type Ghost = {
     // what the last action was: "init" | "saga" | "relay" | "timeout" | "command" |
@@ -147,7 +151,7 @@ module lifecycle {
     prevSent: bool,
     // (name, generation) of every CloneVm issued
     cloneTargets: Set[(int, int)],
-    // CloneVm directives issued
+    // CloneVm directives issued, less those that never began (CP-35)
     clones: int,
     // a directive issued while another was pending, other than a read asked again
     doubleIssue: bool,
@@ -197,8 +201,14 @@ module lifecycle {
     gaveUpWrongly: bool,
     // a launch was issued after the attempt had given up
     launchedAfterGivingUp: bool,
+    // a retirement dropped a verification of which a question had begun, or another directive (CP-35)
+    droppedAQuestion: bool,
     // a VM seen stopped retired the attempt while the answer to its directive could still come
     stopCutAnAnswerOff: bool,
+    // the effect of the pending directive was begun, whatever anyone was told (CP-35)
+    begun: bool,
+    // the directives counted in the present budget, less those that never began
+    effects: int,
   }
 
   var a: Attempt
@@ -323,11 +333,16 @@ module lifecycle {
   pure def absentFrom(x: Attempt): Attempt =
     if (x.pending == DELETE_VM) { ...x, phase: DELETED, vmRunning: false, pending: NO_DIRECTIVE,
                                   unknown: false }
-    else if (x.pending == CLONE_VM) (if (x.unknown) notApplied(x) else x)
+    else if (x.pending == CLONE_VM) (if (x.unknown) observedNotApplied(x) else x)
     else if (x.instance == NONE and x.phase != QUARANTINED) x
     else if (x.instance == NONE) { ...x, phase: LOST, vmRunning: false, pending: NO_DIRECTIVE,
                                    unknown: false }
     else vanish(x)
+
+  /// A listing shows that the pending directive did not take effect: one whose answer proved that nothing
+  /// was begun gives its try back (CP-35).
+  pure def observedNotApplied(x: Attempt): Attempt =
+    notApplied(if (x.notBegun) { ...x, tries: x.tries - 1 } else x)
 
   /// What an incomplete listing concludes (I25): nothing, but that a directive whose
   /// re-observation it is (a clone, start, stop or delete) has an Unknown outcome.
@@ -359,11 +374,13 @@ module lifecycle {
       { ...x, pending: NO_DIRECTIVE, unknown: false }
     else quarantine(x)
 
-  /// The attempt after `Adopt` under the next run epoch (`adopt`).
+  /// The attempt after `Adopt` under the next run epoch (`adopt`). A read whose answer said that it never began,
+  /// before it was recorded sent, is sent again by this run, and is then a question like any (CP-35).
   pure def adopted(x: Attempt): Attempt =
     { ...x, epoch: x.epoch + 1, jit: if (x.jit == "issued") "orphaned" else x.jit,
       jitLeaked: x.jitLeaked or x.jit == "issued",
-      unknown: x.unknown or (not(idle(x)) and x.sent), heldBeforeAdoption: false }
+      unknown: x.unknown or (not(idle(x)) and x.sent), heldBeforeAdoption: false,
+      notBegun: x.notBegun and (x.sent or not(READS.contains(x.pending))) }
 
   /// Whether a retirement for no particular evidence about the job waits for the deregistration
   /// of the attempt's runner (I21, KER-04G, GH-12).
@@ -373,6 +390,24 @@ module lifecycle {
   }
 
   pure def servedPhase(phase: str): bool = Set(LISTENING, BUSY, FINISHED).contains(phase)
+
+  /// The events after which the effects are counted afresh: cloned, booted, verified, the activation begun, the
+  /// retirement or the quarantine entered. Named here by what happened, never read from the attempt's own
+  /// `tries`, so that a fault in that count shows (`aTryIsAnEffect`). A stop that worked is one too, and is told
+  /// where it is answered or listed: a VM that stopped by itself, its stop then refused, ends the same way.
+  pure def progressed(before: Attempt, after: Attempt): bool = or {
+    before.phase == CLONING and after.phase == BOOTING,
+    before.phase == BOOTING and after.phase == VERIFYING,
+    before.phase == VERIFYING and after.phase == PREPARED,
+    before.phase == ACTIVATING and after.phase == ACTIVATING and before.pending == VERIFY_GUEST and idle(after),
+    before.phase == PREPARED and after.phase == ACTIVATING,
+    before.phase != RETIRING and after.phase == RETIRING,
+    before.phase != DELETING and before.phase != DELETED and after.phase == DELETED,
+    before.phase != QUARANTINED and after.phase == QUARANTINED,
+  }
+
+  /// The directives whose issue is an effect of the retry budget, by their kind (CP-35).
+  pure val EFFECTS = Set(CLONE_VM, START_VM, VERIFY_GUEST, STOP_VM, DELETE_VM)
 
   /// Records the history every action shares.
   pure def ghostAfter(g0: Ghost, kind: str, before: Attempt, after: Attempt): Ghost = {
@@ -392,6 +427,7 @@ module lifecycle {
       after.phase != before.phase,
       after.vanished != before.vanished,
     }),
+    effects: if (progressed(before, after)) 0 else g0.effects,
     actedWhileHeld: g0.actedWhileHeld or (before.hold and Set("saga", "relay").contains(kind)),
     // retiring a running VM commits to its stop (diagnostics, then StopVm): that decision is
     // where deregister-before-stop is kept or lost, so it is checked there, at the bounded
@@ -457,10 +493,26 @@ module lifecycle {
     not(x.jitLeaked),
   }
 
+  /// A verification none of whose questions ever began (CP-35): nothing reached the guest, so there is no
+  /// outcome to wait for. One question that began and stayed unanswered, and it is waited for as before.
+  pure def neverAsked(x: Attempt): bool = and {
+    x.pending == VERIFY_GUEST,
+    x.unknown,
+    x.notBegun,
+    questions(x) == 0,
+  }
+
+  /// The attempt retires without the answer to its verification (`giveUp`, `requestRetirement`): at once, or,
+  /// holding a registration, once GitHub answered its removal.
+  pure def retireUnanswered(x: Attempt): Attempt =
+    if (x.jit == "none") retire(x)
+    else { ...x, phase: BACKOFF, stage: pendingStage(x), pending: NO_DIRECTIVE, unknown: false,
+           retireRequested: true }
+
   /// Also while its launch is unanswered (CP-17): the request waits for the deregistration beside the
-  /// pending launch, which stays `Unknown`.
+  /// pending launch, which stays `Unknown`. And beside a verification that was never carried out.
   pure def canRequestRetirement(x: Attempt): bool = and {
-    idle(x) or launchUnanswered(x),
+    idle(x) or launchUnanswered(x) or neverAsked(x),
     Set(RESERVED, BOOTING, VERIFYING, BACKOFF, PREPARED, ACTIVATING, LISTENING, FINISHED)
       .contains(x.phase),
     not(x.retireRequested),
@@ -516,7 +568,7 @@ module lifecycle {
         heldBeforeAdoption: false,
       },
       w' = { exists: false, instance: NONE, running: false, applied: false, jobOver: false,
-        runnerGone: false },
+        runnerGone: false, older: false },
       g' = {
         lastKind: "init", prevUnknown: false, prevPhase: RESERVED, prevSent: false, cloneTargets: Set(), clones: 0,
         doubleIssue: false, launches: 0, jobsBound: Set(), illegalMint: false, leaked: false,
@@ -525,7 +577,8 @@ module lifecycle {
         runnerMayLive: false, deregistered: false, stopBeforeDeregister: false,
         vanishedEver: false, actedAfterVanish: false, concludedFromIncomplete: false,
         actedWhileHeld: false, begunQuestions: 0, lastBegun: false, gaveUp: false,
-        gaveUpWrongly: false, launchedAfterGivingUp: false, stopCutAnAnswerOff: false,
+        gaveUpWrongly: false, launchedAfterGivingUp: false, droppedAQuestion: false, stopCutAnAnswerOff: false,
+        begun: false, effects: 0,
       },
     }
   }
@@ -559,15 +612,17 @@ module lifecycle {
             else a.phase,
           tries: if (isCounted(d)) a.tries + 1 else a.tries,
         },
-        { ...w, applied: false },
+        { ...w, applied: false, older: false },
         {
           ...g,
+          begun: false,
           doubleIssue: g.doubleIssue or not(idle(a)),
           cloneTargets:
             if (d == CLONE_VM) g.cloneTargets.union(Set((a.name, a.generation)))
             else g.cloneTargets,
           launches: if (d == LAUNCH_RUNNER) g.launches + 1 else g.launches,
           clones: if (d == CLONE_VM) g.clones + 1 else g.clones,
+          effects: if (EFFECTS.contains(d)) g.effects + 1 else g.effects,
           autoDelete: g.autoDelete
             or (d == DELETE_VM and g.quarantined and not(g.operatorResolved)),
           actedAfterVanish: g.actedAfterVanish or g.vanishedEver,
@@ -621,6 +676,8 @@ module lifecycle {
     val world = applyEffect(a, w, fresh)
     all {
       not(idle(a)),
+      // answered already: nothing was begun, and in this session nothing will be
+      not(a.notBegun),
       // a stop or delete whose target is replaced is refused by the proof check; a delete
       // whose target a complete listing shows absent is done, whoever removed it (ADR 0053)
       not(Set(STOP_VM, DELETE_VM).contains(a.pending)) or (w.exists and w.instance == a.instance)
@@ -633,6 +690,7 @@ module lifecycle {
       commitWorld("observation", succeeded(a, world), world,
         {
           ...g,
+          effects: if (a.pending == STOP_VM) 0 else g.effects,
           providerInstances:
             if (a.pending == CLONE_VM) g.providerInstances.union(Set(world.instance))
             else g.providerInstances,
@@ -651,6 +709,7 @@ module lifecycle {
   /// `replyNotBegun`.
   action replyRefused = all {
     not(idle(a)),
+    not(a.notBegun),
     not(w.applied),
     commit("observation", notApplied(a),
       // a launch refused definitely never reached the launcher: no runner in the VM
@@ -730,6 +789,7 @@ module lifecycle {
   /// send, so the directive need not be recorded sent.
   action effectAppliedWith(fresh: int): bool = all {
     not(idle(a)),
+    not(a.notBegun),
     not(w.applied),
     not(Set(STOP_VM, DELETE_VM).contains(a.pending)) or (w.exists and w.instance == a.instance),
     not(Set(VERIFY_GUEST, LAUNCH_RUNNER, EXPORT_DIAGNOSTICS).contains(a.pending)) or w.running,
@@ -751,7 +811,7 @@ module lifecycle {
   /// name never recorded, quarantined for ownership doubt as any (`inventoryPresent`).
   action lateCloneLandsWith(fresh: int): bool = all {
     not(w.exists),
-    g.clones >= 1,
+    g.clones > (if (a.pending == CLONE_VM and not(begunInTruth)) 1 else 0),
     a.instance == NONE,
     not(terminal(a)),
     commitWorld("world", a, { ...w, exists: true, instance: fresh, running: false }, g),
@@ -797,9 +857,10 @@ module lifecycle {
   action askAgainOf(kinds: Set[str]): bool = all {
     canAskAgain(a, kinds),
     commitWorld("command", { ...a, sent: false, earlier: questions(a), counted: false, notBegun: false },
-      { ...w, applied: false },
+      { ...w, applied: false, older: false },
       {
         ...g,
+        begun: false,
         lastBegun: false,
         launches: if (a.pending == LAUNCH_RUNNER) g.launches + 1 else g.launches,
         doubleIssue: g.doubleIssue or not(READS.contains(a.pending)),
@@ -837,9 +898,7 @@ module lifecycle {
   action giveUpOf(kinds: Set[str], least: int): bool = all {
     canGiveUp(a, kinds, least),
     commit("giveUp",
-      if (a.jit == "none") retire(a)
-      else { ...a, phase: BACKOFF, stage: pendingStage(a), pending: NO_DIRECTIVE, unknown: false,
-             retireRequested: true },
+      retireUnanswered(a),
       {
         ...g,
         gaveUp: true,
@@ -885,6 +944,48 @@ module lifecycle {
       { ...g, leaked: true }),
   }
 
+  /// The directives the data plane looks up their target's home for, which it leaves alone when it cannot
+  /// see it, and whose try a listing gives back then (CP-35). A verification so answered is no question of
+  /// those after which the VM is given up, and is asked again (`askAgain`), which spends no try. A launch is
+  /// refused, as before.
+  pure val LOOKS = Set(CLONE_VM, START_VM, STOP_VM, DELETE_VM)
+
+  /// The data plane begins the effect, and no more is known: it fails, or is cut off (CP-35).
+  action effectBegins = all {
+    LOOKS.contains(a.pending),
+    not(a.notBegun),
+    not(g.begun),
+    commit("world", a, { ...g, begun: true }),
+  }
+
+  /// `OutcomeUnknown{not_begun}` (CP-35): the data plane could not see the home of the directive's target, and
+  /// did nothing. It says so only of a directive no other session can have had: one of this run, not begun in
+  /// this session. Of any other it answers `Unknown` alone (`listingIncomplete`). The rule is
+  /// `certain`, but for a negative control, which believes the first delivery it sees.
+  action replyHomeUnseenOf(certain: bool): bool = all {
+    LOOKS.union(Set(VERIFY_GUEST)).contains(a.pending),
+    // the outcome may be unknown already: its time ran out before this answer, or, for a verification asked
+    // again, by the question before
+    not(a.unknown) or not(a.notBegun),
+    if (certain) not(w.older) and not(begunInTruth) else w.older or not(begunInTruth),
+    if (a.pending == VERIFY_GUEST)
+      commit("incomplete", { ...a, unknown: true, counted: false, notBegun: true },
+        { ...g, begunQuestions: g.begunQuestions - (if (g.lastBegun) 1 else 0), lastBegun: false })
+    else
+      commit("incomplete", { ...a, unknown: true, notBegun: true }, g),
+  }
+  action replyHomeUnseen = replyHomeUnseenOf(true)
+
+  val begunInTruth = g.begun or w.applied
+
+  /// The ghost counts after a listing left the attempt as `after`: one less when it ended a directive
+  /// that never began.
+  def uncounted(after: Attempt): Ghost =
+    if (a.notBegun and not(begunInTruth) and after == observedNotApplied(a))
+      { ...g, effects: g.effects - 1,
+        clones: if (a.pending == CLONE_VM) g.clones - 1 else g.clones }
+    else g
+
   // ---- inventory and other observations ---------------------------------------------------
 
   /// A complete inventory lists the VM (name, instance id, running).
@@ -899,13 +1000,13 @@ module lifecycle {
         if (w.running)
           { ...x, phase: VERIFYING, vmRunning: true, pending: NO_DIRECTIVE, unknown: false,
             tries: 0 }
-        else notApplied(x)
+        else observedNotApplied(x)
       // a stop the listing shows took effect is a stop that succeeded: `VmStopped`, as its
       // success reply records, so the next cleanup directive has its own budget (VER-01F)
       else if (x.unknown and x.pending == STOP_VM)
-        if (w.running) notApplied(x)
+        if (w.running) observedNotApplied(x)
         else { ...x, vmRunning: false, pending: NO_DIRECTIVE, unknown: false, tries: 0 }
-      else if (x.unknown and x.pending == DELETE_VM) notApplied(x)
+      else if (x.unknown and x.pending == DELETE_VM) observedNotApplied(x)
       else if (x.instance == NONE and idle(x) and not(terminal(x)) and x.phase != QUARANTINED)
         // a VM of our exact name that we never recorded cloning
         quarantine(x)
@@ -914,7 +1015,8 @@ module lifecycle {
       w.exists,
       not(terminal(a)),
       commit("observation", result,
-        { ...g, providerInstances:
+        { ...(if (a.unknown and a.pending == STOP_VM and w.instance == a.instance and not(w.running))
+            { ...g, effects: 0 } else uncounted(result)), providerInstances:
             if (a.unknown and a.pending == CLONE_VM) g.providerInstances.union(Set(w.instance))
             else g.providerInstances }),
     }
@@ -924,7 +1026,7 @@ module lifecycle {
   action inventoryAbsent = all {
     not(w.exists),
     not(terminal(a)),
-    commit("observation", absentFrom(a), g),
+    commit("observation", absentFrom(a), uncounted(absentFrom(a))),
   }
 
   /// An incomplete listing (I25): the inventory's `InventoryIncomplete`, or the data plane's
@@ -948,7 +1050,8 @@ module lifecycle {
     w.exists,
     not(terminal(a)),
     commitWorld("observation", absentFrom(a),
-      { ...w, exists: false, instance: NONE, running: false }, g),
+      { ...w, exists: false, instance: NONE, running: false },
+      uncounted(absentFrom(a))),
   }
 
   /// The listing showed the VM and its `tart get` failed any other way (a deadline, a lost
@@ -1100,10 +1203,15 @@ module lifecycle {
   /// runner only with its job, may still list it, registered and offline.
   action requestRetirement = all {
     canRequestRetirement(a),
-    commit("command",
-      if (retirementWaits(a)) { ...a, retireRequested: true } else retire(a),
-      g),
+    if (a.pending == VERIFY_GUEST) dropVerification
+    else commit("command", if (retirementWaits(a)) { ...a, retireRequested: true } else retire(a), g),
   }
+
+  /// The retirement of an attempt whose verification never began. `Unknown` ends with it by a command, as
+  /// there is nothing to know (`onlyAnUnaskedVerificationIsDropped`).
+  action dropVerification: bool =
+    commit("unasked", retireUnanswered(a),
+      { ...g, droppedAQuestion: g.droppedAQuestion or a.pending != VERIFY_GUEST or g.begunQuestions > 0 })
 
   /// GitHub reports the runner's job completed (`JobCompleted`, recorded on the registration):
   /// the attempt's stream does not move. It may come before or after the runner's exit, or never.
@@ -1212,7 +1320,8 @@ module lifecycle {
   action adopt = all {
     not(terminal(a)),
     a.epoch < 3,
-    commit("command", adopted(a), { ...g, leaked: g.leaked or a.jit == "issued" }),
+    commitWorld("command", adopted(a), { ...w, older: not(idle(a)) },
+      { ...g, leaked: g.leaked or a.jit == "issued" }),
   }
 
   /// `HoldCleanup` (CP-04C): start-up read a pending delete of a VM whose runner GitHub shows
@@ -1259,6 +1368,8 @@ module lifecycle {
     replyTargetAbsent,
     replyGuestRejected,
     replyLost,
+    replyHomeUnseen,
+    effectBegins,
     effectApplied,
     lateCloneLands,
     relaySend,
@@ -1431,6 +1542,7 @@ module lifecycle {
         clones: g.clones + 1,
         providerInstances: g.providerInstances.union(Set(1)),
         leaked: orphaned,
+        effects: 1,
         begunQuestions: 2,
         lastBegun: true,
       }),
@@ -1481,9 +1593,10 @@ module lifecycle {
 
   /// I10: `Unknown` leaves only on an observation: no command, no saga step, no timeout, and no refusal
   /// of a verification that never began. One decision stops the waiting without an answer: a verification
-  /// is given up (`giveUp`, the owner's decision), which claims none (`givenUpOnlyUnanswered`).
+  /// is given up (`giveUp`, the owner's decision), which claims none (`givenUpOnlyUnanswered`). And one of
+  /// which no question ever began has no outcome to wait for (`onlyAnUnaskedVerificationIsDropped`).
   val i10UnknownLeavesOnlyOnObservation =
-    (g.prevUnknown and not(a.unknown)) implies Set("observation", "giveUp").contains(g.lastKind)
+    (g.prevUnknown and not(a.unknown)) implies Set("observation", "giveUp", "unasked").contains(g.lastKind)
 
   /// CP-17: only a verification is given up, before any launch, and only after `QUESTIONS` questions that
   /// began and nobody answered; and what it leaves is a retirement, never a verified guest: no launch
@@ -1507,7 +1620,8 @@ module lifecycle {
 
   /// I13: at most one in-flight directive per target (a read nobody answered may be replaced by the
   /// same read: `askAgain`), every clone is of the one (name, generation), so the provider's names
-  /// keep it to one VM, and the clones are bounded by the stage's retry budget.
+  /// keep it to one VM, and the clones are bounded by the stage's retry budget. One that never began
+  /// is no clone (CP-35).
   val i13NoDuplicateClones = and {
     not(g.doubleIssue),
     g.cloneTargets.size() <= 1,
@@ -1644,8 +1758,18 @@ module lifecycle {
   /// (and no stop) reaches a VM whose runner GitHub shows active until the release.
   val heldCleanupIssuesAndSendsNothing = not(g.actedWhileHeld)
 
+  /// CP-35: a directive costs a try exactly when its effect was begun, or nobody can say that it was not:
+  /// what never began costs none, so `delete_refused_repeatedly` and `stage_failed` rest on as many effects as
+  /// the budget has tries, and an effect that did run is never retried for free.
+  val aTryIsAnEffect = a.tries == g.effects
+
+  /// CP-35: a retirement drops a verification only when none of its questions was carried out.
+  val onlyAnUnaskedVerificationIsDropped = not(g.droppedAQuestion)
+
   // Every invariant of the model, so a new one cannot be left out of a stage.
   val allInvariants = and {
+    aTryIsAnEffect,
+    onlyAnUnaskedVerificationIsDropped,
     i06CompletedNeverServesAgain,
     busyNeverWarm,
     i10UnknownLeavesOnlyOnObservation,
@@ -1928,6 +2052,166 @@ module lifecycle {
       .then(issueNext).expect(a.tries == 2)
       .then(replyRefused).expect(a.phase == QUARANTINED)
       .expect(not(canIssueNext(a)) and quarantineNeverAutoDeleted)
+  }
+
+  action homeUnseenThenListed = replyHomeUnseen.then(inventoryPresent)
+
+  // CP-35: a disk that hangs at the look, however often, costs a cleanup no try; two effects that failed still
+  // quarantine, with hangs between them
+  action toDelete: bool =
+    initWith(1, 1).then(toPrepared).then(requestRetirement)
+      .then(issueNext).then(ok).then(issueNext).then(ok).then(issueNext)
+  run aHomeUnseenCostsNoTryTest = {
+    toDelete.then(replyHomeUnseen).expect(and { a.unknown, a.tries == 1, not(canIssueNext(a)) })
+      .then(inventoryPresent).expect(and { a.phase == DELETING, idle(a), a.tries == 0, allInvariants })
+      .then(3.reps(_ => issueNext.then(homeUnseenThenListed)))
+      .expect(a.phase == DELETING and canIssueNext(a))
+      .then(issueNext).then(replyRefused).then(issueNext).then(homeUnseenThenListed)
+      .then(issueNext).then(homeUnseenThenListed).expect(a.phase == DELETING and a.tries == 1)
+      .then(issueNext).then(replyRefused).expect(a.phase == QUARANTINED and allInvariants)
+  }
+
+  // the answer comes after its time ran out: the listing after it gives the try back all the same
+  run aHomeUnseenSaidLateCostsNoTryTest = {
+    toDelete.then(relaySend).then(directiveTimeoutWith(1, false)).expect(and { a.unknown, not(a.notBegun) })
+      .then(homeUnseenThenListed)
+      .expect(and { a.phase == DELETING, a.tries == 0, g.effects == 0, allInvariants })
+      .then(issueNext).then(relaySend).then(directiveTimeoutWith(1, false)).then(inventoryPresent)
+      .expect(and { a.tries == 1, g.effects == 1, allInvariants })
+  }
+
+  // the same of a clone and a start, whose stage does not fail for it
+  run aHomeUnseenFailsNoStageTest = {
+    initWith(1, 1)
+      .then(3.reps(_ => issueNext.then(replyHomeUnseen).then(inventoryAbsent)))
+      .expect(and { a.phase == BACKOFF, a.tries == 0, allInvariants })
+      .then(issueNext).then(ok).then(3.reps(_ => issueNext.then(homeUnseenThenListed)))
+      .expect(and { a.phase == BACKOFF, a.stage == "boot", a.tries == 0, allInvariants })
+      .then(requestRetirement).expect(a.phase == RETIRING and allInvariants)
+  }
+
+  // the same of a verification: no listing settles it, so it is asked again, and it counts for no give-up
+  run aVerificationsHomeUnseenIsNoQuestionTest = {
+    toVerification.then(4.reps(_ => relaySend.then(replyHomeUnseen).then(askAgain)))
+      .expect(and { questions(a) == 0, a.tries == 1, not(givesUp(a)), allInvariants })
+      .then(relaySend).then(ok).expect(a.phase == PREPARED and allInvariants)
+  }
+
+  // and a retirement asked for meanwhile is taken at once, its registration's removal first; but not once a
+  // question began, though the last one did not
+  run aVerificationNeverAskedRetiresTest = {
+    toVerification.then(relaySend).then(replyHomeUnseen).then(askAgain)
+      .expect(not(canRequestRetirement(a)))
+      .then(relaySend).then(replyHomeUnseen).then(requestRetirement)
+      .expect(and { a.phase == RETIRING, idle(a), allInvariants })
+      .then(issueNext).then(ok).then(issueNext).expect(a.pending == STOP_VM and allInvariants)
+  }
+  run aVerificationNeverAskedHoldingARegistrationWaitsForItsRemovalTest = {
+    initWith(1, 1).then(toPrepared).then(beginActivation).then(issueNext).then(ok)
+      .then(recordJitHandle).then(adopt).then(issueNext).expect(a.pending == VERIFY_GUEST)
+      .then(replyHomeUnseen).then(requestRetirement)
+      .expect(and { a.phase == BACKOFF, a.retireRequested, idle(a), not(canIssueNext(a)), allInvariants })
+      .then(runnerDeregistered).then(confirmRetirement).expect(a.phase == RETIRING and allInvariants)
+  }
+  run aVerificationAskedOnceWaitsTest = {
+    toVerification.then(relaySend).then(directiveTimeoutWith(1, false)).then(askAgain).then(relaySend)
+      .then(replyHomeUnseen).expect(and { questions(a) == 1, a.notBegun, not(canRequestRetirement(a)) })
+      .then(requestRetirement.fail())
+  }
+  run droppingAnAskedVerificationIsCaughtTest = {
+    toVerification.then(relaySend).then(directiveTimeoutWith(1, false)).then(dropVerification)
+      .expect(not(onlyAnUnaskedVerificationIsDropped))
+  }
+
+  // the answer overtakes the record that the question was sent: it is counted neither before nor after
+  run aHomeUnseenBeforeItWasRecordedSentIsNoQuestionTest = {
+    toVerification.then(replyHomeUnseen).then(relaySend).then(askAgain).then(replyHomeUnseen).then(relaySend)
+      .expect(and { questions(a) == 0, g.begunQuestions == 0, allInvariants })
+  }
+
+  // a restart before the record: the question is sent again, and now it counts, and is answered
+  run aQuestionSentAgainAfterARestartCountsTest = {
+    toVerification.then(replyHomeUnseen).then(adopt).then(relaySend)
+      .expect(and { questions(a) == 1, g.begunQuestions == 1, not(canRequestRetirement(a)), allInvariants })
+      .then(ok).expect(a.phase == PREPARED and allInvariants)
+  }
+
+  // a clone or a start waits for a listing first, which ends it, and then the retirement is taken
+  run aRetirementWaitsForTheListingOfACloneUnseenTest = {
+    initWith(1, 1).then(issueNext).then(replyHomeUnseen).expect(not(canRequestRetirement(a)))
+      .then(inventoryAbsent).then(requestRetirement).expect(a.phase == DELETED and allInvariants)
+  }
+
+  // "not begun" is never said of a directive an earlier session may have had, begun there or not
+  run noDirectiveOfAnEarlierSessionIsSaidUnbegunTest = {
+    toDelete.then(effectBegins).then(adopt).then(replyHomeUnseen.fail())
+  }
+  run norOneThatNoSessionIsKnownToHaveBegunTest = {
+    toDelete.then(adopt).then(replyHomeUnseen.fail())
+  }
+
+  // an effect cut off spends its try, and so does one an earlier run may have begun
+  run anEffectCutOffSpendsItsTryTest = {
+    toDelete.then(effectBegins).then(replyLostWith(1, false)).then(inventoryPresent)
+      .expect(and { a.phase == DELETING, a.tries == 1, allInvariants })
+      .then(issueNext).then(effectBegins).then(adopt).then(listingIncomplete)
+      .expect(and { a.unknown, not(a.notBegun) })
+      .then(inventoryPresent).expect(a.phase == QUARANTINED and allInvariants)
+  }
+
+  // a VM that stopped by itself, its stop then refused: the stop did not work, and its try is spent
+  run aStopRefusedOfAStoppedVmSpendsItsTryTest = {
+    initWith(1, 1).then(unansweredAtOnceWith(false, false)).then(replyGuestRejected).then(issueNext)
+      .expect(a.phase == QUARANTINED and a.pending == STOP_VM)
+      .then(vmObservedStopped).then(replyRefused)
+      .expect(and { a.tries == 1, g.effects == 1, allInvariants })
+  }
+
+  // negative controls: the try spent all the same, as before CP-35, so two hangs quarantine; and "not begun"
+  // believed of a frame an earlier session had, so an effect that ran is retried for free
+  run aTrySpentForNothingIsCaughtTest = {
+    toDelete.then(replyHomeUnseen)
+      .then(commit("observation", notApplied(a), { ...g, effects: g.effects - 1 }))
+      .expect(not(aTryIsAnEffect))
+      .then(issueNext).then(replyHomeUnseen)
+      .then(commit("observation", notApplied(a), { ...g, effects: g.effects - 1 }))
+      .expect(a.phase == QUARANTINED)
+  }
+  // and a delete that began and failed, retried for free
+  run aFailedEffectForgottenIsCaughtTest = {
+    toDelete.then(effectBegins).then(commit("observation", { ...notApplied(a), tries: 0 }, g))
+      .expect(a.phase == DELETING and not(aTryIsAnEffect))
+  }
+  run notBegunOfAnOlderFrameIsCaughtTest = {
+    toDelete.then(effectBegins).then(adopt).then(replyHomeUnseenOf(false)).then(inventoryPresent)
+      .expect(a.phase == DELETING and not(aTryIsAnEffect))
+  }
+
+  // I13 still counts every clone that began, whatever was said of it. A clone an earlier session began, said to
+  // have begun nothing: twice, and the next one is one too many
+  action cloneSaidUnbegun: bool =
+    issueNext.then(effectBegins).then(adopt).then(replyHomeUnseenOf(false))
+  run aCloneThatBeganCountsWhateverWasSaidTest = {
+    initWith(1, 1).then(2.reps(_ => cloneSaidUnbegun.then(inventoryAbsent)))
+      .expect(and { g.clones == 2, a.tries == 0, i13NoDuplicateClones, not(aTryIsAnEffect) })
+      .then(issueNext).expect(not(i13NoDuplicateClones))
+  }
+
+  // the same clone turns out to exist: listed at once, it is the attempt's VM and no other is cloned; or only
+  // after a second one was issued, and then both count and the name keeps them to one VM
+  run aCloneSaidUnbegunTurnsUpTest = {
+    initWith(1, 1).then(cloneSaidUnbegun).then(lateCloneLandsWith(1)).then(inventoryPresent)
+      .expect(and { a.phase == BOOTING, g.clones == 1, allInvariants })
+  }
+  run aCloneSaidUnbegunTurnsUpAfterTheSecondTest = {
+    initWith(1, 1).then(cloneSaidUnbegun).then(inventoryAbsent).then(issueNext).then(lateCloneLandsWith(1))
+      .then(replyLostWith(1, false)).then(inventoryPresent)
+      .expect(and { a.phase == BOOTING, a.instance == 1, g.clones == 2, g.cloneTargets.size() == 1 })
+  }
+
+  // a late clone is of an earlier directive: the pending one, not begun, cannot be the one that lands
+  run onlyAnEarlierCloneLandsLateTest = {
+    initWith(1, 1).then(issueNext).then(lateCloneLandsWith(1).fail())
   }
 
   // Inside quarantine, refused stops (a proof refused included) are bounded too.

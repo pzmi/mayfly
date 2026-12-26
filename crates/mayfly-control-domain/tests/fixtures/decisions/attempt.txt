@@ -66,6 +66,11 @@ case bind_job accepted
 case busy refused busy
 case cleanup_held refused cleanup_held
 case cleanup_not_held refused cleanup_not_held
+case clone_never_began accepted
+  directive_outcome_unknown/v1 {"directive_id":"0000000000000000000000000000d001","since":1000,"not_begun":true,"folder_unseen":true}
+case clone_that_never_began_is_not_there accepted
+  directive_observed_not_applied/v1 {"directive_id":"0000000000000000000000000000d001"}
+  attempt_backed_off/v1 {"stage":"clone","n":0}
 case close_deleted accepted
   attempt_closed/v1 {}
 case closed refused closed
@@ -84,7 +89,10 @@ case exit_settles_an_unanswered_launch accepted
 case expired_clone_backs_off accepted
   directive_refused/v1 {"directive_id":"0000000000000000000000000000d001","reason":"deadline_expired"}
   attempt_backed_off/v1 {"stage":"clone","n":1}
+case guest_asked_is_not_retired refused outcome_unknown
 case guest_is_not_given_up_with_questions_left refused questions_left
+case guest_never_asked_is_retired accepted
+  attempt_retired/v1 {"reason":"drain"}
 case guest_rejected_quarantines accepted
   guest_rejected/v1 {"directive_id":"0000000000000000000000000000d003","reason":"challenge_failed"}
   attempt_quarantined/v1 {"reason":"guest_identity_refused","vm":"running"}

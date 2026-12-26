@@ -28,7 +28,7 @@ impl ProtocolVersion {
 }
 
 /// The version this build writes when the session allows it.
-pub const CURRENT: ProtocolVersion = ProtocolVersion::new(1, 7);
+pub const CURRENT: ProtocolVersion = ProtocolVersion::new(1, 8);
 
 /// The minor that added what the data plane cannot determine (ADR 0052: the refusal
 /// `capacity_unknown`, a capacity report's `unknown` dimensions, a listed VM's facts) and
@@ -83,6 +83,14 @@ pub const LAUNCH_CONFIG: ProtocolVersion = ProtocolVersion::new(1, 6);
 /// `effect_failed` instead ([`crate::ObservationKind::written_in`]), a definite refusal too, which
 /// an older reader counts as a launch that failed.
 pub const LAUNCH_CONFIG_ABSENT: ProtocolVersion = ProtocolVersion::new(1, 7);
+
+/// The minor that added what proves that a directive was never begun (CP-35): the frame's
+/// [`crate::Directive::issued_in`], and the `not_begun` of an unknown outcome, which the data plane
+/// says only of a directive issued in its own session. A session below it is written neither
+/// ([`crate::Directive::written_in`], [`crate::ObservationKind::written_in`]): the outcome is unknown and
+/// nothing is proven, so its try stays spent. Before 1.8 the same answer was unknown with one home and
+/// `effect_failed` with several, which spent it too.
+pub const NOT_BEGUN: ProtocolVersion = ProtocolVersion::new(1, 8);
 
 /// What this build speaks: the highest minor of each major, one entry per major.
 pub const SUPPORTED: &[ProtocolVersion] = &[CURRENT];

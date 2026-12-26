@@ -883,6 +883,46 @@ pub(super) fn cases() -> Vec<DeterminismCase<Attempt>> {
             }),
         ),
         accepted(
+            "guest_never_asked_is_retired",
+            then(
+                verifying(),
+                [
+                    issue(3),
+                    sent(3),
+                    observe(Fact::NotBegun {
+                        directive_id: directive(3),
+                    }),
+                ],
+            ),
+            AttemptCommand::RequestRetirement {
+                reason: RetireReason::Drain,
+            },
+        ),
+        refused(
+            "guest_asked_is_not_retired",
+            unanswered_verification(),
+            AttemptCommand::RequestRetirement {
+                reason: RetireReason::Drain,
+            },
+        ),
+        accepted(
+            "clone_never_began",
+            cloning(),
+            observe(Fact::NotBegun {
+                directive_id: directive(1),
+            }),
+        ),
+        accepted(
+            "clone_that_never_began_is_not_there",
+            then(
+                cloning(),
+                [observe(Fact::NotBegun {
+                    directive_id: directive(1),
+                })],
+            ),
+            observe(Fact::VmAbsent),
+        ),
+        accepted(
             "stage_failure_backs_off",
             cloning(),
             observe(Fact::DirectiveRefused {

@@ -505,7 +505,7 @@ pub fn held_delete_not_applied() -> Vec<Step> {
 /// Past the deadline of every question [`silent`] asks.
 pub const LONG_OVER: u64 = 900_000;
 
-fn timed(epoch: u64, at_ms: u64, body: AttemptCommand) -> Step {
+pub fn timed(epoch: u64, at_ms: u64, body: AttemptCommand) -> Step {
     Command::new(
         CommandId::from_u128(0xC5),
         Millis::new(at_ms),
@@ -830,6 +830,12 @@ pub fn stimuli(state: &AttemptState) -> Vec<(&'static str, Step)> {
         (
             "outcome_unknown",
             fact(Fact::OutcomeUnknown {
+                directive_id: answered,
+            }),
+        ),
+        (
+            "not_begun",
+            fact(Fact::NotBegun {
                 directive_id: answered,
             }),
         ),

@@ -406,7 +406,8 @@ fn should_fetch_no_manifest_when_a_pull_is_stale() {
         assert_eq!(
             answers_to(&seen, 1),
             [ObservationKind::OutcomeUnknown {
-                reason: mayfly_protocol::UnknownReason::StaleEpoch
+                reason: mayfly_protocol::UnknownReason::StaleEpoch,
+                not_begun: false
             }]
         );
         assert!(!fakes.images.measured().contains(&asked));

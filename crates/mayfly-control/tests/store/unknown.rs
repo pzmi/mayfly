@@ -67,6 +67,63 @@ fn should_hold_the_slot_and_report_when_the_provider_cannot_answer() {
     assert_eq!(limited(&rows, Reobserve::default(), kit.now()).len(), 1);
 }
 
+/// CP-35: nothing is wrong with the provider, which was asked nothing.
+#[test]
+fn should_report_the_folder_and_no_silent_provider_when_a_folder_stays_away() {
+    // given: a check that began nothing, since its VM's folder could not be read
+    let mut kit = HeldAttempts::new();
+    kit.appear(1);
+    let deadline = Deadline::after(kit.now(), Millis::new(MINUTE));
+    let first = DirectiveId::from_u128(0xF01D);
+    for body in [
+        AttemptCommand::IssueNext {
+            directive_id: first,
+            deadline,
+        },
+        AttemptCommand::RecordDirectiveSent {
+            directive_id: first,
+            deadline,
+        },
+    ] {
+        kit.world.attempt(1, body);
+    }
+    let away_since = kit.now();
+    kit.world.observe(
+        1,
+        Fact::NotBegun {
+            directive_id: first,
+        },
+    );
+    let watch = UnknownWatch::new(Reobserve::default());
+
+    // when: a day of a pass a minute, and every check asked again begins nothing either
+    let (mut asked, mut reported, mut named) = (0, 0, 0);
+    for _ in 1..=24 * 60 {
+        kit.pass_time(Millis::new(MINUTE));
+        let watched = ask_what_is_due(&mut kit, &watch);
+        assert!(watched.spent.is_empty());
+        assert!(watched.next_due.is_some_and(|due| due > kit.now()));
+        reported += watched.newly_limited.len();
+        named += watched.folder_unseen.len();
+        if !watched.again.is_empty() {
+            asked += 1;
+            let directive_id = unknown(&kit, 1).unwrap_or_else(|| panic!("no question"));
+            kit.world.observe(1, Fact::NotBegun { directive_id });
+        }
+    }
+
+    // then: asked at the pace of the listings, never reported as the provider's, and away since the first
+    let (rows, _) =
+        block_on(queries::pending_effects(&kit.world.journal)).unwrap_or_else(|e| panic!("{e}"));
+    let fleet = block_on(queries::fleet(&kit.world.journal)).unwrap_or_else(|e| panic!("{e}"));
+    let unseen: Vec<_> = fleet.attempts.values().map(|row| row.home_unseen).collect();
+    assert_eq!(asked, 4 + (24 * 60 - 16) / 15);
+    assert_eq!((reported, named), (0, 24 * 60));
+    assert!(limited(&rows, Reobserve::default(), kit.now()).is_empty());
+    assert_eq!(unseen, [Some(away_since)]);
+    assert_eq!(kit.attempt(1).phase, Phase::Verifying);
+}
+
 /// Asks each read again that `watch` names, and the relay sends it with two minutes to answer.
 fn ask_what_is_due(kit: &mut HeldAttempts, watch: &UnknownWatch) -> Watched {
     let watched = pass(kit, watch);

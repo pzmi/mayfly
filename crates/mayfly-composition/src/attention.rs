@@ -21,6 +21,7 @@
 //! loops are driven by `tests/daemon.rs::should_ask_a_held_host_when_its_data_plane_reports_nothing_more`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -29,6 +30,7 @@ use mayfly_control::holds::{self, HoldWatch};
 use mayfly_control::inventories::Inventories;
 use mayfly_control::journal::Journal;
 use mayfly_control::projection::ProjectionStore;
+use mayfly_control::projection::views::PendingEffectRow;
 use mayfly_control::quarantine::Escalation;
 use mayfly_control::reconciler::Reconciler;
 use mayfly_control::store::{AggregateStore, Clock, Rng, StoreNotifier};
@@ -42,6 +44,7 @@ use tokio::time::Instant;
 
 use crate::daemon::COARSE;
 use crate::supervise::ShutdownSignal;
+use crate::tart_folders::{Folders, away};
 
 /// How long after a read could not be asked again it is tried once more.
 const ASK_AGAIN_RETRY: Millis = Millis::new(10_000);
@@ -102,6 +105,9 @@ pub struct Attention<'r, J, C, R, N, D> {
     directives: D,
     unknown: UnknownWatch,
     refusals: Refusals,
+    /// The Tart folders as the last look found them, and those this run said it could not read.
+    folders: Option<&'r (dyn Fn() -> Folders + Sync)>,
+    named: Mutex<BTreeSet<PathBuf>>,
     hold: Hold<'r>,
     holds: HoldWatch,
     /// What the watch's monotonic time is counted from.
@@ -131,9 +137,39 @@ where
             directives,
             unknown: UnknownWatch::new(Reobserve::default()),
             refusals: Refusals::default(),
+            folders: None,
+            named: Mutex::default(),
             hold,
             holds: HoldWatch::default(),
             began: Instant::now(),
+        }
+    }
+
+    /// The same, naming the folders that `folders` shows while a VM waits for one.
+    #[must_use]
+    pub fn in_folders(mut self, folders: &'r (dyn Fn() -> Folders + Sync)) -> Self {
+        self.folders = Some(folders);
+        self
+    }
+
+    /// Says of each Tart folder, once a run, that VMs wait for it, if any of `waiting` does: `status`
+    /// says which, and since when. Pinned by
+    /// `tests::should_name_the_folder_once_a_run_when_a_vm_waits_for_it_for_hours` and
+    /// `tests::should_name_each_folder_once_when_a_second_one_goes_away`.
+    fn name_the_folders(&self, waiting: &[PendingEffectRow]) {
+        let Some(folders) = self.folders.filter(|_| !waiting.is_empty()) else {
+            return;
+        };
+        let folders = folders();
+        let mut named = self.named.lock().unwrap_or_else(PoisonError::into_inner);
+        for folder in away(&folders) {
+            if named.insert(folder.clone()) {
+                tracing::warn!(
+                    folder = %folder.display(),
+                    attempts = waiting.len(),
+                    "tart_folder_unread"
+                );
+            }
         }
     }
 
@@ -180,6 +216,7 @@ where
                 tracing::warn!("unknown_effects_unread");
                 mayfly_control::unknown::Watched::default()
             });
+        self.name_the_folders(&effects.folder_unseen);
         for effect in &effects.newly_limited {
             tracing::error!(
                 attempt_id = %effect.attempt_id,
@@ -266,12 +303,16 @@ mod tests {
     use super::{Attention, COARSE, Hold, Holder, Refusals};
     use crate::daemon::GUEST_DEADLINES;
     use crate::details::STOP_GRACE;
+    use crate::logging::capture::captured;
     use crate::supervise::Shutdown;
+    use crate::tart_folders::Folders;
     use mayfly_control::breaker::BreakerPolicy;
     use mayfly_control::inventories::Inventories;
     use mayfly_control::saga::SagaConfig;
     use mayfly_control::store::{Outcome as Saved, SaveRequest};
-    use mayfly_control_domain::attempt::{Attempt, AttemptCommand, Outcome, Phase, RetireReason};
+    use mayfly_control_domain::attempt::{
+        Attempt, AttemptCommand, Fact, Outcome, Phase, RetireReason,
+    };
     use mayfly_control_domain::{Actor, Command};
     use mayfly_domain::{AttemptId, CommandId, Deadline, DirectiveId, HostId, Millis, Sample as _};
     use mayfly_protocol::{Directive, DirectiveKind, DirectiveSink, LinkError};
@@ -280,10 +321,12 @@ mod tests {
     use mayfly_testkit::fleet::EPOCH;
     use mayfly_testkit::held::HeldAttempts;
     use mayfly_testkit_shared::poll::within;
-    use std::sync::Mutex;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, PoisonError};
     use std::time::Duration;
     use tokio::sync::Notify;
+    use tracing::Level;
 
     /// A host the reconciler does not hold.
     fn free() -> Hold<'static> {
@@ -445,6 +488,96 @@ mod tests {
             );
             assert_eq!(after.pending, None);
         });
+    }
+
+    /// Attempt 1 with a check that began nothing, since its VM's folder could not be read.
+    fn waiting_for_its_folder() -> HeldAttempts {
+        let mut kit = HeldAttempts::new();
+        kit.appear(1);
+        let directive_id = DirectiveId::from_u128(0xF01D);
+        let deadline = Deadline::after(kit.now(), Millis::new(60_000));
+        kit.world.attempt(
+            1,
+            AttemptCommand::IssueNext {
+                directive_id,
+                deadline,
+            },
+        );
+        kit.world.observe(1, Fact::NotBegun { directive_id });
+        kit
+    }
+
+    #[test]
+    fn should_name_the_folder_once_a_run_when_a_vm_waits_for_it_for_hours() {
+        // given
+        let kit = waiting_for_its_folder();
+        let sent = Sent::default();
+        let stop = Shutdown::new();
+        let only = || Folders {
+            current: "/vms/tart".into(),
+            ..Folders::default()
+        };
+
+        // when: two runs, each of three turns an hour apart
+        let logged = captured(Level::WARN, || {
+            for _ in 0..2 {
+                let attention = Attention::new(kit.store(), EPOCH, &kit.inventories, &sent, free())
+                    .in_folders(&only);
+                for _ in 0..3 {
+                    kit.pass_time(Millis::new(60 * 60_000));
+                    let _ = block_on(attention.turn(false, &mut stop.signal()));
+                }
+            }
+        });
+
+        // then: said once a run, and nothing of the provider
+        let said = |what: &str| logged.matches(what).count();
+        assert_eq!(said("tart_folder_unread"), 2, "{logged}");
+        assert_eq!(said("/vms/tart"), 2, "{logged}");
+        assert_eq!(said("provider_cannot_answer"), 0, "{logged}");
+    }
+
+    #[test]
+    fn should_name_each_folder_once_when_a_second_one_goes_away() {
+        // given: a run over three folders, one of them away, then two, then one again
+        let kit = waiting_for_its_folder();
+        let sent = Sent::default();
+        let stop = Shutdown::new();
+        let looks = Mutex::new(vec![
+            vec!["/old"],
+            vec!["/old", "/older"],
+            vec!["/old", "/older"],
+            vec!["/old"],
+        ]);
+        let seen = || Folders {
+            current: "/now".into(),
+            several: true,
+            unread: looks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop()
+                .unwrap_or_default()
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
+            ..Folders::default()
+        };
+        let attention =
+            Attention::new(kit.store(), EPOCH, &kit.inventories, &sent, free()).in_folders(&seen);
+
+        // when: a turn for each look, and one after all are back
+        let logged = captured(Level::WARN, || {
+            for _ in 0..5 {
+                kit.pass_time(Millis::new(60_000));
+                let _ = block_on(attention.turn(false, &mut stop.signal()));
+            }
+        });
+
+        // then: one warning for each, none for the folder that reads
+        let said = |what: &str| logged.matches(what).count();
+        assert_eq!(said("tart_folder_unread"), 2, "{logged}");
+        assert_eq!(said("/older"), 1, "{logged}");
+        assert_eq!(said("/now"), 0, "{logged}");
     }
 
     #[test]

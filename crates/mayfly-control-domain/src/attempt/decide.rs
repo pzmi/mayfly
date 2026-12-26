@@ -25,7 +25,7 @@ use super::rejection::AttemptRejection;
 use super::state::{
     AttemptState, Diagnostics, DirectiveKind, DirectiveTag, Jit, Outcome, OwnershipProof, Pending,
     Phase, QuarantineReason, RetireReason, RunnerRequestId, Stage, StopDeregistration,
-    VanishDiscovery, VmCondition, questions,
+    VanishDiscovery, VmCondition, questions, tries_after,
 };
 use super::unknown::QUESTIONS;
 use crate::command::{Actor, Command};
@@ -199,16 +199,23 @@ fn decide_started(
             decide_give_up(state, issued_at, unanswered)
         }
         // a retirement waits for GitHub beside an unanswered launch: neither its request nor its
-        // withdrawal touches what is pending (CP-17)
-        command @ (AttemptCommand::RequestRetirement { .. }
-        | AttemptCommand::WithdrawRetirement) => {
+        // withdrawal touches what is pending (CP-17). A verification never asked has no answer (CP-35)
+        AttemptCommand::RequestRetirement { reason } => {
             if run_epoch > state.epoch {
                 return Err(AttemptRejection::NotAdopted);
             }
-            if launch_unanswered(state).is_none() {
-                nothing_pending(state)?;
+            if never_asked(state) {
+                return decide_retire_unasked(state, reason);
             }
-            decide_command(state, actor, command)
+            nothing_pending_but_a_launch(state)?;
+            decide_command(state, actor, AttemptCommand::RequestRetirement { reason })
+        }
+        AttemptCommand::WithdrawRetirement => {
+            if run_epoch > state.epoch {
+                return Err(AttemptRejection::NotAdopted);
+            }
+            nothing_pending_but_a_launch(state)?;
+            decide_command(state, actor, AttemptCommand::WithdrawRetirement)
         }
         command @ (AttemptCommand::IssueNext { .. }
         | AttemptCommand::BeginActivation { .. }
@@ -224,6 +231,14 @@ fn decide_started(
             nothing_pending(state)?;
             decide_command(state, actor, command)
         }
+    }
+}
+
+/// Nothing pending, or only a launch nobody answered (CP-17).
+fn nothing_pending_but_a_launch(state: &AttemptState) -> Result<(), AttemptRejection> {
+    match launch_unanswered(state) {
+        Some(_) => Ok(()),
+        None => nothing_pending(state),
     }
 }
 
@@ -382,16 +397,42 @@ fn decide_timeout(state: &AttemptState, issued_at: Millis, directive_id: Directi
                             directive_id,
                             since: issued_at,
                             not_begun: false,
+                            folder_unseen: false,
                         },
                     )])
                 } else {
                     Err(AttemptRejection::DeadlineNotReached)
                 }
             }
+            Outcome::Unknown { since }
+                if pending.sent && pending.deadline.is_expired(issued_at) =>
+            {
+                Ok(began_after_all(state, pending, since))
+            }
             Outcome::Unknown { .. } => Ok(Vec::new()),
         },
         Some(..) | None => Err(AttemptRejection::DirectiveNotPending),
     }
+}
+
+/// A verification asked again after one that began nothing did begin, or ran out of time with nobody
+/// saying that it did not: its outcome was unknown before and stays so, since when it was, but the
+/// attempt waits for its folder no longer (CP-35). Nothing when it did not wait for one, or when this
+/// question is known not to have begun either. The saga's timer says that the time ran out (`next_step`; pinned by `mayfly-control`'s
+/// `tests/store/saga.rs::should_wait_for_the_folder_no_longer_when_nobody_answers_a_question_asked_again`).
+/// Pinned by `tests/attempt/not_begun.rs::should_wait_for_the_folder_no_longer_when_a_later_question_began`.
+fn began_after_all(state: &AttemptState, pending: Pending, since: Millis) -> Vec<AttemptEvent> {
+    if state.stalled.is_none() || pending.not_begun {
+        return Vec::new();
+    }
+    vec![AttemptEvent::DirectiveOutcomeUnknown(
+        DirectiveOutcomeUnknown {
+            directive_id: pending.directive_id,
+            since,
+            not_begun: false,
+            folder_unseen: false,
+        },
+    )]
 }
 
 /// `RecordDirectiveSent`: the relay put the pending directive on the link; its deadline runs
@@ -509,6 +550,52 @@ fn decide_give_up(state: &AttemptState, issued_at: Millis, unanswered: Directive
     })];
     events.extend(verification_failed(state, true));
     Ok(events)
+}
+
+/// Whether a verification is pending of which no question ever began (CP-35): nothing reached the guest, so
+/// there is no outcome to wait for. The model's `neverAsked`.
+#[must_use]
+pub fn never_asked(state: &AttemptState) -> bool {
+    verification_unanswered(state)
+        && state
+            .pending
+            .is_some_and(|p| p.not_begun && questions(&p) == 0)
+}
+
+/// Whether nothing pending refuses a request for the retirement: no directive, or one that does not wait
+/// for its answer (CP-17's launch, a verification [`never_asked`]). The phase may still refuse it.
+/// Pinned by `tests/attempt/not_begun.rs::should_retire_at_once_when_no_question_ever_began`.
+#[must_use]
+pub fn takes_retirement(state: &AttemptState) -> bool {
+    state.pending.is_none() || launch_unanswered(state).is_some() || never_asked(state)
+}
+
+/// `RequestRetirement` beside a verification [`never_asked`] (CP-35): the attempt retires for `reason` at
+/// once, or, holding a registration, once GitHub answered its removal (I21). Nothing says how the guest is.
+/// The stage's count leaves this verification out, which began nothing. Pinned by
+/// `tests/attempt/not_begun.rs::should_retire_at_once_when_no_question_ever_began` and
+/// `should_wait_for_the_removal_when_the_attempt_never_asked_holds_a_registration`; the model is
+/// `formal/lifecycle.qnt`'s `dropVerification`.
+fn decide_retire_unasked(state: &AttemptState, reason: RetireReason) -> Decision {
+    if state.retirement_requested.is_some() {
+        return Err(AttemptRejection::AlreadyRetiring);
+    }
+    Ok(match state.jit {
+        Jit::None => vec![AttemptEvent::AttemptRetired(AttemptRetired { reason })],
+        Jit::Issued(..) | Jit::Taken(..) | Jit::Orphaned(..) => vec![
+            AttemptEvent::AttemptBackedOff(AttemptBackedOff {
+                stage: if state.phase == Phase::Activating {
+                    Stage::Activate
+                } else {
+                    Stage::Verify
+                },
+                n: state
+                    .pending
+                    .map_or(state.tries, |p| tries_after(state.tries, &p)),
+            }),
+            AttemptEvent::RetirementRequested(RetirementRequested { reason }),
+        ],
+    })
 }
 
 const fn stage_directive(stage: Stage) -> DirectiveKind {
@@ -1043,6 +1130,7 @@ fn decide_adopt(
                         directive_id,
                         since: issued_at,
                         not_begun: false,
+                        folder_unseen: false,
                     },
                 )),
                 Some(Pending {
@@ -1312,7 +1400,7 @@ fn decide_answer(
             Ok(events)
         }
         Fact::DirectiveRefused { reason, .. } if unanswered_still(pending, *reason) => {
-            Ok(not_begun(pending))
+            Ok(not_begun(pending, false))
         }
         Fact::DirectiveRefused { reason, .. } => Ok(refused(state, pending, *reason)),
         Fact::OutcomeUnknown { .. } => match pending.outcome {
@@ -1321,10 +1409,12 @@ fn decide_answer(
                     directive_id,
                     since: issued_at,
                     not_begun: false,
+                    folder_unseen: false,
                 },
             )]),
-            Outcome::Unknown { .. } => Ok(Vec::new()),
+            Outcome::Unknown { since } => Ok(began_after_all(state, pending, since)),
         },
+        Fact::NotBegun { .. } => Ok(did_not_begin(pending, issued_at)),
         Fact::RunnerLaunched { .. } => {
             expect_tag(pending, DirectiveTag::LaunchRunner)?;
             launched(state, directive_id)
@@ -1646,6 +1736,7 @@ fn decide_inventory(state: &AttemptState, fact: &Fact) -> Decision {
         | Fact::GuestRejected { .. }
         | Fact::DirectiveRefused { .. }
         | Fact::OutcomeUnknown { .. }
+        | Fact::NotBegun { .. }
         | Fact::RunnerLaunched { .. }
         | Fact::RunnerLaunchUnknown { .. }
         | Fact::DiagnosticsExported { .. }
@@ -1679,7 +1770,7 @@ fn unanswered_still(pending: Pending, reason: RefusalReason) -> bool {
 /// Records that the last question never began, once: it does not count towards [`QUESTIONS`], and the
 /// outcome is as unknown as it was, since the same instant. Pinned by
 /// `tests/attempt/giving_up.rs::should_count_only_the_questions_that_began_when_a_guest_never_answers`.
-fn not_begun(pending: Pending) -> Vec<AttemptEvent> {
+fn not_begun(pending: Pending, folder_unseen: bool) -> Vec<AttemptEvent> {
     match pending.outcome {
         Outcome::Unknown { since } if !pending.not_begun => {
             vec![AttemptEvent::DirectiveOutcomeUnknown(
@@ -1687,10 +1778,40 @@ fn not_begun(pending: Pending) -> Vec<AttemptEvent> {
                     directive_id: pending.directive_id,
                     since,
                     not_begun: true,
+                    folder_unseen,
                 },
             )]
         }
         Outcome::Unknown { .. } | Outcome::InFlight => Vec::new(),
+    }
+}
+
+/// The data plane did nothing for the pending directive and says so (CP-35): its outcome is unknown until
+/// a listing ends it, or, a verification's, until it is asked again; but what is known not to have begun
+/// costs no try ([`tried`]). A launch or an export has no try to give back, so it is unknown as any; so is
+/// what an earlier session may have begun, whatever a data plane says of it.
+/// Pinned by
+/// `tests/attempt/not_begun.rs::should_cost_a_cleanup_no_try_when_its_home_was_never_seen`.
+fn did_not_begin(pending: Pending, issued_at: Millis) -> Vec<AttemptEvent> {
+    let proven = match pending.tag {
+        DirectiveTag::CloneVm
+        | DirectiveTag::StartVm
+        | DirectiveTag::VerifyGuest
+        | DirectiveTag::StopVm
+        | DirectiveTag::DeleteVm => true,
+        DirectiveTag::LaunchRunner | DirectiveTag::ExportDiagnostics => false,
+    } && !pending.older;
+    match pending.outcome {
+        Outcome::InFlight => vec![AttemptEvent::DirectiveOutcomeUnknown(
+            DirectiveOutcomeUnknown {
+                directive_id: pending.directive_id,
+                since: issued_at,
+                not_begun: proven,
+                folder_unseen: proven,
+            },
+        )],
+        Outcome::Unknown { .. } if proven => not_begun(pending, true),
+        Outcome::Unknown { .. } => Vec::new(),
     }
 }
 
@@ -1890,6 +2011,15 @@ fn decide_vm_present(
     }
 }
 
+/// The state `pending` leaves behind once a listing showed that it did not take effect: one that never
+/// began gives its try back (CP-35; `evolve` does the same with the event). The model's `aTryIsAnEffect`.
+fn tried(state: &AttemptState, pending: Pending) -> AttemptState {
+    AttemptState {
+        tries: tries_after(state.tries, &pending),
+        ..state.clone()
+    }
+}
+
 /// An `Unknown` effect resolved by a listing that shows the VM.
 fn resolve_present(
     state: &AttemptState,
@@ -1902,7 +2032,7 @@ fn resolve_present(
         let mut events = vec![AttemptEvent::DirectiveObservedNotApplied(
             DirectiveObservedNotApplied { directive_id },
         )];
-        events.extend(not_applied(state, pending));
+        events.extend(not_applied(&tried(state, pending), pending));
         events
     };
     match pending.tag {
@@ -2006,7 +2136,7 @@ fn decide_vm_absent(state: &AttemptState) -> Decision {
                     directive_id: pending.directive_id,
                 },
             )];
-            events.extend(not_applied(state, pending));
+            events.extend(not_applied(&tried(state, pending), pending));
             Ok(events)
         }
         Some(Pending {

@@ -68,6 +68,15 @@ pub enum ListingFault {
     Garbled,
 }
 
+/// When the folder the VMs are in stops being readable, as when its disk leaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lost {
+    /// Once, as the next effect looks at its target, before anything is tried; the look after it works.
+    BeforeTheEffect,
+    /// From the next delete on, as it runs.
+    AsItDeletes,
+}
+
 /// A provider and what a case needs around it.
 pub trait ProviderWorld {
     /// The provider under test.
@@ -103,6 +112,9 @@ pub trait ProviderWorld {
 
     /// The next listing fails as `fault` says.
     fn fail_next_listing(&self, fault: ListingFault);
+
+    /// The provider loses sight of the folder the VMs are in, as `when` says.
+    fn lose_sight(&self, when: Lost);
 
     /// Every signal a VM's run process received, as names (`SIGTERM` …).
     fn signals_to_runs(&self) -> Vec<String>;
@@ -175,11 +187,17 @@ pub enum ProviderCase {
     /// VP-19: a re-observation whose listing fails or does not parse never reads a VM as absent
     /// (I25).
     ReobserveNeverReadsAFailureAsAbsence,
+    /// VP-20: a clone, start, stop or delete that could not read its target's folder before it began is
+    /// `Unseen`, never `Definite`, and did nothing: the same call works once the folder reads (CP-35).
+    UnseenDidNothing,
+    /// VP-21: a delete that ran and then could not read the folder is `Ambiguous`, never `Unseen` or done
+    /// (CP-35).
+    UnreadAfterADeleteIsAmbiguous,
 }
 
 impl ProviderCase {
     /// Every case, in id order.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 21] = [
         Self::CloneGivesFreshIdentity,
         Self::CloneOntoExistingRefused,
         Self::CloneNeedsLocalBase,
@@ -199,6 +217,8 @@ impl ProviderCase {
         Self::CloneNeedsOwnedBase,
         Self::ReobserveReadsTheTarget,
         Self::ReobserveNeverReadsAFailureAsAbsence,
+        Self::UnseenDidNothing,
+        Self::UnreadAfterADeleteIsAmbiguous,
     ];
 
     /// The case's id, `VP-01` …
@@ -224,6 +244,8 @@ impl ProviderCase {
             Self::CloneNeedsOwnedBase => "VP-17",
             Self::ReobserveReadsTheTarget => "VP-18",
             Self::ReobserveNeverReadsAFailureAsAbsence => "VP-19",
+            Self::UnseenDidNothing => "VP-20",
+            Self::UnreadAfterADeleteIsAmbiguous => "VP-21",
         }
     }
 }
@@ -348,6 +370,8 @@ async fn run_case<W: ProviderWorld>(w: &mut W, case: ProviderCase) -> Check {
         ProviderCase::ReobserveNeverReadsAFailureAsAbsence => {
             reobserve_never_reads_a_failure_as_absence(w).await
         }
+        ProviderCase::UnseenDidNothing => unseen_did_nothing(w).await,
+        ProviderCase::UnreadAfterADeleteIsAmbiguous => unread_after_a_delete_is_ambiguous(w).await,
     }
 }
 
@@ -763,6 +787,54 @@ async fn reobserve_never_reads_a_failure_as_absence<W: ProviderWorld>(w: &mut W)
     reinspect(w, &vm(1).to_string()).await
 }
 
+async fn unseen_did_nothing<W: ProviderWorld>(w: &mut W) -> Check {
+    w.seed_base(&base());
+    let name = vm(1).to_string();
+    let at = |what: &str, w: &W, want: Option<bool>| {
+        eq(
+            &format!("the VM (exists, running) after {what}"),
+            &w.exists(&name),
+            &want,
+        )
+    };
+
+    w.lose_sight(Lost::BeforeTheEffect);
+    let cloned = w.provider().clone_vm(&base(), &vm(1)).await;
+    eq("a clone unseen", &cloned, &Err(VmError::Unseen))?;
+    at("a clone unseen", w, None)?;
+    let id = step("clone", w.provider().clone_vm(&base(), &vm(1))).await?;
+
+    w.lose_sight(Lost::BeforeTheEffect);
+    let ran = w.provider().start(&vm(1), &options()).await;
+    eq("a start unseen", &ran, &Err(VmError::Unseen))?;
+    at("a start unseen", w, Some(false))?;
+    step("start", w.provider().start(&vm(1), &options())).await?;
+
+    w.lose_sight(Lost::BeforeTheEffect);
+    let stopped = w.provider().stop(&proof(1, &id), Millis::new(0)).await;
+    eq("a stop unseen", &stopped, &Err(VmError::Unseen))?;
+    at("a stop unseen", w, Some(true))?;
+    step("stop", w.provider().stop(&proof(1, &id), Millis::new(0))).await?;
+
+    w.lose_sight(Lost::BeforeTheEffect);
+    let deleted = w.provider().delete(&proof(1, &id)).await;
+    eq("a delete unseen", &deleted, &Err(VmError::Unseen))?;
+    at("a delete unseen", w, Some(false))?;
+    step("delete", w.provider().delete(&proof(1, &id))).await?;
+    at("a delete", w, None)
+}
+
+async fn unread_after_a_delete_is_ambiguous<W: ProviderWorld>(w: &mut W) -> Check {
+    w.seed_base(&base());
+    let id = step("clone", w.provider().clone_vm(&base(), &vm(1))).await?;
+    w.lose_sight(Lost::AsItDeletes);
+    let deleted = w.provider().delete(&proof(1, &id)).await;
+    ensure(
+        &format!("a delete whose folder went as it ran: got {deleted:?}, want Ambiguous"),
+        matches!(deleted, Err(VmError::Ambiguous(_))),
+    )
+}
+
 async fn inventory_exact<W: ProviderWorld>(w: &mut W) -> Check {
     w.seed_base(&base());
     w.seed_foreign("foreign-vm");
@@ -969,6 +1041,19 @@ impl<P: VmProvider> ProviderWorld for FakeWorld<P> {
             ListingFault::Garbled => InventoryGap::Unparseable,
         };
         self.fake.fail_next(Op::Inventory, Fault::Incomplete(gap));
+    }
+
+    fn lose_sight(&self, when: Lost) {
+        match when {
+            Lost::BeforeTheEffect => self.fake.unsee_next(),
+            Lost::AsItDeletes => self.fake.fail_next(
+                Op::Delete,
+                Fault::Ambiguous {
+                    cause: Ambiguity::ProcessLost,
+                    applied: false,
+                },
+            ),
+        }
     }
 
     fn signals_to_runs(&self) -> Vec<String> {

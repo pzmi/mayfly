@@ -12,6 +12,8 @@ mod support;
 
 use mayfly_control::delivery::DrainReport;
 use mayfly_control::delivery::{Consumer as _, ConsumerName, Delivery, DeliveryKey, LeaseFence};
+use mayfly_control::inbox::Inbox;
+use mayfly_control::inventories::Inventories;
 use mayfly_control::journal::{Journal as _, StreamId};
 use mayfly_control::saga::SagaConfig;
 use mayfly_control::saga::TimeoutReport;
@@ -22,7 +24,9 @@ use mayfly_control_domain::attempt::{
 };
 use mayfly_data::{Diagnostics, SessionEnd, VmError};
 use mayfly_domain::{AttemptId, Deadline, Generation, HostId, Millis, Sample};
-use mayfly_protocol::{DiagnosticsLoss, DirectiveTag, LinkError, Mode, ObservationKind};
+use mayfly_protocol::{
+    DiagnosticsLoss, DirectiveSink as _, DirectiveTag, LinkError, Mode, ObservationKind,
+};
 use mayfly_testkit::attempts::{instance, save};
 use mayfly_testkit_data::{GuestScript, Op};
 
@@ -242,6 +246,91 @@ fn should_stop_and_delete_the_vm_when_its_export_hangs() {
         assert_eq!(answers[answers.len() - 3..], last);
         assert!(provider.vms().is_empty());
         assert_eq!(cp.state(1).await.phase, Phase::Closed);
+    });
+}
+
+/// CP-35: a listing an hour, as nothing else happens then.
+#[test]
+fn should_spend_one_directive_and_no_try_when_the_tart_folder_is_away_for_a_day() {
+    run(async {
+        // given: an attempt whose clone comes as the folder went
+        let cp = Cp::new(memory());
+        let mut dp = Dp::start().await;
+        let (provider, dp_clock) = (dp.provider.clone(), dp.clock.clone());
+        let (mut cp_link, mut dp_link) = connect(&cp, &mut dp, Mode::Normal).await;
+        let saga = cp.saga();
+        let tap = Tapped::new(cp_link.directives.clone());
+        let log = tap.log();
+        let asks = tap.clone();
+        let relay = cp.relay(tap, NeverFires);
+        let (saga_worker, relay_worker) = (cp.worker(NeverFires), cp.worker(NeverFires));
+        let inventories = Inventories::new(HostId::sample());
+        let inbox = Inbox::new(&cp.store, HostId::sample(), EPOCH).with_inventories(&inventories);
+        provider.folder_away(true);
+        cp.lease(1).await;
+        cp.start(1).await;
+
+        // when: 24 hours without it, and then with it until nothing more is sent
+        let script = async {
+            let (mut answered, mut away) = (0, None);
+            let hours = 24 + 10_u64;
+            for hour in 0..hours {
+                if hour == 24 {
+                    away = Some((cp.state(1).await, cp.directives(1).await.len()));
+                    provider.folder_away(false);
+                }
+                for drained in [
+                    saga_worker.catch_up(&saga).await,
+                    relay_worker.catch_up(&relay).await,
+                ] {
+                    let drained = drained.unwrap_or_else(|e| panic!("{e}"));
+                    assert!(drained.failed.is_empty(), "{drained:?}");
+                }
+                asks.send(inventories.ask(cp.clock.now(), EPOCH))
+                    .await
+                    .unwrap_or_else(|e| panic!("{e}"));
+                while answered < log.sent().len() {
+                    let answer = cp_link.next_answer().await;
+                    answered += 1;
+                    let _ = inbox
+                        .record(&answer)
+                        .await
+                        .unwrap_or_else(|e| panic!("{e}"));
+                }
+                // the last hour does not pass: the data plane would have a report to send as the link closes
+                if hour + 1 == hours {
+                    break;
+                }
+                cp.clock.advance(Millis::new(60 * 60_000));
+                dp_clock.advance(Millis::new(60 * 60_000));
+                let _ = saga.expire_due().await;
+            }
+            drop((relay, asks, cp_link));
+            away.unwrap_or_else(|| panic!("no day passed"))
+        };
+        let (end, (away, sent_away)) = tokio::join!(
+            dp.exec
+                .serve(&mut dp_link.directives, &dp_link.observations),
+            script
+        );
+
+        // then: one clone for the whole day, whose try came back with the first listing after it
+        assert_eq!(end, closed());
+        assert_eq!((away.phase, away.tries, sent_away), (Phase::Cloning, 1, 1));
+        assert!(away.pending.is_some_and(|p| p.not_begun));
+        let done = cp.state(1).await;
+        assert_eq!((done.phase, done.stalled), (Phase::Prepared, None));
+        assert_eq!(provider.vms().len(), 1);
+        let spent: Vec<u32> = cp
+            .events(1)
+            .await
+            .iter()
+            .filter_map(|e| match e {
+                AttemptEvent::AttemptBackedOff(b) => Some(b.n),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(spent, vec![0], "tried again, no try spent");
     });
 }
 

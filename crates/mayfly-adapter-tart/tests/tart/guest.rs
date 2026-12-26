@@ -208,6 +208,19 @@ impl<T: GuestTransport> GuestWorld for FakeTartGuests<T> {
         ));
     }
 
+    fn disk_away(&self) {
+        let vms = self.fake.home().join("vms");
+        std::fs::rename(&vms, self.fake.home().join("disk")).expect("the disk away");
+        let nowhere = self.fake.home().join("nowhere");
+        std::os::unix::fs::symlink(nowhere, &vms).expect("a dangling link");
+    }
+
+    fn disk_back(&self) {
+        let vms = self.fake.home().join("vms");
+        std::fs::remove_file(&vms).expect("the link");
+        std::fs::rename(self.fake.home().join("disk"), &vms).expect("the disk back");
+    }
+
     fn runner_exits(&self, n: u32, code: i32) {
         self.rule(&format!(
             "vm = \"{}\"\narg0 = \"{LAUNCHER}\"\njob_exit_code = {code}",

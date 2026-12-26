@@ -13,7 +13,8 @@ use mayfly_composition::operator::wire::{
     self, Answer, AttemptStatus, Desync, EventLine, FailingListing, Following, HostStatus, Lagged,
     OpenCase, PoolList, PoolOnHost, PoolStatus, ProviderLimited, QuarantineList,
     QuarantineResolution, QuarantinedVm, Reaper, Request, Reset, RunStatus, SilentGuest,
-    SizingValue, Status, Sweep, Tripped, Trust, UnrecognisedRunner, Value, Vm, VmList,
+    SizingValue, Status, Sweep, Tripped, Trust, UnreadFolder, UnrecognisedRunner, Value, Vm,
+    VmList,
 };
 use mayfly_composition::paths::PlatformEnv;
 
@@ -181,6 +182,14 @@ fn status() -> Status {
                 given_up: false,
                 note: "asked 2 times".to_owned(),
             }],
+            unread_folders: vec![UnreadFolder {
+                attempt: "a5".to_owned(),
+                pool: "mac".to_owned(),
+                vm: "mf-5".to_owned(),
+                folders: vec!["/vms/tart".to_owned()],
+                since: 9,
+                note: "waits".to_owned(),
+            }],
         },
         tart_folders: Vec::new(),
         vm_folders: Vec::new(),
@@ -284,6 +293,7 @@ fn should_print_each_answer_for_a_person_when_the_daemon_serves_it() {
         "attempts: none; unknown effects 1\n",
         "desync: attempt a1 (pool mac, vm mf-1): vanished\n",
         "no answer: attempt a4 (pool mac, vm mf-4): asked 2 times\n",
+        "vm not read: attempt a5 (pool mac, vm mf-5): waits\n",
         "sizing: vm_slots=unknown (measured, cpus_unreadable), macos_guests=2 (apple_limit)\n",
         "sizing: image sha256:ab not measured (its disk is unknown)\n",
         "metrics: http://127.0.0.1:9464/metrics (loopback only)\n",
@@ -504,6 +514,10 @@ fn should_report_each_check_when_doctor_meets_a_daemon_in_trouble() {
          warn provider: 1 effect(s) whose outcome the provider cannot tell: each keeps its slot, \
          but a VM whose guest does not answer is given up in the end; \
          see `mayfly status`\n\
+         warn waiting_vms: mayfly could not read 1 VM(s) through Tart in /vms/tart, so it did \
+         nothing to them: the disk may not be mounted, mayflyd's user may not read it, or `tart` \
+         itself fails; try `tart list`. Each keeps its slot until Tart answers; mayfly goes on by \
+         itself then\n\
          ok   metrics: served at http://127.0.0.1:9464/metrics (loopback only)\n\
          warn reaper: 1 runner(s) of mayfly's name shape that no registration recorded: \
          mf-h0123456789abcde-lin-1 (id 41); mayfly never removes them: check each and remove it \

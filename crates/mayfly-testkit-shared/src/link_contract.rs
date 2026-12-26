@@ -816,6 +816,7 @@ fn directive(n: u128, epoch: Epoch) -> Directive {
     Directive {
         directive_id: DirectiveId::from_u128(n),
         epoch,
+        issued_in: None,
         attempt: None,
         deadline: Deadline::at(Millis::new(1_700_000_060_000)),
         kind: DirectiveKind::ReportInventory,
@@ -1513,7 +1514,7 @@ async fn data_plane_wire<F: LinkFactory>(
 }
 
 /// LK-08 for the control plane: every golden directive it sends is on the wire as its frame,
-/// stamped `session` and written down to it (`DirectiveKind::written_in`); every golden observation frame the session admits, written by the peer
+/// stamped `session` and written down to it (`Directive::written_in`); every golden observation frame the session admits, written by the peer
 /// as the fixture's bytes, is read as itself.
 async fn control_plane_wire<F: LinkFactory>(
     f: &F,
@@ -1526,10 +1527,7 @@ async fn control_plane_wire<F: LinkFactory>(
     let want = set(directives.iter().map(|(_, d)| {
         frame_json(&Frame {
             protocol_version: session,
-            message: Message::Directive(Directive {
-                kind: d.kind.clone().written_in(session),
-                ..d.clone()
-            }),
+            message: Message::Directive(d.clone().written_in(session)),
         })
     }));
     let (sent, written) = step(

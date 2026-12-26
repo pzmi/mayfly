@@ -248,6 +248,7 @@ async fn executed<P: VmProvider + 'static>(
             feed.send(Directive {
                 directive_id: id,
                 epoch: EPOCH,
+                issued_in: Some(EPOCH),
                 attempt: None,
                 deadline: Deadline::at(Millis::new(60_000)),
                 kind,
@@ -303,13 +304,14 @@ fn should_delete_the_vm_a_read_home_shows_when_the_other_home_is_unread() {
             vec![delete(&instance_id), delete(&instance_id)],
         ));
 
-        // then: deleted where it is; once no home read shows it nothing is said of it
+        // then: deleted where it is; once no home read shows it, only that the second delete did nothing
         assert_eq!(
             answers,
             [
                 ObservationKind::VmDeleted,
                 ObservationKind::OutcomeUnknown {
-                    reason: UnknownReason::ListingIncomplete
+                    reason: UnknownReason::ListingIncomplete,
+                    not_begun: true
                 }
             ],
             "holder {holder}"
@@ -354,7 +356,8 @@ fn should_read_a_stops_target_gone_only_when_every_home_reads() {
                 reason: RefusalReason::TargetAbsent
             }],
             vec![ObservationKind::OutcomeUnknown {
-                reason: UnknownReason::ListingIncomplete
+                reason: UnknownReason::ListingIncomplete,
+                not_begun: true
             }]
         )
     );
@@ -417,7 +420,8 @@ fn should_answer_unknown_and_delete_later_when_a_former_home_hangs_during_cleanu
     assert_eq!(
         while_hung,
         [ObservationKind::OutcomeUnknown {
-            reason: UnknownReason::ListingIncomplete
+            reason: UnknownReason::ListingIncomplete,
+            not_begun: true
         }]
     );
     assert!(left);
@@ -499,7 +503,8 @@ fn should_answer_unknown_and_delete_later_when_a_former_home_is_lost_after_the_l
     assert_eq!(
         lost,
         [ObservationKind::OutcomeUnknown {
-            reason: UnknownReason::ListingIncomplete
+            reason: UnknownReason::ListingIncomplete,
+            not_begun: true
         }]
     );
     assert!(left);

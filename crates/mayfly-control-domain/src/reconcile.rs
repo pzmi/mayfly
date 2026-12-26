@@ -285,6 +285,12 @@ pub struct LeaseView {
     /// That is so for its launch, not for a verification: its slot comes free once GitHub removed its
     /// runner (CP-17), while nothing ends a verification yet.
     pub launch_unanswered: bool,
+    /// The data plane began none of its latest directives, as it could not see the VM's Tart folder, and
+    /// none has begun since (CP-35). It goes on serving its job, but may wait for ever, so it can be
+    /// asked to retire before it is Prepared.
+    pub waits_for_folder: bool,
+    /// Nothing pending refuses a request for its retirement.
+    pub takes_retirement: bool,
     /// Its attempt's retirement is already requested: not retired again, not counted.
     pub retiring: bool,
     /// When its attempt became Prepared, while it is: the pass grants the oldest first (P9).
@@ -502,6 +508,10 @@ pub struct PoolNeed {
     pub waiting: u32,
     /// Prepared VMs beyond the shortfall and `min_prepared`, preparing VMs not counted.
     pub surplus: u32,
+    /// Attempts that wait for their Tart folder beyond what the pool needs (CP-35): retired before a
+    /// prepared VM. Pinned by
+    /// `tests/reconcile.rs::should_retire_the_one_that_waits_for_its_folder_when_a_ready_vm_is_beside_it`.
+    pub surplus_waiting: u32,
     /// Listening runners beyond `jobs`, 0 while the pool drains or its session is not active.
     pub surplus_runners: u32,
 }
@@ -526,6 +536,10 @@ struct Tally {
     activating: u32,
     listening: u32,
     busy: u32,
+    /// Of the current image, on a host that does not drain: those that wait for their folder.
+    waiting: u32,
+    /// Of those, or of another image, the activating ones.
+    waiting_activating: u32,
 }
 
 /// Whether a pool admits new VMs in `mode`.
@@ -624,6 +638,22 @@ fn need_of(pool: &PoolView, tally: Tally, safe_mode: bool) -> PoolNeed {
     // and the job it was counted for would wait for it while a ready VM was retired (CP-10)
     let spare_prepared = tally.prepared_current.saturating_sub(shortfall);
     let open = admits(pool.mode) && !safe_mode;
+    // those that wait for their folder go before a ready one (CP-35): what is spare counts them, beside
+    // the jobs that no other runner covers
+    let covered = RunnerCounts {
+        activating: tally.activating.saturating_sub(tally.waiting_activating),
+        ..runners
+    };
+    let needed = demand::shortfall(jobs, &covered).saturating_add(pool.min_prepared);
+    let spare_in_all = tally
+        .prepared_current
+        .saturating_add(tally.waiting)
+        .saturating_sub(needed);
+    let surplus_waiting = if open {
+        tally.waiting.min(spare_in_all)
+    } else {
+        0
+    };
     // without an active session the jobs that wait are not known, so no runner is surplus
     let jobs_known = !safe_mode && pool.scale_set.is_some_and(|s| s.active);
     PoolNeed {
@@ -638,10 +668,13 @@ fn need_of(pool: &PoolView, tally: Tally, safe_mode: bool) -> PoolNeed {
             0
         },
         surplus: if open {
-            spare_prepared.saturating_sub(pool.min_prepared)
+            spare_prepared
+                .saturating_sub(pool.min_prepared)
+                .min(spare_in_all.saturating_sub(surplus_waiting))
         } else {
             0
         },
+        surplus_waiting,
         surplus_runners: if jobs_known && !drains(pool.mode) {
             tally.listening.saturating_sub(jobs)
         } else {
@@ -856,7 +889,7 @@ const fn launched(stage: RunnerStage) -> bool {
 /// How many VMs of `pool` may be started on `host` now for its pace there (CP-30): none while it
 /// waits or while the one started since its latest refusal is still to become Prepared, or, after a
 /// refused launch, to have its runner launched (CP-23F); else one. An attempt of unknown outcome
-/// ([`LeaseView::unanswered`]) or whose retirement was requested is not waited for: nothing bounds how long that lasts, and another
+/// ([`LeaseView::unanswered`]), unless it only waits for its folder as the next would (CP-35), or whose retirement was requested is not waited for: nothing bounds how long that lasts, and another
 /// pool's refusals keep this pace from going quiet meanwhile. Each keeps its slot, so there are never
 /// more of them than slots. Pinned by
 /// `tests/reconcile.rs::should_try_the_next_vm_when_the_launch_of_the_last_is_unanswered`.
@@ -869,7 +902,7 @@ fn vms_to_try(memory: &PassMemory, host: &HostView, pool: &PoolView, now: Millis
     let under_way = host.leases.iter().any(|l| {
         l.pool == pool.pool
             && !l.quarantined
-            && !l.unanswered
+            && (!l.unanswered || l.waits_for_folder)
             && !l.retiring
             && (l.stage == RunnerStage::Preparing
                 || (pace.launch.is_some() && works(l.stage) && !launched(l.stage)))
@@ -1032,6 +1065,23 @@ const fn counted_stage(host: &HostView, lease: &LeaseView) -> RunnerStage {
     }
 }
 
+/// Whether the lease's attempt waits for its Tart folder where no retirement is asked for otherwise: it is
+/// being prepared or activated (CP-35).
+fn waits(lease: &LeaseView) -> bool {
+    let before_its_runner = match lease.stage {
+        RunnerStage::Preparing | RunnerStage::Activating => true,
+        RunnerStage::NotStarted
+        | RunnerStage::Prepared
+        | RunnerStage::Granted
+        | RunnerStage::Listening
+        | RunnerStage::Busy
+        | RunnerStage::Ending
+        | RunnerStage::Gone(..)
+        | RunnerStage::Quarantined => false,
+    };
+    before_its_runner && lease.waits_for_folder && !lease.retiring
+}
+
 /// Each pool's need, counted over every host's unquarantined leases.
 fn needs_of(hosts: &[HostView], pools: &[&PoolView], safe: bool) -> BTreeMap<PoolName, PoolNeed> {
     let mut tallies: BTreeMap<&PoolName, Tally> =
@@ -1048,6 +1098,14 @@ fn needs_of(hosts: &[HostView], pools: &[&PoolView], safe: bool) -> BTreeMap<Poo
         };
         if lease.quarantined {
             continue;
+        }
+        if waits(lease) && !host.draining {
+            let current = current_image(pool, lease.image.as_ref());
+            tally.waiting = tally.waiting.saturating_add(u32::from(current));
+            let activating = lease.stage == RunnerStage::Activating;
+            tally.waiting_activating = tally
+                .waiting_activating
+                .saturating_add(u32::from(activating));
         }
         match counted_stage(host, lease) {
             RunnerStage::NotStarted | RunnerStage::Preparing => {
@@ -1090,6 +1148,7 @@ fn retirements(
     let mut retired: BTreeMap<AttemptId, RetireReason> = BTreeMap::new();
     note_pending(hosts, now, memory);
     let mut surplus_candidates: BTreeMap<&PoolName, Vec<(&HostId, AttemptId)>> = BTreeMap::new();
+    let mut waiting: BTreeMap<&PoolName, Vec<(&HostId, AttemptId)>> = BTreeMap::new();
     let mut idle: BTreeMap<&PoolName, Vec<AttemptId>> = BTreeMap::new();
     for host in hosts {
         for lease in &host.leases {
@@ -1102,6 +1161,22 @@ fn retirements(
             let in_drain = host.draining || drains(pool.mode);
             let rests = rests(memory, lease.attempt_id, now, settings);
             let current = current_image(pool, lease.image.as_ref());
+            if waits(lease) {
+                if !lease.takes_retirement {
+                    continue;
+                }
+                if in_drain {
+                    retired.insert(lease.attempt_id, RetireReason::Drain);
+                } else if current {
+                    waiting
+                        .entry(&pool.pool)
+                        .or_default()
+                        .push((&host.host_id, lease.attempt_id));
+                } else {
+                    retired.insert(lease.attempt_id, RetireReason::ImageReplaced);
+                }
+                continue;
+            }
             let reason = match lease.stage {
                 RunnerStage::Prepared | RunnerStage::Granted if in_drain => {
                     Some(RetireReason::Drain)
@@ -1142,7 +1217,7 @@ fn retirements(
         .map(|(attempt_id, reason)| PassCommand::Retire { attempt_id, reason })
         .collect();
     for (pool, need) in needs {
-        if need.surplus == 0 {
+        if need.surplus == 0 && need.surplus_waiting == 0 {
             memory.surplus_since.remove(pool);
             continue;
         }
@@ -1150,14 +1225,19 @@ fn retirements(
         if now.get().saturating_sub(since.get()) < settings.hysteresis.get() {
             continue;
         }
-        let mut candidates = surplus_candidates.remove(pool).unwrap_or_default();
-        candidates.sort();
-        let take = usize::try_from(need.surplus).unwrap_or(usize::MAX);
-        for (_, attempt_id) in candidates.into_iter().rev().take(take) {
-            out.push(PassCommand::Retire {
-                attempt_id,
-                reason: RetireReason::Surplus,
-            });
+        for (candidates, surplus) in [
+            (&mut waiting, need.surplus_waiting),
+            (&mut surplus_candidates, need.surplus),
+        ] {
+            let mut candidates = candidates.remove(pool).unwrap_or_default();
+            candidates.sort();
+            let take = usize::try_from(surplus).unwrap_or(usize::MAX);
+            for (_, attempt_id) in candidates.into_iter().rev().take(take) {
+                out.push(PassCommand::Retire {
+                    attempt_id,
+                    reason: RetireReason::Surplus,
+                });
+            }
         }
     }
     for attempt_id in surplus_runners(&idle, needs, now, settings, memory) {

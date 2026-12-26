@@ -15,10 +15,10 @@ use mayfly_data::{
     Ambiguity, BaseName, Diagnostics, DiagnosticsLoss, FloorStore as _, GuestTransport, Inventory,
     InventoryGap, LaunchSecrets, Nonce, Reobserved, RunOptions, SecretHandle, VmError, VmProvider,
 };
-use mayfly_domain::{Epoch, OwnedVmName, ProviderInstanceId, Resources};
+use mayfly_domain::{Epoch, Millis, OwnedVmName, ProviderInstanceId, Resources, Sample as _};
 use mayfly_testkit_data::guest_contract::check_guest_transport_contract;
 use mayfly_testkit_data::provider_contract::{
-    ListingFault, ProviderWorld, base, check_vm_provider_contract, proof, vm,
+    ListingFault, Lost, ProviderWorld, START_MEMORY, base, check_vm_provider_contract, proof, vm,
 };
 use mayfly_testkit_data::{MemorySecrets, Op};
 
@@ -27,9 +27,6 @@ use crate::support::{Fake, FakeTartWorld, config, hurried};
 
 const CURRENT: &str = "0000000000000000000000000000000c";
 const OLDER: &str = "0000000000000000000000000000000d";
-
-/// What a stop or delete answers when a home it needs was not read.
-const UNSEEN: VmError = VmError::Ambiguous(Ambiguity::ListingIncomplete);
 
 /// `fake`'s home with the shims in `shims`, its id file holding `id`.
 fn home(fake: &Fake, shims: &Fake, id: &str) -> Home {
@@ -263,9 +260,9 @@ fn should_make_nothing_and_read_no_absence_when_a_home_is_unread() {
 
     // then
     assert_eq!(inventory, UNLISTED);
-    assert_eq!(cloned, Err(VmError::Definite));
-    assert_eq!(started, Err(VmError::Definite));
-    assert_eq!(gone, Err(UNSEEN), "no home shows it: not known to be done");
+    assert_eq!(cloned, Err(VmError::Unseen));
+    assert_eq!(started, Err(VmError::Unseen));
+    assert_eq!(gone, Err(VmError::Unseen), "no home shows it: not done");
     assert!(two.current.exists(&name(2)).is_none());
 }
 
@@ -290,7 +287,7 @@ fn should_run_no_tart_on_an_older_home_when_its_id_file_is_missing_or_another() 
 
         // then
         assert_eq!(inventory, UNLISTED);
-        assert_eq!(deleted, Err(UNSEEN));
+        assert_eq!(deleted, Err(VmError::Unseen));
         assert_eq!(two.older.events("invoke").len(), before);
     }
 }
@@ -333,8 +330,31 @@ fn should_not_report_a_vm_deleted_when_only_the_second_look_finds_it() {
     let deleted = runtime().block_on(two.provider().delete(&proof(1, &id)));
 
     // then
-    assert_eq!(deleted, Err(UNSEEN));
+    assert_eq!(deleted, Err(VmError::Unseen), "nothing was tried");
     assert!(two.current.exists(&name(1)).is_some());
+}
+
+#[test]
+fn should_say_unseen_when_the_home_goes_between_the_look_and_the_delete() {
+    // given: the current home's disk leaves as the delete reads its target, after the look found it
+    let two = Two::new();
+    let id = cloned_in(&two.current, 1);
+    two.current.faults(&format!(
+        "[[rule]]\ncommand = \"get\"\nvm = \"{}\"\ntimes = 1\naction = \"unmount_before_effect\"\n",
+        name(1)
+    ));
+
+    // when
+    let deleted = runtime().block_on(two.provider().delete(&proof(1, &id)));
+
+    // then: no `tart delete` ran, so it cost no try
+    let ran = |log: &Fake| {
+        log.events("invoke")
+            .iter()
+            .any(|r| r["argv"][0] == "delete")
+    };
+    assert_eq!(deleted, Err(VmError::Unseen));
+    assert!(!ran(&two.current) && !ran(&two.older));
 }
 
 #[test]
@@ -444,7 +464,7 @@ fn should_discard_the_config_and_deliver_nothing_when_a_launch_cannot_be_routed(
 
     // then
     assert_eq!(launched, Err(VmError::Definite));
-    assert_eq!(verified, Err(VmError::Definite));
+    assert_eq!(verified, Err(VmError::Unseen));
     assert!(secrets.take(handle, &vm(1), &id).is_none());
 }
 
@@ -584,6 +604,10 @@ impl ProviderWorld for CompositeWorld {
         self.world.fail_next_listing(fault);
     }
 
+    fn lose_sight(&self, when: Lost) {
+        self.world.lose_sight(when);
+    }
+
     fn signals_to_runs(&self) -> Vec<String> {
         self.world.signals_to_runs()
     }
@@ -680,7 +704,7 @@ fn should_count_a_home_unread_when_its_path_leads_to_another_home_now() {
     // then: nothing says the VM is gone, and it is there
     assert_eq!(inventory, UNLISTED);
     assert_eq!(found, Reobserved::Incomplete);
-    assert_eq!(deleted, Err(UNSEEN));
+    assert_eq!(deleted, Err(VmError::Unseen));
     assert!(aside.join("vms").join(name(1)).exists());
 }
 
@@ -853,6 +877,33 @@ fn should_delete_in_the_older_home_when_the_current_homes_vms_hang() {
 }
 
 #[test]
+fn should_say_that_nothing_was_seen_when_the_disk_hangs_before_an_effect() {
+    // given: one home, whose `vms` never answers, and a VM that `tart` says is not there
+    let two = Two::new();
+    let mut current = home(&two.current, &two.current, CURRENT);
+    current.provider = current
+        .provider
+        .with_vms_check(|_| Box::pin(std::future::pending()));
+    let homes = Arc::new(Homes::new(current, Vec::new()));
+    let guest = two.guest_over(&homes, &MemorySecrets::default());
+    let provider = HomesProvider::new(homes);
+    let options = RunOptions {
+        resources: Resources::new(START_MEMORY, 0),
+    };
+    let gone = proof(2, &ProviderInstanceId::sample());
+    let runtime = runtime();
+
+    // when: each call ends, though the read of `vms` does not
+    let started = runtime.block_on(provider.start(&vm(2), &options));
+    let stopped = runtime.block_on(provider.stop(&gone, Millis::new(1_000)));
+    let verified = runtime.block_on(guest.verify(&vm(2), Nonce::from_u128(1)));
+
+    // then
+    assert_eq!([started, stopped], [Err(VmError::Unseen); 2]);
+    assert_eq!(verified, Err(VmError::Unseen));
+}
+
+#[test]
 fn should_raise_an_older_homes_floor_when_acting_there() {
     // given: a session at epoch 7, a VM in the older home, and that home's floor at 3
     let two = Two::new();
@@ -961,7 +1012,7 @@ fn should_report_incomplete_when_an_older_homes_floor_cannot_be_raised() {
     // then: nothing is read as absent, nothing is done there, and the folder is named
     assert_eq!(inventory, UNLISTED);
     assert_eq!(target, Reobserved::Incomplete);
-    assert_eq!(deleted, Err(UNSEEN));
+    assert_eq!(deleted, Err(VmError::Unseen));
     assert!(two.older.exists(&name(1)).is_some());
     assert_eq!(homes.report().unread, [(two.older.home(), Unread::Floor)]);
 }

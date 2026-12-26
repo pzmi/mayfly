@@ -2,11 +2,67 @@
 //! than one keeps managing the VMs in each, and a folder that is away, or a VM name in two,
 //! holds work back. Written for someone who does not know how mayfly keeps them.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use mayfly_adapter_tart::{HomesReport, Unread};
 
+use crate::daemon::TartFolders;
 use crate::operator::wire::TartFolderProblem;
+
+/// The Tart folders of a run as its last look found them: what a VM that waits for one waits for
+/// (CP-35).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Folders {
+    /// The configured one, where new VMs are made.
+    pub current: PathBuf,
+    /// Whether the run uses more than one. The fields below are filled only then.
+    pub several: bool,
+    /// The folder each VM was last seen in.
+    pub of_vm: BTreeMap<String, PathBuf>,
+    /// The folders the last look could not read.
+    pub unread: Vec<PathBuf>,
+}
+
+/// The folders of a run whose configured one is `current`; `run` is `None` when the data plane is in
+/// another process, which says nothing of its folders.
+pub(crate) fn folders(current: &Path, run: Option<&TartFolders>) -> Folders {
+    let current = current.to_path_buf();
+    run.map_or_else(
+        || Folders {
+            current: current.clone(),
+            ..Folders::default()
+        },
+        |run| Folders {
+            current: current.clone(),
+            several: run.several(),
+            of_vm: run.vm_folders(),
+            unread: run.unread(),
+        },
+    )
+}
+
+/// The folders `vm` waits for, given that it waits for one: its own, or, when that one is read, those
+/// that are not, since a clone, a start and a check need every folder read. One that is back since is
+/// still the VM's own, until mayfly has tried again. Pinned by
+/// `tests::should_name_the_folder_that_does_not_read_when_a_vm_waits_for_one`.
+pub(crate) fn waited_for<'f>(folders: &'f Folders, vm: &str) -> Vec<&'f Path> {
+    let own = folders.of_vm.get(vm);
+    match own {
+        Some(own) if folders.unread.contains(own) || folders.unread.is_empty() => vec![own],
+        None if folders.unread.is_empty() => vec![&folders.current],
+        _ => folders.unread.iter().map(PathBuf::as_path).collect(),
+    }
+}
+
+/// The folders to name while some VM waits for one: the only one, or those the last look could not read.
+pub(crate) fn away(folders: &Folders) -> &[PathBuf] {
+    if folders.several {
+        &folders.unread
+    } else {
+        std::slice::from_ref(&folders.current)
+    }
+}
 
 fn show(folders: &[PathBuf]) -> String {
     folders
@@ -209,6 +265,46 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn should_name_the_folder_that_does_not_read_when_a_vm_waits_for_one() {
+        // given: one VM seen in each of three folders
+        let of_vm: BTreeMap<_, _> = [("mf-1", "/now"), ("mf-2", "/old"), ("mf-3", "/older")]
+            .map(|(vm, folder)| (vm.to_owned(), PathBuf::from(folder)))
+            .into();
+        let of = |unread: &[&str]| Folders {
+            current: "/now".into(),
+            several: true,
+            of_vm: of_vm.clone(),
+            unread: unread.iter().map(PathBuf::from).collect(),
+        };
+        let alone = Folders {
+            current: "/now".into(),
+            ..Folders::default()
+        };
+
+        // when: the older two are away, then all are back; and a run with one folder
+        let [away_now, back] = [of(&["/old", "/older"]), of(&[])];
+        let named = |folders: &Folders| {
+            ["mf-1", "mf-2", "mf-new"].map(|vm| {
+                waited_for(folders, vm)
+                    .iter()
+                    .map(|folder| folder.display().to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
+
+        // then
+        assert_eq!(
+            named(&away_now),
+            [vec!["/old", "/older"], vec!["/old"], vec!["/old", "/older"]]
+        );
+        assert_eq!(named(&back), [vec!["/now"], vec!["/old"], vec!["/now"]]);
+        assert_eq!(named(&alone), [vec!["/now"], vec!["/now"], vec!["/now"]]);
+        assert_eq!(away(&away_now), ["/old", "/older"].map(PathBuf::from));
+        assert!(away(&back).is_empty());
+        assert_eq!(away(&alone), [PathBuf::from("/now")]);
+    }
 
     #[test]
     fn should_say_what_goes_on_only_when_the_run_has_finished_starting() {

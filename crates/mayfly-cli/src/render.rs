@@ -219,6 +219,13 @@ fn status(s: &Status, out: &mut dyn Write) {
             guest.attempt, guest.pool, guest.vm, guest.note
         );
     }
+    for unread in &s.attempts.unread_folders {
+        let _ = writeln!(
+            out,
+            "vm not read: attempt {} (pool {}, vm {}): {}",
+            unread.attempt, unread.pool, unread.vm, unread.note
+        );
+    }
     let sizing: Vec<String> = s
         .sizing
         .iter()

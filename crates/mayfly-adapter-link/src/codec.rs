@@ -227,6 +227,7 @@ mod tests {
             message: Message::Directive(Directive {
                 directive_id: DirectiveId::from_u128(0xd1),
                 epoch: Epoch::new(7),
+                issued_in: None,
                 attempt: Some(AttemptRef {
                     attempt_id: AttemptId::sample(),
                     generation: Generation::FIRST,

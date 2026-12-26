@@ -937,6 +937,7 @@ fn lost_launch(broker: &SuiteBroker) -> Directive {
     Directive {
         directive_id: DirectiveId::from_u128(0xe1),
         epoch,
+        issued_in: None,
         attempt: Some(AttemptRef {
             attempt_id: attempt,
             generation: Generation::FIRST,

@@ -28,7 +28,7 @@
 //! `should_refuse_a_request_when_it_does_not_arrive_in_time`.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::BinaryHeap;
 use std::future::Future;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
@@ -65,6 +65,7 @@ use crate::github::{DOCTOR_WAIT, ReaperDesk, TrustDesk};
 use crate::listings::Listings;
 use crate::sizing::SizingReport;
 use crate::supervise::ShutdownSignal;
+use crate::tart_folders::Folders;
 
 /// Connections served at once.
 pub const MAX_CONNECTIONS: usize = 16;
@@ -317,6 +318,8 @@ pub struct Service<'a, J, C, R, N> {
     pub unnoted: &'a watch::Sender<Option<String>>,
     /// What a journal below the floor means here: [`super::wire::RunStatus::safe_mode_detail`].
     pub below_floor: &'a str,
+    /// The configured Tart folder, where new VMs are made.
+    pub tart_home: &'a Path,
     /// The store notifier's follow channel (`crate::supervise::Notifier::follow`).
     pub follow: &'a broadcast::Sender<Committed>,
     /// Who may ask.
@@ -546,10 +549,9 @@ where
         let _ = send(&mut write, &answer).await;
     }
 
-    /// The folder each VM was last seen in, when this process looks at more than one.
-    fn vm_folders(&self) -> BTreeMap<String, PathBuf> {
-        self.folders
-            .map_or_else(BTreeMap::new, TartFolders::vm_folders)
+    /// The Tart folders as the last look found them.
+    fn seen(&self) -> Folders {
+        crate::tart_folders::folders(self.tart_home, self.folders)
     }
 
     /// The answer to a request other than `events`, decided under the peer's uid.
@@ -563,14 +565,9 @@ where
                 Err(e) => Answer::failed("query_failed", e.to_string()),
             },
             Request::VmList => match queries::fleet(self.store.journal()).await {
-                Ok(view) => {
-                    let mut vms = status::vms(&view);
-                    let seen = self.vm_folders();
-                    for vm in &mut vms {
-                        vm.tart_folder = seen.get(&vm.vm).map(|f| f.display().to_string());
-                    }
-                    Answer::served(&VmList { vms })
-                }
+                Ok(view) => Answer::served(&VmList {
+                    vms: status::vms(&view, &self.seen()),
+                }),
                 Err(e) => Answer::failed("query_failed", e.to_string()),
             },
             Request::Events { .. } => Answer::failed("bad_request", "events streams"),
@@ -619,6 +616,7 @@ where
                 host.failing_listing.clone_from(&failing);
             }
         }
+        let seen = self.seen();
         let tart_folders = self
             .folders
             .map_or_else(Vec::new, |folders| folders.problems(*self.ready.borrow()));
@@ -635,7 +633,7 @@ where
         Answer::served(&Status {
             quarantined_former_bases,
             tart_folders,
-            vm_folders: status::by_folder(&self.vm_folders()),
+            vm_folders: status::by_folder(&seen.of_vm),
             settling_bases: self.folders.map_or_else(Vec::new, |folders| {
                 folders
                     .unsettled()
@@ -657,7 +655,7 @@ where
             unmeasured_images: self.sizing.unmeasured_images.clone(),
             pools: status::pools(&view),
             hosts,
-            attempts: status::attempts(&view, &effects, &cases, self.store.clock().now()),
+            attempts: status::attempts(&view, &effects, &cases, self.store.clock().now(), &seen),
             metrics: self.metrics.map(|address| address.to_string()),
         })
     }

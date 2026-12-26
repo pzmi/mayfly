@@ -63,14 +63,20 @@ pub struct Watched {
     pub spent: Vec<PendingEffectRow>,
     /// The effects that crossed `T_u2` since the pass before: to be raised once.
     pub newly_limited: Vec<PendingEffectRow>,
+    /// The effects whose attempt waits for its Tart folder (CP-35), in every pass.
+    pub folder_unseen: Vec<PendingEffectRow>,
     /// When the next ask or report is due.
     pub next_due: Option<Millis>,
 }
 
-/// The effects of `rows` the provider has not answered for `T_u2`, as `now` has it.
+/// The effects of `rows` the provider has not answered for `T_u2`, as `now` has it. One whose attempt waits
+/// for its Tart folder is not among them: the provider was asked nothing, and `status` names the folder
+/// instead (CP-35). Pinned by
+/// `tests/store/unknown.rs::should_report_the_folder_and_no_silent_provider_when_a_folder_stays_away`.
 #[must_use]
 pub fn limited(rows: &[PendingEffectRow], pace: Reobserve, now: Millis) -> Vec<&PendingEffectRow> {
     rows.iter()
+        .filter(|row| !row.folder_unseen)
         .filter(|row| {
             row.unknown_since
                 .is_some_and(|since| provider_limited(pace, age(since, now)))
@@ -178,8 +184,9 @@ impl UnknownWatch {
                 .filter(|seen| seen.since == since)
                 .unwrap_or_default();
             let asks = asks_at(self.pace, age);
-            let is_limited = provider_limited(self.pace, age);
-            let next = if is_limited {
+            let alerts = provider_limited(self.pace, age);
+            let is_limited = alerts && !row.folder_unseen;
+            let next = if alerts {
                 asks.next
             } else {
                 asks.next.min(self.pace.alert)
@@ -203,7 +210,9 @@ impl UnknownWatch {
                     limited: is_limited,
                 },
             );
-            if is_limited && !seen.limited {
+            if row.folder_unseen {
+                out.folder_unseen.push(row);
+            } else if is_limited && !seen.limited {
                 out.newly_limited.push(row);
             }
         }

@@ -10,6 +10,7 @@ use mayfly_testkit_data::provider_contract::{START_MEMORY, base, proof, vm};
 use serde_json::Value;
 
 use crate::support::Fake;
+use crate::witness;
 
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
@@ -384,8 +385,8 @@ fn should_not_report_a_vm_deleted_when_vms_does_not_read() {
     // when
     let deleted = runtime.block_on(provider.delete(&proof(1, &id)));
 
-    // then
-    assert_eq!(deleted, Err(VmError::Definite));
+    // then: nothing was done, and nothing is known of the VM
+    assert_eq!(deleted, Err(VmError::Unseen));
 }
 
 #[test]
@@ -517,8 +518,7 @@ fn should_answer_done_when_tart_delete_fails_after_removing_the_vm() {
 }
 
 #[test]
-fn should_refuse_definite_and_run_no_delete_when_the_re_get_answers_a_missing_text_that_is_not_exact()
- {
+fn should_say_unseen_and_run_no_delete_when_the_re_get_answers_a_missing_text_that_is_not_exact() {
     // given: the re-observation before the delete answers Tart's missing-VM text behind a
     // prefix, which the adapter must not read as absence (DP-10)
     let fake = Fake::new();
@@ -537,8 +537,8 @@ fn should_refuse_definite_and_run_no_delete_when_the_re_get_answers_a_missing_te
     // when
     let deleted = runtime.block_on(provider.delete(&proof(1, &id)));
 
-    // then: refused as nothing done, no `tart delete` ran, and the VM is still there
-    assert_eq!(deleted, Err(mayfly_data::VmError::Definite));
+    // then: nothing was seen and nothing done: no `tart delete` ran, and the VM is still there
+    assert_eq!(deleted, Err(mayfly_data::VmError::Unseen));
     let commands: Vec<String> = fake
         .events("invoke")
         .iter()
@@ -547,6 +547,111 @@ fn should_refuse_definite_and_run_no_delete_when_the_re_get_answers_a_missing_te
         .collect();
     assert_eq!(commands, ["get"]);
     assert_eq!(fake.exists(&name), Some(false));
+}
+
+#[test]
+fn should_say_that_nothing_was_seen_when_the_read_before_an_effect_fails() {
+    // given: a stopped VM and a base, and `tart get` failing once before each effect
+    let fake = Fake::new();
+    fake.seed_base(base().as_str());
+    let provider = fake.provider();
+    let runtime = runtime();
+    let id = runtime
+        .block_on(provider.clone_vm(&base(), &vm(1)))
+        .expect("clone");
+    let own = proof(1, &id);
+    let options = mayfly_data::RunOptions {
+        resources: mayfly_domain::Resources::new(START_MEMORY, 0),
+    };
+    // a new id each time: the fake counts how often a rule fired by its id
+    let fail_get = |id: &str| {
+        fake.faults(&format!(
+            "[[rule]]\nid = \"{id}\"\ncommand = \"get\"\ntimes = 1\naction = \"fail_before_effect\"\nexit_code = 1\nstderr = \"the disk hangs\"\n"
+        ));
+    };
+    let before = fake.events("invoke").len();
+
+    // when
+    fail_get("clone");
+    let cloned = runtime.block_on(provider.clone_vm(&base(), &vm(2)));
+    fail_get("start");
+    let started = runtime.block_on(provider.start(&vm(1), &options));
+    fail_get("stop");
+    let stopped = runtime.block_on(provider.stop(&own, Millis::new(1_000)));
+    fail_get("delete");
+    let deleted = runtime.block_on(provider.delete(&own));
+
+    // then: nothing but the reads ran
+    assert_eq!(cloned.map(drop), Err(VmError::Unseen));
+    assert_eq!([started, stopped, deleted], [Err(VmError::Unseen); 3]);
+    let invoked = fake.events("invoke");
+    let ran: Vec<String> = invoked[before..]
+        .iter()
+        .map(|c| argv(c)[0].clone())
+        .collect();
+    assert_eq!(ran, ["get"; 4]);
+}
+
+#[test]
+fn should_say_each_reason_once_when_reads_before_effects_fail() {
+    // given: a stopped VM, whose `get` is refused twice before an effect and then hangs
+    let fake = Fake::new();
+    fake.seed_base(base().as_str());
+    let provider = fake.provider();
+    let runtime = runtime();
+    let id = runtime
+        .block_on(provider.clone_vm(&base(), &vm(1)))
+        .expect("clone");
+    let own = proof(1, &id);
+    fake.faults(
+        "[[rule]]\nid = \"refused\"\ncommand = \"get\"\ntimes = 2\naction = \"fail_before_effect\"\nexit_code = 1\nstderr = \"no such option\"\n\
+         [[rule]]\nid = \"hung\"\ncommand = \"get\"\nskip = 2\ntimes = 1\naction = \"hang\"\n",
+    );
+
+    // when
+    let said = witness::case(&fake.home().join("calls.log"), || {
+        let stops = [(); 3].map(|()| runtime.block_on(provider.stop(&own, Millis::new(1_000))));
+        Err(format!("{stops:?}"))
+    })
+    .expect_err("as told");
+
+    // then
+    assert_eq!(said[0], format!("{:?}", [Err::<(), _>(VmError::Unseen); 3]));
+    let named: Vec<&String> = said
+        .iter()
+        .filter(|line| line.starts_with("tart_read_failed"))
+        .collect();
+    assert_eq!(named.len(), 2, "{said:?}");
+    assert!(named[0].contains("reason=refused") && named[0].contains("no such option"));
+    assert!(named[1].contains("reason=timed_out"));
+}
+
+#[test]
+fn should_do_nothing_when_one_homes_disk_is_away() {
+    // given: a stopped VM, then `vms` a link to a disk that is away
+    let fake = Fake::new();
+    fake.seed_base(base().as_str());
+    let provider = fake.provider();
+    let runtime = runtime();
+    let id = runtime
+        .block_on(provider.clone_vm(&base(), &vm(1)))
+        .expect("clone");
+    let own = proof(1, &id);
+    let options = mayfly_data::RunOptions {
+        resources: mayfly_domain::Resources::new(START_MEMORY, 0),
+    };
+    let vms = fake.home().join("vms");
+    std::fs::rename(&vms, fake.home().join("disk")).expect("the disk away");
+    std::os::unix::fs::symlink(fake.home().join("nowhere"), &vms).expect("a dangling link");
+
+    // when: tart says of each VM that there is none
+    let cloned = runtime.block_on(provider.clone_vm(&base(), &vm(2)));
+    let started = runtime.block_on(provider.start(&vm(1), &options));
+    let stopped = runtime.block_on(provider.stop(&own, Millis::new(1_000)));
+
+    // then
+    assert_eq!(cloned.map(drop), Err(VmError::Unseen));
+    assert_eq!([started, stopped], [Err(VmError::Unseen); 2]);
 }
 
 /// A fault rule: `get` of `name` answers Tart's exact missing-VM text, once, after `skip` calls.

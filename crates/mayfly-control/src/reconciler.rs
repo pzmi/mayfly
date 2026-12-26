@@ -1174,6 +1174,8 @@ pub fn inputs_of(
                                 launch_refusal: attempt.and_then(|a| a.launch_refused_at),
                                 unanswered: attempt.is_some_and(unanswered),
                                 launch_unanswered: attempt.is_some_and(launch_unanswered),
+                                waits_for_folder: attempt.is_some_and(|a| a.home_unseen.is_some()),
+                                takes_retirement: attempt.is_some_and(|a| a.takes_retirement),
                                 retiring: attempt.is_some_and(|a| a.retirement_requested.is_some()),
                                 prepared_at: attempt.and_then(|a| a.prepared_at),
                             }
@@ -1294,6 +1296,8 @@ mod tests {
             unanswered: None,
             given_up: None,
             never_began: 0,
+            home_unseen: None,
+            takes_retirement: true,
             prepared_at: None,
             revision: 0,
             updated_at: Millis::new(0),

@@ -32,7 +32,7 @@ pub mod provider;
 pub mod provider_contract;
 
 pub use clock::{FakeClock, SequentialIds};
-pub use guest::{MemoryGuests, MemorySecrets, UncheckedLockTransport};
+pub use guest::{FolderBlindTransport, MemoryGuests, MemorySecrets, UncheckedLockTransport};
 pub use host::{FakeGuest, FakeHostProbe, FakeImageStore, GuestScript, MemoryFloor};
 pub use images::{
     BaseEvictingStore, GuessingSizeStore, InPlaceStore, MemoryImages, NameEvictingStore,

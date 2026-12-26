@@ -46,7 +46,12 @@ fn broken(
     let given_up = events
         .iter()
         .any(|e| matches!(e, AttemptEvent::VerificationGivenUp(..)));
-    if was_unknown && !is_unknown && !observed && !given_up {
+    // a verification no question of which ever began has no outcome to wait for (CP-35)
+    let unasked = matches!(stimulus, AttemptCommand::RequestRetirement { .. })
+        && before.pending.is_some_and(|p| {
+            p.tag == DirectiveTag::VerifyGuest && p.not_begun && questions(&p) == 0
+        });
+    if was_unknown && !is_unknown && !observed && !given_up && !unasked {
         return Some("I10: Unknown left without an observation");
     }
     // the one exception: a read nobody answered, asked again as the same read (CP-17)

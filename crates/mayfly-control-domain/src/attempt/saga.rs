@@ -7,16 +7,27 @@
 //! event harmless: it is judged against where the attempt is now, so it never issues a
 //! directive the aggregate would refuse, and never a second one while one is pending (I13).
 
-use mayfly_domain::{Deadline, DirectiveId};
+use mayfly_domain::{Deadline, DirectiveId, Millis};
 
 use super::decide::issuable;
-use super::state::{AttemptState, DirectiveKind, Outcome, Pending, Phase};
+use super::state::{AttemptState, DirectiveKind, DirectiveTag, Outcome, Pending, Phase};
+use super::unknown::{Reobserve, asks_at};
 
 /// What the saga does for an attempt in a given state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SagaStep {
     /// `IssueNext`: the aggregate would issue this directive now.
     Issue(DirectiveKind),
+    /// The same, not before `until`: the data plane began none of those before it (CP-35,
+    /// [`held_until`]).
+    IssueAt {
+        /// The directive.
+        kind: DirectiveKind,
+        /// The last one that never began.
+        after: DirectiveId,
+        /// The instant.
+        until: Millis,
+    },
     /// A directive was sent: wait for its answer until `deadline`, then
     /// `RecordDirectiveTimeout` (its outcome becomes `Unknown`, never a success).
     AwaitAnswer {
@@ -41,8 +52,10 @@ pub enum SagaStep {
 /// | a directive issued, not sent yet (held by the relay) | `Idle` (no deadline runs) |
 /// | a directive sent, no answer yet | `AwaitAnswer` until its deadline |
 /// | a directive whose outcome is `Unknown` | `Idle` (only an observation moves it, I10) |
+/// | the same, sent again by an attempt that waits for its folder, no answer yet (CP-35) | `AwaitAnswer`: without one it waits for the folder no longer, still `Unknown` |
 /// | `Deleted`, `Lost` | `Close` |
 /// | nothing pending, and `IssueNext` would issue a directive ([`issuable`]) | `Issue` |
+/// | the same, and the data plane began none of at least two before it of its kind (CP-35) | `IssueAt` |
 /// | anything else (`Prepared`, `Listening`, `Busy`, `Finished`, spent budgets, a `Backoff` whose retirement waits for its deregistration (KER-04G), a quarantined VM with nothing to stop or whose stop waits for its deregistration (ADR 0076), a held cleanup (CP-04C: [`issuable`] refuses `cleanup_held`)) | `Idle` |
 ///
 /// Pinned by `tests/attempt/saga.rs::should_issue_exactly_when_issue_next_would_be_accepted`
@@ -87,6 +100,21 @@ pub fn next_step(state: &AttemptState) -> SagaStep {
             sent: false,
             ..
         }) => return SagaStep::Idle,
+        // asked again after its folder was away: silence past its deadline says that it began, which
+        // ends the wait for the folder and nothing else (CP-35)
+        Some(Pending {
+            directive_id,
+            outcome: Outcome::Unknown { .. },
+            deadline,
+            sent: true,
+            not_begun: false,
+            ..
+        }) if state.stalled.is_some() => {
+            return SagaStep::AwaitAnswer {
+                directive_id,
+                deadline,
+            };
+        }
         Some(Pending {
             outcome: Outcome::Unknown { .. },
             ..
@@ -110,8 +138,29 @@ pub fn next_step(state: &AttemptState) -> SagaStep {
         | Phase::Deleting
         | Phase::Backoff { .. }
         | Phase::Quarantined { .. } => match issuable(state) {
-            Ok(Some(kind)) => SagaStep::Issue(kind),
+            Ok(Some(kind)) => match held_until(state, kind.tag()) {
+                Some((after, until)) => SagaStep::IssueAt { kind, after, until },
+                None => SagaStep::Issue(kind),
+            },
             Ok(None) | Err(..) => SagaStep::Idle,
         },
     }
+}
+
+/// When the next directive of kind `tag` may be issued, and after which: the first retry of one the data
+/// plane could not begin comes at once, with the listing that ended it, and the later ones at P19's pace,
+/// counted from the first answer in the row that began nothing (CP-35). A disk that hangs at every look so
+/// makes no directive with every listing. Read from the stream, so a restart does not start it again.
+/// Another kind is not held: a cleanup, once the attempt is retired. Nor is a verification, which is asked
+/// again at that pace whatever became of it (CP-17). Pinned by
+/// `tests/attempt/not_begun.rs::should_thin_out_the_retries_when_nothing_ever_begins`.
+#[must_use]
+pub fn held_until(state: &AttemptState, tag: DirectiveTag) -> Option<(DirectiveId, Millis)> {
+    let row = state
+        .stalled
+        .filter(|row| row.tag == tag && tag != DirectiveTag::VerifyGuest)?;
+    let age = Millis::new(row.last?.get().saturating_sub(row.since.get()));
+    let next = asks_at(Reobserve::default(), age).next;
+    let until = Millis::new(row.since.get().saturating_add(next.get()));
+    Some((row.directive_id, until))
 }

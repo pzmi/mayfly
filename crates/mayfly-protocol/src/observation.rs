@@ -150,6 +150,11 @@ pub enum ObservationKind {
     OutcomeUnknown {
         /// Why.
         reason: UnknownReason,
+        /// The data plane proved that no delivery of the directive did anything (1.8, CP-35): it could
+        /// not see the home of the target, and this was the first delivery it can have had. Absent when
+        /// it is not proven.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        not_begun: bool,
     },
 }
 
@@ -246,12 +251,19 @@ impl ObservationKind {
     /// (pinned by `should_leave_the_image_listing_out_when_the_session_is_older_than_image_listing`).
     /// Below [`LAUNCH_CONFIG_ABSENT`] (1.7) a `launch_config_absent` refusal is written
     /// `effect_failed` (pinned by `should_write_effect_failed_when_the_session_is_below_1_7`).
+    /// Below [`crate::NOT_BEGUN`] (1.8) an unknown outcome is written without its `not_begun`
+    /// (pinned by `should_leave_not_begun_out_when_the_session_is_below_1_8`).
     #[must_use]
     pub fn written_in(self, version: ProtocolVersion) -> Self {
-        let this = if version < LAUNCH_CONFIG_ABSENT {
-            self.without_config_absent()
+        let this = if version < crate::NOT_BEGUN {
+            self.without_not_begun()
         } else {
             self
+        };
+        let this = if version < LAUNCH_CONFIG_ABSENT {
+            this.without_config_absent()
+        } else {
+            this
         };
         let this = if version < IMAGE_LISTING {
             this.without_image_listing()
@@ -280,8 +292,10 @@ impl ObservationKind {
             },
             Self::OutcomeUnknown {
                 reason: UnknownReason::ListingIncomplete,
+                not_begun,
             } if before_facts => Self::OutcomeUnknown {
                 reason: UnknownReason::Deadline,
+                not_begun,
             },
             Self::CapacityReported(report) if before_facts => {
                 Self::CapacityReported(CapacityReport {
@@ -328,6 +342,37 @@ impl ObservationKind {
 }
 
 impl ObservationKind {
+    /// The kind as protocol 1.7 carries it: an unknown outcome without its `not_begun`.
+    fn without_not_begun(self) -> Self {
+        match self {
+            Self::OutcomeUnknown { reason, .. } => Self::OutcomeUnknown {
+                reason,
+                not_begun: false,
+            },
+            other @ (Self::VmCloned { .. }
+            | Self::VmBooted
+            | Self::GuestVerified { .. }
+            | Self::GuestRejected { .. }
+            | Self::RunnerLaunched
+            | Self::RunnerLaunchUnknown
+            | Self::RunnerExited { .. }
+            | Self::DiagnosticsExported { .. }
+            | Self::DiagnosticsLost { .. }
+            | Self::VmStopped
+            | Self::VmDeleted
+            | Self::VmObservedStopped { .. }
+            | Self::InventoryIncomplete { .. }
+            | Self::HostFacts(..)
+            | Self::HypervisorLimitHit
+            | Self::ImagePulled { .. }
+            | Self::ImageMaterialised { .. }
+            | Self::ImageEvicted { .. }
+            | Self::DirectiveRefused { .. }
+            | Self::CapacityReported(..)
+            | Self::Inventory { .. }) => other,
+        }
+    }
+
     /// The kind as protocol 1.6 carries it: a `launch_config_absent` refusal as `effect_failed`.
     fn without_config_absent(self) -> Self {
         match self {
@@ -719,6 +764,7 @@ mod tests {
             },
             ObservationKind::OutcomeUnknown {
                 reason: UnknownReason::StaleEpoch,
+                not_begun: false,
             },
             ObservationKind::RunnerLaunchUnknown,
             ObservationKind::VmBooted,
@@ -791,6 +837,24 @@ mod tests {
             reason: RefusalReason::EffectFailed,
         };
         assert_eq!(written, [failed.clone(), failed, absent]);
+    }
+
+    #[test]
+    fn should_leave_not_begun_out_when_the_session_is_below_1_8() {
+        // given
+        let unseen = |not_begun| ObservationKind::OutcomeUnknown {
+            reason: UnknownReason::ListingIncomplete,
+            not_begun,
+        };
+        let sessions = [UNKNOWN_FACTS, LAUNCH_CONFIG_ABSENT, crate::NOT_BEGUN];
+
+        // when
+        let written = sessions.map(|v| unseen(true).written_in(v));
+        let unproven = serde_json::to_string(&unseen(false)).expect("encodes");
+
+        // then: nothing is proven in an older session, and what is not proven is not said
+        assert_eq!(written, [unseen(false), unseen(false), unseen(true)]);
+        assert!(!unproven.contains("not_begun"), "{unproven}");
     }
 
     #[test]
@@ -903,6 +967,7 @@ mod tests {
             },
             ObservationKind::OutcomeUnknown {
                 reason: UnknownReason::ListingIncomplete,
+                not_begun: false,
             },
             ObservationKind::CapacityReported(report_with_unknown_memory()),
             ObservationKind::Inventory {
@@ -928,6 +993,7 @@ mod tests {
                 },
                 ObservationKind::OutcomeUnknown {
                     reason: UnknownReason::Deadline,
+                    not_begun: false
                 },
                 ObservationKind::CapacityReported(CapacityReport {
                     unknown: Vec::new(),

@@ -104,6 +104,8 @@ fn lease(n: u128, pool_name: &str, stage: RunnerStage) -> LeaseView {
         launch_refusal: None,
         unanswered: false,
         launch_unanswered: false,
+        waits_for_folder: false,
+        takes_retirement: true,
         retiring: false,
         prepared_at: None,
     }
@@ -990,6 +992,133 @@ fn should_neither_retire_again_nor_count_an_attempt_when_its_retirement_is_reque
         (1, 0, 0)
     );
     assert!(retired(&pass.commands).is_empty());
+}
+
+/// An attempt at `stage` that waits for its Tart folder (CP-35).
+fn waiting(n: u128, stage: RunnerStage) -> LeaseView {
+    LeaseView {
+        waits_for_folder: true,
+        ..lease(n, "lin", stage)
+    }
+}
+
+/// What a first pass, and one past the hysteresis, retire of `leases` with `jobs` and `min_prepared`.
+fn retired_of(
+    leases: Vec<LeaseView>,
+    jobs: u32,
+    min_prepared: u32,
+    draining: bool,
+) -> [Vec<(u128, RetireReason)>; 2] {
+    let mut lin = linux("lin", Some(jobs));
+    lin.min_prepared = min_prepared;
+    let mut h = host("h1", &[("lin", 4)]);
+    h.draining = draining;
+    h.leases = leases;
+    let first = inputs(vec![h], vec![lin]);
+    let pass = plan_pass(&first);
+    let mut late = first;
+    late.now = Millis::new(late.now.get() + 6 * MINUTE);
+    late.memory = pass.memory.clone();
+    [retired(&pass.commands), retired(&plan_pass(&late).commands)]
+}
+
+#[test]
+fn should_retire_one_that_waits_for_its_folder_when_its_scope_drains() {
+    // given: two that wait, preparing and activating; one that only takes long; one that was asked
+    let mut asked = waiting(4, RunnerStage::Preparing);
+    asked.takes_retirement = false;
+    let leases = vec![
+        waiting(1, RunnerStage::Preparing),
+        waiting(2, RunnerStage::Activating),
+        lease(3, "lin", RunnerStage::Preparing),
+        asked,
+    ];
+
+    // when
+    let [now, late] = retired_of(leases, 0, 0, true);
+
+    // then: at once, and again as long as nothing took the request
+    assert_eq!(now, [(1, RetireReason::Drain), (2, RetireReason::Drain)]);
+    assert_eq!(late, now);
+}
+
+#[test]
+fn should_retire_one_that_waits_for_its_folder_when_its_image_was_replaced() {
+    // given
+    let mut old = waiting(1, RunnerStage::Preparing);
+    old.image = Some(
+        format!("sha256:{}", "b".repeat(64))
+            .parse()
+            .expect("a digest"),
+    );
+
+    // when
+    let [now, _] = retired_of(vec![old], 1, 0, false);
+
+    // then
+    assert_eq!(now, [(1, RetireReason::ImageReplaced)]);
+}
+
+#[test]
+fn should_retire_one_that_waits_for_its_folder_only_after_the_hysteresis_when_nothing_needs_it() {
+    // given
+    let stuck = |stage| vec![waiting(1, stage)];
+
+    // when: no job; a job for it, at either stage; the one of min_prepared; one that only takes long
+    let spare = retired_of(stuck(RunnerStage::Preparing), 0, 0, false);
+    let kept = [
+        retired_of(stuck(RunnerStage::Preparing), 1, 0, false),
+        retired_of(stuck(RunnerStage::Activating), 1, 0, false),
+        retired_of(stuck(RunnerStage::Preparing), 0, 1, false),
+        retired_of(vec![lease(1, "lin", RunnerStage::Preparing)], 0, 0, false),
+    ];
+
+    // then
+    assert_eq!(spare, [vec![], vec![(1, RetireReason::Surplus)]]);
+    assert_eq!(kept.concat().concat(), []);
+}
+
+#[test]
+fn should_retire_the_one_that_waits_for_its_folder_when_a_ready_vm_is_beside_it() {
+    // given: one VM ready, one stuck, and one of them is needed, by a job or by min_prepared
+    let pairs = |stage| {
+        [
+            vec![waiting(1, stage), lease(2, "lin", RunnerStage::Prepared)],
+            vec![lease(1, "lin", RunnerStage::Prepared), waiting(2, stage)],
+        ]
+    };
+
+    // when
+    let late = [RunnerStage::Preparing, RunnerStage::Activating].map(|stage| {
+        [(1, 0), (0, 1)].map(|(jobs, min)| {
+            pairs(stage).map(|leases| retired_of(leases, jobs, min, false)[1].clone())
+        })
+    });
+
+    // then: whichever id is higher
+    let stuck = [1, 2].map(|n| vec![(n, RetireReason::Surplus)]);
+    for by_need in late {
+        assert_eq!(by_need, [stuck.clone(), stuck.clone()]);
+    }
+}
+
+#[test]
+fn should_give_a_job_no_second_vm_when_its_attempt_waits_for_its_folder() {
+    // given: one job, its attempt waiting before or after its grant, room for more
+    let mut stuck = [RunnerStage::Preparing, RunnerStage::Activating].map(|s| waiting(1, s));
+    for lease in &mut stuck {
+        lease.unanswered = true;
+    }
+
+    // when
+    let reserved = stuck.map(|lease| {
+        let mut h = host("h1", &[("lin", 4)]);
+        h.leases = vec![lease];
+        reserves(&plan_pass(&inputs(vec![h], vec![linux("lin", Some(1))])).commands)
+    });
+
+    // then
+    assert_eq!(reserved.concat(), []);
 }
 
 #[test]

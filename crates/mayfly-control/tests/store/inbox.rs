@@ -628,6 +628,7 @@ fn should_map_each_answer_to_the_attempts_fact_when_it_names_its_directive() {
         (
             ObservationKind::OutcomeUnknown {
                 reason: mayfly_protocol::UnknownReason::ProcessLost,
+                not_begun: false,
             },
             Fact::OutcomeUnknown { directive_id: d },
         ),

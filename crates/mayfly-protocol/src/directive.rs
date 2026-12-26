@@ -21,6 +21,10 @@ pub struct Directive {
     pub directive_id: DirectiveId,
     /// The session's run epoch, stamped by the relay at send time (I09).
     pub epoch: Epoch,
+    /// The session it was issued in, when that is known (1.8, CP-35). Equal to `epoch`, no earlier
+    /// session can have begun it, since a session is never entered twice (ADR 0042); absent, one may have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued_in: Option<Epoch>,
     /// The attempt and slot generation a VM directive serves; `None` for image and host
     /// directives. Answers echo it, so a stale one is recognised without a lookup.
     pub attempt: Option<AttemptRef>,
@@ -29,6 +33,26 @@ pub struct Directive {
     pub deadline: Deadline,
     /// What to do.
     pub kind: DirectiveKind,
+}
+
+impl Directive {
+    /// The directive as a session of `version` may carry it: its kind by [`DirectiveKind::written_in`],
+    /// and below [`crate::NOT_BEGUN`] (1.8) without `issued_in`. Pinned by
+    /// `tests::should_leave_out_where_it_was_issued_when_the_session_is_below_1_8`.
+    #[must_use]
+    pub fn written_in(self, version: crate::ProtocolVersion) -> Self {
+        Self {
+            issued_in: self.issued_in.filter(|_| version >= crate::NOT_BEGUN),
+            kind: self.kind.written_in(version),
+            ..self
+        }
+    }
+
+    /// Whether no earlier session can have begun it.
+    #[must_use]
+    pub fn issued_here(&self) -> bool {
+        self.issued_in == Some(self.epoch)
+    }
 }
 
 /// The attempt a directive serves and its slot generation.
@@ -748,5 +772,27 @@ mod tests {
         ));
         assert_eq!(written_current, launch);
         assert_eq!(other, DirectiveKind::ReportInventory);
+    }
+
+    #[test]
+    fn should_leave_out_where_it_was_issued_when_the_session_is_below_1_8() {
+        // given: a directive of this session, one of an older one, and one that does not say
+        let directive = |issued_in: Option<u64>| Directive {
+            directive_id: DirectiveId::from_u128(1),
+            epoch: Epoch::new(7),
+            issued_in: issued_in.map(Epoch::new),
+            attempt: None,
+            deadline: Deadline::at(Millis::new(1)),
+            kind: DirectiveKind::ReportInventory,
+        };
+
+        // when
+        let sessions = [crate::LAUNCH_CONFIG_ABSENT, crate::NOT_BEGUN];
+        let written = sessions.map(|v| directive(Some(7)).written_in(v).issued_in);
+        let here = [Some(7), Some(6), None].map(|e| directive(e).issued_here());
+
+        // then
+        assert_eq!(written, [None, Some(Epoch::new(7))]);
+        assert_eq!(here, [true, false, false]);
     }
 }

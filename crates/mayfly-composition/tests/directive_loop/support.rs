@@ -23,12 +23,18 @@ use mayfly_control::inbox::Inbox;
 use mayfly_control::journal::{Journal, StreamId};
 use mayfly_control::saga::{AttemptSaga, SagaConfig};
 use mayfly_control::sessions::{HostSession, HostSessions};
-use mayfly_control::store::{AggregateStore, Clock, decode_event};
+use mayfly_control::store::{AggregateStore, Clock, Outcome, SaveRequest, decode_event};
 use mayfly_control_domain::ControlAggregates;
 use mayfly_control_domain::attempt::{Attempt, AttemptEvent, AttemptState, DirectiveIssued};
+use mayfly_control_domain::capacity::ReportedCapacity;
+use mayfly_control_domain::host::{ApplyPoolTerms, Host, HostCommand, ReserveSlot};
+use mayfly_control_domain::pool::TrustTier;
+use mayfly_control_domain::{Actor, Command};
 use mayfly_data::{Config, Diagnostics, Executor, GuestAnswer, ImageListing, Ports};
 use mayfly_data_domain::{HostProbe, Sizing};
-use mayfly_domain::{Epoch, HostId, ImageDigest, Millis, Resources, Sample};
+use mayfly_domain::{
+    AttemptId, CommandId, Epoch, HostId, ImageDigest, Millis, PoolName, Resources, Sample,
+};
 use mayfly_protocol::{
     BaseName, CURRENT, Capacity, Directive, GuestFacts, GuestOs, HandshakeResponder as _,
     HostFacts, Mode, Observation, ObservationSource as _, SUPPORTED, Welcome, negotiate,
@@ -199,6 +205,59 @@ impl<B: Backend> Cp<B> {
 
     pub async fn start(&self, n: u128) {
         save(&self.store, n, 0x5000 + n, EPOCH, start(n)).await;
+    }
+
+    /// The sample host holds a lease for attempt `n`: the inbox reads a listing for leased attempts only.
+    pub async fn lease(&self, n: u128) {
+        let host = HostId::sample();
+        for (body, command_id) in [
+            HostCommand::RegisterHost {
+                reserves: Resources::new(0, 0),
+            },
+            HostCommand::RecordCapacityReport {
+                report_id: 1,
+                capacity: ReportedCapacity {
+                    total: Resources::new(64 * GIB, 1_000 * GIB),
+                    foreign: Resources::new(0, 0),
+                    base: Resources::new(0, 0),
+                    vm_slots: 2,
+                    foreign_vms: 0,
+                    macos_guests: 2,
+                    foreign_macos_guests: 0,
+                },
+            },
+            HostCommand::ApplyPoolTerms(ApplyPoolTerms {
+                pool: PoolName::sample(),
+                revision: 1,
+                open: true,
+                max_running: 2,
+                tier: TrustTier::Trusted,
+            }),
+            HostCommand::ReserveSlot(ReserveSlot {
+                attempt_id: AttemptId::from_u128(n),
+                pool: PoolName::sample(),
+                os: mayfly_control_domain::attempt::GuestOs::Macos,
+                resources: Resources::new(8 * GIB, 80 * GIB),
+                terms_revision: 1,
+            }),
+        ]
+        .into_iter()
+        .zip(0x6000 + 16 * n..)
+        {
+            let command = Command::new(
+                CommandId::from_u128(command_id),
+                self.clock.now(),
+                EPOCH,
+                Actor::Startup,
+                body,
+            );
+            let saved = self
+                .store
+                .execute::<Host>(SaveRequest::new(host.as_str(), command))
+                .await
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert!(matches!(saved, Outcome::Accepted { .. }), "{saved:?}");
+        }
     }
 
     pub async fn events(&self, n: u128) -> Vec<AttemptEvent> {

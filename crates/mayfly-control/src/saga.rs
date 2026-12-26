@@ -96,6 +96,14 @@ pub fn given_up_of(unanswered: DirectiveId) -> CommandId {
     CommandId::from_u128(derive(b"give-up\n", unanswered.as_u128()))
 }
 
+/// The id of the `IssueNext` that was held after `unbegun`, a directive that never began (CP-35): one per
+/// directive, as [`again_of`]. Pinned by
+/// `tests/store/saga.rs::should_derive_the_golden_ids_when_an_event_id_is_given`.
+#[must_use]
+pub fn held_after(unbegun: DirectiveId) -> CommandId {
+    CommandId::from_u128(derive(b"held\n", unbegun.as_u128()))
+}
+
 /// The id of the `RecordDirectiveSent` for `directive_id`: one per directive, so every relay
 /// worker that sends it records it under the one command (a second send is a receipt replay or,
 /// under another deadline, `CommandIdReused`: recorded before).
@@ -189,6 +197,17 @@ struct Armed {
     retry_at: Option<Millis>,
 }
 
+/// A directive not issued before its time: the data plane began none of those before it (CP-35).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Held {
+    instance: String,
+    host: HostId,
+    tag: DirectiveTag,
+    /// The last one that never began.
+    after: DirectiveId,
+    until: Millis,
+}
+
 /// What [`AttemptSaga::expire_due`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TimeoutReport {
@@ -197,7 +216,9 @@ pub struct TimeoutReport {
     /// Timeouts that changed nothing: the answer came first, or the outcome was already
     /// `Unknown`.
     pub moot: Vec<DirectiveId>,
-    /// Timeouts that could not be decided now (no session, a store fault): kept, and due again
+    /// Attempts whose held directive was issued, after the one named.
+    pub issued: Vec<DirectiveId>,
+    /// Timeouts and held directives that could not be decided now (no session, a store fault): kept, and due again
     /// one reply grace later (pinned by
     /// `tests/store/saga.rs::should_retry_a_timeout_later_when_it_cannot_be_decided_now`).
     pub failed: Vec<(DirectiveId, &'static str)>,
@@ -211,6 +232,8 @@ pub struct AttemptSaga<'s, J, C, R, N> {
     config: SagaConfig,
     /// At most one per attempt stream (one directive in flight per attempt, I13).
     timers: Mutex<BTreeMap<StreamId, Armed>>,
+    /// The directives held until later, one per attempt stream, none beside a timer.
+    held: Mutex<BTreeMap<StreamId, Held>>,
 }
 
 impl<J, C, R, N> std::fmt::Debug for AttemptSaga<'_, J, C, R, N> {
@@ -264,6 +287,7 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> AttemptSaga<'s, J, C, R
             sessions,
             config,
             timers: Mutex::new(BTreeMap::new()),
+            held: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -283,11 +307,14 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> AttemptSaga<'s, J, C, R
         Ok(step)
     }
 
-    /// When the earliest armed timeout falls due (deadline plus the reply grace): what the
+    /// When the earliest armed timeout falls due (deadline plus the reply grace), or the earliest held
+    /// directive: what the
     /// supervision tree's timer sleeps until before [`AttemptSaga::expire_due`].
     #[must_use]
     pub fn next_due(&self) -> Option<Millis> {
-        self.lock().values().map(|armed| self.due(armed)).min()
+        let timeout = self.lock().values().map(|armed| self.due(armed)).min();
+        let held = self.held().values().map(|held| held.until).min();
+        timeout.into_iter().chain(held).min()
     }
 
     /// Issues `RecordDirectiveTimeout` for every armed (sent) directive whose deadline plus the
@@ -305,6 +332,7 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> AttemptSaga<'s, J, C, R
             .map(|(stream, armed)| (stream.clone(), armed.clone()))
             .collect();
         let mut report = TimeoutReport::default();
+        self.issue_held(now, &mut report).await;
         for (stream, armed) in due {
             let body = AttemptCommand::RecordDirectiveTimeout {
                 directive_id: armed.directive_id,
@@ -345,6 +373,55 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> AttemptSaga<'s, J, C, R
         report
     }
 
+    /// Issues every held directive whose time has come, under a command derived from the one that never
+    /// began before it, so two workers issue one. Its stream's next event takes it off the list; what could
+    /// not be decided now is tried again one reply grace later. Pinned by
+    /// `tests/store/saga.rs::should_issue_a_held_directive_at_its_time_when_no_event_wakes_the_saga`.
+    async fn issue_held(&self, now: Millis, report: &mut TimeoutReport) {
+        let due: Vec<(StreamId, Held)> = self
+            .held()
+            .iter()
+            .filter(|(_, held)| held.until <= now)
+            .map(|(stream, held)| (stream.clone(), held.clone()))
+            .collect();
+        for (stream, held) in due {
+            let command_id = held_after(held.after);
+            let body = self.issue(command_id, held.tag);
+            let saved = self
+                .command(&held.instance, &held.host, command_id, body)
+                .await;
+            let outcome = saved.and_then(decided);
+            let mut waiting = self.held();
+            let Some(kept) = waiting.get_mut(&stream).filter(|kept| **kept == held) else {
+                continue;
+            };
+            match outcome {
+                Ok(issued) => {
+                    waiting.remove(&stream);
+                    if issued {
+                        report.issued.push(held.after);
+                    }
+                }
+                Err(code) => {
+                    let grace = self.config.reply_grace.max(Millis::new(1));
+                    kept.until = Deadline::after(now, grace).instant();
+                    report.failed.push((held.after, code));
+                }
+            }
+        }
+    }
+
+    fn issue(&self, command_id: CommandId, tag: DirectiveTag) -> AttemptCommand {
+        AttemptCommand::IssueNext {
+            directive_id: directive_of(command_id),
+            deadline: Deadline::after(self.store.clock().now(), self.config.timeouts.timeout(tag)),
+        }
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, BTreeMap<StreamId, Held>> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<StreamId, Armed>> {
         self.timers.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -355,6 +432,32 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> AttemptSaga<'s, J, C, R
     }
 
     fn arm(&self, stream: &StreamId, instance: &str, state: &AttemptState, step: &SagaStep) {
+        let mut held = self.held();
+        match (step, &state.identity) {
+            (SagaStep::IssueAt { kind, after, until }, Some(identity)) => {
+                held.insert(
+                    stream.clone(),
+                    Held {
+                        instance: instance.to_owned(),
+                        host: identity.host_id.clone(),
+                        tag: kind.tag(),
+                        after: *after,
+                        until: *until,
+                    },
+                );
+            }
+            (
+                SagaStep::IssueAt { .. }
+                | SagaStep::Issue(..)
+                | SagaStep::AwaitAnswer { .. }
+                | SagaStep::Close
+                | SagaStep::Idle,
+                _,
+            ) => {
+                held.remove(stream);
+            }
+        }
+        drop(held);
         let mut timers = self.lock();
         match (step, &state.identity) {
             (
@@ -382,7 +485,10 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> AttemptSaga<'s, J, C, R
                 );
             }
             (SagaStep::AwaitAnswer { .. }, None)
-            | (SagaStep::Issue(..) | SagaStep::Close | SagaStep::Idle, _) => {
+            | (
+                SagaStep::Issue(..) | SagaStep::IssueAt { .. } | SagaStep::Close | SagaStep::Idle,
+                _,
+            ) => {
                 timers.remove(stream);
             }
         }
@@ -435,13 +541,11 @@ impl<J: Journal, C: Clock, R: Rng, N: StoreNotifier> Consumer for AttemptSaga<'_
         };
         let command_id = command_for_event(event.event_id);
         let body = match step {
-            SagaStep::Issue(kind) => AttemptCommand::IssueNext {
-                directive_id: directive_of(command_id),
-                deadline: Deadline::after(
-                    self.store.clock().now(),
-                    self.config.timeouts.timeout(kind.tag()),
-                ),
-            },
+            SagaStep::Issue(kind) => self.issue(command_id, kind.tag()),
+            SagaStep::IssueAt { kind, until, .. } if until <= self.store.clock().now() => {
+                self.issue(command_id, kind.tag())
+            }
+            SagaStep::IssueAt { .. } => return Ok(()),
             SagaStep::Close => AttemptCommand::Close,
             SagaStep::AwaitAnswer { .. } | SagaStep::Idle => return Ok(()),
         };

@@ -206,6 +206,9 @@ pub enum Phase {
     Refused(RefusalReason),
     /// Whether it took effect is not known.
     Unknown(UnknownReason),
+    /// Nothing was done for it: the home of its target could not be seen (CP-35). Whether an earlier
+    /// delivery did anything is not said here but by where it was issued ([`answer`]).
+    NotBegun,
 }
 
 /// One stimulus of a directive's phase.
@@ -223,6 +226,9 @@ pub enum Stimulus {
     /// The target could not be re-observed (the listing failed, did not parse or did not
     /// finish): nothing was done now, and what an earlier delivery did is not known.
     ReObserveFailed,
+    /// The effect could not see the home of its target and touched nothing (CP-35): not one that ran
+    /// and whose result could not be read, which is [`Stimulus::Ambiguous`].
+    Unseen,
     /// A complete listing shows the target of a `StopVm` or `StartVm`, a VM the control plane
     /// recorded cloning, absent: the data plane did not remove it, so the journal and the
     /// provider have desynced (ADR 0066). Refused `target_absent`, never touched; a `DeleteVm`
@@ -271,7 +277,8 @@ pub enum Misfit {
     /// An `Applied` or `Satisfied` whose observation is a refusal, an unknown outcome, a fact
     /// that answers nothing or an answer to another kind.
     NotAnApplication,
-    /// An effect cannot end `Unknown{stale_epoch}`: only fencing answers that.
+    /// An effect cannot end `Unknown{stale_epoch}` or `Unknown{listing_incomplete}`: only
+    /// fencing and a failed re-observation answer those.
     NotAnEffectOutcome,
 }
 
@@ -295,6 +302,7 @@ pub fn step(phase: &Phase, stimulus: Stimulus) -> Result<Phase, Misfit> {
             | Stimulus::IdentityRefused
             | Stimulus::ConfigAbsent
             | Stimulus::HypervisorRefused
+            | Stimulus::Unseen
             | Stimulus::Ambiguous(_)
             | Stimulus::Expired => Err(Misfit::NotRunning),
         },
@@ -304,7 +312,7 @@ pub fn step(phase: &Phase, stimulus: Stimulus) -> Result<Phase, Misfit> {
                 Ok(Phase::Refused(RefusalReason::ProofMismatch))
             }
             Stimulus::TargetAbsent => Ok(Phase::Refused(RefusalReason::TargetAbsent)),
-            Stimulus::ReObserveFailed => Ok(Phase::Unknown(UnknownReason::ListingIncomplete)),
+            Stimulus::ReObserveFailed => Ok(Phase::NotBegun),
             Stimulus::Satisfied(kind) => applied(kind),
             Stimulus::Expired => Ok(Phase::Refused(RefusalReason::DeadlineExpired)),
             Stimulus::Admit(_) | Stimulus::Deny(_) => Err(Misfit::NotReceived),
@@ -313,6 +321,7 @@ pub fn step(phase: &Phase, stimulus: Stimulus) -> Result<Phase, Misfit> {
             | Stimulus::IdentityRefused
             | Stimulus::ConfigAbsent
             | Stimulus::HypervisorRefused
+            | Stimulus::Unseen
             | Stimulus::Ambiguous(_) => Err(Misfit::NotRunning),
         },
         Phase::Executing(Stage::Effect) => match stimulus {
@@ -326,14 +335,14 @@ pub fn step(phase: &Phase, stimulus: Stimulus) -> Result<Phase, Misfit> {
                 }))
             }
             Stimulus::Expired => Ok(Phase::Refused(RefusalReason::DeadlineExpired)),
+            Stimulus::Unseen => Ok(Phase::NotBegun),
             Stimulus::Ambiguous(reason) => match reason {
-                // `ListingIncomplete`: a stop or delete whose target's home was not read once
-                // the effect stage began (`tests/tart_homes.rs` of the composition)
-                UnknownReason::Deadline
-                | UnknownReason::ProcessLost
-                | UnknownReason::HostSlept
-                | UnknownReason::ListingIncomplete => Ok(Phase::Unknown(reason)),
-                UnknownReason::StaleEpoch => Err(Misfit::NotAnEffectOutcome),
+                UnknownReason::Deadline | UnknownReason::ProcessLost | UnknownReason::HostSlept => {
+                    Ok(Phase::Unknown(reason))
+                }
+                UnknownReason::StaleEpoch | UnknownReason::ListingIncomplete => {
+                    Err(Misfit::NotAnEffectOutcome)
+                }
             },
             Stimulus::Admit(_) | Stimulus::Deny(_) => Err(Misfit::NotReceived),
             Stimulus::ReObserved { .. }
@@ -341,7 +350,9 @@ pub fn step(phase: &Phase, stimulus: Stimulus) -> Result<Phase, Misfit> {
             | Stimulus::TargetAbsent
             | Stimulus::Satisfied(_) => Err(Misfit::NotReObserving),
         },
-        Phase::Done(_) | Phase::Refused(_) | Phase::Unknown(_) => Err(Misfit::Settled),
+        Phase::Done(_) | Phase::Refused(_) | Phase::Unknown(_) | Phase::NotBegun => {
+            Err(Misfit::Settled)
+        }
     }
 }
 
@@ -533,6 +544,7 @@ impl DataPlane {
                     answers,
                     kind: ObservationKind::OutcomeUnknown {
                         reason: UnknownReason::StaleEpoch,
+                        not_begun: false,
                     },
                 }));
             }
@@ -681,7 +693,7 @@ impl DataPlane {
 
     /// The effect of `id` under `epoch` ended with `result` ([`Stimulus::Applied`],
     /// [`Stimulus::Failed`], [`Stimulus::IdentityRefused`], [`Stimulus::ConfigAbsent`],
-    /// [`Stimulus::HypervisorRefused`] or [`Stimulus::Ambiguous`]). The ledger follows: an applied effect
+    /// [`Stimulus::HypervisorRefused`], [`Stimulus::Unseen`] or [`Stimulus::Ambiguous`]). The ledger follows: an applied effect
     /// is recorded, a refused one released, an unknown one held. An applied observation must
     /// answer the directive's kind.
     pub fn finish(&mut self, epoch: Epoch, id: DirectiveId, result: Stimulus) -> Progress {
@@ -702,6 +714,7 @@ impl DataPlane {
             | Stimulus::IdentityRefused
             | Stimulus::ConfigAbsent
             | Stimulus::HypervisorRefused
+            | Stimulus::Unseen
             | Stimulus::Ambiguous(_)
             | Stimulus::Expired => Ok(result),
         })
@@ -768,7 +781,7 @@ impl DataPlane {
         match &next {
             Phase::Done(_) => self.ledger.commit(key, &entry.directive.kind),
             Phase::Refused(_) => self.ledger.release(key),
-            Phase::Unknown(_) => self.ledger.hold(key),
+            Phase::Unknown(_) | Phase::NotBegun => self.ledger.hold(key),
             Phase::Received | Phase::Executing(_) => {}
         }
         entry.phase = next;
@@ -947,7 +960,11 @@ fn answered_by(tag: DirectiveTag, kind: &ObservationKind) -> bool {
 
 /// The answer a settled phase gives, as a frame of the session's `version` may carry it
 /// ([`ObservationKind::written_in`]); `None` while it is not settled. An unknown launch is
-/// `RunnerLaunchUnknown` (the JIT config is then presumed leaked, I22).
+/// `RunnerLaunchUnknown` (the JIT config is then presumed leaked, I22). A directive that was not begun is
+/// `Unknown{listing_incomplete}`, and says `not_begun` only when it was issued in this session: the
+/// table holds every delivery of this one, and an earlier session's nobody here can rule out (CP-35).
+/// Pinned by
+/// `tests/data_plane/executor.rs::should_say_not_begun_only_when_the_directive_was_issued_in_this_session`.
 fn answer(
     directive: &Directive,
     phase: &Phase,
@@ -956,7 +973,7 @@ fn answer(
     let kind = match phase {
         Phase::Done(kind) => Some(kind.clone()),
         Phase::Refused(reason) => Some(ObservationKind::DirectiveRefused { reason: *reason }),
-        Phase::Unknown(reason) => Some(match directive.kind.tag() {
+        Phase::Unknown(..) | Phase::NotBegun => Some(match directive.kind.tag() {
             DirectiveTag::LaunchRunner => ObservationKind::RunnerLaunchUnknown,
             DirectiveTag::PullImage
             | DirectiveTag::MaterialiseImage
@@ -969,7 +986,20 @@ fn answer(
             | DirectiveTag::DeleteVm
             | DirectiveTag::ReportInventory
             | DirectiveTag::ReportCapacity
-            | DirectiveTag::ReportHostFacts => ObservationKind::OutcomeUnknown { reason: *reason },
+            | DirectiveTag::ReportHostFacts => match phase {
+                Phase::Unknown(reason) => ObservationKind::OutcomeUnknown {
+                    reason: *reason,
+                    not_begun: false,
+                },
+                Phase::NotBegun
+                | Phase::Received
+                | Phase::Executing(_)
+                | Phase::Done(_)
+                | Phase::Refused(_) => ObservationKind::OutcomeUnknown {
+                    reason: UnknownReason::ListingIncomplete,
+                    not_begun: directive.issued_here(),
+                },
+            },
         }),
         Phase::Received | Phase::Executing(_) => None,
     };

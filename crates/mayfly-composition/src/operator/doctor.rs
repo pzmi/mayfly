@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use super::client;
 use super::host_checks::{self, Host, Subject};
-use super::wire::{HostStatus, Reaper, Request, Status, TartFolderProblem, Trust};
+use super::wire::{HostStatus, Reaper, Request, Status, TartFolderProblem, Trust, UnreadFolder};
 use crate::config::{Config, LoadError};
 use crate::manifest::{self, ManifestLoadError};
 use crate::paths::PlatformEnv;
@@ -284,10 +284,34 @@ pub fn run(
             ),
         ),
     });
+    checks.extend(unread_folder_check(&status.attempts.unread_folders));
     checks.push(metrics_check(status.metrics.as_deref()));
     checks.push(reaper_check(socket));
     checks.push(trust_check(socket));
     Report { checks }
+}
+
+/// The VMs mayfly could not read through Tart, with their folders, and what the operator can do; nothing
+/// when there is none (CP-35).
+/// Pinned by `tests::should_name_the_folder_when_vms_wait_for_it`.
+fn unread_folder_check(waiting: &[UnreadFolder]) -> Option<Check> {
+    let folders: BTreeSet<&str> = waiting
+        .iter()
+        .flat_map(|vm| vm.folders.iter().map(String::as_str))
+        .collect();
+    (!waiting.is_empty()).then(|| {
+        check(
+            "waiting_vms",
+            Verdict::Warn,
+            format!(
+                "mayfly could not read {} VM(s) through Tart in {}, so it did nothing to them: the disk \
+                 may not be mounted, mayflyd's user may not read it, or `tart` itself fails; try \
+                 `tart list`. Each keeps its slot until Tart answers; mayfly goes on by itself then",
+                waiting.len(),
+                folders.into_iter().collect::<Vec<_>>().join(", ")
+            ),
+        )
+    })
 }
 
 /// `why` the daemon does not answer, with the log and the command that starts the installed
@@ -845,6 +869,30 @@ mod tests {
 
     use super::*;
     use crate::operator::wire::FailingListing;
+
+    #[test]
+    fn should_name_the_folder_when_vms_wait_for_it() {
+        // given
+        let waiting = |vm: &str| UnreadFolder {
+            attempt: "a1".to_owned(),
+            pool: "mac".to_owned(),
+            vm: vm.to_owned(),
+            folders: vec!["/vms/tart".to_owned()],
+            since: 7,
+            note: "waits".to_owned(),
+        };
+
+        // when
+        let found = unread_folder_check(&[waiting("mf-1"), waiting("mf-2")]);
+
+        // then
+        assert_eq!(unread_folder_check(&[]), None);
+        assert!(found.is_some_and(|c| {
+            c.verdict == Verdict::Warn
+                && c.detail.contains("2 VM(s) through Tart in /vms/tart,")
+                && c.detail.contains("try `tart list`")
+        }));
+    }
 
     #[test]
     fn should_warn_of_a_drain_only_when_a_host_takes_no_new_job() {

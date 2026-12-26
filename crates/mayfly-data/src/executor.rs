@@ -62,9 +62,9 @@ use mayfly_data_domain::{
 use mayfly_domain::{Deadline, DirectiveId, Epoch, HostId, ImageDigest, Millis, OwnedVmName};
 use mayfly_protocol::{
     BaseName, CapacityReport, DiagnosticsLoss, Directive, DirectiveKind, DirectiveRef,
-    DirectiveSource, GuestOs, HandshakeInitiator, Hello, ImageStoreListing, InventoryGap,
-    LinkError, ListedBase, Observation, ObservationKind, ObservationSink, ProtocolVersion,
-    ResourceDimension, SUPPORTED, UnknownReason,
+    DirectiveSource, DirectiveTag, GuestOs, HandshakeInitiator, Hello, ImageStoreListing,
+    InventoryGap, LinkError, ListedBase, Observation, ObservationKind, ObservationSink,
+    ProtocolVersion, ResourceDimension, SUPPORTED, UnknownReason,
 };
 
 use crate::gate::{ListingGate, Ticket};
@@ -482,6 +482,7 @@ fn outcome<T>(result: Result<T, VmError>, applied: impl FnOnce(T) -> Observation
         Ok(value) => Stimulus::Applied(applied(value)),
         Err(VmError::Definite) => Stimulus::Failed,
         Err(VmError::HypervisorLimit) => Stimulus::HypervisorRefused,
+        Err(VmError::Unseen) => Stimulus::Unseen,
         Err(VmError::Ambiguous(cause)) => Stimulus::Ambiguous(cause.reason()),
     }
 }
@@ -916,6 +917,21 @@ where
     H: HostProbe,
     C: ProcessClock,
 {
+    let waits_for_home = match kind.tag() {
+        DirectiveTag::CloneVm
+        | DirectiveTag::StartVm
+        | DirectiveTag::VerifyGuest
+        | DirectiveTag::StopVm
+        | DirectiveTag::DeleteVm => true,
+        DirectiveTag::PullImage
+        | DirectiveTag::MaterialiseImage
+        | DirectiveTag::EvictImage
+        | DirectiveTag::LaunchRunner
+        | DirectiveTag::ExportDiagnostics
+        | DirectiveTag::ReportInventory
+        | DirectiveTag::ReportCapacity
+        | DirectiveTag::ReportHostFacts => false,
+    };
     let stimulus = match kind {
         DirectiveKind::PullImage { digest } => outcome(ports.images.pull(&digest).await, |()| {
             ObservationKind::ImagePulled { digest }
@@ -946,11 +962,11 @@ where
                 .and_then(|listing| listing.bases.get(&base_name).copied())
                 .map(|guest| (base_name.clone(), guest));
             return (
-                outcome(made, |()| ObservationKind::ImageMaterialised {
+                at_once(outcome(made, |()| ObservationKind::ImageMaterialised {
                     digest,
                     base_name,
                     disk_bytes,
-                }),
+                })),
                 guest,
             );
         }
@@ -1018,7 +1034,22 @@ where
         // Answered by the executor itself before any effect would start.
         DirectiveKind::ReportInventory | DirectiveKind::ReportCapacity => Stimulus::Failed,
     };
+    let stimulus = if waits_for_home {
+        stimulus
+    } else {
+        at_once(stimulus)
+    };
     (stimulus, None)
+}
+
+/// `stimulus` for a directive that does not wait for the home of its target: a launch is not repeated, an
+/// export is lost and the image store has a home of its own, so one unseen is a failure (CP-35).
+fn at_once(stimulus: Stimulus) -> Stimulus {
+    if stimulus == Stimulus::Unseen {
+        Stimulus::Failed
+    } else {
+        stimulus
+    }
 }
 
 impl Core {

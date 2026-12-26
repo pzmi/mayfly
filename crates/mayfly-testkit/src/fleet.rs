@@ -838,6 +838,26 @@ impl<'s> World<'s> {
             .collect()
     }
 
+    /// The attempt records `fact`, observed by the data plane.
+    pub fn observe(&mut self, attempt: AttemptId, fact: Fact) {
+        let Some(identity) = self.attempt(attempt).identity else {
+            return;
+        };
+        let observation = self.mint();
+        let _ = self.command::<Attempt>(
+            &attempt.to_string(),
+            Actor::Automation {
+                policy: "attempt_saga",
+            },
+            AttemptCommand::RecordObservation(Observation {
+                observation_id: ObservationId::from_u128(observation.as_u128()),
+                epoch: EPOCH,
+                generation: identity.generation,
+                fact,
+            }),
+        );
+    }
+
     /// The data plane answers the attempt's pending directive with `refusal`, or with success;
     /// with no directive pending, the saga issues the next one or closes the stream (P6). A stage
     /// failure that retires the attempt is counted on its pool (P15) and the terms re-applied.
@@ -886,20 +906,10 @@ impl<'s> World<'s> {
                     DirectiveTag::DeleteVm => Fact::VmDeleted { directive_id },
                 },
             };
-            let observation = self.mint();
-            let _ = self.command::<Attempt>(
-                &instance,
-                saga,
-                AttemptCommand::RecordObservation(Observation {
-                    observation_id: ObservationId::from_u128(observation.as_u128()),
-                    epoch: EPOCH,
-                    generation: identity.generation,
-                    fact,
-                }),
-            );
+            self.observe(attempt, fact);
         } else {
             match next_step(&state) {
-                SagaStep::Issue(..) => {
+                SagaStep::Issue(..) | SagaStep::IssueAt { .. } => {
                     let directive = self.mint();
                     let _ = self.command::<Attempt>(
                         &instance,

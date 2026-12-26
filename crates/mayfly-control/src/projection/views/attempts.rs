@@ -10,7 +10,7 @@ use mayfly_control_domain::attempt::{
     DirectiveTag, GuestRejected, GuestVerified, Outcome, Phase, QuarantineReason, RefusalReason,
     RetireReason, RunnerLaunchUnknown, RunnerLaunched, RunnerRequestId, Stage, VanishDiscovery,
     VerificationGivenUp, VmBooted, VmCloned, VmDeleted, VmStopped, VmVanished, never_began,
-    questions, verification_unanswered,
+    questions, takes_retirement, verification_unanswered,
 };
 use mayfly_control_domain::host::ReleaseEvidence;
 use mayfly_domain::{
@@ -99,6 +99,16 @@ pub struct AttemptRow {
     /// towards the giving up. Absent from rows written before version 8, read as none.
     #[serde(default)]
     pub never_began: u32,
+    /// When the data plane first could not see the VM's Tart home, and so did nothing, while it has begun
+    /// nothing since (CP-35): a listing does not end it, a directive that begins does. Absent from rows
+    /// written before version 9, read as none. Pinned by
+    /// `tests/store/unknown.rs::should_report_the_folder_and_no_silent_provider_when_a_folder_stays_away`.
+    #[serde(default)]
+    pub home_unseen: Option<Millis>,
+    /// Whether nothing pending refuses a request for its retirement
+    /// ([`mayfly_control_domain::attempt::takes_retirement`], CP-35).
+    #[serde(default)]
+    pub takes_retirement: bool,
     /// When the attempt became Prepared (its `AttemptPrepared`'s `recorded_at`), while it is:
     /// the reconciler grants the oldest prepared attempt first (P9, CP-09). A preference, not an
     /// order the journal relies on (ADR 0020). Absent from rows written before version 5, read
@@ -130,8 +140,10 @@ impl ProjectionSpec for Attempts {
     /// `capacity_refused_at` and `retirement_requested` (CP-03F); 5: `prepared_at` (CP-09);
     /// compatible additions; 6: `capacity_refused_at` is also set by a `deadline_expired`
     /// refusal (CP-23), a change of meaning; 7: `launch_refused_at` (CP-23F), 8: `unanswered`,
-    /// `given_up` and `never_began` (CP-17), compatible additions.
-    const VERSION: u32 = 8;
+    /// `given_up` and `never_began` (CP-17), 9: `home_unseen` and `takes_retirement` (CP-35), compatible
+    /// additions, but the number of questions of a read that a restart sent again (CP-35), which older rows
+    /// have one less of.
+    const VERSION: u32 = 9;
     const SUBSCRIBES: &'static [EventKind] = <AttemptEvent as EventSet>::KINDS;
     type Source = Attempt;
     type Row = AttemptRow;
@@ -151,6 +163,9 @@ impl ProjectionSpec for Attempts {
                 row.launch_refused_at = launch_refused_at(before, &row);
                 row.prepared_at = prepared_at(before, event, after.phase, at);
                 row.given_up = given_up(before, event);
+                row.home_unseen = row
+                    .home_unseen
+                    .map(|now| before.and_then(|b| b.home_unseen).unwrap_or(now));
                 row
             })
             .map(|row| (String::new(), row))
@@ -341,6 +356,9 @@ fn attempt_row(state: &AttemptState, at: EventMeta) -> Option<AttemptRow> {
             .map(questions),
         given_up: None,
         never_began: state.pending.as_ref().map_or(0, never_began),
+        // the caller carries the instant of the first
+        home_unseen: state.stalled.map(|_| at.recorded_at),
+        takes_retirement: takes_retirement(state),
         prepared_at: None,
         revision: at.revision.get(),
         updated_at: at.recorded_at,
@@ -408,6 +426,11 @@ pub struct PendingEffectRow {
     /// written before version 3, read as none.
     #[serde(default)]
     pub questions: u32,
+    /// Whether the attempt waits for its Tart folder, which could not be read, so that the directive began
+    /// nothing or follows one that did not ([`AttemptRow::home_unseen`], CP-35): the provider is
+    /// not what has no answer. Absent from rows written before version 4, read as no.
+    #[serde(default)]
+    pub folder_unseen: bool,
 }
 
 /// The `pending_effects` projection: at most one row per attempt, the directive it waits on.
@@ -417,8 +440,10 @@ pub struct PendingEffects;
 impl ProjectionSpec for PendingEffects {
     const NAME: &'static str = "pending_effects";
     /// 2: `VmVanished` clears the pending directive (DEC-07); 3: `questions`, and
-    /// `VerificationGivenUp` clears it (CP-17); compatible additions.
-    const VERSION: u32 = 3;
+    /// `VerificationGivenUp` clears it (CP-17), compatible additions; 4: `folder_unseen`, and a question a
+    /// restart sent again counts (CP-35), which older rows have one less of. The watch asks by that number,
+    /// so an old row would have it ask once too often and be refused, for ever.
+    const VERSION: u32 = 4;
     /// Every kind that sets, changes or clears the pending directive (`evolve`).
     const SUBSCRIBES: &'static [EventKind] = &[
         EventKind::of::<DirectiveIssued>(),
@@ -467,6 +492,7 @@ impl ProjectionSpec for PendingEffects {
                     },
                     deadline: pending.deadline,
                     questions: questions(&pending),
+                    folder_unseen: after.stalled.is_some(),
                 };
                 [(pending.directive_id.to_string(), row)]
                     .into_iter()

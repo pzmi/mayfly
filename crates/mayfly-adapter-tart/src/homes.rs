@@ -54,7 +54,7 @@ use crate::floor::FloorFile;
 use crate::guest::TartGuestTransport;
 use crate::process::blocking::blocking;
 use crate::process::gate::{Gate, NoAnswer, side_by_side};
-use crate::provider::{ProbeError, Removal, TartProvider};
+use crate::provider::{Listed, ProbeError, Removal, TartProvider};
 
 /// The file in a `TART_HOME` that says which folder it is.
 pub const HOME_ID_FILE: &str = "mayfly-home-id";
@@ -240,9 +240,6 @@ struct Seen {
     unread: bool,
 }
 
-/// What a stop or delete answers when it cannot tell where its target is.
-const UNSEEN: VmError = VmError::Ambiguous(Ambiguity::ListingIncomplete);
-
 impl Seen {
     /// The home an effect on the existing VM goes to: the only one that shows it, or the
     /// current one to answer for a VM that every home was read without. `None`: do nothing.
@@ -254,19 +251,21 @@ impl Seen {
         }
     }
 
-    /// [`Seen::existing`] for a stop or delete, telling a name two homes show, which is
-    /// refused, from one a home not read may hold.
-    fn target(&self) -> Result<usize, VmError> {
-        self.existing().ok_or(if self.holders.is_empty() {
-            UNSEEN
-        } else {
-            VmError::Definite
-        })
-    }
-
     /// [`Seen::existing`] for an effect that makes something, which needs every home read.
     fn new_work(&self) -> Option<usize> {
         self.existing().filter(|_| !self.unread)
+    }
+
+    /// Why the effect was refused, nothing done: a home was not seen, which a later try may see (CP-35),
+    /// or more than one shows the VM. Pinned by
+    /// `tests/tart/homes.rs::should_make_nothing_and_read_no_absence_when_a_home_is_unread` and
+    /// `should_act_on_no_vm_and_report_incomplete_when_two_homes_show_its_name`.
+    fn refused(&self) -> VmError {
+        if self.unread {
+            VmError::Unseen
+        } else {
+            VmError::Definite
+        }
     }
 }
 
@@ -373,7 +372,7 @@ impl Homes {
         }
         let gates: Vec<Gate> = list.iter().map(|_| Gate::new()).collect();
         if list.len() > 1 {
-            list[0].provider.bound_file_checks(gates[0].clone());
+            list[0].provider.reads().bound_by(gates[0].clone());
         }
         let floors = list
             .iter()
@@ -499,7 +498,10 @@ impl Homes {
             guests: self
                 .list
                 .iter()
-                .map(|home| transport(home.provider.config().clone()))
+                .map(|home| {
+                    transport(home.provider.config().clone())
+                        .reading(Arc::clone(home.provider.reads()))
+                })
                 .collect(),
         }
     }
@@ -902,11 +904,12 @@ impl HomesProvider {
         let index = if self.homes.count() == 1 {
             0
         } else {
-            self.homes.look(name).await.target()?
+            let seen = self.homes.look(name).await;
+            seen.existing().ok_or_else(|| seen.refused())?
         };
-        // the floor rose since the look
+        // the floor rose since the look: nothing was done
         if !self.homes.ready(index) {
-            return Err(UNSEEN);
+            return Err(VmError::Unseen);
         }
         Ok(&self.homes.list[index].provider)
     }
@@ -940,7 +943,7 @@ impl VmProvider for HomesProvider {
                 return Err(VmError::Ambiguous(Ambiguity::ProcessLost));
             }
             if seen.unread {
-                return Err(VmError::Definite);
+                return Err(seen.refused());
             }
         }
         current.clone_vm(base, name).await
@@ -948,13 +951,13 @@ impl VmProvider for HomesProvider {
 
     async fn start(&self, name: &OwnedVmName, options: &RunOptions) -> Result<(), VmError> {
         let index = if self.homes.count() == 1 {
-            Some(0)
+            0
         } else {
-            self.homes.look(&name.to_string()).await.new_work()
+            let seen = self.homes.look(&name.to_string()).await;
+            seen.new_work().ok_or_else(|| seen.refused())?
         };
-        let index = index.ok_or(VmError::Definite)?;
         if !self.homes.ready(index) {
-            return Err(VmError::Definite);
+            return Err(VmError::Unseen);
         }
         self.homes.list[index].provider.start(name, options).await
     }
@@ -975,10 +978,12 @@ impl VmProvider for HomesProvider {
             // one home saying "no such VM" says nothing of the others
             Removal::NotListed { tried } => {
                 let seen = self.homes.look(&name).await;
-                if seen.holders.is_empty() && seen.unread && !tried {
-                    return Err(UNSEEN);
-                }
-                provider.absent(&name, seen.holders.is_empty() && !seen.unread, tried)
+                let listed = match (seen.unread, seen.holders.is_empty()) {
+                    (true, _) => Listed::Unread,
+                    (false, true) => Listed::Nowhere,
+                    (false, false) => Listed::Somewhere,
+                };
+                provider.absent(&name, listed, tried)
             }
         }
     }
@@ -1010,10 +1015,12 @@ impl<S: LaunchSecrets> HomesGuest<S> {
 
 impl<S: LaunchSecrets> GuestTransport for HomesGuest<S> {
     async fn verify(&self, vm: &OwnedVmName, nonce: Nonce) -> Result<GuestAnswer, VmError> {
-        let index = self.seen(vm).await.map_or(Some(0), |seen| seen.new_work());
-        let index = index.ok_or(VmError::Definite)?;
+        let index = match self.seen(vm).await {
+            None => 0,
+            Some(seen) => seen.new_work().ok_or_else(|| seen.refused())?,
+        };
         if !self.homes.ready(index) {
-            return Err(VmError::Definite);
+            return Err(VmError::Unseen);
         }
         self.guests[index].verify(vm, nonce).await
     }

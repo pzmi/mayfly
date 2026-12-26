@@ -72,6 +72,7 @@ fn should_define_every_pair_when_each_session_state_meets_each_stimulus() {
         ("welcome_e6_v1.6", LinkStimulus::Welcome(welcome(6, 1, 6))),
         ("welcome_e6_v1.7", LinkStimulus::Welcome(welcome(6, 1, 7))),
         ("welcome_e6_v1.8", LinkStimulus::Welcome(welcome(6, 1, 8))),
+        ("welcome_e6_v1.9", LinkStimulus::Welcome(welcome(6, 1, 9))),
         ("welcome_e6_v2.0", LinkStimulus::Welcome(welcome(6, 2, 0))),
         ("floor_raised_e5", LinkStimulus::FloorRaised(Epoch::new(5))),
         ("floor_raised_e6", LinkStimulus::FloorRaised(Epoch::new(6))),
@@ -119,6 +120,7 @@ fn should_define_every_pair_when_each_directive_phase_meets_each_stimulus() {
         ),
         ("refused", Phase::Refused(RefusalReason::SafeMode)),
         ("unknown", Phase::Unknown(UnknownReason::Deadline)),
+        ("not_begun", Phase::NotBegun),
     ];
     let stimuli = [
         ("admit_reobserve", Stimulus::Admit(Stage::ReObserve)),
@@ -165,6 +167,7 @@ fn should_define_every_pair_when_each_directive_phase_meets_each_stimulus() {
         ("identity_refused", Stimulus::IdentityRefused),
         ("config_absent", Stimulus::ConfigAbsent),
         ("hypervisor_refused", Stimulus::HypervisorRefused),
+        ("unseen", Stimulus::Unseen),
         (
             "ambiguous_deadline",
             Stimulus::Ambiguous(UnknownReason::Deadline),
@@ -202,6 +205,7 @@ fn should_define_every_pair_when_each_directive_phase_meets_each_stimulus() {
                 Ok(Phase::Unknown(reason)) => {
                     format!("unknown {}", variant(&format!("{reason:?}")))
                 }
+                Ok(Phase::NotBegun) => "not begun".to_owned(),
                 Ok(Phase::Executing(stage)) => {
                     format!("executing {}", variant(&format!("{stage:?}")))
                 }

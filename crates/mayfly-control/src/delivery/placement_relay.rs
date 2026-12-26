@@ -241,6 +241,7 @@ where
         let frame = Directive {
             directive_id: pending.directive_id,
             epoch: session.epoch,
+            issued_in: None,
             attempt: None,
             deadline,
             kind,

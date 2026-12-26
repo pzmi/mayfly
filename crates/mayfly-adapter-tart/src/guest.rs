@@ -38,6 +38,7 @@ use std::fs::{DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use mayfly_data::{
@@ -52,6 +53,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::TartConfig;
 use crate::process::runner::{self, Call, Exited, Fed, Handshake, Ran, Stdin};
+use crate::reads::HomeReads;
 use crate::shim;
 use crate::tart::{CallError, TartCli};
 
@@ -101,6 +103,7 @@ pub struct TartGuestTransport<S> {
     tart: TartCli,
     guest: GuestConfig,
     secrets: S,
+    reads: Arc<HomeReads>,
 }
 
 /// Why a `tart exec` did not answer.
@@ -134,11 +137,20 @@ impl<S: LaunchSecrets> TartGuestTransport<S> {
     /// configs from `secrets`.
     #[must_use]
     pub fn new(tart: TartConfig, guest: GuestConfig, secrets: S) -> Self {
+        let reads = Arc::new(HomeReads::new(&tart.tart_home, tart.deadlines.list));
         Self {
             tart: TartCli::new(tart),
             guest,
             secrets,
+            reads,
         }
+    }
+
+    /// This transport with the reads of its home that the provider makes too, so that a disk that hangs
+    /// is asked once for both.
+    pub(crate) fn reading(mut self, reads: Arc<HomeReads>) -> Self {
+        self.reads = reads;
+        self
     }
 
     /// The JIT-config store this transport takes from: the one the link's data-plane end fills
@@ -314,8 +326,11 @@ fn run_lock_holder(tart_home: &Path, vm: &str) -> Result<Option<u32>, VmError> {
 
 impl<S: LaunchSecrets> GuestTransport for TartGuestTransport<S> {
     async fn verify(&self, vm: &OwnedVmName, nonce: Nonce) -> Result<GuestAnswer, VmError> {
-        let Some((mac, _)) = self.listed(vm).await? else {
-            return Err(VmError::Definite);
+        // nothing was asked yet: a folder that cannot be read says nothing of the guest (CP-35)
+        let mac = match self.tart.get(&vm.to_string()).await {
+            Ok(Some(info)) => info.instance_text(),
+            Ok(None) => return Err(self.reads.not_there().await),
+            Err(err) => return Err(self.reads.before_effect(&err)),
         };
         let challenge = format!("{nonce}\n");
         let answered = self

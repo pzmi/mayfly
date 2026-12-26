@@ -84,8 +84,7 @@ use crate::process::blocking::blocking;
 use crate::process::runner::Stdin;
 use crate::process::vm_shim::ShimTarget;
 use crate::proof::{self, NotCloneable, identity_holds, ready_for_clone, vm_dir};
-use crate::provider::{TartProvider, after_effect, before_effect, effect_failed};
-
+use crate::provider::{TartProvider, after_effect, effect_failed};
 use crate::tart::{CallError, TartCli};
 use crate::verify::{self, FileStamp, Layout, UnsafeLayout};
 
@@ -165,7 +164,7 @@ impl Failed {
     fn read(err: &CallError) -> Self {
         Self {
             step: "look",
-            err: before_effect(err),
+            err: VmError::Definite,
             timed_out: matches!(err, CallError::TimedOut),
             clean_up: None,
         }
@@ -1071,7 +1070,7 @@ impl<M: ManifestSource> TartImageStore<M> {
                 let info = match self.tart.get(name).await {
                     Ok(Some(info)) => info,
                     Ok(None) => return Err(VmError::Definite.into()),
-                    Err(err) => return Err(before_effect(&err).into()),
+                    Err(_) => return Err(VmError::Definite.into()),
                 };
                 if !identity_holds(entry, &info, self.home(), name) {
                     proof::quarantine(&self.bases, name, "identity_changed");
@@ -1284,7 +1283,7 @@ impl<M: ManifestSource> ImageStore for TartImageStore<M> {
         let info = match self.tart.get(name).await {
             Ok(Some(info)) => info,
             Ok(None) => return Err(VmError::Definite),
-            Err(err) => return Err(before_effect(&err)),
+            Err(_) => return Err(VmError::Definite),
         };
         if !identity_holds(entry, &info, self.home(), name) {
             proof::quarantine(&self.bases, name, "identity_changed");

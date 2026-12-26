@@ -343,6 +343,7 @@ fn should_deliver_the_config_on_the_guests_stdin_only_when_a_launch_crosses_the_
         let launch = Directive {
             directive_id: DirectiveId::from_u128(0xd1),
             epoch: EPOCH,
+            issued_in: None,
             attempt: Some(AttemptRef {
                 attempt_id: attempt,
                 generation: Generation::FIRST,

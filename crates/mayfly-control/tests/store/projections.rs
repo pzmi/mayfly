@@ -10,17 +10,19 @@ use mayfly_control::journal::{
     StreamHead, StreamId, StreamRevision, SupportedEpochs, UnitOfWork,
 };
 use mayfly_control::projection::views::{
-    AttemptRow, Attempts, Hosts, Images, OpenRegistrations, PendingEffects, Placements, Pools,
-    QuarantineCases, RecentFailures, ScaleSets, Slots, settled,
+    AttemptRow, Attempts, Hosts, Images, OpenRegistrations, PendingEffectRow, PendingEffects,
+    Placements, Pools, QuarantineCases, RecentFailures, ScaleSets, Slots, settled,
 };
 use mayfly_control::projection::{
-    BuildId, ProjectionSpec, ProjectionStore, SpecEvent, control, prepare,
+    BuildId, EventMeta, Projection, ProjectionSpec, ProjectionStore, Projections, RowChange, Rows,
+    SpecEvent, control, prepare,
 };
 use mayfly_control::queries;
 use mayfly_control::store::Outcome;
 use mayfly_control::store::{AggregateStore, NoNotifier, SaveRequest, stream_of};
 use mayfly_control_domain::attempt::{
-    AttemptCommand, Fact, GuestFacts, GuestOs, RefusalReason, VanishDiscovery,
+    Attempt, AttemptCommand, AttemptEvent, AttemptState, Fact, GuestFacts, GuestOs, RefusalReason,
+    VanishDiscovery,
 };
 use mayfly_control_domain::capacity::ReportedCapacity;
 use mayfly_control_domain::host::{
@@ -28,7 +30,9 @@ use mayfly_control_domain::host::{
 };
 use mayfly_control_domain::pool::TrustTier;
 use mayfly_control_domain::pool::{Pool, PoolEvent};
-use mayfly_control_domain::{Actor, Command, ControlAggregates, DeterminismCases, Expect, replay};
+use mayfly_control_domain::{
+    Actor, Command, ControlAggregates, DeterminismCases, EventKind, Expect, replay,
+};
 use mayfly_domain::{
     AttemptId, CommandId, Deadline, DirectiveId, Epoch, EventId, Millis, PoolName,
     ProviderInstanceId, Resources, Sample, SecretHandleId,
@@ -817,6 +821,124 @@ fn should_show_the_questions_and_the_giving_up_when_a_guest_never_answers() {
     assert_eq!(asked, [1, 2, 3].map(|n| ((Some(n), None), vec![n])));
     assert_eq!(given_up, ((None, Some(3)), vec![]));
     assert_eq!(save(issue(16)).0, (None, Some(3)));
+}
+
+/// `pending_effects` as version 3 wrote it: a question a restart sent again was not counted.
+#[derive(Debug, Clone, Copy, Default)]
+struct BeforeVersion4;
+
+impl ProjectionSpec for BeforeVersion4 {
+    const NAME: &'static str = PendingEffects::NAME;
+    const VERSION: u32 = 3;
+    const SUBSCRIBES: &'static [EventKind] = PendingEffects::SUBSCRIBES;
+    type Source = Attempt;
+    type Row = PendingEffectRow;
+
+    fn apply(
+        rows: &Rows<PendingEffectRow>,
+        event: &AttemptEvent,
+        after: &AttemptState,
+        at: EventMeta,
+    ) -> Vec<RowChange<PendingEffectRow>> {
+        PendingEffects::apply(rows, event, after, at)
+            .into_iter()
+            .map(|mut change| {
+                if let Some(row) = &mut change.row {
+                    row.questions = row.questions.saturating_sub(1);
+                    row.folder_unseen = false;
+                }
+                change
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn should_count_the_question_sent_again_when_the_rows_are_an_older_versions() {
+    // given: a journal whose rows version 3 wrote, with a check that began nothing before it was recorded
+    // sent, and that the next run sent again
+    let memory = MemoryJournal::new();
+    let old = Projection::of::<BeforeVersion4>()
+        .and_then(|p| Projections::new(vec![p]))
+        .unwrap_or_else(|e| panic!("{e}"));
+    block_on(prepare(&memory, &memory, &old, &build())).unwrap_or_else(|e| panic!("{e}"));
+    let store = store(&memory).with_projections(old);
+    let id = DirectiveId::from_u128;
+    let deadline = Deadline::at(Millis::new(1));
+    let issue = |n| AttemptCommand::IssueNext {
+        directive_id: id(n),
+        deadline,
+    };
+    let run = Epoch::new(1);
+    let fact = |n, fact| (1, attempts::observe(n, run, fact));
+    let cloned = Fact::VmCloned {
+        directive_id: id(11),
+        instance_id: ProviderInstanceId::sample(),
+    };
+    let history = [
+        (1, attempts::start(1)),
+        (1, issue(11)),
+        fact(11, cloned),
+        (1, issue(12)),
+        fact(
+            12,
+            Fact::VmBooted {
+                directive_id: id(12),
+            },
+        ),
+        (1, issue(13)),
+        fact(
+            13,
+            Fact::NotBegun {
+                directive_id: id(13),
+            },
+        ),
+        (
+            2,
+            AttemptCommand::Adopt {
+                inventory_ref: EventId::from_u128(3),
+            },
+        ),
+        (
+            2,
+            AttemptCommand::RecordDirectiveSent {
+                directive_id: id(13),
+                deadline,
+            },
+        ),
+    ];
+    for (n, (epoch, body)) in (1..).zip(history) {
+        let actor = if matches!(body, AttemptCommand::Adopt { .. }) {
+            Actor::Startup
+        } else {
+            Actor::Automation {
+                policy: "attempt_saga",
+            }
+        };
+        let command = Command::new(
+            CommandId::from_u128(n),
+            Millis::new(1),
+            Epoch::new(epoch),
+            actor,
+            body,
+        );
+        let attempt = attempts::instance(1);
+        let saved = block_on(store.execute::<Attempt>(SaveRequest::new(&attempt, command)));
+        assert!(matches!(saved, Ok(Outcome::Accepted { .. })), "{saved:?}");
+    }
+    let asked = || {
+        let (rows, _) =
+            block_on(queries::pending_effects(&memory)).unwrap_or_else(|e| panic!("{e}"));
+        rows.iter().map(|row| row.questions).collect::<Vec<_>>()
+    };
+    let before = asked();
+
+    // when: the same build starts with today's rows
+    let new = control().unwrap_or_else(|e| panic!("{e}"));
+    block_on(prepare(&memory, &memory, &new, &build())).unwrap_or_else(|e| panic!("{e}"));
+
+    // then: the watch, which asks by this number, is not one behind the attempt
+    assert_eq!((before, asked()), (vec![0], vec![1]));
 }
 
 /// An attempt's row with its clone pending, once the data plane refused that for `reason`, and once

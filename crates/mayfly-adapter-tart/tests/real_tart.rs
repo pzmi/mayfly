@@ -34,7 +34,7 @@ use mayfly_data::BaseName;
 use mayfly_domain::{ImageDigest, Sample};
 use mayfly_testkit_data::Op;
 use mayfly_testkit_data::provider_contract::{
-    ListingFault, ProviderCase, ProviderWorld, check_case,
+    ListingFault, Lost, ProviderCase, ProviderWorld, check_case,
 };
 use mayfly_testkit_shared::child_env::cleared;
 
@@ -235,6 +235,10 @@ impl ProviderWorld for RealTart {
 
     fn fail_next_listing(&self, _fault: ListingFault) {
         panic!("real Tart cannot be made to fail a listing on cue: VP-12 runs over the fake");
+    }
+
+    fn lose_sight(&self, _when: Lost) {
+        panic!("real Tart's folder cannot be taken away on cue: VP-20 and VP-21 run over the fake");
     }
 
     fn signals_to_runs(&self) -> Vec<String> {

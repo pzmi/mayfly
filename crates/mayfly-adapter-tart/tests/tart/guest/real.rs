@@ -144,6 +144,14 @@ impl GuestWorld for RealGuests {
         self.0.without_agent(n);
     }
 
+    fn disk_away(&self) {
+        self.0.disk_away();
+    }
+
+    fn disk_back(&self) {
+        self.0.disk_back();
+    }
+
     fn runner_exits(&self, n: u32, code: i32) {
         let file = self.file(n, RUNNER_DIR).join("exit-code");
         std::fs::write(file, code.to_string()).expect("the runner's exit code");

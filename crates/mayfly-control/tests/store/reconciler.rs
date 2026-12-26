@@ -11,7 +11,7 @@ use mayfly_control::projection::views::Attempts;
 use mayfly_control::queries;
 use mayfly_control::reconciler::{PassReport, Reconciler, ReconcilerConfig, kick_prepared};
 use mayfly_control::store::{Clock, Committed, SaveRequest, stream_of};
-use mayfly_control_domain::attempt::{Attempt, GuestOs, Phase, RefusalReason, RetireReason};
+use mayfly_control_domain::attempt::{Attempt, Fact, GuestOs, Phase, RefusalReason, RetireReason};
 use mayfly_control_domain::demand::WireMode;
 use mayfly_control_domain::host::{Host, HostCommand, ReleaseEvidence};
 use mayfly_control_domain::pool::{Pool, PoolCommand};
@@ -1032,6 +1032,59 @@ fn should_retire_a_prepared_surplus_only_after_the_hysteresis_when_demand_drops(
         world.attempt(attempt).retire_reason,
         Some(RetireReason::Surplus)
     );
+}
+
+#[test]
+fn should_ask_for_the_retirement_again_when_the_folder_was_away_and_the_run_restarted() {
+    for cloned in [false, true] {
+        // given: a VM for one job, whose Tart folder is away at its clone, or at its verification
+        let journal = MemoryJournal::new();
+        let clock = FakeClock::at(T0);
+        let store = store(&journal, &clock);
+        let mut world = fleet(&store, 0);
+        let _ = world.trusted_jobs(&lin(), 1);
+        let run = || {
+            Reconciler::new(
+                &store,
+                &journal,
+                ReconcilerConfig::new(EPOCH),
+                Kicks::new(8),
+            )
+        };
+        let first = run();
+        block_on(first.run_pass()).unwrap_or_else(|e| panic!("{e}"));
+        let (_, attempt) = world.unstarted()[0].clone();
+        world.start(&h1(), attempt);
+        world.progress(attempt, None);
+        while cloned && world.attempt(attempt).phase != Phase::Verifying {
+            world.progress(attempt, None);
+        }
+        if world.attempt(attempt).pending.is_none() {
+            world.progress(attempt, None);
+        }
+        let pending = world.attempt(attempt).pending.map(|p| p.directive_id);
+        let directive_id = pending.unwrap_or_else(|| panic!("nothing issued"));
+
+        // when: its host drains while the question is still open; then the answer that nothing began, and,
+        // for the clone, a listing; and a new run, which remembers nothing
+        first.set_stopping(Some(h1()));
+        let open = block_on(first.run_pass()).unwrap_or_else(|e| panic!("{e}"));
+        world.observe(attempt, Fact::NotBegun { directive_id });
+        if !cloned {
+            world.observe(attempt, Fact::VmAbsent);
+        }
+        let second = run();
+        second.set_stopping(Some(h1()));
+        let asked = block_on(second.run_pass()).unwrap_or_else(|e| panic!("{e}"));
+
+        // then
+        assert_eq!(retired(&open.pass.commands), []);
+        assert_eq!(retired(&asked.accepted), [RetireReason::Drain], "{asked:?}");
+        assert_eq!(
+            world.attempt(attempt).retire_reason,
+            Some(RetireReason::Drain)
+        );
+    }
 }
 
 #[test]

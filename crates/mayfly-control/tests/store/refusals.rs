@@ -311,6 +311,8 @@ fn outcome(at: At, reason: RefusalReason) -> String {
             SagaStep::Issue(next) if next.tag() == tag && !entered_quarantine => {
                 let _ = walk.issue();
             }
+            // only what never began waits for a time (CP-35)
+            SagaStep::IssueAt { .. } => panic!("{at:?} refused {reason:?} is held"),
             SagaStep::Issue(_)
             | SagaStep::AwaitAnswer { .. }
             | SagaStep::Close

@@ -26,7 +26,7 @@ use mayfly_adapter_tart::{BaseRecords, Deadlines, ShimProgram, TartConfig, TartP
 use mayfly_data::{BaseName, Shim};
 use mayfly_domain::{ImageDigest, Sample};
 use mayfly_testkit_data::Op;
-use mayfly_testkit_data::provider_contract::{ListingFault, ProviderWorld};
+use mayfly_testkit_data::provider_contract::{ListingFault, Lost, ProviderWorld};
 use mayfly_testkit_shared::child_env::cleared;
 use mayfly_testkit_shared::poll::try_wait_until;
 use serde_json::Value;
@@ -461,6 +461,13 @@ impl ProviderWorld for FakeTartWorld {
                 self.rule("command = \"list\"\naction = \"corrupt_output\"\ncorrupt = \"garbage\"");
             }
         }
+    }
+
+    fn lose_sight(&self, when: Lost) {
+        self.rule(match when {
+            Lost::BeforeTheEffect => "command = \"get\"\naction = \"fail_before_effect\"",
+            Lost::AsItDeletes => "command = \"delete\"\naction = \"unmount_before_effect\"",
+        });
     }
 
     fn signals_to_runs(&self) -> Vec<String> {

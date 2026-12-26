@@ -33,6 +33,20 @@ pub enum CallError {
     Unparseable,
 }
 
+impl CallError {
+    /// The reason as a log field.
+    #[must_use]
+    pub const fn reason(&self) -> &'static str {
+        match self {
+            Self::Refused { .. } => "refused",
+            Self::TimedOut => "timed_out",
+            Self::Lost => "lost",
+            Self::SpawnFailed => "spawn_failed",
+            Self::Unparseable => "unparseable",
+        }
+    }
+}
+
 /// The `tart` CLI of one deployment.
 #[derive(Debug, Clone)]
 pub struct TartCli {

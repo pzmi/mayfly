@@ -36,6 +36,7 @@ fn inventory(epoch: Epoch, round: u128) -> Directive {
     Directive {
         directive_id: DirectiveId::from_u128(0x9000 + round),
         epoch,
+        issued_in: None,
         attempt: None,
         deadline: Deadline::after(T0, Millis::new(60_000)),
         kind: DirectiveKind::ReportInventory,

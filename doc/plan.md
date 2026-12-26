@@ -190,6 +190,10 @@ Versioned, transport-agnostic, serde-encoded messages. Every message carries
 - **Protocol 1.7 (CP-23).** `DirectiveRefused` gains the reason `launch_config_absent`: the data
   plane holds no config for the launch, so nothing was tried. A 1.6 or older session is written
   `effect_failed`, which its control plane counts against the image as before.
+- **Protocol 1.8 (CP-35).** `OutcomeUnknown` gains `not_begun`: the data plane could not see the home of
+  the target, so it did nothing, and the try is given back once a listing settles the outcome. It says so
+  only of a directive whose frame carries `issued_in` equal to the session's epoch: no earlier session can
+  have begun it. Absent, nothing is proven and the try stays spent, as with an older peer.
 - **Secrets cross the link only as `SecretHandle`**, resolved by the link adapter at send time from
   the control plane's in-memory broker. The `DirectiveIssued` event stores a handle id, never a
   JIT config. A crash loses the secret; the attempt is retired and a new one minted (a possibly

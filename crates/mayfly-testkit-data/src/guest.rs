@@ -113,6 +113,8 @@ struct World {
     guests: BTreeMap<String, Guest>,
     artefacts: BTreeMap<String, Vec<u8>>,
     next_pid: u32,
+    /// The folder the VMs are in cannot be read.
+    unread: bool,
 }
 
 /// A `GuestTransport` over guests in memory; clones share them.
@@ -220,6 +222,11 @@ impl MemoryGuests {
         self.with_vm(vm, |v| v.agent = false);
     }
 
+    /// Whether the folder the VMs are in cannot be read.
+    pub fn unread(&self, unread: bool) {
+        lock(&self.world).unread = unread;
+    }
+
     /// The runner of `vm` exits with `code` once launched.
     pub fn runner_exits(&self, vm: &OwnedVmName, code: i32) {
         self.with_guest(vm, |g| g.job_exit = Some(code));
@@ -261,6 +268,9 @@ impl MemoryGuests {
 impl GuestTransport for MemoryGuests {
     async fn verify(&self, vm: &OwnedVmName, _nonce: Nonce) -> Result<GuestAnswer, VmError> {
         let world = lock(&self.world);
+        if world.unread {
+            return Err(VmError::Unseen);
+        }
         let Some(answering) = Self::answering(&world, vm)? else {
             return Ok(GuestAnswer::Rejected(GuestRejection::AgentMissing));
         };
@@ -286,6 +296,9 @@ impl GuestTransport for MemoryGuests {
             handle: launch,
         };
         let mut world = lock(&self.world);
+        if world.unread {
+            return Err(VmError::Definite);
+        }
         let host = world
             .vms
             .get(&vm.to_string())
@@ -374,6 +387,39 @@ impl UncheckedLockTransport {
 impl GuestTransport for UncheckedLockTransport {
     async fn verify(&self, vm: &OwnedVmName, nonce: Nonce) -> Result<GuestAnswer, VmError> {
         self.0.verify(vm, nonce).await
+    }
+
+    async fn launch(
+        &self,
+        vm: &OwnedVmName,
+        instance_id: &ProviderInstanceId,
+        launch: SecretHandle,
+    ) -> Result<LaunchAnswer, VmError> {
+        self.0.launch(vm, instance_id, launch).await
+    }
+
+    async fn runner_status(&self, vm: &OwnedVmName) -> Result<RunnerStatus, VmError> {
+        self.0.runner_status(vm).await
+    }
+
+    async fn export_diagnostics(
+        &self,
+        vm: &OwnedVmName,
+        within: Duration,
+    ) -> Result<Diagnostics, VmError> {
+        self.0.export_diagnostics(vm, within).await
+    }
+}
+
+/// The broken transport that takes a folder it could not read for an answer about the guest: a check
+/// then spends a try. The `GuestTransport` contract fails it (GT-15).
+#[derive(Debug, Clone)]
+pub struct FolderBlindTransport(pub MemoryGuests);
+
+impl GuestTransport for FolderBlindTransport {
+    async fn verify(&self, vm: &OwnedVmName, nonce: Nonce) -> Result<GuestAnswer, VmError> {
+        let answered = self.0.verify(vm, nonce).await;
+        answered.map_err(|_| VmError::Definite)
     }
 
     async fn launch(

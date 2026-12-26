@@ -32,7 +32,7 @@ fn expected(name: &str) -> &'static str {
 
 fn shown(step: &SagaStep) -> &'static str {
     match step {
-        SagaStep::Issue(..) => "issue",
+        SagaStep::Issue(..) | SagaStep::IssueAt { .. } => "issue",
         SagaStep::AwaitAnswer { .. } => "await",
         SagaStep::Close => "close",
         SagaStep::Idle => "idle",
@@ -77,7 +77,10 @@ fn should_issue_exactly_when_issue_next_would_be_accepted() {
                 },
             );
             let accepted = Attempt::decide(state, issue).is_ok_and(|events| !events.is_empty());
-            let issues = matches!(next_step(state), SagaStep::Issue(..));
+            let issues = matches!(
+                next_step(state),
+                SagaStep::Issue(..) | SagaStep::IssueAt { .. }
+            );
             (accepted != issues).then(|| format!("{name}: accepted {accepted}, saga {issues}"))
         })
         .collect();

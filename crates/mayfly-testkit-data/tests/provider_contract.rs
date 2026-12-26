@@ -241,6 +241,63 @@ fn should_fail_the_hang_case_when_a_provider_reports_a_timeout_as_definite() {
     );
 }
 
+/// Says of every effect that failed that nothing was seen, also after it ran.
+struct EverUnseenProvider(FakeVmProvider);
+
+fn unseen<T>(result: Result<T, VmError>) -> Result<T, VmError> {
+    result.map_err(|_| VmError::Unseen)
+}
+
+impl VmProvider for EverUnseenProvider {
+    async fn inventory(&self) -> Inventory {
+        self.0.inventory().await
+    }
+
+    async fn clone_vm(
+        &self,
+        base: &BaseName,
+        name: &OwnedVmName,
+    ) -> Result<ProviderInstanceId, VmError> {
+        unseen(self.0.clone_vm(base, name).await)
+    }
+
+    async fn start(&self, name: &OwnedVmName, options: &RunOptions) -> Result<(), VmError> {
+        unseen(self.0.start(name, options).await)
+    }
+
+    async fn stop(&self, proof: &OwnershipProof, grace: Millis) -> Result<(), VmError> {
+        unseen(self.0.stop(proof, grace).await)
+    }
+
+    async fn delete(&self, proof: &OwnershipProof) -> Result<(), VmError> {
+        unseen(self.0.delete(proof).await)
+    }
+}
+
+#[test]
+fn should_fail_a_case_of_the_unread_folder_when_a_provider_tells_the_two_apart_wrongly() {
+    // given: one that spends a try on a folder it could not read, and one that says of a delete that ran
+    // that it did not
+    let spends = || FakeWorld::wrapped(AmbiguousAsDefiniteProvider);
+    let forgets = || FakeWorld::wrapped(EverUnseenProvider);
+
+    // when
+    let [spends, forgets] = [
+        check_vm_provider_contract(&spends).failed_cases(),
+        check_vm_provider_contract(&forgets).failed_cases(),
+    ];
+
+    // then
+    assert!(
+        spends.contains(&ProviderCase::UnseenDidNothing),
+        "{spends:?}"
+    );
+    assert!(
+        forgets.contains(&ProviderCase::UnreadAfterADeleteIsAmbiguous),
+        "{forgets:?}"
+    );
+}
+
 #[test]
 fn should_fail_the_mismatch_cases_when_a_provider_skips_the_instance_id() {
     // given

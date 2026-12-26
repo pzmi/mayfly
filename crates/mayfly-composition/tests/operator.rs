@@ -208,6 +208,7 @@ impl Kit {
                 cleanup: &self.cleanup,
                 unnoted: &self.unnoted,
                 below_floor: "below",
+                tart_home: Path::new("/vms/tart"),
                 follow: &self.notifier.follow,
                 operators,
                 reaper: &self.reaper,

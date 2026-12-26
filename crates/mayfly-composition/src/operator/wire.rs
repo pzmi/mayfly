@@ -452,6 +452,28 @@ pub struct AttemptStatus {
     /// gone yet (CP-17). Absent when there is none; an older client ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub silent_guests: Vec<SilentGuest>,
+    /// The VMs mayfly did nothing to because it could not read them through Tart: the folder's disk is
+    /// away, or `tart` fails (CP-35). Left out when there is none; an older client ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread_folders: Vec<UnreadFolder>,
+}
+
+/// A VM mayfly could not read through Tart, so that it did nothing to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreadFolder {
+    /// The attempt.
+    pub attempt: String,
+    /// Its pool.
+    pub pool: String,
+    /// Its VM.
+    pub vm: String,
+    /// The folders it waits for: its own, or, when that one is read, those that are not.
+    #[serde(default)]
+    pub folders: Vec<String>,
+    /// When mayfly first could not read the VM, Unix-epoch milliseconds.
+    pub since: u64,
+    /// The same in plain words.
+    pub note: String,
 }
 
 /// A VM whose guest does not answer mayfly's check before a launch.
