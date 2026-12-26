@@ -10,7 +10,7 @@ use mayfly_data::{
 };
 use mayfly_domain::{Epoch, ImageDigest, Millis, OwnedVmName, ProviderInstanceId};
 use mayfly_protocol::{BaseName, GuestOs, HostFacts, Nonce, SecretHandle};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 use crate::clock::FakeClock;
 
@@ -27,6 +27,7 @@ pub struct FakeImageStore {
     manifests: Arc<Mutex<BTreeMap<ImageDigest, u64>>>,
     measured: Arc<Mutex<Vec<ImageDigest>>>,
     listing_fails: Arc<Mutex<bool>>,
+    held_measure: Arc<Mutex<BTreeMap<ImageDigest, Arc<Semaphore>>>>,
 }
 
 impl FakeImageStore {
@@ -66,6 +67,14 @@ impl FakeImageStore {
         for base in bases {
             listing.disks.bases.remove(&base);
         }
+    }
+
+    /// Every later measuring of `digest` waits for a permit of what this returns.
+    #[must_use]
+    pub fn hold_measure(&self, digest: &ImageDigest) -> Arc<Semaphore> {
+        let held = Arc::new(Semaphore::new(0));
+        lock(&self.held_measure).insert(digest.clone(), Arc::clone(&held));
+        held
     }
 
     /// Every digest measured, in order.
@@ -108,6 +117,10 @@ impl ImageStore for FakeImageStore {
 
     async fn measure(&self, digest: &ImageDigest) -> Result<u64, VmError> {
         lock(&self.measured).push(digest.clone());
+        let held = lock(&self.held_measure).get(digest).cloned();
+        if let Some(held) = held {
+            let _permit = held.acquire().await;
+        }
         if let Some(error) = lock(&self.state).1 {
             return Err(error);
         }

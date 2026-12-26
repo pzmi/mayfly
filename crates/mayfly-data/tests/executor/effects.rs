@@ -627,6 +627,73 @@ fn should_name_a_pull_that_waits_for_the_listing_when_the_listing_is_sent() {
 }
 
 #[test]
+fn should_name_a_pull_whose_image_is_being_measured_when_the_listing_is_sent() {
+    run(async {
+        // given: a pull whose manifest is still being read
+        let fakes = Fakes::new(probe(4));
+        let fresh = ImageDigest::new(&format!("sha256:{}", "e".repeat(64))).expect("a digest");
+        fakes.images.manifest(&fresh, GIB);
+        let held = fakes.images.hold_measure(&fresh);
+        let asked = fresh.clone();
+        let mut exec = fakes.open_with(measured_config()).await;
+
+        // when
+        let (_, seen) = session(&mut exec, |feed, mut tap| async move {
+            feed.send(directive(1, DirectiveKind::PullImage { digest: asked }))
+                .await;
+            feed.send(directive(2, DirectiveKind::ReportInventory))
+                .await;
+            tap.wait_for(answers(2)).await;
+            held.add_permits(1);
+            tap.wait_for(answers(1)).await;
+            feed.send(directive(3, DirectiveKind::ReportInventory))
+                .await;
+            tap.wait_for(answers(3)).await;
+            tap
+        })
+        .await;
+
+        // then: named while it is on its way, and no longer once it is done
+        let open = |n| match answers_to(&seen, n).as_slice() {
+            [ObservationKind::Inventory { open, .. }] => open.clone(),
+            other => panic!("{other:?}"),
+        };
+        let waits = OpenEffect {
+            on: OpenTarget::Image(fresh),
+            by: OpenBy::Queue,
+        };
+        assert_eq!(open(2), [waits]);
+        assert_eq!(open(3), []);
+    });
+}
+
+#[test]
+fn should_refuse_with_busy_when_something_else_holds_the_base() {
+    run(async {
+        // given
+        let fakes = Fakes::new(probe(4));
+        fakes.images.fail(Some(VmError::Busy));
+        let mut exec = fakes.open(2).await;
+
+        // when
+        let evict = DirectiveKind::EvictImage { base_name: base() };
+        let (_, seen) = session(&mut exec, |feed, mut tap| async move {
+            feed.send(directive(1, evict)).await;
+            tap.wait_for(answers(1)).await;
+            tap
+        })
+        .await;
+
+        // then
+        let reason = RefusalReason::Busy;
+        assert_eq!(
+            answers_to(&seen, 1),
+            [ObservationKind::DirectiveRefused { reason }]
+        );
+    });
+}
+
+#[test]
 fn should_send_no_image_listing_when_the_store_cannot_be_listed() {
     run(async {
         // given: the store holds an image, but its listing fails from the session's start

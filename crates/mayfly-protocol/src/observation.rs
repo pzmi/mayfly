@@ -111,9 +111,10 @@ pub enum ObservationKind {
         /// plane reads none of them as absent. From protocol 1.8 ([`crate::LEFT_BEHIND`]).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         left: Vec<LeftVm>,
-        /// What was still to be done to images and bases when the listing began: directives in the
-        /// queue, and processes of an earlier run that still work. What it shows of those images
-        /// and bases settles nothing. From protocol 1.9 ([`crate::OPEN_EFFECTS`]).
+        /// What was still to be done to images and bases: directives that had not begun when the
+        /// listing was sent, and processes of an earlier run that still worked when it began.
+        /// What it shows of those images and bases settles nothing. From protocol 1.9
+        /// ([`crate::OPEN_EFFECTS`]).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         open: Vec<OpenEffect>,
     },
@@ -738,7 +739,7 @@ pub enum OpenTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OpenBy {
-    /// A directive of this run that waits in the data plane's queue.
+    /// The data plane of this run, which has not begun it.
     Queue,
     /// A process that outlived the run which started it.
     Process {

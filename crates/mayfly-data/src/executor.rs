@@ -407,6 +407,8 @@ struct Run<'a> {
     reads: InFlight<'a, Work>,
     done: Vec<Work>,
     queue: VecDeque<Queued>,
+    /// The pulls whose image is being measured before they are admitted.
+    measuring: BTreeMap<DirectiveId, ImageDigest>,
     busy: BTreeSet<Target>,
     holding: BTreeMap<Key, Target>,
     running: BTreeMap<Key, Running>,
@@ -670,6 +672,7 @@ where
             reads: InFlight::default(),
             done: Vec::new(),
             queue: VecDeque::new(),
+            measuring: BTreeMap::new(),
             busy: BTreeSet::new(),
             holding: BTreeMap::new(),
             running: BTreeMap::new(),
@@ -913,10 +916,15 @@ fn beside(
     }
 }
 
-/// The images' and bases' directives in the queue: what a listing shows of those is not how they
-/// end. Pinned by
-/// `tests/executor/effects.rs::should_name_a_pull_that_waits_for_the_listing_when_the_listing_is_sent`.
-fn queued(queue: &VecDeque<Queued>) -> Vec<OpenEffect> {
+/// The images' and bases' directives that are still to run, in the queue or measured before they
+/// get there: what a listing shows of those is not how they end. Pinned by
+/// `tests/executor/effects.rs::should_name_a_pull_that_waits_for_the_listing_when_the_listing_is_sent`
+/// and `should_name_a_pull_whose_image_is_being_measured_when_the_listing_is_sent`.
+fn queued(
+    queue: &VecDeque<Queued>,
+    measuring: &BTreeMap<DirectiveId, ImageDigest>,
+) -> Vec<OpenEffect> {
+    let measured = measuring.values().cloned().map(OpenTarget::Image);
     queue
         .iter()
         .filter_map(|queued| match &queued.kind {
@@ -925,6 +933,7 @@ fn queued(queue: &VecDeque<Queued>) -> Vec<OpenEffect> {
             | DirectiveKind::EvictImage { base_name } => Some(OpenTarget::Base(base_name.clone())),
             _ => None,
         })
+        .chain(measured)
         .map(|on| OpenEffect {
             on,
             by: OpenBy::Queue,
@@ -1140,6 +1149,7 @@ impl Core {
         };
         let due = local_due(&ports.clock, self.deadlines, directive.deadline);
         let directive = directive.clone();
+        run.measuring.insert(directive.directive_id, digest.clone());
         run.in_flight.push(Box::pin(async move {
             let disk_bytes = bounded(&ports.clock, due, ports.images.measure(&digest))
                 .await
@@ -1479,6 +1489,7 @@ impl Core {
                 directive,
                 disk_bytes,
             } => {
+                run.measuring.remove(&directive.directive_id);
                 if let (Some(bytes), DirectiveKind::PullImage { digest }) =
                     (disk_bytes, &directive.kind)
                 {
@@ -1550,7 +1561,7 @@ impl Core {
             pass.inventory.observation(),
             pass.images.as_ref(),
             pass.left,
-            queued(&run.queue),
+            queued(&run.queue, &run.measuring),
         );
         run.unsolicited(observed.clone());
         let (missed, answered): (Vec<Waiter>, Vec<Waiter>) = std::mem::take(&mut run.waiters)

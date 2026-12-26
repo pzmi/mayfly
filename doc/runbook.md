@@ -532,6 +532,11 @@ the VM listing too, and then, after a restart, no finished VM is deleted either 
 (`crates/mayfly-adapter-tart/tests/tart/homes.rs`,
 `should_call_the_listing_incomplete_when_the_one_home_s_record_does_not_read`). A data plane of its own process older than protocol 1.5 sends no
 listing at all: recovery does not wait for it, and it never records a base as lost, so upgrade it.
+A control plane of its own process older than protocol 1.9 has no word for an image that is still being
+pulled, built or evicted on a newer host. It is told of a VM listing that is incomplete, for a reason that is
+not the true one (`crates/mayfly-protocol/src/observation.rs`,
+`should_write_an_incomplete_inventory_when_the_session_cannot_be_told_of_open_effects`), so there a VM listing that keeps failing may
+only mean that such work goes on: look at the host's own log, or upgrade the control plane.
 A refresh's previous base,
 kept beside a lost one, is forgotten with it. The VM listing fails the same way while `vms` in
 `[provider] tart_home` is there and does not lead to a folder that reads, as a link to a disk that is
