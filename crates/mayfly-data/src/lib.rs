@@ -31,8 +31,8 @@ pub use mayfly_data_domain::{
 };
 pub use mayfly_protocol::{
     BaseName, Capacity, DiagnosticsLoss, GuestFacts, GuestOs, GuestRejection, HostFacts,
-    InventoryGap, LeftVm, Nonce, OwnershipProof, ResourceDimension, RunOptions, SecretHandle,
-    VmObservation,
+    InventoryGap, LeftVm, Nonce, OpenBy, OpenEffect, OpenTarget, OwnershipProof, ResourceDimension,
+    RunOptions, SecretHandle, VmObservation,
 };
 pub use ports::{
     Ambiguity, Diagnostics, FloorFailed, FloorStore, GuestAnswer, GuestTransport, HostProbe,

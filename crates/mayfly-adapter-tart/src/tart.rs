@@ -9,6 +9,7 @@ use std::ffi::OsString;
 use std::time::Duration;
 
 use crate::config::TartConfig;
+use crate::locks::Held;
 use crate::parse::{self, ListEntry, VmInfo};
 use crate::process::runner::{self, Call, Exited, Fed, Ran, Stdin};
 
@@ -81,7 +82,23 @@ impl TartCli {
         &self.environment
     }
 
+    /// The calls that change an image or a base, each with the lock of what it works on for as long
+    /// as its process lives ([`crate::locks`]).
+    #[must_use]
+    pub const fn under<'a>(&'a self, lock: &'a Held) -> Locked<'a> {
+        Locked { tart: self, lock }
+    }
+
     async fn call(&self, args: Vec<OsString>, deadline: Duration) -> Result<Exited, CallError> {
+        self.call_with(args, deadline, Stdin::Null).await
+    }
+
+    async fn call_with(
+        &self,
+        args: Vec<OsString>,
+        deadline: Duration,
+        stdin: Stdin<'_>,
+    ) -> Result<Exited, CallError> {
         let ran = runner::run(Call {
             program: &self.config.tart,
             args,
@@ -89,7 +106,7 @@ impl TartCli {
             deadline,
             output_limit: self.config.output_limit,
             redact: &self.config.redact,
-            stdin: Stdin::Null,
+            stdin,
         })
         .await;
         match ran {
@@ -150,17 +167,6 @@ impl TartCli {
         }
         let entries = parse::list(&out.stdout).map_err(|_| CallError::Unparseable)?;
         Ok(entries.into_iter().filter(|e| !e.is_local()).collect())
-    }
-
-    /// `tart pull <reference>`, bounded by `deadline`. The image store builds `reference` from
-    /// a digest only (`images`), never a tag.
-    ///
-    /// # Errors
-    /// [`CallError`].
-    pub async fn pull(&self, reference: &str, deadline: Duration) -> Result<(), CallError> {
-        self.call(args(&["pull", reference]), deadline)
-            .await
-            .map(drop)
     }
 
     /// `tart exec <name> <argv>…`, with `-i` when `stdin` is given, bounded by `deadline`, its
@@ -325,6 +331,61 @@ impl TartCli {
         self.call(args(&["delete", name]), self.config.deadlines.delete)
             .await
             .map(drop)
+    }
+}
+
+/// [`TartCli::under`]: the calls of the image store that change something. Each ends its own process,
+/// or its run was killed and the lock tells the next one of it. Pinned by
+/// `tests/tart/images/leftover.rs::should_hold_the_lock_when_a_call_that_changes_something_runs`.
+#[derive(Debug, Clone, Copy)]
+pub struct Locked<'a> {
+    tart: &'a TartCli,
+    lock: &'a Held,
+}
+
+impl Locked<'_> {
+    async fn call(&self, list: &[&str], deadline: Duration) -> Result<(), CallError> {
+        let stdin = Stdin::Lock(self.lock);
+        self.tart
+            .call_with(args(list), deadline, stdin)
+            .await
+            .map(drop)
+    }
+
+    /// `tart pull <reference>`, bounded by `deadline`. The image store builds `reference` from
+    /// a digest only (`images`), never a tag.
+    ///
+    /// # Errors
+    /// [`CallError`].
+    pub async fn pull(&self, reference: &str, deadline: Duration) -> Result<(), CallError> {
+        self.call(&["pull", reference], deadline).await
+    }
+
+    /// `tart clone <reference> <base>`, as [`TartCli::clone`].
+    ///
+    /// # Errors
+    /// [`CallError`].
+    pub async fn clone(&self, reference: &str, base: &str) -> Result<(), CallError> {
+        let deadline = self.tart.config.deadlines.clone;
+        self.call(&["clone", reference, base], deadline).await
+    }
+
+    /// `tart set <base> --random-mac` (ADR 0026).
+    ///
+    /// # Errors
+    /// [`CallError`].
+    pub async fn set_random_mac(&self, base: &str) -> Result<(), CallError> {
+        let deadline = self.tart.config.deadlines.set;
+        self.call(&["set", base, "--random-mac"], deadline).await
+    }
+
+    /// `tart delete <name>`: one exact name, never a pattern.
+    ///
+    /// # Errors
+    /// [`CallError`].
+    pub async fn delete(&self, name: &str) -> Result<(), CallError> {
+        let deadline = self.tart.config.deadlines.delete;
+        self.call(&["delete", name], deadline).await
     }
 }
 

@@ -320,12 +320,10 @@ fn decide_refused(
 /// `should_refuse_an_unknown_outcome_at_a_later_run_when_the_directive_was_held` and
 /// `should_wait_for_the_deadline_at_a_later_run_when_the_send_recorded_no_epoch`.
 ///
-/// Residual (review, 2026-12-21; accepted as documented by the owner): the run that ended no longer
-/// writes the registry, but a `tart pull` or `tart clone` it started may still run, since SIGKILL
-/// of `mayflyd` does not reach its children and nothing reaps them. Being `Unknown` at once, a
-/// half-done pull, which the listing omits, is recorded not applied and a pull issued again can
-/// overlap the orphan; before decision B that window opened only at the deadline (`doc/tasks.md`,
-/// DP-08's restart note, names the worst case and the proposed follow-ups).
+/// A `tart` call that the ended run left at work is named as open in the new run's listing, which then
+/// settles nothing of its image or base (CP-26, ADR 0087). One started by a version without that lock
+/// is not seen: a listing can settle the directive as not applied beside it (`doc/tasks.md`, DP-08's
+/// residual).
 fn decide_unknown(
     state: &PlacementState,
     directive_id: DirectiveId,

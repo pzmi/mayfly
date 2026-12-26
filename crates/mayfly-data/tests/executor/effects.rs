@@ -694,6 +694,72 @@ fn should_refuse_with_busy_when_something_else_holds_the_base() {
 }
 
 #[test]
+fn should_name_what_was_open_before_the_listing_when_it_ended_during_it() {
+    run(async {
+        // given: a process of an earlier run works on a base, and a listing is under way
+        let fakes = Fakes::new(probe(4));
+        let left = OpenEffect {
+            on: OpenTarget::Base(base()),
+            by: OpenBy::Process { pid: Some(4242) },
+        };
+        let mut exec = fakes.open(2).await;
+        fakes.images.leave_open(Ok(vec![left.clone()]));
+        let held = fakes.provider.hold_next(Op::Inventory);
+        let images = fakes.images.clone();
+
+        // when: it ends before the listing does
+        let (_, seen) = session(&mut exec, |feed, mut tap| async move {
+            feed.send(directive(1, DirectiveKind::ReportInventory))
+                .await;
+            held.started().await;
+            images.leave_open(Ok(Vec::new()));
+            held.release();
+            tap.wait_for(answers(1)).await;
+            feed.send(directive(2, DirectiveKind::ReportInventory))
+                .await;
+            tap.wait_for(answers(2)).await;
+            tap
+        })
+        .await;
+
+        // then: that listing still names it, the next does not
+        let named = [1, 2].map(|ask| match answers_to(&seen, ask).as_slice() {
+            [ObservationKind::Inventory { open, .. }] => open.clone(),
+            other => panic!("{other:?}"),
+        });
+        assert_eq!(named, [vec![left], Vec::new()]);
+    });
+}
+
+#[test]
+fn should_send_an_incomplete_inventory_when_nobody_knows_what_is_still_open() {
+    run(async {
+        // given
+        let fakes = Fakes::new(probe(4));
+        let mut exec = fakes.open(2).await;
+        fakes.images.leave_open(Err(VmError::Definite));
+
+        // when
+        let (_, seen) = session(&mut exec, |feed, mut tap| async move {
+            feed.send(directive(1, DirectiveKind::ReportInventory))
+                .await;
+            tap.wait_for(answers(1)).await;
+            tap
+        })
+        .await;
+
+        // then
+        assert!(
+            matches!(
+                answers_to(&seen, 1).as_slice(),
+                [ObservationKind::InventoryIncomplete { .. }]
+            ),
+            "{seen:?}"
+        );
+    });
+}
+
+#[test]
 fn should_send_no_image_listing_when_the_store_cannot_be_listed() {
     run(async {
         // given: the store holds an image, but its listing fails from the session's start

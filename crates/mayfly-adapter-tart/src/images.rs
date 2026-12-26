@@ -50,6 +50,12 @@
 //!   retired); run before each materialisation and eviction of a base, and by composition at
 //!   start-up for all of them. Hashing runs on Tokio's blocking pool.
 //!
+//! - **a process of an earlier run**: a killed `mayflyd` leaves its `tart` calls running. Each that
+//!   changes an image or a base holds a lock of it as long as it lives ([`crate::locks`]); until
+//!   it ends, whatever is asked of that image or base is answered `Busy`, recovery included, with
+//!   nothing done, and [`ImageStore::left_open`] names it (CP-26; pinned by
+//!   `tests/tart/images/leftover.rs::should_do_nothing_to_a_base_when_a_process_of_an_earlier_run_works_on_it`).
+//!
 //! Every `tart` child is the runner's (argv only, cleared environment plus the allowlist, own
 //! process group, deadline, bounded output). Pinned by the `ImageStore` contract and the fault
 //! cases over `mayfly-fake-tart` (`tests/tart/images.rs`); real Tart's pull by digest, cache
@@ -64,8 +70,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use mayfly_data::{
-    Ambiguity, BaseName, GuestOs, ImageListing, ImageStore, MeasuredDisks, Shim, StaleReason,
-    VmError,
+    Ambiguity, BaseName, GuestOs, ImageListing, ImageStore, MeasuredDisks, OpenEffect, OpenTarget,
+    Shim, StaleReason, VmError,
 };
 use mayfly_domain::ImageDigest;
 use serde::Deserialize;
@@ -79,6 +85,7 @@ use crate::config::TartConfig;
 use crate::floor::FloorFile;
 use crate::guest::LAUNCHER;
 use crate::inject::{GuestLauncher, install_launcher};
+use crate::locks::{Held, NotTaken};
 use crate::oci::{ManifestSource, RegistryManifests, matches};
 use crate::process::blocking::blocking;
 use crate::process::runner::Stdin;
@@ -473,6 +480,15 @@ impl<M: ManifestSource> TartImageStore<M> {
         &self.tart.config().tart_home
     }
 
+    /// Takes the lock of `on` for this run's calls, or says why nothing may be done to it now. A lock
+    /// that cannot be used says nothing of the image, so the effect did not begin and is no refusal.
+    async fn take(&self, on: OpenTarget) -> Result<Held, VmError> {
+        self.bases.lock(&on).await.map_err(|why| match why {
+            NotTaken::Busy => VmError::Busy,
+            NotTaken::Unusable => VmError::Unseen,
+        })
+    }
+
     /// The one lock pulls of `digest` take, so only one runs at a time.
     fn flight(&self, digest: &ImageDigest) -> Arc<AsyncMutex<()>> {
         let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
@@ -594,16 +610,24 @@ impl<M: ManifestSource> TartImageStore<M> {
     /// Deletes the cache entry of `digest` that failed its check, and, when Tart linked it to
     /// the entry of another manifest (Tart's `VMStorageOCI.link` after a registry served another
     /// one),
-    /// that entry too, by its own reference: nothing unverified stays in the cache.
-    async fn discard_entry(&self, digest: &ImageDigest) {
+    /// that entry too, by its own reference: nothing unverified stays in the cache. That one only
+    /// when its lock is free now: otherwise it is another call's, and to wait for it here could be two
+    /// pulls waiting for each other. An entry left so is listed only if its own pull was verified.
+    /// Pinned by
+    /// `tests/tart/images/leftover.rs::should_leave_the_linked_entry_when_a_process_works_on_it`.
+    async fn discard_entry(&self, digest: &ImageDigest, lock: &Held) {
         let entry = self.cache_dir(digest);
         let linked = std::fs::read_link(&entry)
             .ok()
             .and_then(|target| linked_digest(&entry, &target))
             .filter(|other| other != digest);
-        let _deleted = self.tart.delete(&self.reference(digest)).await;
-        if let Some(other) = linked {
-            let _deleted = self.tart.delete(&self.reference(&other)).await;
+        let tart = self.tart.under(lock);
+        let _deleted = tart.delete(&self.reference(digest)).await;
+        if let Some(other) = linked
+            && let Ok(lock) = self.bases.try_lock(&OpenTarget::Image(other.clone()))
+        {
+            let tart = self.tart.under(&lock);
+            let _deleted = tart.delete(&self.reference(&other)).await;
         }
     }
 
@@ -677,8 +701,9 @@ impl<M: ManifestSource> TartImageStore<M> {
     /// `--random-serial`: the clone's config must stay the image's in every field but the MAC
     /// ([`verify::check_image`]); the job clones get their own serial
     /// (`tart set --random-serial`, arm64 builds only; `provider`).
-    async fn prove(&self, name: &str) -> Result<(), VmError> {
+    async fn prove(&self, name: &str, lock: &Held) -> Result<(), VmError> {
         self.tart
+            .under(lock)
             .set_random_mac(name)
             .await
             .map_err(|err| after_effect(&err))?;
@@ -794,8 +819,11 @@ impl<M: ManifestSource> TartImageStore<M> {
         }
         let layout = verify::layout(&raw).map_err(|_| Failed::at("layout")(VmError::Definite))?;
         let reference = self.reference(digest);
+        let lock = self.take(OpenTarget::Image(digest.clone())).await;
+        let lock = lock.map_err(Failed::at("lock"))?;
         for _ in 0..PULL_TRIES {
             self.tart
+                .under(&lock)
                 .pull(&reference, self.images.deadlines.pull)
                 .await
                 .map_err(|err| Failed::at("tart_pull")(effect_failed(&err)))?;
@@ -819,7 +847,7 @@ impl<M: ManifestSource> TartImageStore<M> {
                     .map(drop)
                     .map_err(|_| Failed::at("record")(VmError::Ambiguous(Ambiguity::ProcessLost)));
             }
-            self.discard_entry(digest).await;
+            self.discard_entry(digest, &lock).await;
         }
         Err(Failed::at("content")(VmError::Definite))
     }
@@ -842,7 +870,9 @@ impl<M: ManifestSource> TartImageStore<M> {
             .clone();
         let name = base.as_str();
         let _held = self.bases.hold(name).await;
-        self.settle(name).await?;
+        let lock = self.take(OpenTarget::Base(base.clone())).await;
+        let lock = lock.map_err(Failed::at("lock"))?;
+        self.settle(name, &lock).await?;
         let record = self.bases.read().map_err(|_| VmError::Definite)?;
         if let Some(entry) = record.bases.get(name) {
             // The twelve digits in the name are only a name: another digest is a collision.
@@ -882,6 +912,8 @@ impl<M: ManifestSource> TartImageStore<M> {
         let layout = verify::layout(&raw).map_err(|_| VmError::Definite)?;
         let flight = self.flight(digest);
         let pulled = flight.lock().await;
+        let image = self.take(OpenTarget::Image(digest.clone())).await;
+        let image = image.map_err(Failed::at("lock"))?;
         if !self.image_current(&record, digest) {
             return Err(VmError::Definite.into());
         }
@@ -947,7 +979,8 @@ impl<M: ManifestSource> TartImageStore<M> {
             .map_err(|_| VmError::Definite)?;
         self.set_state(name, |entry| entry.state = BaseState::Cloning)
             .map_err(|_| VmError::Definite)?;
-        if let Err(err) = self.tart.clone(&self.reference(digest), name).await {
+        let reference = self.reference(digest);
+        if let Err(err) = self.tart.under(&lock).clone(&reference, name).await {
             let failed = effect_failed(&err);
             let absent = matches!(self.local_names().await, Ok(names) if !names.contains(name));
             if failed == VmError::Definite && absent {
@@ -955,8 +988,8 @@ impl<M: ManifestSource> TartImageStore<M> {
             }
             return Err(Failed::at("clone")(failed));
         }
-        drop(pulled);
-        if let Err(err) = self.prove(name).await {
+        drop((image, pulled));
+        if let Err(err) = self.prove(name, &lock).await {
             // Cloned, but not proven ours: preserved and quarantined, never deleted.
             proof::quarantine(&self.bases, name, "clone_unproven");
             return Err(Failed::at("prove")(err));
@@ -967,7 +1000,7 @@ impl<M: ManifestSource> TartImageStore<M> {
         {
             Ok(()) => Ok(()),
             // a complete listing no longer names it: that it is gone was seen
-            Err(failed) => Err(match self.retire(name).await {
+            Err(failed) => Err(match self.retire(name, &lock).await {
                 Ok(()) => Failed {
                     err: VmError::Definite,
                     ..failed
@@ -982,7 +1015,7 @@ impl<M: ManifestSource> TartImageStore<M> {
     ///
     /// # Errors
     /// Where it stopped: nothing showed that the base is gone.
-    async fn retire(&self, name: &str) -> Result<(), NotGone> {
+    async fn retire(&self, name: &str, lock: &Held) -> Result<(), NotGone> {
         let record = self.bases.read().map_err(|_| NotGone::at("record"))?;
         let entry = record.bases.get(name).ok_or(NotGone::at("record"))?;
         let names = self.names().await.map_err(|e| NotGone::call("list", &e))?;
@@ -1005,7 +1038,7 @@ impl<M: ManifestSource> TartImageStore<M> {
             } else {
                 Ok(())
             };
-            let deleted = self.tart.delete(name).await;
+            let deleted = self.tart.under(lock).delete(name).await;
             // whatever those two answered, the listing says whether it is gone
             let names = self
                 .names()
@@ -1033,8 +1066,15 @@ impl<M: ManifestSource> TartImageStore<M> {
     }
 
     /// Recovery by observation of the base `name` from whatever state a crash left it in (ADR
-    /// 0087's crash table); the caller holds the base.
-    async fn settle(&self, name: &str) -> Result<(), Failed> {
+    /// 0087's crash table); the caller holds the base. Whatever came of it, the base waits for it no
+    /// more, and a listing shows it as it is.
+    async fn settle(&self, name: &str, lock: &Held) -> Result<(), Failed> {
+        let settled = self.settle_under(name, lock).await;
+        self.bases.waits(name, false);
+        settled
+    }
+
+    async fn settle_under(&self, name: &str, lock: &Held) -> Result<(), Failed> {
         let record = self.bases.read().map_err(|_| VmError::Definite)?;
         let Some(entry) = record.bases.get(name) else {
             return Ok(());
@@ -1074,7 +1114,7 @@ impl<M: ManifestSource> TartImageStore<M> {
                 }
                 // A crash while it was booted leaves it running: `retire` stops it with
                 // `tart stop` (ADR 0037) before it deletes it.
-                let retired = self.retire(name).await;
+                let retired = self.retire(name, lock).await;
                 retired.map_err(|not_gone| Failed::from(VmError::Definite).left(not_gone))
             }
         }
@@ -1113,10 +1153,38 @@ impl<M: ManifestSource> TartImageStore<M> {
             .bases
             .into_keys()
             .collect();
+        self.settle_each(names).await
+    }
+
+    /// Settles the bases that could not be settled while their lock was taken: composition runs it
+    /// again until none is left, as the process that has it may end without its effect. Pinned by
+    /// `mayfly-composition`'s
+    /// `tests/daemon.rs::should_finish_an_eviction_without_a_restart_when_its_late_delete_was_killed`.
+    pub async fn settle_waiting(&self) {
+        let names = self.bases.waiting().into_iter().collect();
+        let _those_not_settled_are_named = self.settle_each(names).await;
+    }
+
+    /// Whether [`TartImageStore::settle_waiting`] has something to do.
+    #[must_use]
+    pub fn has_waiting(&self) -> bool {
+        !self.bases.waiting().is_empty()
+    }
+
+    async fn settle_each(&self, names: Vec<String>) -> Result<(), VmError> {
         let mut first = Ok(());
         for name in names {
             let _held = self.bases.hold(&name).await;
-            let settled = self.settle(&name).await.map_err(|failed| failed.err);
+            let settled = match BaseName::new(&name) {
+                Ok(base) => match self.take(OpenTarget::Base(base)).await {
+                    Ok(lock) => self.settle(&name, &lock).await.map_err(|failed| failed.err),
+                    Err(err) => {
+                        self.bases.waits(&name, true);
+                        Err(err)
+                    }
+                },
+                Err(_) => Err(VmError::Definite),
+            };
             if first.is_ok() {
                 first = settled;
             }
@@ -1126,6 +1194,10 @@ impl<M: ManifestSource> TartImageStore<M> {
 }
 
 impl<M: ManifestSource> ImageStore for TartImageStore<M> {
+    fn left_open(&self) -> Result<Vec<OpenEffect>, VmError> {
+        self.bases.left_open().map_err(|_| VmError::Definite)
+    }
+
     async fn list(&self) -> Result<ImageListing, VmError> {
         let record = self.bases.read().map_err(|_| VmError::Definite)?;
         let listed: BTreeSet<String> = self
@@ -1241,8 +1313,11 @@ impl<M: ManifestSource> ImageStore for TartImageStore<M> {
     async fn evict(&self, base: &BaseName) -> Result<(), VmError> {
         let name = base.as_str();
         let _held = self.bases.hold(name).await;
+        let lock = self.take(OpenTarget::Base(base.clone())).await?;
         let _admitted = self.bases.admit().await;
-        self.settle(name).await.map_err(|failed| failed.err)?;
+        self.settle(name, &lock)
+            .await
+            .map_err(|failed| failed.err)?;
         let record = self.bases.read().map_err(|_| VmError::Definite)?;
         let names = self.local_names().await?;
         let Some(entry) = record.bases.get(name) else {
@@ -1321,7 +1396,7 @@ impl<M: ManifestSource> ImageStore for TartImageStore<M> {
         if !live.is_empty() || pruned.is_err() {
             return Err(VmError::Definite);
         }
-        if let Err(err) = self.tart.delete(name).await {
+        if let Err(err) = self.tart.under(&lock).delete(name).await {
             if !matches!(err, CallError::Refused { .. }) {
                 return Err(effect_failed(&err));
             }

@@ -36,6 +36,7 @@ pub mod guest;
 pub mod homes;
 pub mod images;
 pub mod inject;
+pub mod locks;
 pub mod oci;
 pub mod parse;
 pub mod process;
@@ -56,6 +57,7 @@ pub use homes::{
 };
 pub use images::{ConfigError, ImageConfig, ImageDeadlines, RunnerPlatform, TartImageStore};
 pub use inject::GuestLauncher;
+pub use locks::{Held, Locks, NotTaken};
 pub use oci::{FetchError, ManifestSource, RegistryManifests, RegistryProblem};
 pub use provider::{ProbeError, TartProvider};
 pub use reads::VmsCheck;

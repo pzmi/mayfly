@@ -317,6 +317,8 @@ struct Pass {
     ticket: Ticket,
     inventory: Inventory,
     left: Vec<LeftVm>,
+    /// Read before `inventory` and `images`.
+    open: Result<Vec<OpenEffect>, VmError>,
     images: Option<ImageListing>,
     probe: Option<Result<mayfly_data_domain::HostProbe, ProbeFailed>>,
 }
@@ -898,13 +900,23 @@ fn store_listing(listing: &ImageListing) -> ImageStoreListing {
 /// resolve an unknown placement from it (DP-08). A session older than 1.5 gets the inventory
 /// alone (`ObservationKind::written_in`). Pinned by
 /// `tests/executor/effects.rs::should_send_the_image_listing_beside_the_inventory_when_a_pass_is_clean`
-/// and `should_send_no_image_listing_when_the_store_cannot_be_listed`.
+/// and `should_send_no_image_listing_when_the_store_cannot_be_listed`. Where the store cannot say
+/// what earlier runs left at work, the inventory is not complete: what it lacks may be on its way
+/// (`should_send_an_incomplete_inventory_when_nobody_knows_what_is_still_open`).
 fn beside(
     observed: ObservationKind,
     listing: Option<&ImageListing>,
     left: Vec<LeftVm>,
-    open: Vec<OpenEffect>,
+    open: Result<Vec<OpenEffect>, VmError>,
 ) -> ObservationKind {
+    let Ok(open) = open else {
+        return match observed {
+            ObservationKind::Inventory { .. } => ObservationKind::InventoryIncomplete {
+                reason: InventoryGap::ListFailed,
+            },
+            other => other,
+        };
+    };
     match observed {
         ObservationKind::Inventory { vms, .. } => ObservationKind::Inventory {
             vms,
@@ -1262,6 +1274,8 @@ impl Core {
             let measures = self.config.sizing.measures_disks();
             run.in_flight.push(Box::pin(async move {
                 let clock = &ports.clock;
+                // before anything is listed: one that ends in between is named, or it shows
+                let open = ports.images.left_open();
                 let inventory = bounded(clock, due, ports.provider.inventory())
                     .await
                     .unwrap_or(Inventory::Incomplete {
@@ -1279,6 +1293,7 @@ impl Core {
                     ticket,
                     inventory,
                     left,
+                    open,
                     images,
                     probe,
                 })
@@ -1561,7 +1576,10 @@ impl Core {
             pass.inventory.observation(),
             pass.images.as_ref(),
             pass.left,
-            queued(&run.queue, &run.measuring),
+            pass.open.map(|mut open| {
+                open.extend(queued(&run.queue, &run.measuring));
+                open
+            }),
         );
         run.unsolicited(observed.clone());
         let (missed, answered): (Vec<Waiter>, Vec<Waiter>) = std::mem::take(&mut run.waiters)

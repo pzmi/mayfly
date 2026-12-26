@@ -1,7 +1,8 @@
 //! The process runner (plan §8.2, D12): one `tart` call as a child process.
 //!
 //! argv only, never a shell; a cleared environment plus exactly what the caller passes
-//! (`ARCH-child-environment`, ADR 0058); `/` as working directory; a null stdin, or the bytes
+//! (`ARCH-child-environment`, ADR 0058); `/` as working directory; a null stdin, an open file with
+//! a lock that lasts as long as the child ([`crate::locks`]), or the bytes
 //! the caller gives written to a pipe and closed (a secret one only from its [`Secret`] and
 //! masked in what is kept of stderr, ADR 0038: a JIT config travels only there); its own process
 //! group, killed whole at the deadline and when the call is dropped, then reaped; stdout kept up
@@ -27,6 +28,8 @@ use rustix::process::{Pid, Signal, kill_process_group};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
+use crate::locks::Held;
+
 /// The most bytes of stderr kept, after redaction.
 pub const STDERR_LIMIT: usize = 4096;
 
@@ -38,6 +41,9 @@ pub const REDACTED: &str = "[redacted]";
 pub enum Stdin<'a> {
     /// `/dev/null`.
     Null,
+    /// The locked file of what the call works on, nothing to read: the lock lasts as long as the
+    /// child ([`crate::locks`]).
+    Lock(&'a Held),
     /// These bytes, then end of file.
     Bytes(&'a [u8]),
     /// This secret's bytes, then end of file; never in argv, the environment or a log, and
@@ -139,16 +145,21 @@ impl Exited {
 
 /// Runs `call` to its end or its deadline.
 pub async fn run(call: Call<'_>) -> Ran {
+    let stdin = match call.stdin {
+        Stdin::Null => Stdio::null(),
+        Stdin::Lock(held) => match held.stdin() {
+            Ok(file) => file,
+            Err(err) => return Ran::SpawnFailed(err.kind()),
+        },
+        Stdin::Bytes(_) | Stdin::Secret(_) | Stdin::Handshake(_) => Stdio::piped(),
+    };
     let mut command = std::process::Command::new(call.program);
     command
         .env_clear()
         .envs(call.environment.iter().map(|(name, value)| (name, value)))
         .args(&call.args)
         .current_dir("/")
-        .stdin(match call.stdin {
-            Stdin::Null => Stdio::null(),
-            Stdin::Bytes(_) | Stdin::Secret(_) | Stdin::Handshake(_) => Stdio::piped(),
-        })
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
@@ -156,8 +167,14 @@ pub async fn run(call: Call<'_>) -> Ran {
     command.kill_on_drop(true);
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(err) => return Ran::SpawnFailed(err.kind()),
+        Err(err) => {
+            ended(call.stdin);
+            return Ran::SpawnFailed(err.kind());
+        }
     };
+    if let Stdin::Lock(held) = call.stdin {
+        held.note(child.id());
+    }
     let mut group = GroupKill::of(&child);
     let outcome = tokio::time::timeout(
         call.deadline,
@@ -168,25 +185,40 @@ pub async fn run(call: Call<'_>) -> Ran {
         Ok(Ok(mut exited)) => {
             // Reaped: its id may be reused from here on, so the group is left alone.
             group.disarm();
+            ended(call.stdin);
             let secret = match call.stdin {
                 Stdin::Secret(secret) | Stdin::Handshake(Handshake { secret, .. }) => {
                     Some(secret.expose().as_str())
                 }
-                Stdin::Null | Stdin::Bytes(_) => None,
+                Stdin::Null | Stdin::Lock(_) | Stdin::Bytes(_) => None,
             };
             exited.stderr = redact_with(exited.stderr.as_bytes(), call.redact, secret);
             Ran::Exited(exited)
         }
         Ok(Err(err)) => {
             group.kill();
-            let _reaped = child.wait().await;
+            reap(&mut child, call.stdin).await;
             Ran::Lost(err.kind())
         }
         Err(_elapsed) => {
             group.kill();
-            let _reaped = child.wait().await;
+            reap(&mut child, call.stdin).await;
             Ran::TimedOut
         }
+    }
+}
+
+/// The child of a call with this stdin has ended, so it has the lock no more.
+fn ended(stdin: Stdin<'_>) {
+    if let Stdin::Lock(held) = stdin {
+        held.ended();
+    }
+}
+
+/// Waits for a killed child. Until it was reaped it may still work, so its lock is not let go of.
+async fn reap(child: &mut Child, stdin: Stdin<'_>) {
+    if child.wait().await.is_ok() {
+        ended(stdin);
     }
 }
 
@@ -274,7 +306,7 @@ async fn close(pipe: &mut ChildStdin) -> io::Result<bool> {
 /// reading it all is [`Fed::Broken`], not an error: its exit and the caller decide.
 async fn feed(pipe: Option<ChildStdin>, input: Stdin<'_>) -> io::Result<Fed> {
     let bytes = match input {
-        Stdin::Null | Stdin::Handshake(_) => return Ok(Fed::Nothing),
+        Stdin::Null | Stdin::Lock(_) | Stdin::Handshake(_) => return Ok(Fed::Nothing),
         Stdin::Bytes(bytes) => bytes,
         Stdin::Secret(secret) => secret.expose().as_bytes(),
     };

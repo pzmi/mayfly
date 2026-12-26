@@ -9,7 +9,7 @@ use mayfly_data::{
     ImageStore, LaunchAnswer, ProbeFailed, ProcessClock as _, RunnerStatus, VmError,
 };
 use mayfly_domain::{Epoch, ImageDigest, Millis, OwnedVmName, ProviderInstanceId};
-use mayfly_protocol::{BaseName, GuestOs, HostFacts, Nonce, SecretHandle};
+use mayfly_protocol::{BaseName, GuestOs, HostFacts, Nonce, OpenEffect, SecretHandle};
 use tokio::sync::{Semaphore, watch};
 
 use crate::clock::FakeClock;
@@ -21,16 +21,35 @@ fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
 /// An image store over a listing; materialised bases run Linux guests. A digest given a size
 /// ([`FakeImageStore::manifest`]) measures to it and is listed with it once pulled, its bases
 /// too; any other digest does not measure.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct FakeImageStore {
     state: Arc<Mutex<(ImageListing, Option<VmError>)>>,
     manifests: Arc<Mutex<BTreeMap<ImageDigest, u64>>>,
     measured: Arc<Mutex<Vec<ImageDigest>>>,
     listing_fails: Arc<Mutex<bool>>,
     held_measure: Arc<Mutex<BTreeMap<ImageDigest, Arc<Semaphore>>>>,
+    open: Arc<Mutex<Result<Vec<OpenEffect>, VmError>>>,
+}
+
+impl Default for FakeImageStore {
+    fn default() -> Self {
+        Self {
+            state: Arc::default(),
+            manifests: Arc::default(),
+            measured: Arc::default(),
+            listing_fails: Arc::default(),
+            held_measure: Arc::default(),
+            open: Arc::new(Mutex::new(Ok(Vec::new()))),
+        }
+    }
 }
 
 impl FakeImageStore {
+    /// What processes of an earlier run work on from now on, or that nobody knows.
+    pub fn leave_open(&self, open: Result<Vec<OpenEffect>, VmError>) {
+        *lock(&self.open) = open;
+    }
+
     /// Every later listing fails (an unreadable registry), every other call as before; or none
     /// does (`false`).
     pub fn fail_listing(&self, fails: bool) {
@@ -107,6 +126,10 @@ impl FakeImageStore {
 }
 
 impl ImageStore for FakeImageStore {
+    fn left_open(&self) -> Result<Vec<OpenEffect>, VmError> {
+        lock(&self.open).clone()
+    }
+
     async fn list(&self) -> Result<ImageListing, VmError> {
         if *lock(&self.listing_fails) {
             return Err(VmError::Definite);

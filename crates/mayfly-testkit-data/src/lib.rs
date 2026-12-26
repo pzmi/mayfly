@@ -36,7 +36,7 @@ pub use guest::{FolderBlindTransport, MemoryGuests, MemorySecrets, UncheckedLock
 pub use host::{FakeGuest, FakeHostProbe, FakeImageStore, GuestScript, MemoryFloor};
 pub use images::{
     BaseEvictingStore, GuessingSizeStore, InPlaceStore, MemoryImages, NameEvictingStore,
-    NoLauncherStore, StickyBaseStore, TagPullStore, TrustingMeasureStore,
+    NeverDoneStore, NoLauncherStore, StickyBaseStore, TagPullStore, TrustingMeasureStore,
 };
 pub use link::{DirectiveFeed, FeedSource, StaticWelcome, Tap, TapSink, directives, observations};
 pub use provider::{FakeVm, FakeVmProvider, Fault, Held, Op};

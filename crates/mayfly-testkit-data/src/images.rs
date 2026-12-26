@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use mayfly_data::{ImageListing, ImageStore, StaleReason, VmError};
 use mayfly_data_domain::MeasuredDisks;
 use mayfly_domain::{ImageDigest, OwnedVmName};
-use mayfly_protocol::{BaseName, GuestOs};
+use mayfly_protocol::{BaseName, GuestOs, OpenBy, OpenEffect, OpenTarget};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -358,6 +358,10 @@ impl MemoryImages {
 }
 
 impl ImageStore for MemoryImages {
+    fn left_open(&self) -> Result<Vec<OpenEffect>, VmError> {
+        Ok(Vec::new())
+    }
+
     async fn list(&self) -> Result<ImageListing, VmError> {
         let world = self.world();
         let bases = world
@@ -487,6 +491,10 @@ impl ImageStore for MemoryImages {
 pub struct TagPullStore(pub MemoryImages);
 
 impl ImageStore for TagPullStore {
+    fn left_open(&self) -> Result<Vec<OpenEffect>, VmError> {
+        self.0.left_open()
+    }
+
     async fn list(&self) -> Result<ImageListing, VmError> {
         self.0.list().await
     }
@@ -520,6 +528,10 @@ impl ImageStore for TagPullStore {
 pub struct BaseEvictingStore(pub MemoryImages);
 
 impl ImageStore for BaseEvictingStore {
+    fn left_open(&self) -> Result<Vec<OpenEffect>, VmError> {
+        self.0.left_open()
+    }
+
     async fn list(&self) -> Result<ImageListing, VmError> {
         self.0.list().await
     }
@@ -551,6 +563,10 @@ impl ImageStore for BaseEvictingStore {
 pub struct StickyBaseStore(pub MemoryImages);
 
 impl ImageStore for StickyBaseStore {
+    fn left_open(&self) -> Result<Vec<OpenEffect>, VmError> {
+        self.0.left_open()
+    }
+
     async fn list(&self) -> Result<ImageListing, VmError> {
         self.0.list().await
     }
@@ -589,6 +605,10 @@ impl ImageStore for StickyBaseStore {
 pub struct NoLauncherStore(pub MemoryImages);
 
 impl ImageStore for NoLauncherStore {
+    fn left_open(&self) -> Result<Vec<OpenEffect>, VmError> {
+        self.0.left_open()
+    }
+
     async fn list(&self) -> Result<ImageListing, VmError> {
         self.0.list().await
     }
@@ -623,6 +643,10 @@ impl ImageStore for NoLauncherStore {
 pub struct InPlaceStore(pub MemoryImages);
 
 impl ImageStore for InPlaceStore {
+    fn left_open(&self) -> Result<Vec<OpenEffect>, VmError> {
+        self.0.left_open()
+    }
+
     async fn list(&self) -> Result<ImageListing, VmError> {
         self.0.list().await
     }
@@ -658,6 +682,10 @@ impl ImageStore for InPlaceStore {
 pub struct NameEvictingStore(pub MemoryImages);
 
 impl ImageStore for NameEvictingStore {
+    fn left_open(&self) -> Result<Vec<OpenEffect>, VmError> {
+        self.0.left_open()
+    }
+
     async fn list(&self) -> Result<ImageListing, VmError> {
         self.0.list().await
     }
@@ -693,6 +721,10 @@ pub struct GuessingSizeStore(pub MemoryImages);
 pub const GUESSED_DISK_BYTES: u64 = 100 << 30;
 
 impl ImageStore for GuessingSizeStore {
+    fn left_open(&self) -> Result<Vec<OpenEffect>, VmError> {
+        self.0.left_open()
+    }
+
     async fn list(&self) -> Result<ImageListing, VmError> {
         self.0.list().await
     }
@@ -726,6 +758,10 @@ impl ImageStore for GuessingSizeStore {
 pub struct TrustingMeasureStore(pub MemoryImages);
 
 impl ImageStore for TrustingMeasureStore {
+    fn left_open(&self) -> Result<Vec<OpenEffect>, VmError> {
+        self.0.left_open()
+    }
+
     async fn list(&self) -> Result<ImageListing, VmError> {
         self.0.list().await
     }
@@ -737,6 +773,45 @@ impl ImageStore for TrustingMeasureStore {
             .get(&reference(digest))
             .map(|(content, _)| disk_bytes(content))
             .ok_or(VmError::Definite)
+    }
+
+    async fn pull(&self, digest: &ImageDigest) -> Result<(), VmError> {
+        self.0.pull(digest).await
+    }
+
+    async fn materialise(
+        &self,
+        digest: &ImageDigest,
+        base: &BaseName,
+        runner_version: &str,
+    ) -> Result<(), VmError> {
+        self.0.materialise(digest, base, runner_version).await
+    }
+
+    async fn evict(&self, base: &BaseName) -> Result<(), VmError> {
+        self.0.evict(base).await
+    }
+}
+
+/// Broken (ver §5): names every image it holds as open, though the pull is over: no outcome of one
+/// would ever be settled.
+#[derive(Debug, Clone)]
+pub struct NeverDoneStore(pub MemoryImages);
+
+impl ImageStore for NeverDoneStore {
+    fn left_open(&self) -> Result<Vec<OpenEffect>, VmError> {
+        let world = self.0.world();
+        let images = world.cache.keys().cloned().map(OpenTarget::Image);
+        let by = OpenBy::Queue;
+        Ok(images.map(|on| OpenEffect { on, by }).collect())
+    }
+
+    async fn list(&self) -> Result<ImageListing, VmError> {
+        self.0.list().await
+    }
+
+    async fn measure(&self, digest: &ImageDigest) -> Result<u64, VmError> {
+        self.0.measure(digest).await
     }
 
     async fn pull(&self, digest: &ImageDigest) -> Result<(), VmError> {

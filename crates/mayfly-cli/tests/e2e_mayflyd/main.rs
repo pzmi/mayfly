@@ -8,7 +8,7 @@
 //! - `scale_set` (E2E-02): demand from the scale set alone: one job, a backlog, cancelled and
 //!   reassigned jobs, declined offers, refused assignments.
 //! - `lost_base` (OPS-01C): a base deleted by hand under a running daemon, and a listing that
-//!   keeps failing across a restart.
+//!   keeps failing across a restart; a base's clone that outlives a killed daemon (CP-26).
 //! - `real_launcher` (IMG-01): one job with mayfly's own launcher in the guest.
 //! - `terminal_stop` (RT-05b): Ctrl-C over an idle runner, a prepared VM and a busy runner.
 //!

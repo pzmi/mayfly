@@ -1960,7 +1960,8 @@ reserved yet): (1) during HW-01, observe two concurrent `tart pull`s of one refe
 (does Tart serialise them, and what do the verifications see); (2) in `mayfly-adapter-tart`, a
 cross-run single flight per digest, and per base, through a `flock` handed to the Tart child as its
 stdin, so a run's pull or materialisation waits for an orphan of a killed run to end; adapter only,
-with no reaping of orphaned processes, so decision 2a stands.
+with no reaping of orphaned processes, so decision 2a stands. (2) is built with CP-26: the new run
+answers `busy` and names the process as open; the residual stays for a process that an older version left.
 
 #### DP-09 Observe a runner's exit: `RunnerExited` from the guest's runner status
 Cites: plan §3.2, §6, §8; dm P11, P12, I14, I21; ADRs 0038, 0082; `formal/lifecycle.qnt`. Found at
@@ -2970,7 +2971,11 @@ nothing is deleted.
 that changes something (`pull`, `clone`, `set`, `delete`) gets, as its stdin, an open file with a lock of its
 image or base; the lock lasts as long as the process. Only those calls: never a `tart run`, whose shim has a
 lock of its own, nor a guest `exec`, which needs its stdin. The lock files are in mayfly's own folder
-(`<state_dir>/images/`), never in the Tart folder, and hold the process id, written once the process runs. A
+(`<state_dir>/images/`), never in the Tart folder, and hold the process id, written once the process runs.
+Each names the Tart folder it is of, and only those of the folder in use count: giving up a folder, or moving
+from it, ends the waiting for what is stuck there. An outcome that was unknown at the move is settled by the
+new folder's listing: a pull or a build as not applied, and made again there, an eviction as done, though the
+base may still be in the old folder (ADR 0087). A
 run that finds one held leaves that entry alone, answers `busy` to a directive for it, and says in the listing
 that it is still open. A process that never ends keeps its base `busy`: `status` and `doctor` say so with the
 process id, or that it is not known, and the listings are asked for at P19's pace as before. A process without
@@ -6767,6 +6772,7 @@ where it is answered ("planned": no part does it yet):
 | CP-17 | what a running `tart exec` prints and exits with when `tart stop` ends its VM: mayfly reads a non-zero exit as a guest that failed its check, and quarantines | planned |
 | CP-26 | that a pull waits for another of the same registry host | planned |
 | CP-26 | that `tart clone` checks the new name again under a lock of the Tart folder: of two clones to one name, one is refused and the other's VM stays as it is | planned |
+| CP-26 | that a `tart` child on macOS keeps the lock given to it as its stdin (`flock` on an inherited descriptor) until it ends, also once `mayflyd` was killed | planned |
 | CP-27 | that a clone that only booted, as a base does, counts against the two macOS guests, and Tart's words then | `macos` |
 
 In detail:

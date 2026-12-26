@@ -11,7 +11,8 @@ the way to `TART_HOME` is followed when trusted; see the amendment below. Amendm
 2026-12-24 (planner, OPS-01C): a Ready base whose VM is gone is built again. Amendment proposed
 2026-12-25 (planner, IMG-01): the registry's client uses no proxy, and `image init` follows one redirect. Amendment proposed
 2026-12-25 (orchestrator, OPS-01C): the registry is one record per Tart home. Amendment proposed
-2026-12-25 (orchestrator, CP-26): a listing names what is still open.
+2026-12-25 (orchestrator, CP-26): a listing names what is still open. Amendment proposed
+2026-12-25 (orchestrator, CP-26): a `tart` call of a killed run keeps a lock of what it works on.
 
 ## Context
 
@@ -336,6 +337,51 @@ with something open as an incomplete one, since read without `open` it would set
 that never ends holds up everything a listing settles there, not only its base. That is accepted, as both
 planes are one binary today and the split into roles is experimental. Naming that process in `status` is
 planned with CP-26's last commit.
+
+## Amended 2026-12-25 (orchestrator, CP-26): a call that outlives its run keeps a lock (proposed)
+
+The orchestrator's choice, not the owner's. A killed `mayflyd` leaves the `tart` call it had started
+running. Recovery by observation, as decided above, read what such a call had not done yet as something
+that will not happen: the control plane then issued the build again beside a clone still at work, and a
+late `tart delete` could take a base that was built again under its name.
+
+Each `tart pull`, `clone`, `set` and `delete` of the image store now gets, as its stdin, an open file with
+an exclusive `flock` of the image or base it works on. The lock belongs to the open file, so it lasts as
+long as the process, whoever started it. The files are in `locks`, beside the registry, not in
+`TART_HOME`. While another run's process has a lock, a pull, a build, an eviction and recovery of that
+image or base do nothing and answer `busy`. A listing names it as open with the process id, and nothing
+it shows of that name settles an outcome. The locks are read before Tart is asked what there is, so a
+process that ends in between is named or its work shows. Locks that cannot be read make the listing
+incomplete; one that cannot be tried is named as open without a process, and holds up that name only.
+
+A lock is of one Tart folder: the folder's id is in the file's name, and only those of the folder in use
+are asked. A base has the same name in every folder, but a process works in the one it was started for. So
+after a move of `tart_home`, or once a folder is given up, a process stuck there holds up nothing: an
+outcome that was unknown when the folder changed is settled by the new folder's listing, which knows nothing
+of the old one. A pull or a build is recorded as not applied and made again in the new folder. **An eviction is
+recorded as done, though its base may still be in the old folder**: once it had begun, the base's record there
+says so and the settling of former folders finishes it, after the process that works on it has ended; an
+eviction that had not begun leaves a ready base there, kept like any other in case the folder is set again.
+Telling a move from a restart is planned with IMG-05. A lock whose folder is not known
+counts for every folder.
+
+Recovery leaves a base alone while its lock is held, and settles it once the process has ended, without
+waiting for a restart. Until then the listing names it as open.
+
+A run lets go of a lock only when the call it gave it to was seen to end. When a call is dropped, its process
+group is killed and the file closed, so a process that left the group keeps the lock.
+
+A guest's `tart exec` needs its stdin, and `tart run` lives as long as its VM under its shim (ADR 0037):
+neither has the lock. The clone and the delete of an attempt's VM do not either; those are settled by
+the VM's own proof.
+
+Limits. A process that never ends keeps its image or base busy for ever: nothing kills it, as it cannot
+be told from another run's work; it is named with its process id. A process started by a version without
+the lock is not seen. A foreign VM made under a base's name while that base is being deleted is deleted
+with it, as Tart deletes by name.
+
+Modelled first in `formal/image_store.qnt` (`diesDuring`, `leftEnds`, `noReadyBaseIsDeleted`,
+`notAppliedOnlyWhenOver`).
 
 ## Upstream Tart proposals (listed, not filed)
 

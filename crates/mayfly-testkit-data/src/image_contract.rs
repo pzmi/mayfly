@@ -17,7 +17,7 @@
 //! the cases that exist to catch them (`TagPullStore`: IC-01, IC-02; `BaseEvictingStore`: IC-10;
 //! `NameEvictingStore`: IC-11, IC-12; `GuessingSizeStore` and
 //! `TrustingMeasureStore`: IC-15; `StickyBaseStore`: IC-16; `NoLauncherStore`: IC-17;
-//! `InPlaceStore`: IC-18; `tests/image_contract.rs`). A world that cannot build what
+//! `InPlaceStore`: IC-18; `NeverDoneStore`: IC-05; `tests/image_contract.rs`). A world that cannot build what
 //! a case needs fails it.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -454,6 +454,11 @@ async fn materialise_base<W: ImageWorld>(w: &mut W) -> Check {
         w.store().materialise(&digest, &base, &w.runner()),
     )
     .await?;
+    eq(
+        "what is still open once the pull and the build are over",
+        &w.store().left_open(),
+        &Ok(Vec::new()),
+    )?;
     eq("installed runners", &w.installs(&base), &vec![w.runner()])?;
     eq(
         "the base (exists, running)",

@@ -27,7 +27,7 @@ use mayfly_domain::{
 };
 use mayfly_protocol::{
     BaseName, DiagnosticsLoss, GuestFacts, GuestOs, GuestRejection, HostFacts, LeftVm, Nonce,
-    OwnershipProof, RunOptions, SecretHandle, UnknownReason,
+    OpenEffect, OwnershipProof, RunOptions, SecretHandle, UnknownReason,
 };
 
 /// Why an effect's outcome is not known.
@@ -190,6 +190,16 @@ pub trait ImageStore: Send + Sync {
     /// # Errors
     /// [`VmError`]: the listing says nothing, and the ledger keeps what it had.
     fn list(&self) -> impl Future<Output = Result<ImageListing, VmError>> + Send;
+
+    /// The images and bases that something of an earlier run is still to be waited for (CP-26): a
+    /// process that works on it, or a base that is settled only after one. Read before a listing begins,
+    /// so what ends meanwhile is named here, or what it did shows in the listing (pinned by
+    /// `tests/executor/effects.rs::should_name_what_was_open_before_the_listing_when_it_ended_during_it`).
+    /// None of this run's own effects: nothing is listed while one runs.
+    ///
+    /// # Errors
+    /// [`VmError`]: nobody knows, so what is listed settles nothing.
+    fn left_open(&self) -> Result<Vec<OpenEffect>, VmError>;
 
     /// The disk `digest` reconstructs to, by its manifest fetched by digest and checked to hash
     /// to it, before any layer is pulled (IC-15): the disk layers' uncompressed sizes summed.

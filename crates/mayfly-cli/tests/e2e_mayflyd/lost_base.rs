@@ -1,6 +1,7 @@
 //! A base that goes under a running daemon (OPS-01C), black-box: recorded lost once a later
-//! listing confirms it, then pulled and materialised again; and a listing that keeps failing,
-//! which `status` and `doctor` name while recovery waits for it.
+//! listing confirms it, then pulled and materialised again; a listing that keeps failing,
+//! which `status` and `doctor` name while recovery waits for it; and a base whose `tart clone` goes
+//! on after its run was killed (CP-26).
 
 use mayfly_fake_github::Flow;
 use mayfly_testkit_shared::poll;
@@ -467,4 +468,59 @@ fn should_build_the_base_again_when_a_quarantined_entry_and_its_vm_are_removed()
     assert_eq!(events.payloads("image_materialised").count(), 2);
     assert_eq!(read()["bases"][&base]["state"], "ready");
     drop(reaped);
+}
+
+/// CP-26: the run is killed in the middle of the base's `tart clone`, which goes on. A listing without
+/// the base says nothing of how it ends, so the next run waits for it and builds nothing beside it.
+#[test]
+fn should_build_the_base_only_after_the_clone_has_ended_when_its_run_was_killed() {
+    // given: a daemon killed while the first clone, the base's, hangs before it did anything
+    let world = World::new(&setup(Flow::Direct, 1, ALLOWED));
+    let faults = world.tart_home().join("faults.toml");
+    let rules = std::fs::read_to_string(&faults).expect("fake-tart's rules");
+    write_faults(
+        &world,
+        &format!(
+            "{rules}\n[[rule]]\nid = \"attempt-clone-hangs\"\ncommand = \"clone\"\ntimes = 1\naction = \"hang\"\n"
+        ),
+    );
+    let reaped = Reaped(&world);
+    let first = world.start();
+    let (mut hung, argv) = HungClone::landed(&world);
+    let base = argv.get(2).cloned().unwrap_or_default();
+    assert!(base.starts_with("mfb-"), "{argv:?}");
+    let _sent = world.await_events(
+        world.budget.waits(),
+        "the build's send recorded, in mayfly events",
+        |events| events.payloads("placement_directive_sent").count() == 2,
+    );
+    first.kill();
+
+    // when: the next run has recovered, which takes a complete listing
+    let second = world.start();
+    let open = world.events();
+    let clones = |world: &World| {
+        let calls = world.invocations().into_iter();
+        let made = calls.filter(|r| r["event"] == "effect" && r["kind"] == "vm_cloned");
+        made.filter(|r| r["vm"] == base.as_str()).count()
+    };
+    let beside = clones(&world);
+    hung.end();
+    let built = world.await_events(
+        world.budget.waits(),
+        "the base built, in mayfly events",
+        |events| events.payloads("image_materialised").count() == 1,
+    );
+
+    // then: the build stayed unknown while the clone was at work, and was made once after it
+    let count = |events: &Events, kind: &str| events.payloads(kind).count();
+    assert_eq!(count(&open, "placement_outcome_unknown"), 1);
+    assert_eq!(count(&open, "placement_directive_not_applied"), 0);
+    assert_eq!(beside, 0);
+    assert_eq!(count(&built, "placement_directive_not_applied"), 1);
+    assert_eq!(count(&built, "placement_failed"), 0);
+    assert_eq!(clones(&world), 1);
+    let stopped = second.terminate();
+    drop(reaped);
+    assert_eq!(stopped.code, Some(0), "SIGTERM is a clean stop");
 }

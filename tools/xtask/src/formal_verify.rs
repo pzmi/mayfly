@@ -175,6 +175,11 @@ pub const BOUNDED: &[Bound] = &[
         steps: 9,
     },
     Bound {
+        file: "image_store.qnt",
+        step: "leftStep",
+        steps: 9,
+    },
+    Bound {
         file: "image_homes.qnt",
         step: "step",
         steps: 12,

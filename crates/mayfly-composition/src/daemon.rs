@@ -1309,7 +1309,15 @@ pub(crate) async fn data_plane(
             open,
         });
     }
-    let (settling, former_found) = former_bases::settle(former_stores).await;
+    let (mut settling, former_found) = former_bases::settle(former_stores).await;
+    if store.has_waiting() {
+        let hosts = images.realm_hosts.clone();
+        let manifests = RegistryManifests::with_realm_hosts(hosts)
+            .map_err(|_| DaemonError::Start("the registry client's TLS setup"))?;
+        let bases = Arc::clone(&bases);
+        let again = TartImageStore::new(tart.clone(), image_config.clone(), bases, manifests);
+        former_bases::settle_left(&mut settling, again.map_err(DaemonError::Images)?);
+    }
     let probe = OsProbe::new(probe_config(config, &tart.tart_home), view);
     let boot_id = probe
         .boot_id()
@@ -1377,7 +1385,7 @@ pub(crate) struct DataPlaneParts {
     pub(crate) floor: HomesFloor,
     pub(crate) boot_id: String,
     pub(crate) folders: TartFolders,
-    /// The tasks settling former folders' bases; dropping it ends them.
+    /// The tasks settling former folders' bases, and those left at work in this one; dropping it ends them.
     pub(crate) settling: JoinSet<()>,
 }
 

@@ -830,20 +830,10 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Startup<'s, J, C, R, N>
     /// held unsent, one already unknown or answered, and one whose send recorded no epoch
     /// (`PlacementDirectiveSent` v1: it waits for its deadline) are left as they are.
     ///
-    /// Residual (review, 2026-12-21; accepted as documented by the owner that day, behaviour
-    /// unchanged): the run that ended
-    /// writes the registry no more, but a `tart pull` or `tart clone` it started may still run,
-    /// since SIGKILL of `mayflyd` does not reach its children (process groups of their own) and
-    /// nothing reaps them. A half-done pull is not listed (only a verified image is, ADR 0087),
-    /// so it is recorded not applied at once and a pull issued again can overlap the orphan;
-    /// before decision B that window opened only at the deadline. Worst case: if Tart does not
-    /// serialise two pulls of one reference, both of the new pull's verifications (`PULL_TRIES`,
-    /// `mayfly-adapter-tart`'s `images.rs`) fail and it answers `Definite`, so the placement is
-    /// `Failed`, which P17 does not request again until a new pin or OPS-06's `image refresh`:
-    /// an availability risk, not a safety one (nothing unverified is listed; ownership is
-    /// untouched). A materialisation is mostly unchanged: an orphaned clone is quarantined as
-    /// `clone_unproven`, as before. The follow-ups (an HW-01 observation, a cross-run single
-    /// flight in the adapter) are proposed on DP-08's card in `doc/tasks.md`.
+    /// A `tart pull` or `tart clone` that the ended run left at work is named as open in this run's
+    /// listing, which then settles nothing of its image or base (CP-26, ADR 0087). One started by a
+    /// version without that lock is not seen: a listing can record its directive as not applied while
+    /// it still works (DP-08's residual, `doc/tasks.md`).
     async fn end_older_sends(&self, epoch: Epoch) -> Result<(), StartupError> {
         for (directive_id, pending) in self.placements.on_host(&self.config.host) {
             let state = self.store.load::<ImagePlacement>(&pending.instance).await?;

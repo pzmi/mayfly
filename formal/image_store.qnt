@@ -42,9 +42,8 @@
  * outcome to materialised only from a listing of a later session than the send, which comes
  * after both the directive's effect and any removal: a session that ends has finished or lost
  * every effect it ran as far as the registry goes (a child that survives a killed data plane
- * cannot write Ready; it can still be running as a Tart process, DP-08's residual: a half-done
- * pull or clone of a killed `mayflyd` is not reaped, and a directive issued again after the new
- * run records it not applied can overlap it), and an
+ * cannot write Ready; a `tart clone` or `tart delete` of a killed `mayflyd` can go on, see `link.left`
+ * below; a half-done pull is not modelled), and an
  * eviction that removed an earlier base was resolved before this directive was issued (the
  * control plane issues nothing while a directive is pending). Neither the base nor a VM under its name listed
  * is `RecordNotApplied`, from any listing; anything else resolves nothing (ADR 0025: no outcome
@@ -75,6 +74,18 @@
  * VM that is not the base under the base's name in the new home hides the loss
  * (`g.nameTaken`), and a quarantined entry, which stays in the registry across the move, refuses
  * the materialisation although the name is free (`answerRefusedQuarantined`).
+ *
+ * A `tart clone` or `tart delete` that a killed run started can go on (CP-26). The run gave it, as its stdin,
+ * an open file with the lock of the base's name, and the lock lasts as long as the process does. `link.left`
+ * is that process: while it lives, nothing is done to the name (the answer is `busy`), a listing names it as
+ * open, and an open name settles nothing. It ends with or without its effect (`leftEnds`). The lock is of the
+ * name in one home, and the process works in the home it was started for. So a move of `tart_home` leaves both
+ * behind (`homeMoved`), and an outcome that was unknown is settled by what the new home shows. A move back to
+ * the first home while the process still runs is not modelled: its lock is found there again. A listing names a
+ * base open a little longer than here, until recovery has looked at it once: it then settles later, never
+ * something else. A `tart set` that goes on is not modelled: it leaves an unproven clone, as the
+ * crash before it does. A foreign VM made under the name of a base that is being deleted, before the delete
+ * ends, is outside the model, like the directory swapped between a check and its effect: Tart deletes by name.
  *
  * The model describes a store with a launcher configured for the image's guest. Without one, as the
  * daemon runs until a release ships the files, a base keeps the launcher its image brought and
@@ -116,6 +127,11 @@ module image_store {
   /// The materialisation was refused and the placement gave up (`Failed`).
   pure val CP_FAILED = "Failed"
 
+  /// The `tart` process of a killed run that goes on under the base's name.
+  pure val NOTHING_LEFT = "NothingLeft"
+  pure val LEFT_CLONE = "LeftClone"
+  pure val LEFT_DELETE = "LeftDelete"
+
   // ---- state --------------------------------------------------------------------------------
 
   /// `launcher`: the record names the launcher that was installed and answered for (ADR 0097).
@@ -129,7 +145,7 @@ module image_store {
   type Ghost = {
     clonedWith: Set[Facts], deletedWith: Set[Facts],
     materialisedWith: Set[Materialisation], issuedWhileUnknown: bool, lostWith: Set[Loss],
-    nameTaken: bool, quarantineRefused: bool,
+    nameTaken: bool, quarantineRefused: bool, notAppliedWhileOpen: bool,
   }
   /// A loss the control plane recorded: whether the listing it rests on comes after what was
   /// lost (a later session, or the answer to its own ask), and whether that listing showed it.
@@ -144,16 +160,19 @@ module image_store {
   /// that pulled it. `recovering`: a run after a move has not completed its recovery.
   /// `asking`, `asks`: the control plane asked for a listing to confirm a base missing, and how
   /// often it asked. `overHeld`: a refresh is issued over the materialised base and held unsent.
+  /// `left`: the process of a killed run that works in this home.
   type Link = {
     session: int, trusted: bool, sent: bool, sentIn: int, issues: int, cached: bool,
     pulledIn: int, recovering: bool, asking: bool, asks: int, overHeld: bool,
+    left: str,
   }
   /// One image listing as the data plane sent it: whether it lists the base (Ready and proven),
   /// whether the inventory beside it lists a VM under the name, whether it lists the image, the
-  /// facts when it was taken, and the asks made before it was taken.
+  /// facts when it was taken, and the asks made before it was taken. `open`: it names a process that still
+  /// works under the name; `running` (ghost): one did.
   type Listing = {
     taken: bool, listed: bool, vmListed: bool, image: bool, at: Facts, session: int, issue: int,
-    asks: int,
+    asks: int, open: bool, running: bool,
   }
 
   var rec: Entry
@@ -197,21 +216,26 @@ module image_store {
     g' = {
       clonedWith: Set(), deletedWith: Set(), materialisedWith: Set(), issuedWhileUnknown: false,
       lostWith: Set(), nameTaken: false, quarantineRefused: false,
+      notAppliedWhileOpen: false,
     },
     cp' = CP_IDLE,
     seen' = {
       taken: false, listed: false, vmListed: false, image: false, at: NO_FACTS, session: 0,
-      issue: 0, asks: 0,
+      issue: 0, asks: 0, open: false, running: false,
     },
     link' = {
       session: 0, trusted: true, sent: false, sentIn: 0, issues: 0, cached: true, pulledIn: 0,
       recovering: false, asking: false, asks: 0, overHeld: false,
+      left: NOTHING_LEFT,
     },
   }
 
   action unchangedClones = all { clones' = clones, intents' = intents }
 
   // ---- the build (images::materialise) ------------------------------------------------------
+
+  /// Nothing of an earlier run works under the name: its lock is free.
+  val isFree = link.left == NOTHING_LEFT
 
   /// A name may be reserved: no entry, and a complete listing shows it absent.
   val canReserve = rec.state == ABSENT and not(vm.exists)
@@ -228,7 +252,7 @@ module image_store {
 
   /// A complete listing shows the name absent: the entry is written `Reserved`.
   action reserve = all {
-    cp' = cp, seen' = seen, link' = link,
+    cp' = cp, seen' = seen, link' = link, isFree,
     canReserve,
     rec' = { state: RESERVED, identity: false, launcher: false },
     vm' = vm, unchangedClones, g' = g,
@@ -236,7 +260,7 @@ module image_store {
 
   /// `Cloning` is written before `tart clone`.
   action beginClone = all {
-    cp' = cp, seen' = seen, link' = link,
+    cp' = cp, seen' = seen, link' = link, isFree,
     rec.state == RESERVED, not(vm.exists),
     rec' = { ...rec, state: CLONING },
     vm' = vm, unchangedClones, g' = g,
@@ -244,7 +268,7 @@ module image_store {
 
   /// `tart clone <reference> <base>`: the VM exists, ours, unproven until its MAC is recorded.
   action cloneEffect = all {
-    cp' = cp, seen' = seen, link' = link,
+    cp' = cp, seen' = seen, link' = link, isFree,
     rec.state == CLONING, not(vm.exists), link.cached,
     vm' = { exists: true, ours: true, running: false, intact: true, launcher: false },
     rec' = rec, unchangedClones, g' = g,
@@ -252,7 +276,7 @@ module image_store {
 
   /// Its own MAC and file identity recorded: `Customizing`.
   action prove = all {
-    cp' = cp, seen' = seen, link' = link,
+    cp' = cp, seen' = seen, link' = link, isFree,
     rec.state == CLONING, vm.exists, vm.ours,
     rec' = { state: CUSTOMIZING, identity: true, launcher: false },
     vm' = vm, unchangedClones, g' = g,
@@ -260,7 +284,7 @@ module image_store {
 
   /// One boot under the shim, after the fresh clone's content was verified.
   action boot = all {
-    cp' = cp, seen' = seen, link' = link,
+    cp' = cp, seen' = seen, link' = link, isFree,
     rec.state == CUSTOMIZING, identityHolds, not(vm.running), vm.intact,
     vm' = { ...vm, running: true },
     rec' = rec, unchangedClones, g' = g,
@@ -270,7 +294,7 @@ module image_store {
   /// the one that was sent (ADR 0097 decision 1). Nothing is recorded yet: a crash after this step
   /// leaves a `Customizing` base, which is retired like any other.
   action installLauncher = all {
-    cp' = cp, seen' = seen, link' = link,
+    cp' = cp, seen' = seen, link' = link, isFree,
     rec.state == CUSTOMIZING, vm.running, vm.ours, not(vm.launcher),
     vm' = { ...vm, launcher: true },
     rec' = rec, unchangedClones, g' = g,
@@ -279,7 +303,7 @@ module image_store {
   /// The runner installed by that launcher and checked, then `tart stop`, then `Verifying` written
   /// with the launcher's digest.
   action installAndStop = all {
-    cp' = cp, seen' = seen, link' = link,
+    cp' = cp, seen' = seen, link' = link, isFree,
     rec.state == CUSTOMIZING, vm.running, vm.launcher,
     vm' = { ...vm, running: false },
     rec' = { ...rec, state: VERIFYING, launcher: true },
@@ -288,7 +312,7 @@ module image_store {
 
   /// Stopped, identity checked, the final fingerprint taken: `Ready`.
   action markReady = all {
-    cp' = cp, seen' = seen, link' = link,
+    cp' = cp, seen' = seen, link' = link, isFree,
     rec.state == VERIFYING, identityHolds, not(vm.running),
     rec' = { ...rec, state: READY },
     vm' = { ...vm, intact: true },
@@ -333,7 +357,7 @@ module image_store {
   /// The first half of an eviction: `Retiring` is written (absent clones pruned); the delete is
   /// [`retire`], a separate step, so a crash between them is a state the model reaches.
   action evict = all {
-    cp' = cp, seen' = seen, link' = link,
+    cp' = cp, seen' = seen, link' = link, isFree,
     canEvict,
     rec' = { ...rec, state: RETIRING },
     vm' = vm, clones' = clones, intents' = intents.intersect(clones), g' = g,
@@ -343,7 +367,7 @@ module image_store {
 
   /// `Reserved` or `Cloning` with a VM under the name: unproven, preserved, quarantined.
   action recoverUnproven = all {
-    cp' = cp, seen' = seen, link' = link,
+    cp' = cp, seen' = seen, link' = link, isFree,
     rec.state.in(Set(RESERVED, CLONING)), vm.exists,
     rec' = { ...rec, state: QUARANTINED },
     vm' = vm, unchangedClones, g' = g,
@@ -351,7 +375,7 @@ module image_store {
 
   /// `Cloning` and the name absent on a complete listing: retry from `Reserved`.
   action recoverRetry = all {
-    cp' = cp, seen' = seen, link' = link,
+    cp' = cp, seen' = seen, link' = link, isFree,
     rec.state == CLONING, not(vm.exists),
     rec' = { ...rec, state: RESERVED },
     vm' = vm, unchangedClones, g' = g,
@@ -360,7 +384,7 @@ module image_store {
   /// `Customizing`, `Verifying` or `Retiring`, proven and still running (a crash while it was
   /// booted): stopped with `tart stop` first.
   action recoverStop = all {
-    cp' = cp, seen' = seen, link' = link,
+    cp' = cp, seen' = seen, link' = link, isFree,
     rec.state.in(Set(CUSTOMIZING, VERIFYING, RETIRING)), identityHolds, vm.running,
     vm' = { ...vm, running: false },
     rec' = rec, unchangedClones, g' = g,
@@ -371,7 +395,7 @@ module image_store {
   /// still listed (the same guard as eviction; by construction a base not Ready has none, and
   /// the implementation checks it all the same).
   action retire = all {
-    cp' = cp, seen' = seen, link' = link,
+    cp' = cp, seen' = seen, link' = link, isFree,
     rec.state.in(Set(CUSTOMIZING, VERIFYING, RETIRING)), identityHolds, not(vm.running),
     intents.intersect(clones) == Set(),
     g' = { ...g, deletedWith: g.deletedWith.union(Set(facts)) },
@@ -384,7 +408,7 @@ module image_store {
   /// Clones made from it stay VMs, but are no dependents of any base rebuilt under the name
   /// (a new `base_id`), so they leave this base's books with it.
   action recoverAbsent = all {
-    cp' = cp, seen' = seen, link' = link,
+    cp' = cp, seen' = seen, link' = link, isFree,
     rec.state.in(Set(CUSTOMIZING, VERIFYING, RETIRING, READY)), not(vm.exists),
     rec' = { state: ABSENT, identity: false, launcher: false },
     vm' = vm, clones' = Set(), intents' = Set(), g' = g,
@@ -392,7 +416,7 @@ module image_store {
 
   /// A recorded base whose identity no longer holds: quarantined, never deleted.
   action recoverChanged = all {
-    cp' = cp, seen' = seen, link' = link,
+    cp' = cp, seen' = seen, link' = link, isFree,
     rec.state.in(Set(CUSTOMIZING, VERIFYING, RETIRING, READY)), vm.exists, not(identityHolds),
     rec' = { ...rec, state: QUARANTINED },
     vm' = vm, unchangedClones, g' = g,
@@ -400,7 +424,7 @@ module image_store {
 
   /// A Ready base whose fingerprint changed: quarantined at the next clone attempt.
   action quarantineTampered = all {
-    cp' = cp, seen' = seen, link' = link,
+    cp' = cp, seen' = seen, link' = link, isFree,
     rec.state == READY, identityHolds, not(integrityHolds),
     rec' = { ...rec, state: QUARANTINED },
     vm' = vm, unchangedClones, g' = g,
@@ -415,7 +439,7 @@ module image_store {
     vm' = NO_VM,
     link' = {
       ...link, session: link.session + 1, trusted: true, cached: false, recovering: true,
-      asking: false,
+      asking: false, left: NOTHING_LEFT,
     },
     cp' = if (cp == CP_IN_FLIGHT and link.sent) CP_UNKNOWN else cp,
     rec' = rec, unchangedClones, g' = g, seen' = seen,
@@ -435,7 +459,7 @@ module image_store {
 
   /// The materialised base is shown missing.
   val missingBase = seen.taken and cp == CP_MATERIALISED
-    and not(seen.listed) and not(seen.vmListed)
+    and not(seen.listed) and not(seen.vmListed) and not(seen.open)
 
   /// The placement stands on a pulled image with no directive on the way, one held unsent
   /// included, and a later session's listing omits the image.
@@ -484,7 +508,7 @@ module image_store {
   action completeRecovery = all {
     link.recovering, link.trusted,
     seen.taken, seen.session == link.session,
-    cp != CP_UNKNOWN or seen.listed or seen.vmListed,
+    cp != CP_UNKNOWN or seen.listed or seen.vmListed or seen.open,
     not(lossDue),
     link' = { ...link, recovering: false },
     cp' = cp, g' = g, seen' = seen, unchangedStore,
@@ -527,7 +551,7 @@ module image_store {
 
   /// A foreign VM appears under the base's name.
   action foreignCreate = all {
-    cp' = cp, seen' = seen, link' = link,
+    cp' = cp, seen' = seen, link' = link, link.left != LEFT_DELETE,
     not(vm.exists),
     vm' = { exists: true, ours: false, running: false, intact: false, launcher: false },
     rec' = rec, unchangedClones, g' = { ...g, nameTaken: true },
@@ -535,7 +559,7 @@ module image_store {
 
   /// The base's VM is deleted and a look-alike made in its place (another file identity).
   action replace = all {
-    cp' = cp, seen' = seen, link' = link,
+    cp' = cp, seen' = seen, link' = link, link.left != LEFT_DELETE,
     vm.exists, vm.ours, not(vm.running),
     vm' = { exists: true, ours: false, running: false, intact: false, launcher: false },
     rec' = rec, unchangedClones, g' = { ...g, nameTaken: true },
@@ -579,6 +603,8 @@ module image_store {
     session: link.session,
     issue: link.issues,
     asks: link.asks,
+    open: not(isFree),
+    running: not(isFree),
   }
 
   action unchangedStore = all {
@@ -623,7 +649,7 @@ module image_store {
   }
 
   /// The run ends and a new trusted one opens its session: the old session's writes to the
-  /// registry ended with it (an orphaned Tart process may still run: DP-08's residual), and the
+  /// registry ended with it (a `tart` process that goes on is `diesDuring`), and the
   /// run epoch rises. A directive the old run sent and
   /// left in flight is `Unknown` at once (DP-08's decision B, as CP-04D's adoption does for an
   /// attempt's directive): its answer cannot come. One held unsent stays in flight for `send`.
@@ -667,7 +693,7 @@ module image_store {
 
   /// The inbox resolves an unknown outcome from the last listing: the base listed Ready by a
   /// session later than the send, it was materialised; neither it nor a VM under its name
-  /// listed, it was not applied; otherwise the outcome stays unknown.
+  /// listed, and no process at work under it, it was not applied; otherwise the outcome stays unknown.
   action resolve = all {
     cp == CP_UNKNOWN, seen.taken,
     if (seen.listed and seen.session > link.sentIn) all {
@@ -679,15 +705,46 @@ module image_store {
         })),
       },
     } else all {
-      not(seen.vmListed),
+      not(seen.vmListed), not(seen.open),
       cp' = CP_NOT_APPLIED,
-      g' = g,
+      g' = { ...g, notAppliedWhileOpen: g.notAppliedWhileOpen or seen.running },
     },
     seen' = seen, link' = { ...link, asking: false }, unchangedStore,
   }
 
+  // ---- a tart process that outlives its run (CP-26) ------------------------------------------
+
+  /// The run is killed in the middle of the `tart clone` or the `tart delete` of the base, a new trusted run
+  /// opens its session (as in `newRun`), and the process goes on.
+  action diesDuring(work: str): bool = all {
+    isFree,
+    if (work == LEFT_CLONE) rec.state == CLONING and not(vm.exists) and link.cached
+      else rec.state == RETIRING and identityHolds and not(vm.running)
+        and intents.intersect(clones) == Set(),
+    link' = {
+      ...link, session: link.session + 1, trusted: true, asking: false, left: work,
+    },
+    cp' = if (cp == CP_IN_FLIGHT and link.sent) CP_UNKNOWN else cp,
+    g' = g, seen' = seen, unchangedStore,
+  }
+
+  /// The process ends, with its effect (`works`) or without. A clone gives way to whatever has the name
+  /// (Tart never replaces a VM); a delete takes whatever has it.
+  action leftEnds(works: bool): bool = all {
+    not(isFree),
+    works implies (if (link.left == LEFT_CLONE) not(vm.exists) and link.cached else vm.exists),
+    vm' = if (not(works)) vm else if (link.left == LEFT_DELETE) NO_VM
+      else { exists: true, ours: true, running: false, intact: true, launcher: false },
+    g' = if (works and link.left == LEFT_DELETE)
+        { ...g, deletedWith: g.deletedWith.union(Set(facts)) } else g,
+    link' = { ...link, left: NOTHING_LEFT },
+    rec' = rec, unchangedClones, cp' = cp, seen' = seen,
+  }
+
   action step = {
     nondet j = JOBS.oneOf()
+    nondet work = Set(LEFT_CLONE, LEFT_DELETE).oneOf()
+    nondet works = Set(true, false).oneOf()
     any {
       reserve, beginClone, cloneEffect, prove, boot, installLauncher, installAndStop,
       markReady,
@@ -699,6 +756,7 @@ module image_store {
       issue, issueHeld, send, answerLost, answer, observe, resolve, newRun, newSafeRun,
       cpEvicted, homeMoved, handDelete, recordBaseLost, askListing, pull, completeRecovery,
       issueRefreshHeld, sendRefresh, answerRefused, answerRefusedQuarantined,
+      diesDuring(work), leftEnds(works),
     }
   }
 
@@ -732,6 +790,30 @@ module image_store {
     answerRefused, answerRefusedQuarantined,
   }
 
+  /// The build of a free name in one step, as `toReady` leaves it.
+  action builds = all {
+    isFree, canReserve, link.cached, buildsUnlocked,
+  }
+  action buildsUnlocked = all {
+    rec' = { state: READY, identity: true, launcher: true },
+    vm' = { exists: true, ours: true, running: false, intact: true, launcher: true },
+    unchangedClones, cp' = cp, link' = link, g' = g, seen' = seen,
+  }
+
+  /// A base and the process of a killed run: what can happen around it, with the build in one step. A base
+  /// deleted late and built again takes more steps from `init` than a bounded check of `step` reaches.
+  action leftStep = {
+    nondet work = Set(LEFT_CLONE, LEFT_DELETE).oneOf()
+    nondet works = Set(true, false).oneOf()
+    any {
+      prepareMaterialised, builds, reserve, beginClone, evict, retire,
+      recoverUnproven, recoverRetry, recoverAbsent, recoverChanged,
+      foreignCreate, handDelete, homeMoved,
+      issue, answerLost, answer, observe, resolve, newRun, cpEvicted, recordBaseLost, askListing, pull,
+      completeRecovery, diesDuring(work), leftEnds(works),
+    }
+  }
+
   /// Whether the manager may issue the materialisation now.
   val canIssue = cp.in(Set(CP_IDLE, CP_NOT_APPLIED)) and not(link.recovering)
 
@@ -749,6 +831,13 @@ module image_store {
   /// base: every deletion of the base.
   val deleteAllowedOnlyWhenOwnedStoppedFree =
     g.deletedWith.forall(f => f.owned and f.stopped and f.noDeps and not(f.quarantined))
+
+  /// A base is deleted only while its entry says so: never one that is Ready, as a late `tart delete` would
+  /// do to a base built again under the name (CP-26).
+  val noReadyBaseIsDeleted = g.deletedWith.forall(f => not(f.ready))
+
+  /// An outcome is recorded as not applied only from a listing taken when no process worked under the name.
+  val notAppliedOnlyWhenOver = not(g.notAppliedWhileOpen)
 
   /// Every clone that exists was recorded first (as an intent or a reference).
   val clonesRecorded = clones.subseteq(intents)
@@ -784,6 +873,8 @@ module image_store {
     cloneAllowedOnlyWhenOwnedReadyIntact,
     clonedOnlyWithItsLauncher,
     deleteAllowedOnlyWhenOwnedStoppedFree,
+    noReadyBaseIsDeleted,
+    notAppliedOnlyWhenOver,
     clonesRecorded,
     materialisedOnlyFromReady,
     noDirectiveWhileUnknown,
@@ -944,6 +1035,49 @@ module image_store {
       .expect(cp == CP_NOT_APPLIED)
       .then(issue).then(toReady).then(answer)
       .expect(cp == CP_MATERIALISED and allInvariants)
+  }
+
+  // The run is killed during `tart clone` and Tart goes on: the new run lists the name as open, does nothing
+  // to it and settles nothing, until the clone has ended. Then the clone is there, unproven, and is
+  // quarantined.
+  run aCloneThatGoesOnIsWaitedForTest = {
+    init.then(issue).then(reserve).then(beginClone).then(diesDuring(LEFT_CLONE)).then(observe)
+      .expect(and { cp == CP_UNKNOWN, seen.open, not(seen.vmListed) })
+      .then(all { not(isFree), leftEnds(true) }).then(recoverUnproven)
+      .expect(and { rec.state == QUARANTINED, vm.exists, allInvariants })
+      .then(resolve.fail())
+  }
+
+  // The same with a clone that ends without a VM: the next listing settles it and the base is built.
+  run aCloneThatGoesOnAndFailsIsNotAppliedTest = {
+    init.then(issue).then(reserve).then(beginClone).then(diesDuring(LEFT_CLONE)).then(leftEnds(false))
+      .then(observe).then(resolve).expect(cp == CP_NOT_APPLIED)
+      .then(recoverRetry).then(issue).then(beginClone).then(cloneEffect)
+      .expect(rec.state == CLONING and allInvariants)
+  }
+
+  // An open name is neither recovered nor built over.
+  run nothingTouchesAnOpenNameTest = {
+    init.then(reserve).then(beginClone).then(diesDuring(LEFT_CLONE)).then(recoverRetry.fail())
+  }
+
+  // The run is killed during the `tart delete` of an eviction: the name waits, and once the delete is done
+  // the base is built again and stays.
+  run aDeleteThatGoesOnIsWaitedForTest = {
+    init.then(prepareMaterialised).then(evict).then(diesDuring(LEFT_DELETE))
+      .expect(and { not(isFree), vm.exists })
+      .then(leftEnds(true)).then(recoverAbsent).then(builds)
+      .expect(and { rec.state == READY, vm.exists, isFree, allInvariants })
+  }
+
+  // `tart_home` moves while the process goes on: it works in the home it was started for, so it holds up nothing
+  // in the new one. The outcome is settled as not applied there, and the base is built again.
+  run aMoveLeavesTheLockBehindTest = {
+    init.then(issue).then(reserve).then(beginClone).then(diesDuring(LEFT_CLONE)).then(homeMoved)
+      .then(observe).expect(isFree and not(seen.open)).then(resolve).expect(cp == CP_NOT_APPLIED)
+      .then(recordBaseLost).then(completeRecovery).then(pull).then(issue)
+      .then(recoverRetry).then(beginClone).then(cloneEffect)
+      .expect(and { rec.state == CLONING, vm.ours, allInvariants })
   }
 
   // DP-08's decision B (owner, 2026-12-21): a materialisation sent when the run ended, whose
@@ -1237,6 +1371,30 @@ module image_store {
     link.recovering,
     link' = { ...link, recovering: false },
     cp' = cp, g' = g, seen' = seen, unchangedStore,
+  }
+
+  /// A listing that names no process at work, as before CP-26.
+  action observeWithoutLocks = all {
+    seen' = { ...listingNow, open: false },
+    cp' = cp, g' = g, link' = link, unchangedStore,
+  }
+
+  /// A delete, an absence and a build that do not wait for the lock.
+  action retireUnlocked = all {
+    rec.state == RETIRING, identityHolds,
+    g' = { ...g, deletedWith: g.deletedWith.union(Set(facts)) },
+    vm' = NO_VM, rec' = { state: ABSENT, identity: false, launcher: false },
+    unchangedClones, cp' = cp, link' = link, seen' = seen,
+  }
+
+  run aListingWithoutLocksIsFlaggedTest = {
+    init.then(issue).then(reserve).then(beginClone).then(diesDuring(LEFT_CLONE))
+      .then(observeWithoutLocks).then(resolve).expect(not(notAppliedOnlyWhenOver))
+  }
+
+  run aBuildBesideALateDeleteIsFlaggedTest = {
+    init.then(prepareMaterialised).then(evict).then(diesDuring(LEFT_DELETE)).then(retireUnlocked)
+      .then(buildsUnlocked).then(leftEnds(true)).expect(not(noReadyBaseIsDeleted))
   }
 
   run unconfirmedLossIsFlaggedTest = {

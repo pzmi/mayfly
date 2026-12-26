@@ -85,6 +85,11 @@ handed to the Tart child as its stdin (adapter only, no reaping of orphaned proc
 again, so the residual above, a `Failed` placement left until a new pin or an operator's command,
 would end by itself. Until CP-31 lands it stands as written.
 
+*Note 2026-12-25 (orchestrator, proposed, not accepted):* CP-26 builds the second follow-up, the lock on the
+Tart child's stdin (ADR 0087): while such a process runs, the new run issues nothing beside it in that
+Tart folder, and finishes afterwards what it left. The residual
+stays for a process that a version without the lock left behind.
+
 *Note 2026-12-25 (orchestrator, proposed, not accepted):* how decision 5 reads for a launch (CP-17).
 No inventory shows whether a launch that nobody answered started a runner. Of the observations
 decision 5 names, GitHub's runner state is the one that settles what matters: once GitHub answers

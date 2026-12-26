@@ -4,6 +4,9 @@
 //! (`formal/image_homes.qnt`'s `settleAside`). A `Ready` base is kept: the folder may be set
 //! again. A quarantined base counts as settled, as mayfly never deletes it, and `status`
 //! names it.
+//!
+//! And the bases of the folder in use that a `tart` process of a killed run still worked on when
+//! this one began (CP-26): the start-up recovery left them alone, so they are settled once it has ended.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -17,6 +20,9 @@ use mayfly_adapter_tart::{
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout_at};
+
+/// How often a base in use elsewhere is looked at again. A look tries a lock and starts nothing.
+const LEFT_AGAIN: Duration = Duration::from_secs(5);
 
 /// Makes the image store over a former folder; `None` while it cannot be made.
 pub(crate) type OpenStore = Box<dyn Fn() -> Option<TartImageStore> + Send + Sync>;
@@ -139,6 +145,18 @@ pub(crate) async fn settle(former: Vec<FormerBases>) -> (JoinSet<()>, Former) {
         let _tried = timeout_at(until, done).await;
     }
     (tasks, found)
+}
+
+/// Settles the bases `store` has waiting for a process of an earlier run, in a task of `tasks`, until
+/// none waits. Until then they are listed as open. Pinned by
+/// `tests/daemon.rs::should_finish_an_eviction_without_a_restart_when_its_late_delete_was_killed`.
+pub(crate) fn settle_left(tasks: &mut JoinSet<()>, store: TartImageStore) {
+    tasks.spawn(async move {
+        while store.has_waiting() {
+            sleep(LEFT_AGAIN).await;
+            store.settle_waiting().await;
+        }
+    });
 }
 
 /// `former_bases_not_settled` is logged when a folder starts to fail, not at every try.

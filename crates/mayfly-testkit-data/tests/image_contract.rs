@@ -5,14 +5,14 @@ use std::collections::BTreeSet;
 use std::future::pending;
 use std::time::Duration;
 
-use mayfly_data::{BaseName, ImageListing, ImageStore, VmError};
+use mayfly_data::{BaseName, ImageListing, ImageStore, OpenEffect, VmError};
 use mayfly_domain::ImageDigest;
 use mayfly_testkit_data::image_contract::{
     ImageCase, MemoryWorld, check_case, check_image_store_contract,
 };
 use mayfly_testkit_data::{
-    BaseEvictingStore, GuessingSizeStore, InPlaceStore, NameEvictingStore, NoLauncherStore,
-    StickyBaseStore, TagPullStore, TrustingMeasureStore,
+    BaseEvictingStore, GuessingSizeStore, InPlaceStore, NameEvictingStore, NeverDoneStore,
+    NoLauncherStore, StickyBaseStore, TagPullStore, TrustingMeasureStore,
 };
 
 #[test]
@@ -158,10 +158,30 @@ fn should_fail_the_upgrade_case_when_a_store_rebuilds_a_stale_base_in_place() {
     );
 }
 
+#[test]
+fn should_fail_the_build_case_when_a_store_names_what_is_over_as_open() {
+    // given
+    let make = || MemoryWorld::wrapped(NeverDoneStore);
+
+    // when
+    let report = check_image_store_contract(&make);
+
+    // then
+    assert_eq!(
+        report.failed_cases(),
+        BTreeSet::from([ImageCase::MaterialiseBase]),
+        "{report}"
+    );
+}
+
 /// Never answers.
 struct SilentStore;
 
 impl ImageStore for SilentStore {
+    fn left_open(&self) -> Result<Vec<OpenEffect>, VmError> {
+        Ok(Vec::new())
+    }
+
     async fn list(&self) -> Result<ImageListing, VmError> {
         pending().await
     }

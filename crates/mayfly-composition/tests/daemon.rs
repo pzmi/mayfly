@@ -1511,6 +1511,89 @@ fn should_settle_a_former_folders_base_when_the_tart_home_changed_while_it_was_r
     assert_eq!(record["bases"], serde_json::json!({}));
 }
 
+/// CP-26: a `tart delete` that a killed run left at work, killed by the test itself or when dropped.
+struct LateDelete(Child);
+
+impl LateDelete {
+    fn of(world: &World, base: &str) -> Self {
+        let locks = world.state().join("images/locks");
+        std::fs::create_dir_all(&locks).expect("the locks' folder");
+        set_mode(&locks, 0o700);
+        let id = home_id_of(&world.tart_home());
+        let lock = std::fs::File::create(locks.join(format!("{id}.base-{base}.lock")));
+        let lock = lock.expect("the lock file");
+        lock.try_lock().expect("a free lock");
+        std::fs::write(
+            world.tart_home().join("faults.toml"),
+            "[[rule]]\nid = \"late\"\ncommand = \"delete\"\ntimes = 1\naction = \"hang\"\n",
+        )
+        .expect("the fault");
+        let child = cleared(sibling("tart"))
+            .env("TART_HOME", world.tart_home())
+            .args(["delete", base])
+            .stdin(lock)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        let late = Self(child.expect("the fake tart"));
+        mayfly_testkit_shared::poll::wait_until(BOUND, "the late delete", || {
+            world.commands().iter().any(|command| command == "delete")
+        });
+        late
+    }
+}
+
+impl Drop for LateDelete {
+    fn drop(&mut self) {
+        let _killed = self.0.kill();
+        let _reaped = self.0.wait();
+    }
+}
+
+#[test]
+fn should_finish_an_eviction_without_a_restart_when_its_late_delete_was_killed() {
+    // given: a run killed while it retired a base, whose `tart delete` goes on
+    let world = World::new(true);
+    served_until_noted(&world, installed_at(&world, world.tart_home()));
+    record_a_base(&world, &world.tart_home(), "retiring");
+    let late = LateDelete::of(&world, "mfb-x");
+    let recorded = || {
+        let record = std::fs::read_to_string(world.state().join("images/bases.json"));
+        let record: Value =
+            serde_json::from_str(&record.expect("a registry")).expect("the registry reads");
+        record["bases"]["mfb-x"].is_object()
+    };
+    let shutdown = Shutdown::new();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // when: the next run is ready, and the late delete then dies without its effect
+    let (ran, while_at_work) = std::thread::scope(|scope| {
+        let watching = scope.spawn(|| {
+            let _stop = StopOnDrop(&shutdown);
+            mayfly_testkit_shared::poll::wait_until(BOUND, "the daemon's ready report", || {
+                rx.try_recv().is_ok()
+            });
+            let while_at_work = recorded();
+            drop(late);
+            mayfly_testkit_shared::poll::wait_until(BOUND, "the base settled", || !recorded());
+            while_at_work
+        });
+        let ran = in_process_installed(
+            &world,
+            Some(installed_at(&world, world.tart_home())),
+            &Seams::default(),
+            &shutdown,
+            async {},
+            tx,
+        );
+        (ran, watching.join())
+    });
+
+    // then
+    assert!(ran.is_ok(), "{ran:?}");
+    assert!(while_at_work.expect("the watcher"), "left alone");
+}
+
 #[test]
 fn should_say_a_base_is_being_settled_when_the_former_folder_has_no_id() {
     // given: a base being retired recorded in the first folder, the service installed for

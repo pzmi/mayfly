@@ -26,7 +26,8 @@
 //! **One writer.** [`BaseRecords::update`] serialises writes; [`BaseRecords::admit`] serialises
 //! clone admission against eviction, so an eviction never reads the references while a clone is
 //! being added; [`BaseRecords::hold`] keeps one materialisation per base. Lock order: hold, then
-//! admit. Pinned by `tests::should_read_back_the_record_when_it_was_written`,
+//! admit; the lock that outlives this process ([`crate::locks`]) is taken after hold, a base's before
+//! its image's. Pinned by `tests::should_read_back_the_record_when_it_was_written`,
 //! `tests::should_refuse_a_record_when_it_does_not_parse_or_has_another_version` and the fault
 //! cases of `tests/tart/images.rs`.
 
@@ -38,10 +39,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use mayfly_data::{BaseName, OpenBy, OpenEffect, OpenTarget};
 use mayfly_domain::ImageDigest;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
+use crate::locks::{Held, Locks, NotTaken};
 use crate::oci::matches;
 use crate::proof::vm_dir;
 use crate::verify::{FileStamp, Fingerprint, Identity, MANIFEST_LIMIT, identity};
@@ -374,7 +377,7 @@ impl Record {
 }
 
 /// Whether `id` is a home id: 32 hex digits, and so safe in a file name.
-fn home_id(id: &str) -> bool {
+pub(crate) fn home_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -419,6 +422,11 @@ pub struct BaseRecords {
     switch: Mutex<Option<(Option<String>, PathBuf)>>,
     admission: Arc<AsyncMutex<()>>,
     held: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+    locks: Arc<Locks>,
+    /// The home this record was set aside for; `None` for the working record, which names its own.
+    of_home: Option<String>,
+    /// The bases that could not be settled because their lock was not free.
+    waiting: Mutex<BTreeSet<String>>,
     /// Set once another folder has this record's home id (`Homes::new`).
     keep_clone_disks: AtomicBool,
 }
@@ -442,11 +450,14 @@ impl BaseRecords {
     #[must_use]
     pub fn open(path: PathBuf) -> Self {
         Self {
-            path,
             write: Mutex::new(()),
             switch: Mutex::new(None),
             admission: Arc::default(),
             held: Mutex::new(BTreeMap::new()),
+            locks: Arc::new(Locks::in_dir(path.with_file_name("locks"))),
+            of_home: None,
+            waiting: Mutex::default(),
+            path,
             keep_clone_disks: AtomicBool::new(false),
         }
     }
@@ -473,6 +484,65 @@ impl BaseRecords {
     #[must_use]
     pub fn dir(&self) -> &Path {
         self.path.parent().unwrap_or_else(|| Path::new("/"))
+    }
+
+    /// The home this record is of; `None` when that is not known.
+    fn home(&self) -> Option<String> {
+        let named = || self.read().ok().and_then(|record| record.home);
+        self.of_home.clone().or_else(named)
+    }
+
+    /// Takes the lock of `on` in this record's home ([`Locks::take`]).
+    ///
+    /// # Errors
+    /// [`NotTaken`]: nothing may be done to `on`.
+    pub async fn lock(&self, on: &OpenTarget) -> Result<Held, NotTaken> {
+        self.locks.take(self.home().as_deref(), on).await
+    }
+
+    /// Takes the lock of `on` when it is free now ([`Locks::try_take`]).
+    ///
+    /// # Errors
+    /// [`NotTaken`]: nothing may be done to `on`.
+    pub fn try_lock(&self, on: &OpenTarget) -> Result<Held, NotTaken> {
+        self.locks.try_take(self.home().as_deref(), on)
+    }
+
+    /// What is still to be done to the images and bases of this home: what processes of an earlier
+    /// run work on, and the bases that wait to be settled after one. Pinned by
+    /// `tests/tart/images/leftover.rs::should_name_a_base_until_it_was_settled_when_its_process_has_ended`.
+    ///
+    /// # Errors
+    /// The locks do not read.
+    pub fn left_open(&self) -> std::io::Result<Vec<OpenEffect>> {
+        // first the bases that wait: one that is settled in between then shows as it is
+        let waiting = self.waiting();
+        let mut left = self.locks.left(self.home().as_deref())?;
+        for name in waiting {
+            let on = BaseName::new(&name).map(OpenTarget::Base);
+            let Ok(on) = on.map_err(drop) else { continue };
+            if left.iter().all(|effect| effect.on != on) {
+                let by = OpenBy::Queue;
+                left.push(OpenEffect { on, by });
+            }
+        }
+        Ok(left)
+    }
+
+    /// The bases whose settling waits for their lock.
+    #[must_use]
+    pub fn waiting(&self) -> BTreeSet<String> {
+        lock(&self.waiting).clone()
+    }
+
+    /// Whether `base` waits to be settled, from now on.
+    pub(crate) fn waits(&self, base: &str, waits: bool) {
+        let mut waiting = lock(&self.waiting);
+        if waits {
+            waiting.insert(base.to_owned());
+        } else {
+            waiting.remove(base);
+        }
     }
 
     /// Waits until no other effect holds `base`, then holds it until the guard drops.
@@ -599,7 +669,12 @@ impl BaseRecords {
     /// over that home reads its clones' disks from. `None` for an id no file can be named for.
     #[must_use]
     pub fn of_home(&self, id: &str) -> Option<Self> {
-        self.aside(id).ok().map(Self::open)
+        let path = self.aside(id).ok()?;
+        Some(Self {
+            locks: Arc::clone(&self.locks),
+            of_home: Some(id.to_owned()),
+            ..Self::open(path)
+        })
     }
 
     /// The record set aside for the home `id`.

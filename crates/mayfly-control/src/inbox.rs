@@ -70,8 +70,8 @@
 //!     directive made before it was removed. A listing of a later session comes after both the
 //!     effect and any such removal: the session that sent the directive ended, and with it
 //!     every registry write it could make (a child that survives a killed data plane may still
-//!     run as a Tart process, DP-08's residual, but cannot write the registry's Ready or a
-//!     verified image), and an eviction that removed an earlier
+//!     run as a Tart process, but cannot write the registry's Ready or a verified image, and the
+//!     listing names it as open, CP-26), and an eviction that removed an earlier
 //!     base was resolved before this directive was issued (one directive per placement, none
 //!     while one is pending). A directive sent before DP-08 recorded no epoch and is never
 //!     resolved positively from a listing. A pull whose image a listing of any session omits

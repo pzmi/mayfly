@@ -109,9 +109,9 @@ pub struct Pending {
     /// The run epoch of the session that carried it, once sent (`PlacementDirectiveSent` v2);
     /// `None` before, or when a version-1 event did not record it. A listing of a later epoch
     /// was taken after that session ended, so after every write the directive could have made to
-    /// the image store's registry (a Tart process the killed run started may still be running,
-    /// DP-08's residual, but cannot write the registry), and after any removal resolved before
-    /// the directive was issued (DP-08).
+    /// the image store's registry (a Tart process the killed run started may still be running, but
+    /// cannot write the registry, and the listing names it as open, CP-26), and after any removal
+    /// resolved before the directive was issued (DP-08).
     pub sent_epoch: Option<Epoch>,
     /// In flight or unknown.
     pub outcome: PendingOutcome,

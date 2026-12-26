@@ -63,9 +63,10 @@ impl DomainEvent for PlacementDirectiveIssued {
 /// runs. A directive held unsent never times out (ADR 0025). Version 2 records the run epoch of
 /// the session whose frame carried it (DP-08). Only a listing of a later session may show the
 /// directive completed: that session ended, and so did every registry write it could make (a
-/// child that survives a killed data plane, which may still be running as a Tart process,
-/// DP-08's residual, cannot write the registry's Ready or a verified image), and an eviction that removed an earlier base was resolved before this directive was
-/// issued, so such a listing comes after both.
+/// child that survives a killed data plane, which may still be running as a Tart process, cannot
+/// write the registry's Ready or a verified image, and the listing names it as open, CP-26), and an
+/// eviction that removed an earlier base was resolved before this directive was issued, so such a
+/// listing comes after both.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct PlacementDirectiveSent {

@@ -38,6 +38,7 @@ use crate::support::{Fake, LinkedDir, PATIENT, config};
 
 mod hangs;
 mod inject;
+mod leftover;
 #[cfg(target_os = "linux")]
 pub mod real;
 mod witness;
@@ -154,6 +155,23 @@ pub struct ImageTartWorld {
 impl ImageTartWorld {
     pub fn new() -> Self {
         Self::pinned(both_platforms())
+    }
+
+    /// Two images: the store is served A's manifest for A's digest, Tart is then served B's; Tart names
+    /// its entry by B's hash and links A's digest to it (`VMStorageOCI.pull`).
+    fn swapped_images(&self) -> (ImageDigest, ImageDigest) {
+        let a = self.publish_image(b"honest", GuestOs::Macos, Damage::None, None);
+        let b = self.publish_image(b"swapped", GuestOs::Macos, Damage::None, None);
+        let at_a = encoded(&format!("{REPOSITORY}@{a}"));
+        let honest = self.fake.home().join("honest");
+        std::fs::create_dir_all(&honest).expect("honest");
+        std::fs::copy(self.registry().join(&at_a), honest.join(&at_a)).expect("keep A");
+        std::fs::copy(
+            self.registry().join(encoded(&format!("{REPOSITORY}@{b}"))),
+            self.registry().join(&at_a),
+        )
+        .expect("serve B at A");
+        (a, b)
     }
 
     /// A world whose store pins [`RUNNER`] for `pins` only.
@@ -1649,20 +1667,9 @@ fn should_stop_delete_and_rebuild_when_a_crash_left_the_base_booted() {
 
 #[test]
 fn should_delete_both_entries_when_tart_links_the_digest_to_another_manifest() {
-    // given: the store is served A's manifest for A's digest, Tart is then served B's; Tart
-    // names its entry by B's hash and links A's digest to it (`VMStorageOCI.pull`)
+    // given
     let world = ImageTartWorld::new();
-    let a = world.publish_image(b"honest", GuestOs::Macos, Damage::None, None);
-    let b = world.publish_image(b"swapped", GuestOs::Macos, Damage::None, None);
-    let at_a = encoded(&format!("{REPOSITORY}@{a}"));
-    let honest = world.fake.home().join("honest");
-    std::fs::create_dir_all(&honest).expect("honest");
-    std::fs::copy(world.registry().join(&at_a), honest.join(&at_a)).expect("keep A");
-    std::fs::copy(
-        world.registry().join(encoded(&format!("{REPOSITORY}@{b}"))),
-        world.registry().join(&at_a),
-    )
-    .expect("serve B at A");
+    let (a, b) = world.swapped_images();
     let runtime = ImageTartWorld::runtime();
 
     // when
