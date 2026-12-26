@@ -1455,11 +1455,15 @@ module recovery {
       backup' = backup,
       homeFloor' = homeFloor, oldFloor' = oldFloor,
       // the data plane writes the name into the record of the folder it clones into before it
-      // asks `tart`, whatever was noted at the issue (`crates/mayfly-adapter-tart/src/provider.rs`)
-      places' = if (not(clones) or rule == "unnoting") places
-                else if (old.back) { ...places, basesHere: true,
-                                     notedOld: places.notedOld.union(Set(f.name)) }
-                else { ...places, basesHere: true, notedHere: places.notedHere.union(Set(f.name)) },
+      // asks `tart`, whatever was noted at the issue (`crates/mayfly-adapter-tart/src/provider.rs`);
+      // the control "unnoting" does not. Each set is filtered over `ATTEMPTS`: an `if` between
+      // whole records here made Apalache about ten times slower on two of the invariants
+      places' = { ...places,
+                  basesHere: places.basesHere or (clones and rule != "unnoting"),
+                  notedOld: ATTEMPTS.filter(n => places.notedOld.contains(n)
+                              or (clones and rule != "unnoting" and old.back and n == f.name)),
+                  notedHere: ATTEMPTS.filter(n => places.notedHere.contains(n)
+                              or (clones and rule != "unnoting" and not(old.back) and n == f.name)) },
       world' = world2,
       net' = if (keep) net else net.exclude(Set(f)),
       daemon' = daemon,
