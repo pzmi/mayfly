@@ -672,6 +672,72 @@ fn leftovers_args(packages: &[String]) -> Vec<String> {
     args
 }
 
+/// What a test says of a program it starts and does not find beside itself, before the
+/// `-p <package>` of each package to build.
+const NOT_BUILT: &str = "is not built";
+
+/// The packages that `source` says are to be built for the programs it starts: every `-p <package>` in
+/// a string with [`NOT_BUILT`].
+fn programs_named(source: &str) -> BTreeSet<String> {
+    let mut named = BTreeSet::new();
+    for (at, _) in source.match_indices(NOT_BUILT) {
+        let message = source[at..].split('"').next().unwrap_or_default();
+        let mut words = message.split_whitespace();
+        while words.any(|word| word == "-p") {
+            let package = words.next().unwrap_or_default().trim_end_matches('`');
+            named.insert(package.to_owned());
+        }
+    }
+    named
+}
+
+/// Refuses `packages` when the tests of one start a program of another that is not among them:
+/// `cargo llvm-cov` builds only the named ones, and each of those tests would fail for want of it.
+/// Pinned by `tests::should_name_the_whole_command_when_a_program_the_tests_start_is_left_out`.
+fn with_their_programs(root: &Path, packages: &[String]) -> Result<(), String> {
+    let mut wanted = BTreeSet::new();
+    for package in packages {
+        for place in ["crates", "tools"] {
+            for part in ["src", "tests"] {
+                let dir = root.join(place).join(package).join(part);
+                if dir.is_dir() {
+                    wanted.extend(programs_in(&dir)?);
+                }
+            }
+        }
+    }
+    let missing: Vec<&str> = wanted
+        .iter()
+        .filter(|program| !packages.contains(program))
+        .map(String::as_str)
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "these tests start programs of packages that were not named, which would not be built: run \
+         `cargo xtask coverage --leftovers {} {}`",
+        packages.join(" "),
+        missing.join(" ")
+    ))
+}
+
+/// [`programs_named`] of every Rust file under `dir`.
+fn programs_in(dir: &Path) -> Result<BTreeSet<String>, String> {
+    let unread = |e: std::io::Error| format!("cannot read {}: {e}", dir.display());
+    let mut named = BTreeSet::new();
+    for entry in std::fs::read_dir(dir).map_err(unread)? {
+        let path = entry.map_err(unread)?.path();
+        if path.is_dir() {
+            named.extend(programs_in(&path)?);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            let source = std::fs::read_to_string(&path).map_err(unread)?;
+            named.extend(programs_named(&source));
+        }
+    }
+    Ok(named)
+}
+
 /// `cargo xtask coverage --leftovers <package>`: the instrumented tests of `packages` only, which fails
 /// when they leave a file in the tree, as the `coverage` stage would at the end of the gate. It judges
 /// no floor. Pinned by
@@ -679,7 +745,8 @@ fn leftovers_args(packages: &[String]) -> Vec<String> {
 /// `tests::should_fail_and_name_the_files_when_a_run_leaves_some_in_the_tree`.
 pub fn leftovers(packages: &[String]) -> i32 {
     let root = repo::root();
-    let result = tools::require("cargo-nextest")
+    let result = with_their_programs(&root, packages)
+        .and_then(|()| tools::require("cargo-nextest"))
         .and_then(|_| tools::require("cargo-llvm-cov"))
         .and_then(|_| {
             leaving_no_files(&root, || {
@@ -710,6 +777,26 @@ mod tests {
         // then
         let wanted = "--no-report --package mayfly-cli --package mayfly-fake-tart";
         assert_eq!(args.join(" "), wanted);
+    }
+
+    #[test]
+    fn should_name_the_whole_command_when_a_program_the_tests_start_is_left_out() {
+        // given: the tests of the Tart adapter, which start the fake `tart`, the shim and the launcher
+        let packages = ["mayfly-adapter-tart", "mayfly-cli"].map(str::to_owned);
+        let all = [
+            &packages[..],
+            &["mayfly-fake-tart", "mayfly-launcher"].map(str::to_owned),
+        ]
+        .concat();
+
+        // when
+        let refused = with_their_programs(&repo::root(), &packages);
+        let whole = with_their_programs(&repo::root(), &all);
+
+        // then
+        let command = format!("`cargo xtask coverage --leftovers {}`", all.join(" "));
+        assert!(refused.is_err_and(|why| why.contains(&command)));
+        assert_eq!(whole, Ok(()));
     }
 
     const LCOV: &str = "\

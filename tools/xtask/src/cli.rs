@@ -105,7 +105,9 @@ pub enum Command {
         changed_since: Option<String>,
         /// Only run the instrumented tests of these packages, and fail when they leave a file in the
         /// tree: a test that starts an instrumented program without `LLVM_PROFILE_FILE`. Name the
-        /// packages whose programs the tests start too. It judges no floor.
+        /// packages whose programs the tests start too; it says which are missing. For the Tart
+        /// adapter: `mayfly-adapter-tart mayfly-cli mayfly-fake-tart mayfly-launcher`. It judges no
+        /// floor.
         #[arg(long, value_name = "PACKAGE", num_args = 1.., conflicts_with = "changed_since")]
         leftovers: Vec<String>,
     },
