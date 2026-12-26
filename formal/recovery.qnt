@@ -47,18 +47,24 @@
  * A delete of a listed VM needs no absence: it acts on the VM a listed home shows, by
  * its proof, also while the other home cannot be read, and on no name two listed homes show. A
  * clone, which makes something, waits for every home. The operator can abandon a home gone for good
- * (`abandonHome`, `install --replace --leave-vms`, while the daemon is down): the next recovery
- * records each attempt whose VM no remaining home lists as lost by abandonment, never as
- * deleted, and before the inventory is read as absence. An old home that holds no VM and is no
- * longer listed (drained) is this model's current home alone.
+ * (`abandonHome`, `install --replace --leave-vms`, while the daemon is down). The command freezes
+ * the names given up (`places.givenUp`): those the old home's base record names
+ * (`places.notedOld`: a clone's name is recorded before the clone, every complete listing notes
+ * the names it shows, and no record drops one while its VM may be there) and no VM of the current
+ * home carries on disk. A VM moved by hand that no listing showed is in no record: the limit. Recovery records each live attempt whose name is in that list and that no home shows as
+ * lost by abandonment, never as deleted, before the inventory is read as absence; nothing else is
+ * ever given up, and the rule runs at every start, so a restore to before those records them
+ * again. There is no journal flag. An old home that holds no VM and is no longer listed (drained)
+ * is this model's current home alone.
  *
- * A VM given up so is never deleted by mayfly. The places history, outside the journal, keeps
- * that the home was abandoned: the data plane never acts on a VM it finds in that home, also
- * when the home is listed again (`tart_home` set back); a settled record's listed VM is only
- * reported; after a rolled-back journal a safe-mode plan proposes quarantine for a live record's
- * listed VM; and a delete removes only the listing home's copy. That the abandonment was recorded
- * is the journal's own fact (`Journal.abandonRecorded`), so a restore to before it records it
- * again. Every record of this model is older than the abandonment; a later one is not bound by it.
+ * A VM given up is never deleted by mayfly. The history, outside the journal, keeps the list: the
+ * abandoned home, listed again (`tart_home` set back), is used, and its listing leaves the given-up
+ * names out, so no effect reaches them there; a given-up name shown all the same (moved there by
+ * hand) is quarantined for a live record and reported for a settled one, never deleted. A record
+ * an abandonment ended remembers it, since the list is lost with the history. A delete removes
+ * only the listing home's copy. A data plane too old to carry the list never yields a complete
+ * inventory while names are given up (`carries`). Two folders lost at once are not modelled (one
+ * old home): the second is unread and the inventory incomplete, pinned at the service level.
  *
  * The limit: a copy moved by hand out of the abandoned home into a listed one has the name and
  * instance id of a VM mayfly still manages, cannot be told apart from it, and is spared only while
@@ -191,6 +197,9 @@ module recovery {
     seen: int,
     // cleanup suspended for inspection
     hold: bool,
+    // ended by an abandonment (`attempt_abandoned`): its VM is never deleted as leaked, also
+    // once the list in the places history is lost
+    gaveUp: bool,
   }
 
   type Journal = {
@@ -206,10 +215,6 @@ module recovery {
     verifies: bool,
     // GitHub messages recorded (the listener's inbox)
     msgs: Set[int],
-    // a completed recovery recorded the abandonment of the old home
-    abandonRecorded: bool,
-    // safe mode was entered with the journal below the epoch floor, among its recorded reasons
-    rolledBack: bool,
   }
 
   /// A VM as the inventory lists it. A stopped VM stands for both rows of plan §10's "stopped"
@@ -225,7 +230,10 @@ module recovery {
   /// base record, and nothing says where the folder is: it is `unlisted` (the listing is
   /// incomplete, nothing there is read, no route and no floor) until `tart_home` is set back
   /// to it.
-  type OldHome = { unlisted: bool, abandoned: bool, back: bool, forgotten: bool, pathLost: bool }
+  type OldHome = { unlisted: bool, abandoned: bool, back: bool, forgotten: bool, pathLost: bool,
+                   lifted: bool,
+                   // the folder whose names were given up is the one in use
+                   frozenHere: bool }
 
   type Frame = { epoch: int, name: int, kind: str, proof: int }
 
@@ -238,7 +246,12 @@ module recovery {
   /// `hasId`: the current home has its `mayfly-home-id`, which a base record can name.
   /// `idElsewhere`, `heldElsewhere`: `hasId` and `held` of the other home.
   type Places = { mark: int, notedFloor: int, held: bool, basesHere: bool, basesElsewhere: bool,
-                  known: bool, hasId: bool, idElsewhere: bool, heldElsewhere: bool }
+                  known: bool, hasId: bool, idElsewhere: bool, heldElsewhere: bool,
+                  // the attempts whose VM name the current home's base record holds, and the
+                  // other home's (both outside the journal)
+                  notedHere: Set[int], notedOld: Set[int],
+                  // the names given up with the old home, frozen by `abandonHome`
+                  givenUp: Set[int] }
 
   type Run = {
     phase: str,
@@ -323,10 +336,25 @@ module recovery {
     actedOutsideListingHome: bool,
     // a VM was made without every remaining home read, or under a name one of them showed
     newWorkWithoutEveryHome: bool,
-    // a record was given up with no abandonment pending or with its VM listed, or one under a
-    // pending abandonment ended other than lost by it, or a VM only in the abandoned home was
-    // deleted
+    // a record with a given-up name whose VM no home shows ended other than lost by abandonment,
+    // one was given up with its VM listed, or a VM only in the abandoned home was deleted
     abandonedMisrecorded: bool,
+    // a record was given up whose name the list does not hold
+    givenUpWithoutEvidence: bool,
+    // every name `abandonHome` ever listed
+    frozen: Set[int],
+    // a listing without the list was taken as complete while names were given up
+    absenceBelowTheList: bool,
+    // a record read as absent while its VM was in the abandoned home and in no listed one
+    absentWhileAbandoned: bool,
+    // names an operator copied into two homes: a leftover copy is no VM of its record
+    copies: Set[int],
+    // names a human hand has put a VM under, until a complete listing shows that VM alone where
+    // it is. Every action of a hand goes through `byHand` or unions its names here itself
+    handled: Set[int],
+    // the data plane acted on a VM that lies only in a forgotten folder, or a listing showed
+    // one. Said where it happens (`touches`): a listing made before a hand moved the VM stays
+    touchedForgotten: bool,
     // a clone was issued before recovery completed
     cloneBeforeComplete: bool,
     // admission opened on an inventory without an image listing
@@ -360,7 +388,7 @@ module recovery {
   var gh: Gh
   var old: OldHome
   /// The world's facts behind `givenUpNeverDeleted`, which no guard reads. A decision to
-  /// `abandon` fills `spared` with the name whose VM exists, and `complete` fills `left` with the
+  /// `abandon` (and `setBack`, for a given-up VM in the folder) fills `spared` with the name whose VM exists, and `complete` fills `left` with the
   /// names the abandoned home then holds (copies of listed VMs); only the environment empties
   /// them, by removing that VM, or for `left` by moving the copy into a listed home. So the guard
   /// that decides is also what marks a VM as given up: a decision that gives up too early is
@@ -375,18 +403,27 @@ module recovery {
                      twin: false }
   pure val EMPTY_INV = NAMES.mapBy(_ => NO_VM)
 
-  pure val ONE_HOME: OldHome = { unlisted: false, abandoned: false, back: false, forgotten: false, pathLost: false }
+  pure val ONE_HOME: OldHome = { unlisted: false, abandoned: false, back: false, forgotten: false, pathLost: false, lifted: false, frozenHere: false }
 
   pure def inCurrentHome(vm: Vm): bool = vm.exists and (not(vm.old) or vm.twin)
+
+  /// The home in use lists it: a given-up name is not listed in the folder it was given up with,
+  /// also once that folder is in use.
+  pure def currentShows(h: OldHome, vm: Vm, gone: bool): bool =
+    inCurrentHome(vm) and not(gone and h.frozenHere)
   pure def inOldHome(vm: Vm): bool = vm.exists and (vm.old or vm.twin)
 
+  /// Whether the abandoned home, or a home that is not abandoned, is looked into for a name:
+  /// `gone` says the name is in the given-up list.
+  pure def looksInOld(h: OldHome, gone: bool): bool = not(gone) and (not(h.abandoned) or h.back)
+
   /// Whether a listing of the remaining homes shows the VM.
-  pure def listedIn(h: OldHome, vm: Vm): bool =
-    inCurrentHome(vm) or (inOldHome(vm) and (not(h.abandoned) or h.back))
+  pure def listedIn(h: OldHome, vm: Vm, gone: bool): bool =
+    currentShows(h, vm, gone) or (inOldHome(vm) and looksInOld(h, gone))
 
   /// Whether mayfly's listing shows it: `listedIn`, less a home it has forgotten.
-  pure def seenIn(h: OldHome, vm: Vm): bool =
-    inCurrentHome(vm) or (not(h.forgotten) and listedIn(h, vm))
+  pure def seenIn(h: OldHome, vm: Vm, gone: bool): bool =
+    currentShows(h, vm, gone) or (not(h.forgotten) and listedIn(h, vm, gone))
 
   /// The record of the folder `tart_home` leaves: listed when the history names it (`known`),
   /// by its id alone when only a base record does (`named`), else forgotten.
@@ -402,29 +439,35 @@ module recovery {
     else if (holds) { ...h, unlisted: false, forgotten: true }
     else h
 
+  /// The VM lies in a forgotten folder and in no other.
+  def onlyForgotten(vm: Vm): bool = old.forgotten and vm.exists and vm.old and not(vm.twin)
+
+  /// Whether an act on `names`, over the VMs `w`, reaches one that lies only in a forgotten
+  /// folder. Every act of mayfly's on a VM says it here, as it happens: a listing that shows it
+  /// (an adoption rests on a listing), and the data plane's effects, which all go through
+  /// `dpExecuteRouted`: a delete, and a clone under its name. This model has no stop or launch,
+  /// and a clone's source is a base, which it does not place in a folder.
+  def touches(w: int -> Vm, names: Set[int]): bool = names.exists(n => onlyForgotten(w.get(n)))
+
   /// Two homes list the name: a copy an operator made, never acted on.
-  pure def duplicated(h: OldHome, vm: Vm): bool =
-    inCurrentHome(vm) and inOldHome(vm) and (not(h.abandoned) or h.back) and not(h.forgotten)
+  pure def duplicated(h: OldHome, vm: Vm, gone: bool): bool =
+    inCurrentHome(vm) and inOldHome(vm) and looksInOld(h, gone) and not(h.forgotten)
 
   /// Whether a home that can be read shows the VM now.
-  pure def shownNow(h: OldHome, vm: Vm): bool =
-    inCurrentHome(vm) or (not(h.unlisted) and seenIn(h, vm))
+  pure def shownNow(h: OldHome, vm: Vm, gone: bool): bool =
+    currentShows(h, vm, gone) or (not(h.unlisted) and seenIn(h, vm, gone))
 
   /// Two homes that can be read show the name.
-  pure def shownTwice(h: OldHome, vm: Vm): bool = duplicated(h, vm) and not(h.unlisted)
+  pure def shownTwice(h: OldHome, vm: Vm, gone: bool): bool =
+    duplicated(h, vm, gone) and not(h.unlisted)
 
   /// A home the listing must cover cannot be read.
   pure def homeUnlisted(h: OldHome): bool =
     h.unlisted and (not(h.abandoned) or h.back) and not(h.forgotten)
 
-  /// The operator abandoned the old home and the journal does not yet say a completed recovery
-  /// recorded it.
-  pure def abandonPending(h: OldHome, journal: Journal): bool =
-    h.abandoned and not(journal.abandonRecorded)
-
   /// Whether a listing of every remaining home can be complete over `w`.
-  pure def listable(h: OldHome, w: int -> Vm): bool =
-    not(homeUnlisted(h)) and NAMES.forall(n => not(duplicated(h, w.get(n))))
+  pure def listable(h: OldHome, given: Set[int], w: int -> Vm): bool =
+    not(homeUnlisted(h)) and NAMES.forall(n => not(duplicated(h, w.get(n), given.contains(n))))
 
   pure def terminal(phase: str): bool = Set(DELETED, LOST).contains(phase)
 
@@ -505,25 +548,24 @@ module recovery {
     else if (r.instance != NONE and vm.instance == r.instance) ADOPT
     else QUARANTINE
 
-  /// `classify` once a home was abandoned.
+  /// `classify` for a name in the given-up list (`gone`), or a record an abandonment ended.
   ///
-  /// A VM that is listed: a settled record's is reported, never deleted as leaked, and after a
-  /// rolled-back journal a live record's is proposed for quarantine, because that journal may
-  /// know a VM that was given up, or a copy left in the abandoned home, as its own. Otherwise
-  /// safe mode adopts: `Lost` is final, so only a restore makes a given-up record live again.
+  /// A VM that is listed all the same (a given-up name is never shown in the abandoned home, so it
+  /// was moved or copied into another by hand): a settled record's is reported, never deleted as
+  /// leaked, and a live record's is always quarantined, never adopted and later deleted.
   ///
-  /// A VM that is not listed, while the abandonment is pending: not read as absence (no retry,
-  /// no confirmed delete, no vanished VM) but recorded lost by the abandonment, a quarantined
-  /// record included. A reservation has no VM yet and goes on; a settled record is left alone.
-  pure def abandoning(h: OldHome, pending: bool, rolledBack: bool, d: str, r: Record, vm: Vm): str =
+  /// A VM that is not listed: not read as absence (no retry, no confirmed delete, no vanished VM)
+  /// but recorded lost by the abandonment, a quarantined record included. A reservation has no VM
+  /// yet and goes on; a settled record is left alone.
+  pure def abandoning(gone: bool, d: str, r: Record, vm: Vm): str =
     if (d == WAIT) d
     else if (vm.exists)
-      if (h.abandoned and d == DELETE_LEAKED) REPORT
-      else if (h.abandoned and rolledBack and not(terminal(r.phase)) and r.phase != QUARANTINED
+      if ((gone or r.gaveUp) and d == DELETE_LEAKED) REPORT
+      else if (gone and not(terminal(r.phase)) and r.phase != QUARANTINED
                and r.phase != UNRECORDED) QUARANTINE
       else d
-    else if (pending and not(terminal(r.phase)) and r.phase != RESERVED
-             and r.phase != UNRECORDED) ABANDON
+    else if (gone and not(terminal(r.phase)) and r.phase != RESERVED and r.phase != UNRECORDED)
+      ABANDON
     else d
 
   pure def destructive(d: str): bool = Set(RETRY, RETIRE, PRESUME_LEAKED, DELETE_LEAKED).contains(d)
@@ -535,15 +577,15 @@ module recovery {
   /// recovery never retires, deletes, adopts or releases it (I28, ADR 0025). Its release on a
   /// complete inventory without the VM belongs to the attempt's own reading of that inventory
   /// (`lifecycle.qnt`'s `inventoryAbsent`: a recorded VM vanished, DEC-07), not to recovery.
-  pure def notKept(r: Record, d: str, vm: Vm, pending: bool): bool =
+  pure def notKept(r: Record, d: str, vm: Vm, gone: bool): bool =
     r.phase == QUARANTINED and not(Set(KEEP, WAIT).contains(d))
-      and not(d == ABANDON and pending and not(vm.exists))
+      and not(d == ABANDON and gone and not(vm.exists))
 
-  /// An abandonment read wrongly by a decision: a record given up with none pending or with its
-  /// VM listed, or an unlisted one under a pending abandonment read as anything else.
-  pure def misread(pending: bool, d: str, r: Record, vm: Vm): bool = or {
-    d == ABANDON and (not(pending) or vm.exists),
-    pending and not(vm.exists) and r.phase != RESERVED
+  /// An abandonment read wrongly by a decision: a record given up with its VM listed, or a
+  /// given-up one that is not listed read as anything else.
+  pure def misread(gone: bool, d: str, r: Record, vm: Vm): bool = or {
+    d == ABANDON and vm.exists,
+    gone and not(vm.exists) and r.phase != RESERVED
       and Set(RETRY, CONFIRM_DELETED, MARK_LOST).contains(d),
   }
 
@@ -572,7 +614,8 @@ module recovery {
     else if (d == RETRY) { ...cleared, phase: CLONING, epoch: e }
     else if (d == RETIRE or d == PRESUME_LEAKED) { ...cleared, phase: RETIRING, epoch: e }
     else if (d == CONFIRM_DELETED) { ...cleared, phase: DELETED }
-    else if (d == MARK_LOST or d == ABANDON) { ...cleared, phase: LOST }
+    else if (d == MARK_LOST) { ...cleared, phase: LOST }
+    else if (d == ABANDON) { ...cleared, phase: LOST, gaveUp: true }
     else if (d == DELETE_LEAKED) { ...cleared, phase: DELETING, epoch: e }
     else if (d == SUSPEND) { ...cleared, hold: true, epoch: e }
     // QUARANTINE
@@ -607,6 +650,39 @@ module recovery {
           and not(Set("observation", "abandonment", "fault").contains(kind))),
   }
 
+  /// `commitWorld` by a listing that notes, in each home's base record, the names it shows there.
+  action commitNoting(kind: str, j2: Journal, daemon2: Run, ghost: Ghost, w2: int -> Vm,
+                      places2: Places): bool = all {
+    j' = j2,
+    daemon' = daemon2,
+    backup' = backup,
+    homeFloor' = homeFloor, places' = places2, oldFloor' = oldFloor,
+    world' = w2,
+    net' = net,
+    dp' = dp,
+    plan' = plan,
+    gh' = gh,
+    old' = old,
+    spared' = spared,
+    left' = left,
+    g' = ghostAfter(ghost, kind, j, j2),
+  }
+
+  /// What a complete listing of `w` notes: every name it shows, by the home it shows it in. A
+  /// name noted in the old folder is written, durably and before the listing counts as complete,
+  /// into the record that carries that folder's id and path, which then names the folder when
+  /// `places.json` is lost (`idElsewhere`). A folder found without names writes nothing.
+  /// In the code the writing is pinned by `crates/mayfly-adapter-tart/tests/tart/homes.rs::
+  /// should_note_the_names_in_that_homes_own_record_when_an_older_home_is_listed`.
+  pure def noted(p: Places, h: OldHome, w: int -> Vm): Places = {
+    val shownThere = ATTEMPTS.filter(n =>
+      inOldHome(w.get(n)) and seenIn(h, w.get(n), p.givenUp.contains(n)))
+    { ...p,
+      notedHere: p.notedHere.union(ATTEMPTS.filter(n => inCurrentHome(w.get(n)))),
+      notedOld: p.notedOld.union(shownThere),
+      idElsewhere: p.idElsewhere or shownThere != Set() }
+  }
+
   action commit(kind: str, j2: Journal, daemon2: Run, ghost: Ghost): bool =
     commitWorld(kind, j2, daemon2, ghost, world)
 
@@ -626,8 +702,32 @@ module recovery {
     g' = ghostAfter(ghost, kind, j, j2),
   }
 
+  /// `n`'s VM is in the abandoned home, which is not looked into for it, and in no other: a
+  /// record of it must not read it as absent. An operator's leftover copy is not that VM, and a
+  /// VM moved by hand that no listing has shown is one no record can know (the limit).
+  def stillThere(n: int): bool = and {
+    old.abandoned,
+    inOldHome(world.get(n)),
+    not(inCurrentHome(world.get(n))),
+    not(looksInOld(old, places.givenUp.contains(n))),
+    not(g.copies.contains(n)),
+    not(g.handled.contains(n)),
+  }
+
+  /// The copies an operator made that still stand after a complete listing: one that shows the
+  /// name in a single home, the other holding nothing, ends what the copy was.
+  def copiesStill(copies: Set[int], w: int -> Vm): Set[int] = copies.filter(n => {
+    val vm = w.get(n)
+    not(vm.exists) or vm.twin or unreachedByAnyListing(vm)
+      or not(inCurrentHome(vm) or looksInOld(old, places.givenUp.contains(n)))
+  })
+
+  /// The VM lies in a forgotten folder: a listing that shows its name shows a copy of it, not
+  /// this one.
+  def unreachedByAnyListing(vm: Vm): bool = old.forgotten and vm.exists and vm.old
+
   /// The old home can be read and is still mayfly's to act in.
-  val oldReadable = not(old.unlisted) and not(old.abandoned) and not(old.forgotten)
+  val oldReadable = not(old.unlisted) and (not(old.abandoned) or old.back) and not(old.forgotten)
 
   /// The floor the state folder records: the mark's or the history's. Either stands in for a
   /// home's missing file.
@@ -678,6 +778,7 @@ module recovery {
     epoch: 1,
     seen: NONE,
     hold: false,
+    gaveUp: false,
   }
 
   /// The host after an earlier run of epoch 1 ended (cleanly or not): two attempt records and
@@ -694,8 +795,6 @@ module recovery {
       epoch: 1, heads: STREAMS.mapBy(_ => 0), recs: Map(1 -> r1, 2 -> r2), safe: false,
       verifies: verifies,
       msgs: Set(),
-      abandonRecorded: false,
-      rolledBack: false,
     }
     all {
       j' = journal,
@@ -704,7 +803,15 @@ module recovery {
       places' = { mark: fl, notedFloor: fl, held: true, basesHere: true,
                   basesElsewhere: w1.old or w2.old or stray.old, known: true, hasId: true,
                   idElsewhere: w1.old or w2.old or stray.old,
-                  heldElsewhere: w1.old or w2.old or stray.old },
+                  heldElsewhere: w1.old or w2.old or stray.old,
+                  // a clone was issued for every record past its reservation, in the home its
+                  // VM is in; one with no VM is taken for the current home's (`noteOld`)
+                  notedHere: ATTEMPTS.filter(a => journal.recs.get(a).phase != RESERVED
+                    and inCurrentHome(if (a == 1) w1 else w2)
+                    or (journal.recs.get(a).phase != RESERVED and not((if (a == 1) w1 else w2).exists))),
+                  notedOld: ATTEMPTS.filter(a => journal.recs.get(a).phase != RESERVED
+                    and inOldHome(if (a == 1) w1 else w2)),
+                  givenUp: Set() },
       oldFloor' = 1,
       world' = Map(BASE -> { exists: true, instance: 1, running: false, shim: false, old: false,
                              twin: false },
@@ -722,7 +829,7 @@ module recovery {
       gh' = { pending: Set(), acked: Set(), jobsOver: Set() },
       g' = {
         // the earlier runs made something, at every epoch up to the floor
-        lastKind: "init", progress: 0, made: 1.to(fl), madeEpochMintedAgain: false, markLost: false,
+        lastKind: "init", progress: 0, made: Set(1, 2).filter(e => e <= fl), madeEpochMintedAgain: false, markLost: false,
         earlier: Set(), crossedSession: false,
         trustedBelowFloor: false, epochUsedAboveFloor: false, staleExecuted: false,
         effectInSafe: false, destructiveInSafe: false, deleteWithoutProof: false,
@@ -732,6 +839,8 @@ module recovery {
         absenceFromIncomplete: false, admittedOnIncomplete: false, planUnbound: false,
         outcomeWithoutIntent: false, ackWithoutRecord: false, stopExitUnsettled: false,
         absenceWhileUnlisted: false, actedOutsideListingHome: false, newWorkWithoutEveryHome: false, abandonedMisrecorded: false,
+        givenUpWithoutEvidence: false, frozen: Set(), absenceBelowTheList: false,
+        absentWhileAbandoned: false, copies: Set(), handled: Set(), touchedForgotten: false,
         cloneBeforeComplete: false, admittedWithoutImages: false, reclassified: false, effectBelowFloor: false, cloneUnnoted: false,
         absentButThere: false,
         ownHeads: STREAMS.mapBy(_ => 0),
@@ -821,7 +930,7 @@ module recovery {
     val safe = j.epoch < floor or not(j.verifies) or j.safe
     all {
       daemon.phase == OPENED,
-      commit("pipeline", { ...j, safe: safe, rolledBack: j.rolledBack or j.epoch < floor },
+      commit("pipeline", { ...j, safe: safe },
         { ...daemon, phase: VERIFIED, safe: safe },
         { ...g, trustedBelowFloor: g.trustedBelowFloor or (not(safe) and j.epoch < floor) }),
     }
@@ -893,14 +1002,21 @@ module recovery {
   /// a name in two homes) is a fault and lists nothing; it is never absence. `images`: the image
   /// store was listed too. A complete inventory of the VMs without it is a fault for I11: the run
   /// may classify and clean up on it, and may not complete.
-  action inventoryListing(complete: bool, images: bool): bool = {
-    val whole = complete and listable(old, world)
+  action inventoryListing(complete: bool, images: bool): bool =
+    inventoryOf(complete, images, true, false)
+
+  /// `inventoryListing` by a data plane that does or does not send the given-up names (`carries`):
+  /// one that does not never yields a complete inventory while there are any. `believes` is the
+  /// control's: the control plane takes it at its word all the same.
+  action inventoryOf(complete: bool, images: bool, carries: bool, believes: bool): bool = {
+    val whole = complete and listable(old, places.givenUp, world)
+      and (carries or places.givenUp == Set() or believes)
     all {
       Set(WELCOMED, INVENTORIED, CLEANING, OPERATING, STOPPING).contains(daemon.phase),
       // during recovery a complete inventory is taken once; again only after an incomplete one,
       // of the VMs or of the images
       daemon.phase != INVENTORIED or not(daemon.invOk) or not(daemon.invImages) or daemon.safe,
-      commit(if (not(whole) or not(images)) "fault"
+      commitNoting(if (not(whole) or not(images)) "fault"
              else if (Set(CLEANING, OPERATING, STOPPING).contains(daemon.phase) or daemon.safe) "env"
              else "pipeline",
         j,
@@ -909,10 +1025,19 @@ module recovery {
                               INVENTORIED else daemon.phase,
           invOk: whole,
           invImages: images,
-          inv: if (whole) NAMES.mapBy(n => if (seenIn(old, world.get(n))) world.get(n) else NO_VM)
+          inv: if (whole) NAMES.mapBy(n =>
+                 if (seenIn(old, world.get(n), places.givenUp.contains(n))) world.get(n) else NO_VM)
                else EMPTY_INV,
           invUnlisted: homeUnlisted(old) },
-        g),
+        { ...g, absenceBelowTheList: g.absenceBelowTheList
+            or (whole and not(carries) and places.givenUp != Set()),
+          copies: if (whole) copiesStill(g.copies, world) else g.copies,
+          touchedForgotten: g.touchedForgotten
+            or touches(world, if (whole)
+                 NAMES.filter(n => seenIn(old, world.get(n), places.givenUp.contains(n))) else Set()),
+          handled: if (whole) copiesStill(g.handled, world) else g.handled },
+        world,
+        if (whole) noted(places, old, world) else places),
     }
   }
 
@@ -924,8 +1049,9 @@ module recovery {
   /// Which homes one pass saw the name in: the current one, listed first, as `before` had it, and
   /// the old one, listed after, as `after` has it; nothing of the old one when the pass could not
   /// read it (`reads`).
-  pure def passOver(h: OldHome, before: Vm, after: Vm, reads: bool): { cur: bool, old: bool } =
-    { cur: inCurrentHome(before), old: reads and seenIn(h, after) and inOldHome(after) }
+  pure def passOver(h: OldHome, before: Vm, after: Vm, reads: bool,
+                    gone: bool): { cur: bool, old: bool } =
+    { cur: currentShows(h, before, gone), old: reads and seenIn(h, after, gone) and inOldHome(after) }
 
   /// One name looked for in every home while an operator may move it: two passes (`twice`), a
   /// move during the first (`first`) and during the second (`second`), and whether each pass
@@ -933,7 +1059,8 @@ module recovery {
   /// every pass read every home. `whole`: what the lookup may be believed on. `empty`: a control
   /// that takes an unread home for an empty one.
   pure def lookup(h: OldHome, w: int -> Vm, n: int, first: bool, second: bool, r1: bool, r2: bool,
-                  twice: bool, empty: bool): { read: bool, whole: bool, shown: bool, vm: Vm } = {
+                  twice: bool, empty: bool,
+                  gone: bool): { read: bool, whole: bool, shown: bool, vm: Vm } = {
     val w0 = w.get(n)
     // none into or out of a forgotten folder: see `noVmInAForgottenHome`
     val movable = w0.exists and not(w0.twin) and not(h.abandoned) and not(h.forgotten)
@@ -941,8 +1068,8 @@ module recovery {
     val w2 = if (twice and second and movable) movedOver(w1) else w1
     val reads1 = r1 and not(homeUnlisted(h))
     val reads2 = r2 and not(homeUnlisted(h))
-    val pass1 = passOver(h, w0, w1, reads1)
-    val pass2 = if (twice) passOver(h, w1, w2, reads2) else pass1
+    val pass1 = passOver(h, w0, w1, reads1, gone)
+    val pass2 = if (twice) passOver(h, w1, w2, reads2, gone) else pass1
     val read = reads1 and (reads2 or not(twice))
     { read: read,
       whole: (read or empty) and pass1 == pass2 and not(pass2.cur and pass2.old),
@@ -950,30 +1077,51 @@ module recovery {
       vm: w2 }
   }
 
+  /// `absent` of a lookup that was believed, for the VM `n`, unless it lay only in a forgotten
+  /// folder before it was looked for. `noVmInAForgottenHome` says how a VM gets to be there (moved
+  /// by hand or copied, or given up, and the folder forgotten afterwards), and those two
+  /// exemptions are all this follows: it adds none. A VM in the home in use stays checked,
+  /// whatever folder is forgotten beside it. What the exemption hides: a run records the attempt
+  /// of such a VM as gone, and the VM stays on disk.
+  def missed(n: int, absent: bool): bool = absent and not(onlyForgotten(world.get(n)))
+
   /// `inventory` while an operator moves VM `n` between the two listings of a pass, and the old
   /// home is read in one pass and not in the other.
   action inventoryRaced(n: int, first: bool, second: bool, r1: bool, r2: bool): bool =
-    inventoryPasses(n, first, second, r1, r2, true)
+    inventoryPasses(n, first, second, r1, r2, true, false)
 
-  /// `inventoryRaced` in one pass or two: its control takes one.
-  action inventoryPasses(n: int, first: bool, second: bool, r1: bool, r2: bool, twice: bool): bool = {
-    val found = lookup(old, world, n, first, second, r1, r2, twice, false)
+  /// `inventoryRaced` in one pass or two: a control takes one, and one (`skips`) drops the name
+  /// from a listing it takes as complete. It and `answerAbsentPasses` take
+  /// the data plane to be a new one: a session that carries no list is `inventoryOf`'s alone.
+  action inventoryPasses(n: int, first: bool, second: bool, r1: bool, r2: bool, twice: bool,
+                         skips: bool): bool = {
+    val found = lookup(old, world, n, first, second, r1, r2, twice, false,
+                       places.givenUp.contains(n))
     val world2 = world.set(n, found.vm)
-    val whole = found.whole and listable(old, world) and listable(old, world2)
+    val whole = found.whole and listable(old, places.givenUp, world)
+      and listable(old, places.givenUp, world2)
     val inv2 = NAMES.mapBy(m =>
-      if (m == n) { if (found.shown) found.vm else NO_VM }
-      else if (seenIn(old, world.get(m))) world.get(m) else NO_VM)
+      if (m == n) { if (found.shown and not(skips)) found.vm else NO_VM }
+      else if (seenIn(old, world.get(m), places.givenUp.contains(m))) world.get(m) else NO_VM)
     all {
       Set(INVENTORIED, CLEANING, OPERATING, STOPPING).contains(daemon.phase),
       daemon.phase != INVENTORIED or not(daemon.invOk) or not(daemon.invImages) or daemon.safe,
       n != BASE, world.get(n).exists, not(world.get(n).twin), not(old.abandoned),
-      commitWorld(if (not(whole)) "fault" else "env", j,
+      commitNoting(if (not(whole)) "fault" else "env", j,
         { ...daemon, invOk: whole, invImages: true, inv: if (whole) inv2 else EMPTY_INV,
           invUnlisted: false },
-        { ...g, absentButThere: g.absentButThere or (whole and inv2.get(n) == NO_VM),
+        { ...g, absentButThere: g.absentButThere or missed(n, whole and inv2.get(n) == NO_VM),
           absenceWhileUnlisted: g.absenceWhileUnlisted
-            or (whole and inv2.get(n) == NO_VM and not(found.read)) },
-        world2),
+            or (whole and inv2.get(n) == NO_VM and not(found.read)),
+          copies: if (whole) copiesStill(g.copies, world2) else g.copies,
+          touchedForgotten: g.touchedForgotten
+            or touches(world2, if (whole) NAMES.filter(m => inv2.get(m).exists) else Set()),
+          handled: {
+            val moved = if (found.vm != world.get(n)) g.handled.union(Set(n)) else g.handled
+            if (whole) copiesStill(moved, world2) else moved
+          } },
+        world2,
+        if (whole) noted(places, old, world2) else places),
     }
   }
 
@@ -988,14 +1136,14 @@ module recovery {
   /// taken for empty (`empty`).
   action answerAbsentPasses(f: Frame, first: bool, second: bool, r1: bool, r2: bool, twice: bool,
                             empty: bool): bool = {
-    val found = lookup(old, world, f.name, first, second, r1, r2, twice, empty)
+    val found = lookup(old, world, f.name, first, second, r1, r2, twice, empty,
+                       places.givenUp.contains(f.name))
     val r = j.recs.get(f.name)
     val r2rec = { ...r, phase: DELETED, pending: NO_DIRECTIVE, unknown: false }
     all {
       net.contains(f),
       f.kind == DELETE_VM, ATTEMPTS.contains(f.name), f.epoch == dp.session, not(dp.safe),
       Set(CLEANING, OPERATING, STOPPING).contains(daemon.phase), daemon.epoch == f.epoch,
-      not(daemon.phase == CLEANING and abandonPending(old, j)),
       r.pending == DELETE_VM,
       found.whole, not(found.shown),
       j' = { ...j, recs: j.recs.set(f.name, r2rec), heads: bump(j.heads, f.name) },
@@ -1005,10 +1153,14 @@ module recovery {
       plan' = plan, gh' = gh, old' = old, spared' = spared, left' = left,
       g' = ghostAfter(
         { ...g,
-          absentButThere: g.absentButThere or listedIn(old, found.vm),
+          absentButThere: g.absentButThere
+            or missed(f.name, listedIn(old, found.vm, places.givenUp.contains(f.name))),
           absenceWhileUnlisted: g.absenceWhileUnlisted or not(found.read),
-          abandonedMisrecorded: g.abandonedMisrecorded or abandonPending(old, j),
-          crossedSession: g.crossedSession or g.earlier.contains(f) },
+          abandonedMisrecorded: g.abandonedMisrecorded or places.givenUp.contains(f.name),
+          absentWhileAbandoned: g.absentWhileAbandoned or stillThere(f.name),
+          crossedSession: g.crossedSession or g.earlier.contains(f),
+          handled: if (found.vm != world.get(f.name)) g.handled.union(Set(f.name))
+                   else g.handled },
         "observation", j, { ...j, recs: j.recs.set(f.name, r2rec) }),
     }
   }
@@ -1017,7 +1169,8 @@ module recovery {
     nondet complete = Set(true, false).oneOf()
     // most listings carry the images, so that a walk still completes
     nondet image = Set(1, 2, 3).oneOf()
-    inventoryListing(complete, image != 3)
+    nondet carries = Set(true, false).oneOf()
+    inventoryOf(complete, image != 3, carries, false)
   }
 
   /// Classify one record by the decision table and record the decision (one append each).
@@ -1029,11 +1182,15 @@ module recovery {
   }
 
   /// The classification of `classifyWith` without its guards: the controls take it as it is.
-  action classifyAt(a: int, view: str): bool = {
+  action classifyAt(a: int, view: str): bool =
+    classifyGiving(a, view, places.givenUp.contains(a))
+
+  /// The classification with the name taken for given up or not (`gone`): its control takes
+  /// every name no home shows for given up while a home is abandoned.
+  action classifyGiving(a: int, view: str, gone: bool): bool = {
     val r = j.recs.get(a)
     val vm = daemon.inv.get(a)
-    val pending = abandonPending(old, j)
-    val d = abandoning(old, pending, j.rolledBack, classify(daemon.safe, r, vm, daemon.invOk, view), r, vm)
+    val d = abandoning(gone, classify(daemon.safe, r, vm, daemon.invOk, view), r, vm)
     val r2 = apply(r, d, vm, daemon.epoch)
     val j2 = { ...j, recs: j.recs.set(a, r2), heads: if (r2 == r) j.heads else bump(j.heads, a) }
     all {
@@ -1051,9 +1208,15 @@ module recovery {
           absenceFromIncomplete: g.absenceFromIncomplete or (readsAbsence(d) and not(daemon.invOk)),
           absenceWhileUnlisted: g.absenceWhileUnlisted
             or (readsAbsence(d) and daemon.invUnlisted),
-          abandonedMisrecorded: g.abandonedMisrecorded or misread(pending, d, r, vm),
+          abandonedMisrecorded: g.abandonedMisrecorded
+            or misread(places.givenUp.contains(a), d, r, vm),
+          givenUpWithoutEvidence: g.givenUpWithoutEvidence
+            or (d == ABANDON and not(places.givenUp.contains(a))),
+          absentWhileAbandoned: g.absentWhileAbandoned
+            or (Set(RETRY, CONFIRM_DELETED, MARK_LOST).contains(d) and r.phase != RESERVED and stillThere(a)),
           epochUsedAboveFloor: g.epochUsedAboveFloor or (r2.epoch > homeFloor),
-          quarantinedDeleted: g.quarantinedDeleted or notKept(r, d, vm, pending),
+          quarantinedDeleted: g.quarantinedDeleted
+            or notKept(r, d, vm, places.givenUp.contains(a)),
           reclassified: g.reclassified or r.seen == daemon.epoch or daemon.phase != INVENTORIED,
           busyRetiredWhileRunning: g.busyRetiredWhileRunning or retiredWhileServing(r, d, vm, view),
         },
@@ -1071,7 +1234,8 @@ module recovery {
   /// No attempt records the `mf-*` name: `classify` decides it like any other name, and
   /// anything but a report or nothing is recorded for I04.
   pure val UNRECORDED_REC = { phase: UNRECORDED, instance: NONE, pending: NO_DIRECTIVE,
-                              unknown: false, epoch: NONE, seen: NONE, hold: false }
+                              unknown: false, epoch: NONE, seen: NONE, hold: false,
+                              gaveUp: false }
 
   action classifyStrayWith(view: str): bool = {
     val d = classify(daemon.safe, UNRECORDED_REC, daemon.inv.get(STRAY), daemon.invOk, view)
@@ -1129,15 +1293,14 @@ module recovery {
 
   /// The completion without its guards: the controls take it as it is.
   action completeAt = all {
-    // every record was seen, so an abandonment is recorded, with the recovery that did it
-    j' = { ...j, abandonRecorded: old.abandoned }, backup' = backup, homeFloor' = homeFloor, places' = places, oldFloor' = oldFloor,
+    j' = j, backup' = backup, homeFloor' = homeFloor, places' = places, oldFloor' = oldFloor,
     world' = world, net' = net,
     daemon' = { ...daemon, phase: OPERATING },
     dp' = dp, plan' = plan, gh' = gh,
     old' = old,
     // and what the abandoned home holds now, copies of listed VMs included, is left there
     spared' = spared,
-    left' = if (abandonPending(old, j))
+    left' = if (old.abandoned and not(old.back))
               left.union(ATTEMPTS.filter(n => inOldHome(world.get(n))).exclude(spared))
             else left,
     g' = ghostAfter({ ...g, admittedOnIncomplete: g.admittedOnIncomplete or not(daemon.invOk),
@@ -1197,7 +1360,12 @@ module recovery {
              heads: bump(j.heads, a) },
       backup' = backup,
       homeFloor' = homeFloor, // the base of a clone is recorded in the record of the home in use
-      places' = if (d == CLONE_VM) { ...places, basesHere: true } else places, oldFloor' = oldFloor,
+      places' = if (d == CLONE_VM)
+                  if (old.back) { ...places, basesHere: true,
+                                  notedOld: places.notedOld.union(Set(a)) }
+                  else { ...places, basesHere: true, notedHere: places.notedHere.union(Set(a)) }
+                else places,
+      oldFloor' = oldFloor,
       world' = world,
       net' = net.union(Set(frame)),
       daemon' = daemon,
@@ -1230,7 +1398,8 @@ module recovery {
   /// of another session is never executed (answered Unknown, ADR 0042); in a safe session a
   /// clone or delete is refused (I29); a delete is refused unless the VM's instance id is the
   /// proof's (ADR 0026) and never names a base. A delete acts on the VM a home that can be read
-  /// shows, whether or not the other can be read, and on no name two readable homes show; a clone
+  /// shows, whether or not the other can be read, and on no name two readable homes show, never
+  /// on a given-up name in the abandoned home ("unguarded" is that control); a clone
   /// goes to the current home, only with every remaining home read and none showing the name. A
   /// delete removes one home's copy: one in an abandoned or unread home stays.
   action dpExecuteWith(f: Frame, keep: bool, fresh: int): bool =
@@ -1243,42 +1412,54 @@ module recovery {
   /// The controls, each with one rule changed: a delete waits for every home, as a clone does
   /// ("waits"); it reaches into a home that cannot be read ("blind"); a clone does not wait for
   /// every home ("eager"); a clone does not look at the old home for the name ("deaf"); a delete
-  /// acts on a name two homes show ("twice").
+  /// acts on a name two homes show ("twice"); a clone notes its name nowhere ("unnoting").
   action dpExecuteUnder(f: Frame, keep: bool, fresh: int, rule: str): bool =
     dpExecuteRouted(f, keep, fresh, true, rule)
 
   action dpExecuteRouted(f: Frame, keep: bool, fresh: int, checked: bool, rule: str): bool = {
     val vm = world.get(f.name)
     val current = f.epoch == dp.session
-    val everyHome = not(homeUnlisted(old)) and not(duplicated(old, vm))
+    val gone = places.givenUp.contains(f.name) and rule != "unguarded"
+    val everyHome = not(homeUnlisted(old)) and not(duplicated(old, vm, gone))
     val runs = current and not(dp.safe)
-    // never on a VM found in an abandoned home, listed again or not
-    val shown = if (rule == "blind") seenIn(old, vm) else shownNow(old, vm)
-    val found = inCurrentHome(vm) or (shown and not(old.abandoned))
+    val found = currentShows(old, vm, gone)
+      or (rule == "reaches" and vm.exists)
+      or (if (rule == "blind") seenIn(old, vm, gone) else shownNow(old, vm, gone))
     // a home is acted in only once its floor file holds the session's epoch
     val inOld = not(inCurrentHome(vm))
-    val floored = not(inOld) or oldFloor == dp.session or not(checked)
-    val routed = (rule == "twice" or not(shownTwice(old, vm))) and (rule != "waits" or not(homeUnlisted(old)))
+    val floored = not(inOld) or oldFloor == dp.session or not(checked) or rule == "reaches"
+    val routed = (rule == "twice" or not(shownTwice(old, vm, gone))) and (rule != "waits" or not(homeUnlisted(old)))
     val deletes = runs and routed and f.kind == DELETE_VM and f.name != BASE and found and floored
       and vm.instance == f.proof
     val clones = runs and (everyHome or rule == "eager") and f.kind == CLONE_VM
-      and (rule == "deaf" or not(seenIn(old, vm)))
-    // a delete reaches one home: a copy in an abandoned one stays
+      and (rule == "deaf" or not(seenIn(old, vm, gone)))
+      // an abandoned folder listed again is a home: a clone there has claimed its floor too
+      and (not(old.back) or oldFloor == dp.session or not(checked))
+      // and nothing is made there until the run has lifted its mark ("unlifted" is that control)
+      and (not(old.abandoned) or not(old.back) or old.lifted or rule == "unlifted")
+    // a delete reaches one home: a copy in one that is not looked into stays
+    val listedGone = places.givenUp.contains(f.name)
     val world2 =
       if (deletes)
-        world.set(f.name, if (inOldHome(vm) and (old.abandoned or old.forgotten
+        world.set(f.name, if (rule != "reaches" and inOldHome(vm) and (not(looksInOld(old, gone)) or old.forgotten
                                                   or (old.unlisted and inCurrentHome(vm))))
                             { ...vm, old: true, twin: false }
                           else NO_VM)
       else if (clones) world.set(f.name, { exists: true, instance: fresh, running: false,
-                                           shim: false, old: false, twin: vm.exists })
+                                           shim: false, old: old.back, twin: vm.exists })
       else world
     val recEpoch = if (ATTEMPTS.contains(f.name)) j.recs.get(f.name).epoch else NONE
     all {
       net.contains(f),
       j' = j,
       backup' = backup,
-      homeFloor' = homeFloor, places' = places, oldFloor' = oldFloor,
+      homeFloor' = homeFloor, oldFloor' = oldFloor,
+      // the data plane writes the name into the record of the folder it clones into before it
+      // asks `tart`, whatever was noted at the issue (`crates/mayfly-adapter-tart/src/provider.rs`)
+      places' = if (not(clones) or rule == "unnoting") places
+                else if (old.back) { ...places, basesHere: true,
+                                     notedOld: places.notedOld.union(Set(f.name)) }
+                else { ...places, basesHere: true, notedHere: places.notedHere.union(Set(f.name)) },
       world' = world2,
       net' = if (keep) net else net.exclude(Set(f)),
       daemon' = daemon,
@@ -1291,12 +1472,14 @@ module recovery {
       left' = if (deletes and old.forgotten and vm.twin) left.union(Set(f.name)) else left,
       g' = {
         ...ghostAfter(g, if (keep) "fault" else "env", j, j),
+        touchedForgotten: g.touchedForgotten
+          or touches(world, if (deletes or clones) Set(f.name) else Set()),
         actedOutsideListingHome: g.actedOutsideListingHome
-          or (deletes and (shownTwice(old, vm) or not(shownNow(old, vm)))),
+          or (deletes and (shownTwice(old, vm, listedGone) or not(shownNow(old, vm, listedGone)))),
         newWorkWithoutEveryHome: g.newWorkWithoutEveryHome
-          or (clones and (homeUnlisted(old) or listedIn(old, vm))),
+          or (clones and (homeUnlisted(old) or listedIn(old, vm, listedGone))),
         abandonedMisrecorded: g.abandonedMisrecorded
-          or (deletes and old.abandoned and not(inCurrentHome(vm))),
+          or (deletes and not(looksInOld(old, listedGone)) and not(inCurrentHome(vm))),
         crossedSession: g.crossedSession or ((deletes or clones) and g.earlier.contains(f)),
         staleExecuted: g.staleExecuted or ((deletes or clones)
           and (f.epoch != dp.session
@@ -1304,7 +1487,8 @@ module recovery {
         effectInSafe: g.effectInSafe or ((deletes or clones) and dp.safe),
         effectBelowFloor: g.effectBelowFloor
           or (deletes and inOld and oldFloor != dp.session)
-          or ((deletes or clones) and not(inOld and deletes) and homeFloor < dp.session),
+          or ((deletes or clones) and not(inOld and deletes) and homeFloor < dp.session)
+          or (clones and old.back and oldFloor != dp.session),
         deletedUnrecorded: g.deletedUnrecorded or (deletes and not(ATTEMPTS.contains(f.name))),
         baseTargeted: g.baseTargeted or f.name == BASE,
         deleteWithoutProof: g.deleteWithoutProof or (deletes and vm.instance != f.proof),
@@ -1395,8 +1579,6 @@ module recovery {
       else { ...r, phase: QUARANTINED, pending: NO_DIRECTIVE, unknown: false }
     all {
       Set(CLEANING, OPERATING, STOPPING).contains(daemon.phase),
-      // an abandonment is recorded only by the completion, and until then an absence is its own
-      not(daemon.phase == CLEANING and abandonPending(old, j)),
       daemon.invOk,
       r.unknown,
       commit("observation", { ...j, recs: j.recs.set(a, r2), heads: bump(j.heads, a) }, daemon,
@@ -1405,7 +1587,24 @@ module recovery {
           absenceWhileUnlisted: g.absenceWhileUnlisted
             or (not(vm.exists) and daemon.invUnlisted),
           abandonedMisrecorded: g.abandonedMisrecorded
-            or (abandonPending(old, j) and not(vm.exists)) }),
+            or (places.givenUp.contains(a) and not(vm.exists)),
+          absentWhileAbandoned: g.absentWhileAbandoned or (r2.phase == DELETED and stillThere(a)) }),
+    }
+  }
+
+  /// The control: the listing is applied to a given-up name's record as to any other, before the
+  /// abandonment is recorded (`observeWith` without its run phase).
+  action observeBeforeAbandonments(a: int): bool = {
+    val r = j.recs.get(a)
+    val r2 = { ...r, phase: DELETED, pending: NO_DIRECTIVE, unknown: false }
+    all {
+      daemon.phase == INVENTORIED,
+      daemon.invOk,
+      r.unknown,
+      r.pending == DELETE_VM,
+      not(daemon.inv.get(a).exists),
+      commit("observation", { ...j, recs: j.recs.set(a, r2), heads: bump(j.heads, a) }, daemon,
+        { ...g, abandonedMisrecorded: g.abandonedMisrecorded or places.givenUp.contains(a) }),
     }
   }
 
@@ -1476,7 +1675,7 @@ module recovery {
     j' = j, backup' = backup, homeFloor' = homeFloor, places' = places, oldFloor' = oldFloor, world' = world, net' = net, daemon' = daemon, dp' = dp,
     plan' = {
       phase: "proposed", heads: j.heads, ep: daemon.epoch, inv: daemon.inv,
-      actions: ATTEMPTS.mapBy(a => abandoning(old, abandonPending(old, j), j.rolledBack,
+      actions: ATTEMPTS.mapBy(a => abandoning(places.givenUp.contains(a),
         classify(true, j.recs.get(a), daemon.inv.get(a), true, "unreachable"),
         j.recs.get(a), daemon.inv.get(a))),
       intent: Set(), wrote: ATTEMPTS.mapBy(_ => UNWRITTEN), done: Set(),
@@ -1542,9 +1741,13 @@ module recovery {
                or not(consistent(r, r2, plan.inv.get(a))),
              destructiveInSafe: g.destructiveInSafe or destructive(d),
              quarantinedDeleted: g.quarantinedDeleted
-               or notKept(r, d, plan.inv.get(a), abandonPending(old, j)),
+               or notKept(r, d, plan.inv.get(a), places.givenUp.contains(a)),
+             givenUpWithoutEvidence: g.givenUpWithoutEvidence
+               or (d == ABANDON and not(places.givenUp.contains(a))),
+             absentWhileAbandoned: g.absentWhileAbandoned
+               or (Set(RETRY, CONFIRM_DELETED, MARK_LOST).contains(d) and r.phase != RESERVED and stillThere(a)),
              abandonedMisrecorded: g.abandonedMisrecorded
-               or misread(abandonPending(old, j), d, r, plan.inv.get(a)) },
+               or misread(places.givenUp.contains(a), d, r, plan.inv.get(a)) },
     }
   }
 
@@ -1598,7 +1801,7 @@ module recovery {
     plan.done == ATTEMPTS,
     bound,
     j.verifies,
-    j' = { ...j, safe: false, rolledBack: false },
+    j' = { ...j, safe: false },
     backup' = backup, homeFloor' = homeFloor, places' = places, oldFloor' = oldFloor, world' = world, net' = net,
     daemon' = { ...daemon, phase: DOWN },
     dp' = dp,
@@ -1877,7 +2080,9 @@ module recovery {
               done: Set() },
     daemon.phase == DOWN,
     j' = backup, backup' = backup, homeFloor' = homeFloor, places' = places, oldFloor' = oldFloor, world' = world, net' = net, daemon' = daemon,
-    dp' = dp, gh' = gh, old' = old, spared' = spared, left' = left,
+    // with the list lost and then the record, nothing says the VM was given up
+    spared' = spared.filter(n => places.givenUp.contains(n) or backup.recs.get(n).gaveUp),
+    dp' = dp, gh' = gh, old' = old, left' = left,
     g' = ghostAfter(g, "fault", j, backup),
   }
 
@@ -1898,7 +2103,10 @@ module recovery {
       // the environment removed that VM: nothing of it is left to spare
       spared' = if (Set("vanish", "replace").contains(change)) spared.exclude(Set(n)) else spared,
       left' = if (Set("vanish", "replace").contains(change)) left.exclude(Set(n)) else left,
-      g' = ghostAfter(g, "fault", j, j),
+      g' = ghostAfter(
+        { ...g, copies: if (change == "vanish") g.copies.exclude(Set(n)) else g.copies,
+          handled: if (change == "vanish") g.handled.exclude(Set(n)) else g.handled },
+        "fault", j, j),
     }
   }
 
@@ -1921,6 +2129,30 @@ module recovery {
     g' = ghostAfter(g, "fault", j, j),
   }
 
+  /// A human hand puts `n`'s VM where `vm` says. Every hand action goes through this.
+  action byHand(n: int, vm: Vm, ghost: Ghost): bool = all {
+    world' = world.set(n, vm),
+    g' = ghostAfter({ ...ghost, handled: ghost.handled.union(Set(n)) }, "fault", j, j),
+  }
+
+  /// A scenario's control: a frame put on the link that no plan would send.
+  action putFrame(f: Frame): bool = all {
+    j' = j, backup' = backup, homeFloor' = homeFloor, oldFloor' = oldFloor, places' = places, world' = world,
+    net' = net.union(Set(f)), daemon' = daemon, dp' = dp, plan' = plan, gh' = gh, old' = old, spared' = spared,
+    left' = left,
+    g' = ghostAfter(g, "env", j, j),
+  }
+
+  /// A scenario's control: a listing that reads a forgotten folder.
+  action listForgottenToo = all {
+    daemon.invOk,
+    j' = j, backup' = backup, homeFloor' = homeFloor, oldFloor' = oldFloor, places' = places, world' = world,
+    net' = net, daemon' = { ...daemon, inv: world }, dp' = dp, plan' = plan, gh' = gh, old' = old,
+    spared' = spared, left' = left,
+    g' = ghostAfter({ ...g, touchedForgotten: g.touchedForgotten
+                        or touches(world, NAMES) }, "env", j, j),
+  }
+
   /// An operator copies a VM's directory into the other home, or removes such a copy.
   action copyWith(n: int): bool = all {
     n != BASE,
@@ -1929,20 +2161,39 @@ module recovery {
     spared' = if (world.get(n).twin and not(world.get(n).old)) spared.exclude(Set(n)) else spared,
     left' = if (world.get(n).twin and not(world.get(n).old)) left.exclude(Set(n)) else left,
     j' = j, backup' = backup, homeFloor' = homeFloor, places' = places, oldFloor' = oldFloor,
-    world' = world.set(n, { ...world.get(n), twin: not(world.get(n).twin) }),
     net' = net, daemon' = daemon, dp' = dp, plan' = plan, gh' = gh, old' = old,
-    g' = ghostAfter(g, "fault", j, j),
+    byHand(n, { ...world.get(n), twin: not(world.get(n).twin) },
+           { ...g, copies: g.copies.union(Set(n)) }),
+  }
+
+  /// An operator moves a VM's directory between two homes mayfly manages, while the daemon is
+  /// down. No record says so until a listing shows it there.
+  action handOver(n: int): bool = all {
+    daemon.phase == DOWN,
+    not(old.abandoned),
+    not(old.forgotten),
+    world.get(n).exists,
+    not(world.get(n).twin),
+    j' = j, backup' = backup, homeFloor' = homeFloor, places' = places, oldFloor' = oldFloor,
+    net' = net, daemon' = daemon, dp' = dp, plan' = plan, gh' = gh, old' = old,
+    spared' = spared, left' = left,
+    byHand(n, movedOver(world.get(n)), g),
   }
 
   /// The abandoned folder is listed again: `tart_home` set back to it, or its directory put
-  /// where a listed home is. Its id is still recorded as abandoned.
+  /// where a listed home is. Its id is still recorded as abandoned. A folder known by its id
+  /// alone (`pathLost`) stays unreadable once set back, so that path is checked only as closed.
   action setBack = all {
     old.abandoned,
     not(old.back),
     j' = j, backup' = backup, homeFloor' = homeFloor, places' = places, oldFloor' = oldFloor, world' = world, net' = net, daemon' = daemon,
     dp' = dp, plan' = plan, gh' = gh,
     old' = { ...old, back: true },
-    spared' = spared, left' = left,
+    // a copy whose name is not given up is in a listed home again, mayfly's as before; a
+    // given-up VM in the folder is spared from here on, recorded lost or not
+    spared' = spared.union(places.givenUp.filter(n =>
+      inOldHome(world.get(n)) and not(inCurrentHome(world.get(n))))),
+    left' = left.intersect(places.givenUp),
     g' = ghostAfter(g, "env", j, j),
   }
 
@@ -1953,22 +2204,114 @@ module recovery {
     not(old.back),
     inOldHome(world.get(n)) and not(inCurrentHome(world.get(n))),
     j' = j, backup' = backup, homeFloor' = homeFloor, places' = places, oldFloor' = oldFloor,
-    world' = world.set(n, { ...world.get(n), old: false }),
     net' = net, daemon' = daemon, dp' = dp, plan' = plan, gh' = gh, old' = old,
     spared' = spared, left' = left.exclude(Set(n)),
-    g' = ghostAfter(g, "fault", j, j),
+    byHand(n, { ...world.get(n), old: false }, g),
   }
 
+  /// What the command lists: the names the old home's record holds, less any a VM of the current
+  /// home carries on disk. What another record holds is no reason to drop one: a name stays in a
+  /// record after a retry elsewhere.
+  val toGiveUp = places.notedOld.filter(n => not(inCurrentHome(world.get(n))))
+
   /// `mayfly service install --replace --leave-vms`: the daemon is stopped and the old home is
-  /// given up for good.
-  action abandonHome = all {
+  /// given up for good. Run again, it adds to the list and takes nothing from it.
+  action abandonHome = abandonHomeKeeping(Set())
+
+  /// The run that uses a given-up folder again takes its mark off, durably, before it makes
+  /// anything there, and only when the folder reads with the id that was given up. A write that
+  /// fails is this action not taken. The names given up stay with the folder.
+  action liftMark = all {
+    old.abandoned,
+    old.back,
+    not(old.unlisted),
+    daemon.phase != DOWN,
+    j' = j, backup' = backup, homeFloor' = homeFloor, places' = places, oldFloor' = oldFloor, world' = world, net' = net,
+    daemon' = daemon, dp' = dp, plan' = plan, gh' = gh, old' = { ...old, lifted: true },
+    spared' = spared, left' = left,
+    g' = ghostAfter(g, "env", j, j),
+  }
+
+  /// `tart_home` changes away from a given-up folder that was used again: with the mark off it
+  /// is a former folder like any other, read and waited for; still on, it is given up as before.
+  action leaveAfterSetBack = all {
+    daemon.phase == DOWN,
+    old.abandoned,
+    old.back,
+    j' = j, backup' = backup, homeFloor' = homeFloor, places' = places, oldFloor' = oldFloor, world' = world, net' = net,
+    daemon' = daemon, dp' = { session: 0, safe: false }, plan' = plan, gh' = gh,
+    old' = if (old.lifted) { ...old, abandoned: false, back: false, lifted: false }
+           else { ...old, back: false },
+    spared' = spared, left' = left,
+    g' = ghostAfter(g, "env", j, j),
+  }
+
+  /// The abandoned folder is listed again, with `frames` on the link: the guard's control. The command unloads the
+  /// job, so no session and no frame is left. It has no guard for a folder that still reads (the
+  /// command's `FolderStillThere`): wider than the command, so what holds here holds there.
+  action abandonHomeKeeping(frames: Set[Frame]): bool = all {
+    daemon.phase == DOWN,
+    // a folder the history forgot is none the command can name
+    not(old.forgotten),
+    // nor is a second folder's list, while the first given up is the one in use
+    not(old.frozenHere),
+    j' = j, backup' = backup, homeFloor' = homeFloor, oldFloor' = oldFloor, world' = world, net' = frames, daemon' = daemon,
+    places' = { ...places, givenUp: places.givenUp.union(toGiveUp) },
+    dp' = { session: 0, safe: false }, plan' = plan, gh' = gh,
+    old' = { ...old, abandoned: true, back: false, lifted: false },
+    // a listed VM in the folder is spared from the command on
+    spared' = spared.union(toGiveUp.filter(n => inOldHome(world.get(n)))),
+    left' = left,
+    g' = { ...ghostAfter(g, "env", j, j), frozen: g.frozen.union(toGiveUp),
+           copies: g.copies.union(ATTEMPTS.filter(n =>
+             inCurrentHome(world.get(n)) and inOldHome(world.get(n)))) },
+  }
+
+  /// The control: a start that reads the list from the record again, clones made since included.
+  action readTheRecordAgain = all {
+    daemon.phase == DOWN,
+    old.abandoned,
+    places' = { ...places, givenUp: places.givenUp.union(places.notedOld) },
+    j' = j, backup' = backup, homeFloor' = homeFloor, oldFloor' = oldFloor, world' = world, net' = net,
+    daemon' = daemon, dp' = dp, plan' = plan, gh' = gh, old' = old, spared' = spared, left' = left,
+    g' = ghostAfter(g, "env", j, j),
+  }
+
+  /// A scenario's: a reservation is cloned (the saga's step before `issueNextWith`), which
+  /// records the name in the record of the home in use.
+  action issueNewClone(n: int): bool = all {
+    places' = if (old.back) { ...places, notedOld: places.notedOld.union(Set(n)) }
+              else { ...places, notedHere: places.notedHere.union(Set(n)) },
+    j' = j, backup' = backup, homeFloor' = homeFloor, oldFloor' = oldFloor, world' = world, net' = net,
+    daemon' = daemon, dp' = dp, plan' = plan, gh' = gh, old' = old, spared' = spared, left' = left,
+    g' = ghostAfter(g, "env", j, j),
+  }
+
+  /// A scenario's: the current home's record holds `n` too.
+  action noteHere(n: int): bool = all {
+    places' = { ...places, notedHere: places.notedHere.union(Set(n)) },
+    j' = j, backup' = backup, homeFloor' = homeFloor, oldFloor' = oldFloor, world' = world, net' = net,
+    daemon' = daemon, dp' = dp, plan' = plan, gh' = gh, old' = old, spared' = spared, left' = left,
+    g' = ghostAfter(g, "env", j, j),
+  }
+
+  /// A scenario's: the operator moves a VM out of a folder mayfly has forgotten.
+  action moveForgottenVmBack(n: int): bool = all {
+    old.forgotten,
+    j' = j, backup' = backup, homeFloor' = homeFloor, oldFloor' = oldFloor, places' = places, net' = net,
+    daemon' = daemon, dp' = dp, plan' = plan, gh' = gh, old' = old, spared' = spared, left' = left,
+    byHand(n, { ...world.get(n), old: false }, g),
+  }
+
+  /// A scenario's: the old home's record holds `n`, whose VM is not there (a clone whose outcome
+  /// no one saw).
+  action noteOld(n: int): bool = all {
     daemon.phase == DOWN,
     not(old.abandoned),
-    j' = j, backup' = backup, homeFloor' = homeFloor, places' = places, oldFloor' = oldFloor, world' = world, net' = net, daemon' = daemon,
-    dp' = dp, plan' = plan, gh' = gh,
-    old' = { ...old, abandoned: true },
-    spared' = spared,
-    left' = left,
+    places' = { ...places, notedOld: places.notedOld.union(Set(n)),
+                notedHere: places.notedHere.exclude(Set(n)) },
+    j' = j, backup' = backup, homeFloor' = homeFloor, oldFloor' = oldFloor, world' = world, net' = net,
+    daemon' = daemon, dp' = dp, plan' = plan, gh' = gh, old' = old, spared' = spared, left' = left,
     g' = ghostAfter(g, "env", j, j),
   }
 
@@ -1984,13 +2327,14 @@ module recovery {
     NAMES.forall(n => not(inOldHome(world.get(n)))),
     j' = j, backup' = backup, net' = frames, daemon' = daemon, plan' = plan, gh' = gh,
     // the folder left stays listed only if a run noted it
-    old' = leftHome(old, places.known, places.hasId),
+    old' = { ...leftHome(old, places.known, places.hasId), frozenHere: false },
     world' = NAMES.mapBy(n => if (world.get(n).exists) inOld(world.get(n)) else world.get(n)),
     homeFloor' = NONE,
     oldFloor' = homeFloor,
     places' = { ...places, held: false, basesHere: false,
                 basesElsewhere: places.basesElsewhere or places.basesHere, known: false,
-                hasId: false, idElsewhere: places.hasId, heldElsewhere: places.held },
+                hasId: false, idElsewhere: places.hasId, heldElsewhere: places.held,
+                notedHere: Set(), notedOld: places.notedHere },
     // the host's data plane restarts: no session and no frame is left
     dp' = { session: 0, safe: false },
     spared' = spared, left' = left,
@@ -2010,7 +2354,8 @@ module recovery {
     oldFloor != NONE,
     NAMES.forall(n => not(world.get(n).twin)),
     j' = j, backup' = backup, plan' = plan, gh' = gh, daemon' = daemon,
-    old' = leftHome(old, places.known, places.hasId),
+    old' = { ...leftHome(old, places.known, places.hasId),
+             frozenHere: places.givenUp != Set() and not(old.frozenHere) },
     world' = NAMES.mapBy(n => if (world.get(n).exists) movedOver(world.get(n))
                               else world.get(n)),
     homeFloor' = oldFloor,
@@ -2020,9 +2365,12 @@ module recovery {
                 held: places.heldElsewhere, heldElsewhere: places.held,
                 // a record with no id is taken for the folder come back to
                 basesHere: places.basesElsewhere or (not(places.hasId) and places.basesHere),
-                basesElsewhere: places.hasId and places.basesHere },
+                basesElsewhere: places.hasId and places.basesHere,
+                notedHere: places.notedOld, notedOld: places.notedHere },
     net' = Set(), dp' = { session: 0, safe: false },
-    spared' = spared, left' = left,
+    // the folder left behind is the one in use now: what was left in it is mayfly's again, or
+    // an unrecorded VM it deletes (the leftover copy, an accepted limit)
+    spared' = spared, left' = Set(),
     g' = ghostAfter(g, "env", j, j),
   }
 
@@ -2067,11 +2415,16 @@ module recovery {
   action loseHistoryNaming(named: bool): bool = all {
     daemon.phase == DOWN,
     places.notedFloor != NONE,
-    places' = { ...places, notedFloor: NONE, held: false, heldElsewhere: false, known: false },
+    places' = { ...places, notedFloor: NONE, held: false, heldElsewhere: false, known: false,
+                givenUp: Set() },
     j' = j, backup' = backup, homeFloor' = homeFloor, oldFloor' = oldFloor, world' = world,
-    net' = net, daemon' = daemon, plan' = plan, gh' = gh, spared' = spared,
-    old' = unnamedHome(old, named, holdsOld),
-    left' = left, dp' = dp,
+    net' = net, daemon' = daemon, plan' = plan, gh' = gh,
+    // the list and the mark go with the file: what no record remembers is not spared any more
+    spared' = spared.filter(n => j.recs.get(n).gaveUp),
+    old' = unnamedHome({ ...old, abandoned: false, back: false, lifted: false, frozenHere: false },
+                       named, holdsOld),
+    // the daemon is down, so no data plane holds the homes it read before the loss
+    left' = left, dp' = { session: 0, safe: false },
     g' = ghostAfter(g, "fault", j, j),
   }
 
@@ -2087,6 +2440,17 @@ module recovery {
     g' = ghostAfter(g, "env", j, j),
   }
 
+  /// The control: a base removed or restored drops the names of its clones with it.
+  action dropBasesLosingNames = all {
+    daemon.phase == DOWN,
+    places.basesHere,
+    places' = { ...places, basesHere: false, notedHere: Set() },
+    j' = j, backup' = backup, homeFloor' = homeFloor, oldFloor' = oldFloor, world' = world,
+    net' = net, daemon' = daemon, dp' = dp, plan' = plan, gh' = gh, old' = old,
+    spared' = spared, left' = left,
+    g' = ghostAfter(g, "env", j, j),
+  }
+
   action homeChange = {
     nondet n = ATTEMPTS.oneOf()
     nondet first = Set(true, false).oneOf()
@@ -2094,6 +2458,8 @@ module recovery {
     nondet r1 = Set(true, false).oneOf()
     nondet r2 = Set(true, false).oneOf()
     any { homeUnlistedWith(not(old.unlisted)), copyWith(n), setBack, moveWith(n), abandonHome,
+          liftMark, leaveAfterSetBack,
+          handOver(n),
           editHome, editBack, dropBases, loseFloorFile, loseMark, loseHistory,
           inventoryRaced(n, first, second, r1, r2) }
   }
@@ -2261,7 +2627,8 @@ module recovery {
   val noAssertion = not(g.inconsistentResolution)
 
   /// quarantineNeverDeleted: every decision and plan action on a quarantined record is keep
-  /// (or lost by a pending abandonment, its VM not listed), and no directive targets it (I28,
+  /// (or lost by an abandonment, its name given up and its VM not listed), and no directive
+  /// targets it (I28,
   /// ADR 0025).
   val quarantineNeverDeleted = not(g.quarantinedDeleted)
 
@@ -2293,18 +2660,54 @@ module recovery {
   /// passes.
   val noAbsenceForAMovedVm = not(g.absentButThere)
 
-  /// No VM mayfly made lies in a folder it has forgotten: it would be read as gone. Not held,
-  /// and not modelled, for a VM an operator moves by hand into a folder mayfly never worked in
-  /// (`lookup` moves none there): that one reads as gone, a limit.
-  val noVmInAForgottenHome =
-    not(old.forgotten) or old.abandoned
-      or NAMES.forall(n => not(world.get(n).exists and world.get(n).old and not(world.get(n).twin)
-                            and not(left.contains(n))))
+  /// A VM mayfly made, that nobody has handled since a listing last showed it (`g.handled`) and
+  /// that was not given up (the folder, `old.abandoned`; the name, `g.frozen`), is never in a
+  /// forgotten folder: it would be read as gone. Those two exemptions and no others. What holds
+  /// for the exempted too is `nothingForgottenIsTouched`.
+  ///
+  /// It is checked name by name, which Apalache answers sooner than the `forall` over the names;
+  /// the four together say exactly what that did (`noVmInAForgottenHome`).
+  def noVmOfInAForgottenHome(n: int): bool =
+    not(old.forgotten) or old.abandoned or g.handled.contains(n) or g.frozen.contains(n)
+      or not(world.get(n).exists and world.get(n).old)
 
-  /// abandonedIsLostNeverDeleted: only a pending abandonment gives a record up, and only one
-  /// whose VM no remaining home lists; such a record is recorded lost by it, never as deleted,
-  /// vanished or not applied; no directive deletes a VM only in the abandoned home.
+  val noBaseInAForgottenHome = noVmOfInAForgottenHome(BASE)
+  val noFirstVmInAForgottenHome = noVmOfInAForgottenHome(1)
+  val noSecondVmInAForgottenHome = noVmOfInAForgottenHome(2)
+  val noStrayVmInAForgottenHome = noVmOfInAForgottenHome(STRAY)
+
+  /// The four together, as the controls name them.
+  val noVmInAForgottenHome = and {
+    noBaseInAForgottenHome,
+    noFirstVmInAForgottenHome,
+    noSecondVmInAForgottenHome,
+    noStrayVmInAForgottenHome,
+  }
+
+  /// Nothing in a forgotten folder is ever deleted, adopted or launched, whatever was done by
+  /// hand and whatever was given up: no effect reaches it, and no listing shows it, so no record
+  /// takes it for its own.
+  val nothingForgottenIsTouched = not(g.touchedForgotten)
+
+  /// abandonedIsLostNeverDeleted: a record with a given-up name whose VM no home lists is
+  /// recorded lost by the abandonment, never as deleted, vanished or not applied; one whose VM is
+  /// listed is not given up; no directive deletes a VM only in the abandoned home.
   val abandonedIsLostNeverDeleted = not(g.abandonedMisrecorded)
+
+  /// noRecordReadsAGivenUpVmAbsent: no record reads as absent (retried, confirmed deleted or
+  /// lost) while its VM is in the abandoned home and in no listed one. A reservation is exempt, as
+  /// in `misread`: it asked for no VM, so it is marked lost whatever a home holds under its name.
+  val noRecordReadsAGivenUpVmAbsent = not(g.absentWhileAbandoned)
+
+  /// givenUpOnlyByEvidence: only a name the command listed is ever given up.
+  val givenUpOnlyByEvidence = not(g.givenUpWithoutEvidence)
+
+  /// givenUpIsFrozen: no name enters the list except by the command.
+  val givenUpIsFrozen = places.givenUp.subseteq(g.frozen)
+
+  /// noAbsenceBelowTheList: a data plane that does not send the list never yields a complete
+  /// inventory while names are given up.
+  val noAbsenceBelowTheList = not(g.absenceBelowTheList)
 
   /// givenUpNeverDeleted, on the world: a VM an abandonment gave up exists until the environment
   /// removes it, and a copy left in the abandoned home until the environment removes it or moves
@@ -2352,8 +2755,16 @@ module recovery {
     actOnlyInTheListingHome,
     newWorkNeedsEveryHome,
     noAbsenceForAMovedVm,
-    noVmInAForgottenHome,
+    noBaseInAForgottenHome,
+    noFirstVmInAForgottenHome,
+    noSecondVmInAForgottenHome,
+    noStrayVmInAForgottenHome,
+    nothingForgottenIsTouched,
     abandonedIsLostNeverDeleted,
+    noRecordReadsAGivenUpVmAbsent,
+    givenUpOnlyByEvidence,
+    givenUpIsFrozen,
+    noAbsenceBelowTheList,
     givenUpNeverDeleted,
     noCloneBeforeComplete,
     admissionNeedsImageListing,

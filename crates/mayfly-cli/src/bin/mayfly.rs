@@ -54,11 +54,15 @@ fn main() -> ExitCode {
             config,
             replace,
             leave_vms,
+            leave,
         } => ExitCode::from(service::install(
             &service::Platform::from_process(),
             config,
-            replace,
-            leave_vms,
+            service::InstallFlags {
+                replace,
+                leave_vms,
+                leave,
+            },
             &PlatformEnv::from_process(),
             &mut std::io::stdout().lock(),
             &mut std::io::stderr().lock(),

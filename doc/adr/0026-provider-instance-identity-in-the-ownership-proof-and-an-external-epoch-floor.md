@@ -90,3 +90,9 @@ which this keeps true.
 ## Proposed amendment 2026-12-25 (the orchestrator's, OPS-01C): more sources of the floor
 
 Not accepted. It extends decision 2 and is written in ADR 0095, under the same date.
+
+## Proposed amendment 2026-12-26 (the orchestrator's, OPS-01C): giving a folder up lowers no floor
+
+A folder given up (ADR 0095 decision 10) keeps its entry in the history, and the floor noted there
+still counts. Pinned by `mayfly-composition`'s
+`src/service/places.rs::should_keep_the_floor_of_a_home_when_it_is_given_up`.

@@ -23,7 +23,8 @@ use mayfly_testkit::block_on;
 use mayfly_testkit::contracts::journal::InjectedFault;
 
 use crate::recovery_kit::{
-    BEFORE, Kit, NOW, Structure, attempt, instance, kit, kit_over, path, stream,
+    BEFORE, Kit, NOW, Structure, attempt, instance, kit, kit_over, left_behind, listed, path,
+    stream,
 };
 use crate::scripted::BeforeAppend;
 
@@ -33,8 +34,10 @@ fn plan_id() -> PlanId {
     PlanId::from_u128(PLAN)
 }
 
-fn world() -> World {
+fn world() -> World<'static> {
     World {
+        shown: &[],
+        left: &[],
         inventory: StateDigest::from_u128(0x1),
         github: GithubBinding::Unreachable,
     }
@@ -339,10 +342,14 @@ fn should_complete_the_plan_when_an_application_resumes_after_its_outcome_failed
 }
 
 fn apply(kit: &Kit, epoch: Epoch) -> Applied {
+    apply_in(kit, epoch, world())
+}
+
+fn apply_in(kit: &Kit, epoch: Epoch, world: World<'_>) -> Applied {
     block_on(
         Repair::new(&kit.store, crate::recovery_kit::host(), epoch).apply(
             plan_id(),
-            world(),
+            world,
             &Structure(true),
         ),
     )
@@ -370,6 +377,58 @@ fn should_mark_lost_and_quarantine_through_ordinary_commands_when_the_plan_says_
             ..
         }
     ));
+}
+
+#[test]
+fn should_record_the_abandonment_when_the_approved_plan_says_so() {
+    // given
+    let (kit, epoch) = approved_with(&[ActionKind::Abandon]);
+
+    // when
+    let left = [left_behind(1)];
+    let applied = apply_in(
+        &kit,
+        epoch,
+        World {
+            left: &left,
+            ..world()
+        },
+    );
+
+    // then
+    assert!(matches!(applied, Applied::Completed { .. }), "{applied:?}");
+    assert_eq!(kit.state(1).phase, Phase::Lost);
+    assert!(kit.state(1).abandoned);
+}
+
+#[test]
+fn should_refuse_the_abandonment_when_the_vm_turned_up_since_the_plan() {
+    // given: a plan to abandon attempt 1, its VM in a listed folder by the time of the approval
+    let (kit, epoch) = approved_with(&[ActionKind::Abandon]);
+    let shown = [listed(1, instance(), true)];
+    let left = [left_behind(1)];
+    let before = kit.events(1).len();
+
+    // when
+    let applied = apply_in(
+        &kit,
+        epoch,
+        World {
+            shown: &shown,
+            left: &left,
+            ..world()
+        },
+    );
+
+    // then
+    assert_eq!(
+        applied,
+        Applied::Failed {
+            index: 0,
+            refused: Some("not_given_up"),
+        }
+    );
+    assert_eq!(kit.events(1).len(), before);
 }
 
 #[test]

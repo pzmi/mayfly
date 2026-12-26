@@ -38,6 +38,7 @@
 //! the plan's view, not as actions. An attempt command accepted with no event (nothing to do)
 //! is recorded as failed: the plan stops, and a new one is drawn against the world as it is.
 
+use mayfly_protocol::{LeftVm, VmObservation};
 use std::collections::BTreeMap;
 
 use mayfly_control_domain::attempt::{
@@ -49,7 +50,9 @@ use mayfly_control_domain::operations::plan::{
     PlanPhase, RecoveryPlan, RecoveryPlanCommand, RecoveryPlanState, StaleBinding, attempt_stream,
 };
 use mayfly_control_domain::{Actor, Aggregate as _, Command};
-use mayfly_domain::{CommandId, Epoch, EventId, HostId, ObservationId, PlanId, StateDigest};
+use mayfly_domain::{
+    AttemptId, CommandId, Epoch, EventId, HostId, ObservationId, PlanId, StateDigest,
+};
 
 use super::{InventorySeen, StructureCheck, inventory_ref, verify};
 use crate::ids::derive;
@@ -63,14 +66,18 @@ pub const REPAIR: &str = "recovery_plan";
 
 const ID_DOMAIN: &[u8] = b"mayfly-recovery-plan-apply-v1\n";
 
-/// What the application observes besides the journal: the complete inventory's digest and
-/// GitHub's runner listing (or that it is unreachable) now.
+/// What the application observes besides the journal: the complete inventory's digest, what it
+/// lists and what it left behind, and GitHub's runner listing (or that it is unreachable) now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct World {
+pub struct World<'a> {
     /// The digest of the complete inventory now.
     pub inventory: StateDigest,
     /// GitHub's runner listing now.
     pub github: GithubBinding,
+    /// The VMs the inventory lists.
+    pub shown: &'a [VmObservation],
+    /// The names it left behind, given up with a folder (OPS-01C).
+    pub left: &'a [LeftVm],
 }
 
 /// How an application ended.
@@ -168,7 +175,7 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Repair<'s, J, C, R, N> 
     pub async fn apply<S: StructureCheck>(
         &self,
         plan_id: PlanId,
-        world: World,
+        world: World<'_>,
         structure: &S,
     ) -> Result<Applied, RepairError> {
         let instance = plan_id.to_string();
@@ -212,6 +219,25 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Repair<'s, J, C, R, N> 
             let Some(body) = self.command_of(&plan_id, index, &action, &bindings) else {
                 return Ok(Applied::NoCommand { index });
             };
+            if matches!(body, AttemptCommand::Abandon)
+                && !self.still_given_up(action.attempt_id, world).await?
+            {
+                self.save_plan(
+                    &instance,
+                    self.id(&plan_id, &[b"outcome", &index.to_be_bytes()]),
+                    RecoveryPlanCommand::RecordOutcome {
+                        index,
+                        outcome: ActionOutcome::Failed,
+                        write: None,
+                    },
+                    Vec::new(),
+                )
+                .await?;
+                return Ok(Applied::Failed {
+                    index,
+                    refused: Some("not_given_up"),
+                });
+            }
             let outcome = match self.act(&plan_id, index, &action, &bindings, body).await {
                 Err(SaveError::Conflict { .. }) => {
                     conflicted = true;
@@ -263,13 +289,29 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Repair<'s, J, C, R, N> 
         }
     }
 
+    /// Whether the abandonment of `id` still holds as it is applied: its VM's name is left
+    /// behind and no listed folder shows it, as when start-up abandons. An attempt already
+    /// abandoned is answered by its receipt. Pinned by
+    /// `tests/store/repair.rs::should_refuse_the_abandonment_when_the_vm_turned_up_since_the_plan`.
+    async fn still_given_up(&self, id: AttemptId, world: World<'_>) -> Result<bool, RepairError> {
+        let state = self.store.load::<Attempt>(&id.to_string()).await?;
+        if state.abandoned {
+            return Ok(true);
+        }
+        Ok(state.identity.is_some_and(|identity| {
+            let name = identity.vm_name.to_string();
+            world.left.iter().any(|vm| vm.name == name)
+                && !world.shown.iter().any(|vm| vm.name == name)
+        }))
+    }
+
     /// A plan-stream unit carrying the bound streams as read now, conditioned on those current
     /// revisions, read again on each retry.
     async fn plan_unit(
         &self,
         instance: &str,
         bindings: &Bindings,
-        world: World,
+        world: World<'_>,
         step: &[u8],
         index: u32,
         body: impl Fn(Observed) -> RecoveryPlanCommand,
@@ -354,6 +396,7 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Repair<'s, J, C, R, N> 
                 fact: Fact::VmAbsent,
             })),
             ActionKind::Quarantine(reason) => Some(AttemptCommand::Quarantine { reason }),
+            ActionKind::Abandon => Some(AttemptCommand::Abandon),
             ActionKind::Report | ActionKind::Ignore => None,
         }
     }

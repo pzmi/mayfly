@@ -1153,6 +1153,16 @@ seed = "0x5ce1"
 invariant = "allInvariants"
 
 [[trace]]
+file = "quarantine-givenUp.itf.json"
+model = "quarantine.qnt"
+main = "quarantine_traces"
+init = "tinit"
+step = "givenUp"
+max_steps = 12
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
 file = "pace-refusedEveryTime.itf.json"
 model = "pace.qnt"
 main = "pace_traces"

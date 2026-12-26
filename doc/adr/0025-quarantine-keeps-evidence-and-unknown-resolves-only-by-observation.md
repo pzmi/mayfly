@@ -136,6 +136,25 @@ breaker from tripping; `status` and `vm list` say how many there were. Pinned by
 `mayfly-control`'s
 `tests/store/unknown.rs::should_give_the_vm_up_after_the_third_question_when_the_guest_never_answers`.
 
+## Proposed amendment 2026-12-26 (the orchestrator's, OPS-01C), not accepted: an abandoned VM
+
+The owner accepted on 2026-12-24 one small exception to "nobody declares an outcome" (ADR 0095
+decision 10): an operator who gives a Tart folder up records its VMs as lost, never as deleted.
+How it is carried out is the orchestrator's choice.
+
+- **The attempt ends as given up** (`attempt_abandoned`), also with an outcome `Unknown`. It claims
+  nothing about the VM or the effect, and frees the slot although the VM may still run. A later
+  answer or listing changes nothing, and nothing is issued. Pinned by `mayfly-control-domain`'s
+  `tests/attempt/lifecycle.rs::should_drop_an_unknown_outcome_and_issue_nothing_when_the_attempt_is_given_up`
+  and `should_change_nothing_when_an_answer_or_a_listing_comes_late_for_a_given_up_attempt`; the
+  breaker does not count it (`tests/attempt/failures.rs::should_count_nothing_when_the_attempt_was_given_up_with_its_folder`).
+- **A quarantined attempt's case is closed as given up**, never as released or deleted. Pinned by
+  `mayfly-control`'s
+  `tests/store/quarantine.rs::should_resolve_the_case_as_given_up_when_its_attempt_is_abandoned` and
+  `should_give_the_case_up_in_a_later_run_when_the_first_delivery_was_lost`.
+- **An older build** over a journal with `attempt_abandoned` does not know the kind and is in safe
+  mode for the whole host before it reads the case.
+
 ## Alternatives considered
 
 - Auto-delete after a retention period: loses evidence exactly when the doubt was real.

@@ -40,6 +40,7 @@ not_started x ask_again -> refused not_started
 not_started x give_up_verification -> refused not_started
 not_started x hold_cleanup -> refused not_started
 not_started x release_cleanup -> refused not_started
+not_started x abandon -> refused not_started
 not_started x hold_cleanup_by_saga -> refused not_started
 not_started x release_cleanup_by_operator -> refused not_started
 reserved x start_attempt -> refused already_started
@@ -83,6 +84,7 @@ reserved x ask_again -> refused directive_not_pending
 reserved x give_up_verification -> refused directive_not_pending
 reserved x hold_cleanup -> refused no_cleanup_to_hold
 reserved x release_cleanup -> refused cleanup_not_held
+reserved x abandon -> refused nothing_to_abandon
 reserved x hold_cleanup_by_saga -> refused startup_only
 reserved x release_cleanup_by_operator -> refused startup_only
 cloning/in_flight x start_attempt -> refused already_started
@@ -126,6 +128,7 @@ cloning/in_flight x ask_again -> refused directive_pending
 cloning/in_flight x give_up_verification -> refused directive_pending
 cloning/in_flight x hold_cleanup -> refused no_cleanup_to_hold
 cloning/in_flight x release_cleanup -> refused cleanup_not_held
+cloning/in_flight x abandon -> accepted attempt_abandoned/v1
 cloning/in_flight x hold_cleanup_by_saga -> refused startup_only
 cloning/in_flight x release_cleanup_by_operator -> refused startup_only
 cloning/unknown x start_attempt -> refused already_started
@@ -169,6 +172,7 @@ cloning/unknown x ask_again -> refused outcome_unknown
 cloning/unknown x give_up_verification -> refused outcome_unknown
 cloning/unknown x hold_cleanup -> refused no_cleanup_to_hold
 cloning/unknown x release_cleanup -> refused cleanup_not_held
+cloning/unknown x abandon -> accepted attempt_abandoned/v1
 cloning/unknown x hold_cleanup_by_saga -> refused startup_only
 cloning/unknown x release_cleanup_by_operator -> refused startup_only
 cloning/sent x start_attempt -> refused already_started
@@ -212,6 +216,7 @@ cloning/sent x ask_again -> refused directive_pending
 cloning/sent x give_up_verification -> refused directive_pending
 cloning/sent x hold_cleanup -> refused no_cleanup_to_hold
 cloning/sent x release_cleanup -> refused cleanup_not_held
+cloning/sent x abandon -> accepted attempt_abandoned/v1
 cloning/sent x hold_cleanup_by_saga -> refused startup_only
 cloning/sent x release_cleanup_by_operator -> refused startup_only
 booting x start_attempt -> refused already_started
@@ -255,6 +260,7 @@ booting x ask_again -> refused directive_not_pending
 booting x give_up_verification -> refused directive_not_pending
 booting x hold_cleanup -> refused no_cleanup_to_hold
 booting x release_cleanup -> refused cleanup_not_held
+booting x abandon -> accepted attempt_abandoned/v1
 booting x hold_cleanup_by_saga -> refused startup_only
 booting x release_cleanup_by_operator -> refused startup_only
 booting/in_flight x start_attempt -> refused already_started
@@ -298,6 +304,7 @@ booting/in_flight x ask_again -> refused directive_pending
 booting/in_flight x give_up_verification -> refused directive_pending
 booting/in_flight x hold_cleanup -> refused no_cleanup_to_hold
 booting/in_flight x release_cleanup -> refused cleanup_not_held
+booting/in_flight x abandon -> accepted attempt_abandoned/v1
 booting/in_flight x hold_cleanup_by_saga -> refused startup_only
 booting/in_flight x release_cleanup_by_operator -> refused startup_only
 booting/unknown x start_attempt -> refused already_started
@@ -341,6 +348,7 @@ booting/unknown x ask_again -> refused outcome_unknown
 booting/unknown x give_up_verification -> refused outcome_unknown
 booting/unknown x hold_cleanup -> refused no_cleanup_to_hold
 booting/unknown x release_cleanup -> refused cleanup_not_held
+booting/unknown x abandon -> accepted attempt_abandoned/v1
 booting/unknown x hold_cleanup_by_saga -> refused startup_only
 booting/unknown x release_cleanup_by_operator -> refused startup_only
 verifying x start_attempt -> refused already_started
@@ -384,6 +392,7 @@ verifying x ask_again -> refused directive_not_pending
 verifying x give_up_verification -> refused directive_not_pending
 verifying x hold_cleanup -> refused no_cleanup_to_hold
 verifying x release_cleanup -> refused cleanup_not_held
+verifying x abandon -> accepted attempt_abandoned/v1
 verifying x hold_cleanup_by_saga -> refused startup_only
 verifying x release_cleanup_by_operator -> refused startup_only
 verifying/in_flight x start_attempt -> refused already_started
@@ -427,6 +436,7 @@ verifying/in_flight x ask_again -> refused directive_pending
 verifying/in_flight x give_up_verification -> refused directive_pending
 verifying/in_flight x hold_cleanup -> refused no_cleanup_to_hold
 verifying/in_flight x release_cleanup -> refused cleanup_not_held
+verifying/in_flight x abandon -> accepted attempt_abandoned/v1
 verifying/in_flight x hold_cleanup_by_saga -> refused startup_only
 verifying/in_flight x release_cleanup_by_operator -> refused startup_only
 verifying/unknown x start_attempt -> refused already_started
@@ -470,6 +480,7 @@ verifying/unknown x ask_again -> refused directive_not_sent
 verifying/unknown x give_up_verification -> refused directive_not_sent
 verifying/unknown x hold_cleanup -> refused no_cleanup_to_hold
 verifying/unknown x release_cleanup -> refused cleanup_not_held
+verifying/unknown x abandon -> accepted attempt_abandoned/v1
 verifying/unknown x hold_cleanup_by_saga -> refused startup_only
 verifying/unknown x release_cleanup_by_operator -> refused startup_only
 verifying/spent x start_attempt -> refused already_started
@@ -513,6 +524,7 @@ verifying/spent x ask_again -> refused deadline_not_reached
 verifying/spent x give_up_verification -> accepted verification_given_up/v1 attempt_retired/v1
 verifying/spent x hold_cleanup -> refused no_cleanup_to_hold
 verifying/spent x release_cleanup -> refused cleanup_not_held
+verifying/spent x abandon -> accepted attempt_abandoned/v1
 verifying/spent x hold_cleanup_by_saga -> refused startup_only
 verifying/spent x release_cleanup_by_operator -> refused startup_only
 prepared x start_attempt -> refused already_started
@@ -556,6 +568,7 @@ prepared x ask_again -> refused directive_not_pending
 prepared x give_up_verification -> refused directive_not_pending
 prepared x hold_cleanup -> refused no_cleanup_to_hold
 prepared x release_cleanup -> refused cleanup_not_held
+prepared x abandon -> accepted attempt_abandoned/v1
 prepared x hold_cleanup_by_saga -> refused startup_only
 prepared x release_cleanup_by_operator -> refused startup_only
 activating x start_attempt -> refused already_started
@@ -599,6 +612,7 @@ activating x ask_again -> refused directive_not_pending
 activating x give_up_verification -> refused directive_not_pending
 activating x hold_cleanup -> refused no_cleanup_to_hold
 activating x release_cleanup -> refused cleanup_not_held
+activating x abandon -> accepted attempt_abandoned/v1
 activating x hold_cleanup_by_saga -> refused startup_only
 activating x release_cleanup_by_operator -> refused startup_only
 activating/in_flight x start_attempt -> refused already_started
@@ -642,6 +656,7 @@ activating/in_flight x ask_again -> refused directive_pending
 activating/in_flight x give_up_verification -> refused directive_pending
 activating/in_flight x hold_cleanup -> refused no_cleanup_to_hold
 activating/in_flight x release_cleanup -> refused cleanup_not_held
+activating/in_flight x abandon -> accepted attempt_abandoned/v1
 activating/in_flight x hold_cleanup_by_saga -> refused startup_only
 activating/in_flight x release_cleanup_by_operator -> refused startup_only
 activating/unknown x start_attempt -> refused already_started
@@ -685,6 +700,7 @@ activating/unknown x ask_again -> refused directive_not_sent
 activating/unknown x give_up_verification -> refused directive_not_sent
 activating/unknown x hold_cleanup -> refused no_cleanup_to_hold
 activating/unknown x release_cleanup -> refused cleanup_not_held
+activating/unknown x abandon -> accepted attempt_abandoned/v1
 activating/unknown x hold_cleanup_by_saga -> refused startup_only
 activating/unknown x release_cleanup_by_operator -> refused startup_only
 activating/launching x start_attempt -> refused already_started
@@ -728,6 +744,7 @@ activating/launching x ask_again -> refused directive_pending
 activating/launching x give_up_verification -> refused directive_pending
 activating/launching x hold_cleanup -> refused no_cleanup_to_hold
 activating/launching x release_cleanup -> refused cleanup_not_held
+activating/launching x abandon -> accepted attempt_abandoned/v1
 activating/launching x hold_cleanup_by_saga -> refused startup_only
 activating/launching x release_cleanup_by_operator -> refused startup_only
 activating/launch_unanswered x start_attempt -> refused already_started
@@ -771,6 +788,7 @@ activating/launch_unanswered x ask_again -> refused outcome_unknown
 activating/launch_unanswered x give_up_verification -> refused outcome_unknown
 activating/launch_unanswered x hold_cleanup -> refused no_cleanup_to_hold
 activating/launch_unanswered x release_cleanup -> refused cleanup_not_held
+activating/launch_unanswered x abandon -> accepted attempt_abandoned/v1
 activating/launch_unanswered x hold_cleanup_by_saga -> refused startup_only
 activating/launch_unanswered x release_cleanup_by_operator -> refused startup_only
 activating/launch_unanswered_retiring x start_attempt -> refused already_started
@@ -814,6 +832,7 @@ activating/launch_unanswered_retiring x ask_again -> refused outcome_unknown
 activating/launch_unanswered_retiring x give_up_verification -> refused outcome_unknown
 activating/launch_unanswered_retiring x hold_cleanup -> refused no_cleanup_to_hold
 activating/launch_unanswered_retiring x release_cleanup -> refused cleanup_not_held
+activating/launch_unanswered_retiring x abandon -> accepted attempt_abandoned/v1
 activating/launch_unanswered_retiring x hold_cleanup_by_saga -> refused startup_only
 activating/launch_unanswered_retiring x release_cleanup_by_operator -> refused startup_only
 listening x start_attempt -> refused already_started
@@ -857,6 +876,7 @@ listening x ask_again -> refused directive_not_pending
 listening x give_up_verification -> refused directive_not_pending
 listening x hold_cleanup -> refused no_cleanup_to_hold
 listening x release_cleanup -> refused cleanup_not_held
+listening x abandon -> accepted attempt_abandoned/v1
 listening x hold_cleanup_by_saga -> refused startup_only
 listening x release_cleanup_by_operator -> refused startup_only
 listening/leaked x start_attempt -> refused already_started
@@ -900,6 +920,7 @@ listening/leaked x ask_again -> refused directive_not_pending
 listening/leaked x give_up_verification -> refused directive_not_pending
 listening/leaked x hold_cleanup -> refused no_cleanup_to_hold
 listening/leaked x release_cleanup -> refused cleanup_not_held
+listening/leaked x abandon -> accepted attempt_abandoned/v1
 listening/leaked x hold_cleanup_by_saga -> refused startup_only
 listening/leaked x release_cleanup_by_operator -> refused startup_only
 busy x start_attempt -> refused already_started
@@ -943,6 +964,7 @@ busy x ask_again -> refused directive_not_pending
 busy x give_up_verification -> refused directive_not_pending
 busy x hold_cleanup -> refused no_cleanup_to_hold
 busy x release_cleanup -> refused cleanup_not_held
+busy x abandon -> accepted attempt_abandoned/v1
 busy x hold_cleanup_by_saga -> refused startup_only
 busy x release_cleanup_by_operator -> refused startup_only
 busy/retirement_waiting x start_attempt -> refused already_started
@@ -986,6 +1008,7 @@ busy/retirement_waiting x ask_again -> refused directive_not_pending
 busy/retirement_waiting x give_up_verification -> refused directive_not_pending
 busy/retirement_waiting x hold_cleanup -> refused no_cleanup_to_hold
 busy/retirement_waiting x release_cleanup -> refused cleanup_not_held
+busy/retirement_waiting x abandon -> accepted attempt_abandoned/v1
 busy/retirement_waiting x hold_cleanup_by_saga -> refused startup_only
 busy/retirement_waiting x release_cleanup_by_operator -> refused startup_only
 finished x start_attempt -> refused already_started
@@ -1029,6 +1052,7 @@ finished x ask_again -> refused directive_not_pending
 finished x give_up_verification -> refused directive_not_pending
 finished x hold_cleanup -> refused no_cleanup_to_hold
 finished x release_cleanup -> refused cleanup_not_held
+finished x abandon -> accepted attempt_abandoned/v1
 finished x hold_cleanup_by_saga -> refused startup_only
 finished x release_cleanup_by_operator -> refused startup_only
 finished/without_a_job x start_attempt -> refused already_started
@@ -1072,6 +1096,7 @@ finished/without_a_job x ask_again -> refused directive_not_pending
 finished/without_a_job x give_up_verification -> refused directive_not_pending
 finished/without_a_job x hold_cleanup -> refused no_cleanup_to_hold
 finished/without_a_job x release_cleanup -> refused cleanup_not_held
+finished/without_a_job x abandon -> accepted attempt_abandoned/v1
 finished/without_a_job x hold_cleanup_by_saga -> refused startup_only
 finished/without_a_job x release_cleanup_by_operator -> refused startup_only
 retiring x start_attempt -> refused already_started
@@ -1115,6 +1140,7 @@ retiring x ask_again -> refused directive_not_pending
 retiring x give_up_verification -> refused directive_not_pending
 retiring x hold_cleanup -> refused no_cleanup_to_hold
 retiring x release_cleanup -> refused cleanup_not_held
+retiring x abandon -> accepted attempt_abandoned/v1
 retiring x hold_cleanup_by_saga -> refused startup_only
 retiring x release_cleanup_by_operator -> refused startup_only
 retiring/in_flight x start_attempt -> refused already_started
@@ -1158,6 +1184,7 @@ retiring/in_flight x ask_again -> refused directive_pending
 retiring/in_flight x give_up_verification -> refused directive_pending
 retiring/in_flight x hold_cleanup -> refused no_cleanup_to_hold
 retiring/in_flight x release_cleanup -> refused cleanup_not_held
+retiring/in_flight x abandon -> accepted attempt_abandoned/v1
 retiring/in_flight x hold_cleanup_by_saga -> refused startup_only
 retiring/in_flight x release_cleanup_by_operator -> refused startup_only
 retiring/unknown x start_attempt -> refused already_started
@@ -1201,6 +1228,7 @@ retiring/unknown x ask_again -> refused outcome_unknown
 retiring/unknown x give_up_verification -> refused outcome_unknown
 retiring/unknown x hold_cleanup -> refused no_cleanup_to_hold
 retiring/unknown x release_cleanup -> refused cleanup_not_held
+retiring/unknown x abandon -> accepted attempt_abandoned/v1
 retiring/unknown x hold_cleanup_by_saga -> refused startup_only
 retiring/unknown x release_cleanup_by_operator -> refused startup_only
 deleting x start_attempt -> refused already_started
@@ -1244,6 +1272,7 @@ deleting x ask_again -> refused directive_not_pending
 deleting x give_up_verification -> refused directive_not_pending
 deleting x hold_cleanup -> accepted cleanup_held/v1
 deleting x release_cleanup -> refused cleanup_not_held
+deleting x abandon -> accepted attempt_abandoned/v1
 deleting x hold_cleanup_by_saga -> refused startup_only
 deleting x release_cleanup_by_operator -> refused startup_only
 deleting/in_flight x start_attempt -> refused already_started
@@ -1287,6 +1316,7 @@ deleting/in_flight x ask_again -> refused directive_pending
 deleting/in_flight x give_up_verification -> refused directive_pending
 deleting/in_flight x hold_cleanup -> accepted cleanup_held/v1
 deleting/in_flight x release_cleanup -> refused cleanup_not_held
+deleting/in_flight x abandon -> accepted attempt_abandoned/v1
 deleting/in_flight x hold_cleanup_by_saga -> refused startup_only
 deleting/in_flight x release_cleanup_by_operator -> refused startup_only
 deleting/unknown x start_attempt -> refused already_started
@@ -1330,6 +1360,7 @@ deleting/unknown x ask_again -> refused outcome_unknown
 deleting/unknown x give_up_verification -> refused outcome_unknown
 deleting/unknown x hold_cleanup -> accepted cleanup_held/v1
 deleting/unknown x release_cleanup -> refused cleanup_not_held
+deleting/unknown x abandon -> accepted attempt_abandoned/v1
 deleting/unknown x hold_cleanup_by_saga -> refused startup_only
 deleting/unknown x release_cleanup_by_operator -> refused startup_only
 deleting/held x start_attempt -> refused already_started
@@ -1373,6 +1404,7 @@ deleting/held x ask_again -> refused directive_not_pending
 deleting/held x give_up_verification -> refused directive_not_pending
 deleting/held x hold_cleanup -> refused no_cleanup_to_hold
 deleting/held x release_cleanup -> accepted cleanup_released/v1
+deleting/held x abandon -> accepted attempt_abandoned/v1
 deleting/held x hold_cleanup_by_saga -> refused startup_only
 deleting/held x release_cleanup_by_operator -> refused startup_only
 deleting/held_in_flight x start_attempt -> refused already_started
@@ -1416,6 +1448,7 @@ deleting/held_in_flight x ask_again -> refused directive_pending
 deleting/held_in_flight x give_up_verification -> refused directive_pending
 deleting/held_in_flight x hold_cleanup -> refused no_cleanup_to_hold
 deleting/held_in_flight x release_cleanup -> accepted cleanup_released/v1
+deleting/held_in_flight x abandon -> accepted attempt_abandoned/v1
 deleting/held_in_flight x hold_cleanup_by_saga -> refused startup_only
 deleting/held_in_flight x release_cleanup_by_operator -> refused startup_only
 deleting/held_unknown x start_attempt -> refused already_started
@@ -1459,6 +1492,7 @@ deleting/held_unknown x ask_again -> refused outcome_unknown
 deleting/held_unknown x give_up_verification -> refused outcome_unknown
 deleting/held_unknown x hold_cleanup -> refused no_cleanup_to_hold
 deleting/held_unknown x release_cleanup -> accepted cleanup_released/v1
+deleting/held_unknown x abandon -> accepted attempt_abandoned/v1
 deleting/held_unknown x hold_cleanup_by_saga -> refused startup_only
 deleting/held_unknown x release_cleanup_by_operator -> refused startup_only
 deleted x start_attempt -> refused already_started
@@ -1502,6 +1536,7 @@ deleted x ask_again -> refused directive_not_pending
 deleted x give_up_verification -> refused directive_not_pending
 deleted x hold_cleanup -> refused no_cleanup_to_hold
 deleted x release_cleanup -> refused cleanup_not_held
+deleted x abandon -> refused terminal
 deleted x hold_cleanup_by_saga -> refused startup_only
 deleted x release_cleanup_by_operator -> refused startup_only
 lost x start_attempt -> refused already_started
@@ -1545,6 +1580,7 @@ lost x ask_again -> refused directive_not_pending
 lost x give_up_verification -> refused directive_not_pending
 lost x hold_cleanup -> refused no_cleanup_to_hold
 lost x release_cleanup -> refused cleanup_not_held
+lost x abandon -> refused terminal
 lost x hold_cleanup_by_saga -> refused startup_only
 lost x release_cleanup_by_operator -> refused startup_only
 backoff x start_attempt -> refused already_started
@@ -1588,6 +1624,7 @@ backoff x ask_again -> refused directive_not_pending
 backoff x give_up_verification -> refused directive_not_pending
 backoff x hold_cleanup -> refused no_cleanup_to_hold
 backoff x release_cleanup -> refused cleanup_not_held
+backoff x abandon -> accepted attempt_abandoned/v1
 backoff x hold_cleanup_by_saga -> refused startup_only
 backoff x release_cleanup_by_operator -> refused startup_only
 backoff/registered x start_attempt -> refused already_started
@@ -1631,6 +1668,7 @@ backoff/registered x ask_again -> refused directive_not_pending
 backoff/registered x give_up_verification -> refused directive_not_pending
 backoff/registered x hold_cleanup -> refused no_cleanup_to_hold
 backoff/registered x release_cleanup -> refused cleanup_not_held
+backoff/registered x abandon -> accepted attempt_abandoned/v1
 backoff/registered x hold_cleanup_by_saga -> refused startup_only
 backoff/registered x release_cleanup_by_operator -> refused startup_only
 backoff/retirement_waiting x start_attempt -> refused already_started
@@ -1674,6 +1712,7 @@ backoff/retirement_waiting x ask_again -> refused directive_not_pending
 backoff/retirement_waiting x give_up_verification -> refused directive_not_pending
 backoff/retirement_waiting x hold_cleanup -> refused no_cleanup_to_hold
 backoff/retirement_waiting x release_cleanup -> refused cleanup_not_held
+backoff/retirement_waiting x abandon -> accepted attempt_abandoned/v1
 backoff/retirement_waiting x hold_cleanup_by_saga -> refused startup_only
 backoff/retirement_waiting x release_cleanup_by_operator -> refused startup_only
 quarantined x start_attempt -> refused already_started
@@ -1717,6 +1756,7 @@ quarantined x ask_again -> refused directive_not_pending
 quarantined x give_up_verification -> refused directive_not_pending
 quarantined x hold_cleanup -> refused no_cleanup_to_hold
 quarantined x release_cleanup -> refused cleanup_not_held
+quarantined x abandon -> accepted attempt_abandoned/v1
 quarantined x hold_cleanup_by_saga -> refused startup_only
 quarantined x release_cleanup_by_operator -> refused startup_only
 quarantined/in_flight x start_attempt -> refused already_started
@@ -1760,6 +1800,7 @@ quarantined/in_flight x ask_again -> refused directive_pending
 quarantined/in_flight x give_up_verification -> refused directive_pending
 quarantined/in_flight x hold_cleanup -> refused no_cleanup_to_hold
 quarantined/in_flight x release_cleanup -> refused cleanup_not_held
+quarantined/in_flight x abandon -> accepted attempt_abandoned/v1
 quarantined/in_flight x hold_cleanup_by_saga -> refused startup_only
 quarantined/in_flight x release_cleanup_by_operator -> refused startup_only
 quarantined/unknown x start_attempt -> refused already_started
@@ -1803,6 +1844,7 @@ quarantined/unknown x ask_again -> refused outcome_unknown
 quarantined/unknown x give_up_verification -> refused outcome_unknown
 quarantined/unknown x hold_cleanup -> refused no_cleanup_to_hold
 quarantined/unknown x release_cleanup -> refused cleanup_not_held
+quarantined/unknown x abandon -> accepted attempt_abandoned/v1
 quarantined/unknown x hold_cleanup_by_saga -> refused startup_only
 quarantined/unknown x release_cleanup_by_operator -> refused startup_only
 quarantined/doubted x start_attempt -> refused already_started
@@ -1846,6 +1888,7 @@ quarantined/doubted x ask_again -> refused directive_not_pending
 quarantined/doubted x give_up_verification -> refused directive_not_pending
 quarantined/doubted x hold_cleanup -> refused no_cleanup_to_hold
 quarantined/doubted x release_cleanup -> refused cleanup_not_held
+quarantined/doubted x abandon -> accepted attempt_abandoned/v1
 quarantined/doubted x hold_cleanup_by_saga -> refused startup_only
 quarantined/doubted x release_cleanup_by_operator -> refused startup_only
 quarantined/deregistering x start_attempt -> refused already_started
@@ -1889,6 +1932,7 @@ quarantined/deregistering x ask_again -> refused directive_not_pending
 quarantined/deregistering x give_up_verification -> refused directive_not_pending
 quarantined/deregistering x hold_cleanup -> refused no_cleanup_to_hold
 quarantined/deregistering x release_cleanup -> refused cleanup_not_held
+quarantined/deregistering x abandon -> accepted attempt_abandoned/v1
 quarantined/deregistering x hold_cleanup_by_saga -> refused startup_only
 quarantined/deregistering x release_cleanup_by_operator -> refused startup_only
 quarantined/busy x start_attempt -> refused already_started
@@ -1932,6 +1976,7 @@ quarantined/busy x ask_again -> refused directive_not_pending
 quarantined/busy x give_up_verification -> refused directive_not_pending
 quarantined/busy x hold_cleanup -> refused no_cleanup_to_hold
 quarantined/busy x release_cleanup -> refused cleanup_not_held
+quarantined/busy x abandon -> accepted attempt_abandoned/v1
 quarantined/busy x hold_cleanup_by_saga -> refused startup_only
 quarantined/busy x release_cleanup_by_operator -> refused startup_only
 lost/vanished_on_start x start_attempt -> refused already_started
@@ -1975,6 +2020,7 @@ lost/vanished_on_start x ask_again -> refused directive_not_pending
 lost/vanished_on_start x give_up_verification -> refused directive_not_pending
 lost/vanished_on_start x hold_cleanup -> refused no_cleanup_to_hold
 lost/vanished_on_start x release_cleanup -> refused cleanup_not_held
+lost/vanished_on_start x abandon -> refused terminal
 lost/vanished_on_start x hold_cleanup_by_saga -> refused startup_only
 lost/vanished_on_start x release_cleanup_by_operator -> refused startup_only
 lost/doubt_released x start_attempt -> refused already_started
@@ -2018,6 +2064,7 @@ lost/doubt_released x ask_again -> refused directive_not_pending
 lost/doubt_released x give_up_verification -> refused directive_not_pending
 lost/doubt_released x hold_cleanup -> refused no_cleanup_to_hold
 lost/doubt_released x release_cleanup -> refused cleanup_not_held
+lost/doubt_released x abandon -> refused terminal
 lost/doubt_released x hold_cleanup_by_saga -> refused startup_only
 lost/doubt_released x release_cleanup_by_operator -> refused startup_only
 closed x start_attempt -> refused closed
@@ -2061,5 +2108,6 @@ closed x ask_again -> refused closed
 closed x give_up_verification -> refused closed
 closed x hold_cleanup -> refused closed
 closed x release_cleanup -> refused closed
+closed x abandon -> refused closed
 closed x hold_cleanup_by_saga -> refused closed
 closed x release_cleanup_by_operator -> refused closed

@@ -28,7 +28,7 @@ use mayfly_domain::{
     Slot,
 };
 use mayfly_protocol::{
-    HandshakeRefused, HandshakeResponder, Hello, InventoryGap, LinkError, Observation,
+    HandshakeRefused, HandshakeResponder, Hello, InventoryGap, LeftVm, LinkError, Observation,
     ObservationKind, SUPPORTED, VmObservation, Welcome,
 };
 use mayfly_testkit::attempts::start;
@@ -592,8 +592,32 @@ pub fn inventory(id: u128, epoch: Epoch, vms: Vec<VmObservation>) -> Observation
         kind: ObservationKind::Inventory {
             vms,
             image_store: None,
+            left: Vec::new(),
         },
     }
+}
+
+/// Attempt `n`'s VM given up with a folder, as a listing reports it left behind.
+pub fn left_behind(n: u128) -> LeftVm {
+    LeftVm {
+        name: vm_name(n).to_string(),
+        home: "0000000000000000000000000000000d".to_owned(),
+        seen: false,
+    }
+}
+
+/// [`inventory`] with `left` behind.
+pub fn inventory_leaving(
+    id: u128,
+    epoch: Epoch,
+    vms: Vec<VmObservation>,
+    left: Vec<LeftVm>,
+) -> Observation {
+    let mut observation = inventory(id, epoch, vms);
+    if let ObservationKind::Inventory { left: told, .. } = &mut observation.kind {
+        *told = left;
+    }
+    observation
 }
 
 pub fn incomplete(id: u128, epoch: Epoch) -> Observation {

@@ -238,6 +238,7 @@ fn should_fence_every_frame_when_it_meets_each_session_state_and_table_entry() {
             Some(Phase::Done(ObservationKind::Inventory {
                 vms: Vec::new(),
                 image_store: None,
+                left: Vec::new(),
             })),
         ),
         ("refused", Some(Phase::Refused(RefusalReason::SafeMode))),

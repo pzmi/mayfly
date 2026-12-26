@@ -1,13 +1,13 @@
 //! Every quarantine-case phase against every command type, by every kind of actor: each pair
 //! is a defined transition or a defined refusal, and no resolution is accepted from an actor
-//! other than an operator. The outcomes are pinned in `tests/fixtures/matrix/quarantine.txt`,
+//! other than an operator, but for the case of a folder given up, which the policy records. The outcomes are pinned in `tests/fixtures/matrix/quarantine.txt`,
 //! regenerated deliberately from this test's failure text (ver §4.2).
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use mayfly_control_domain::operations::quarantine::{
-    CasePhase, QuarantineCase, QuarantineCaseCommand, QuarantineCaseEvent,
+    CasePhase, Disposition, QuarantineCase, QuarantineCaseCommand, QuarantineCaseEvent,
 };
 use mayfly_control_domain::{Actor, Aggregate, CommandBody, EventSet, Rejection};
 
@@ -46,9 +46,10 @@ fn should_define_every_pair_when_each_phase_meets_each_command() {
                 Ok(events) => {
                     let operator = matches!(command.actor, Actor::Operator { .. });
                     if !operator
-                        && events
-                            .iter()
-                            .any(|e| matches!(e, QuarantineCaseEvent::QuarantineCaseResolved(_)))
+                        && events.iter().any(|e| {
+                            matches!(e, QuarantineCaseEvent::QuarantineCaseResolved(r)
+                                if r.disposition != Disposition::GivenUp)
+                        })
                     {
                         resolved_by_non_operator.push(format!("{name} x {stimulus}"));
                     }

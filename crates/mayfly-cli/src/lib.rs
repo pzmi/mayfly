@@ -273,6 +273,8 @@ pub enum MayflyCommand {
         replace: bool,
         /// `--leave-vms`.
         leave_vms: bool,
+        /// The folders `--leave-vms=<path or id>` named.
+        leave: Vec<String>,
     },
     /// `mayfly service uninstall [--leave-vms]`.
     ServiceUninstall {
@@ -342,30 +344,48 @@ pub const MAYFLY_USAGE: &str = "usage: mayfly [--socket <path>] [--config <path>
   config validate <path>
   image verify <manifest>
   image init --from <image> --runner <version> --runner-sha256 <hex> --out <manifest> [--replace]
-  --config <path> service install [--replace [--leave-vms]] | service uninstall [--leave-vms]   (macOS)
+  --config <path> service install [--replace [--leave-vms[=<folder>]...]] | service uninstall [--leave-vms]   (macOS)
 durations: a whole number and s, m, h or d (30m, 6h)";
 
 /// The usage of `mayfly service`.
-const SERVICE_USAGE: &str = "usage: mayfly --config <path> service install [--replace [--leave-vms]] | mayfly service uninstall [--leave-vms]";
+const SERVICE_USAGE: &str = "usage: mayfly --config <path> service install [--replace [--leave-vms[=<folder>]...]] | mayfly service uninstall [--leave-vms]";
 
 /// The `service` command `words` name; it takes `--config` for `install` and no other option.
 fn service_command(words: &[&str], target: Target, json: bool) -> MayflyCommand {
-    let parsed = match (words, target.config) {
+    // `--leave-vms=<folder>`, repeatable, says the flag and names what it is for
+    let leave: Vec<String> = words
+        .iter()
+        .filter_map(|word| word.strip_prefix("--leave-vms="))
+        .filter(|folder| !folder.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let mut plain: Vec<&str> = words
+        .iter()
+        .copied()
+        .filter(|word| leave.is_empty() || !word.starts_with("--leave-vms"))
+        .collect();
+    if !leave.is_empty() && plain.first() == Some(&"install") {
+        plain.push("--leave-vms");
+    }
+    let parsed = match (plain.as_slice(), target.config) {
         (["install"], Some(config)) => Some(MayflyCommand::ServiceInstall {
             config,
             replace: false,
             leave_vms: false,
+            leave,
         }),
         (["install", "--replace"], Some(config)) => Some(MayflyCommand::ServiceInstall {
             config,
             replace: true,
             leave_vms: false,
+            leave,
         }),
         (["install", "--replace", "--leave-vms"], Some(config)) => {
             Some(MayflyCommand::ServiceInstall {
                 config,
                 replace: true,
                 leave_vms: true,
+                leave,
             })
         }
         (["uninstall"], None) => Some(MayflyCommand::ServiceUninstall { leave_vms: false }),
@@ -794,13 +814,39 @@ mod tests {
             MayflyCommand::ServiceInstall {
                 config: "/c".into(),
                 replace: true,
-                leave_vms: true
+                leave_vms: true,
+                leave: Vec::new(),
             }
         );
         assert!(
             matches!(installed, MayflyCommand::Usage(_)),
             "{installed:?}"
         );
+    }
+
+    #[test]
+    fn should_name_each_folder_when_leave_vms_names_them() {
+        // given
+        let parse = |line: &str| MayflyCommand::parse(words(line));
+
+        // when
+        let named = parse("--config /c service install --replace --leave-vms=/a --leave-vms=b");
+        let without_replace = parse("--config /c service install --leave-vms=/a");
+        let empty = parse("--config /c service install --replace --leave-vms=");
+
+        // then
+        assert_eq!(
+            named,
+            MayflyCommand::ServiceInstall {
+                config: "/c".into(),
+                replace: true,
+                leave_vms: true,
+                leave: vec!["/a".to_owned(), "b".to_owned()],
+            }
+        );
+        for refused in [without_replace, empty] {
+            assert!(matches!(refused, MayflyCommand::Usage(_)), "{refused:?}");
+        }
     }
 
     #[test]

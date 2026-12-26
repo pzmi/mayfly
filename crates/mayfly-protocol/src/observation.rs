@@ -107,6 +107,10 @@ pub enum ObservationKind {
         /// which the control plane reads as saying nothing about images or bases (DP-08).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         image_store: Option<ImageStoreListing>,
+        /// The names given up with a `tart_home` folder, which `vms` leaves out: the control
+        /// plane reads none of them as absent. From protocol 1.8 ([`crate::LEFT_BEHIND`]).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        left: Vec<LeftVm>,
     },
     /// The inventory could not be read completely; never read as the absence of a VM (I25).
     InventoryIncomplete {
@@ -253,12 +257,20 @@ impl ObservationKind {
     /// `effect_failed` (pinned by `should_write_effect_failed_when_the_session_is_below_1_7`).
     /// Below [`crate::NOT_BEGUN`] (1.8) an unknown outcome is written without its `not_begun`
     /// (pinned by `should_leave_not_begun_out_when_the_session_is_below_1_8`).
+    /// Below [`crate::LEFT_BEHIND`] (1.8) an `Inventory` with VMs left behind is written
+    /// incomplete (pinned by
+    /// `should_write_an_incomplete_inventory_when_the_session_cannot_be_told_of_vms_left`).
     #[must_use]
     pub fn written_in(self, version: ProtocolVersion) -> Self {
         let this = if version < crate::NOT_BEGUN {
             self.without_not_begun()
         } else {
             self
+        };
+        let this = if version < crate::LEFT_BEHIND {
+            this.without_left()
+        } else {
+            this
         };
         let this = if version < LAUNCH_CONFIG_ABSENT {
             this.without_config_absent()
@@ -303,8 +315,13 @@ impl ObservationKind {
                     ..report
                 })
             }
-            Self::Inventory { vms, image_store } if before_facts => Self::Inventory {
+            Self::Inventory {
+                vms,
                 image_store,
+                left,
+            } if before_facts => Self::Inventory {
+                image_store,
+                left,
                 vms: vms
                     .into_iter()
                     .map(|vm| VmObservation {
@@ -406,12 +423,44 @@ impl ObservationKind {
         }
     }
 
+    /// An inventory with VMs left behind, as a version that cannot be told of them reads it.
+    fn without_left(self) -> Self {
+        match self {
+            Self::Inventory { ref left, .. } if !left.is_empty() => Self::InventoryIncomplete {
+                reason: InventoryGap::ListFailed,
+            },
+            other @ (Self::VmCloned { .. }
+            | Self::Inventory { .. }
+            | Self::VmBooted
+            | Self::GuestVerified { .. }
+            | Self::GuestRejected { .. }
+            | Self::RunnerLaunched
+            | Self::RunnerLaunchUnknown
+            | Self::RunnerExited { .. }
+            | Self::DiagnosticsExported { .. }
+            | Self::DiagnosticsLost { .. }
+            | Self::VmStopped
+            | Self::VmDeleted
+            | Self::VmObservedStopped { .. }
+            | Self::InventoryIncomplete { .. }
+            | Self::HostFacts(..)
+            | Self::HypervisorLimitHit
+            | Self::ImagePulled { .. }
+            | Self::ImageMaterialised { .. }
+            | Self::ImageEvicted { .. }
+            | Self::DirectiveRefused { .. }
+            | Self::OutcomeUnknown { .. }
+            | Self::CapacityReported(..)) => other,
+        }
+    }
+
     /// The kind as protocol 1.4 carries it: an `Inventory` without its image-store listing.
     fn without_image_listing(self) -> Self {
         match self {
-            Self::Inventory { vms, .. } => Self::Inventory {
+            Self::Inventory { vms, left, .. } => Self::Inventory {
                 vms,
                 image_store: None,
+                left,
             },
             other @ (Self::VmCloned { .. }
             | Self::VmBooted
@@ -590,6 +639,17 @@ pub enum UnknownReason {
     /// not parse or did not finish, so it says nothing about the target (I25), and an earlier
     /// delivery may have taken effect; never `Done` (ADR 0053). Written from protocol 1.1.
     ListingIncomplete,
+}
+
+/// A VM given up with the folder it was in (`install --replace --leave-vms`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftVm {
+    /// Its name.
+    pub name: String,
+    /// The id of the folder it was given up with; never a path.
+    pub home: String,
+    /// Whether that folder showed it in this pass.
+    pub seen: bool,
 }
 
 /// One VM the provider lists.
@@ -911,6 +971,7 @@ mod tests {
                     disk_bytes: Some(50 << 30),
                 }],
             }),
+            left: Vec::new(),
         };
 
         // when
@@ -923,11 +984,42 @@ mod tests {
             ObservationKind::Inventory {
                 vms: vec![vm],
                 image_store: None,
+                left: Vec::new(),
             }
         );
         let text = serde_json::to_string(&older).expect("encodes");
         assert!(!text.contains("image_store"), "{text}");
         assert_eq!(current, listed);
+    }
+
+    #[test]
+    fn should_write_an_incomplete_inventory_when_the_session_cannot_be_told_of_vms_left() {
+        // given
+        let left = LeftVm {
+            name: "mf-pool-1".to_owned(),
+            home: "0000000000000000000000000000000d".to_owned(),
+            seen: false,
+        };
+        let listed = |left: Vec<LeftVm>| ObservationKind::Inventory {
+            vms: Vec::new(),
+            image_store: None,
+            left,
+        };
+
+        // when
+        let older = listed(vec![left.clone()]).written_in(LAUNCH_CONFIG_ABSENT);
+        let older_without = listed(Vec::new()).written_in(LAUNCH_CONFIG_ABSENT);
+        let current = listed(vec![left.clone()]).written_in(crate::LEFT_BEHIND);
+
+        // then: never a complete listing that lacks the name and does not say why
+        assert_eq!(
+            older,
+            ObservationKind::InventoryIncomplete {
+                reason: InventoryGap::ListFailed,
+            }
+        );
+        assert_eq!(older_without, listed(Vec::new()));
+        assert_eq!(current, listed(vec![left]));
     }
 
     fn report_with_unknown_memory() -> CapacityReport {
@@ -973,6 +1065,7 @@ mod tests {
             ObservationKind::Inventory {
                 vms: vec![described.clone()],
                 image_store: None,
+                left: Vec::new(),
             },
             ObservationKind::VmDeleted,
         ];
@@ -1007,6 +1100,7 @@ mod tests {
                         ..described
                     }],
                     image_store: None,
+                    left: Vec::new(),
                 },
                 ObservationKind::VmDeleted,
             ]

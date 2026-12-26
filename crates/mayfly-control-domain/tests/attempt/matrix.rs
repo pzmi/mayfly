@@ -58,6 +58,7 @@ const fn stimulus_ordinal(body: &AttemptCommand) -> usize {
         AttemptCommand::ReleaseCleanup => 31,
         AttemptCommand::AskAgain { .. } => 33,
         AttemptCommand::GiveUpVerification { .. } => 34,
+        AttemptCommand::Abandon => 36,
         AttemptCommand::RecordObservation(observation) => match observation.fact {
             Fact::VmCloned { .. } => 12,
             Fact::VmBooted { .. } => 13,
@@ -81,7 +82,7 @@ const fn stimulus_ordinal(body: &AttemptCommand) -> usize {
     }
 }
 
-const STIMULI: usize = 36;
+const STIMULI: usize = 37;
 
 /// The committed matrix. Read at compile time: the pure crate's tests do no file I/O
 /// (its `clippy.toml`), and a deliberate regeneration rewrites this file.

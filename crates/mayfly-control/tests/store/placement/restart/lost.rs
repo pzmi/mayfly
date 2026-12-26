@@ -185,7 +185,10 @@ fn should_complete_without_a_second_classification_when_the_images_are_listed_la
         startup.complete_placements(&later(crate::recovery_kit::incomplete(0x53, NEW_RUN))),
     );
     let mut replaced = listing_vm(0x54, &vm);
-    if let ObservationKind::Inventory { vms, image_store } = &mut replaced.kind {
+    if let ObservationKind::Inventory {
+        vms, image_store, ..
+    } = &mut replaced.kind
+    {
         for listed in vms {
             listed.instance_id = Some(other_instance());
         }

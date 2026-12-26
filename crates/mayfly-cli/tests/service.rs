@@ -173,8 +173,10 @@ impl Service {
         let code = service::install(
             &self.platform,
             config,
-            replace,
-            false,
+            service::InstallFlags {
+                replace,
+                ..Default::default()
+            },
             &self.env(),
             &mut out,
             &mut err,
@@ -329,8 +331,7 @@ fn should_refuse_when_home_is_not_an_absolute_path() {
     let installed = service::install(
         &service.platform,
         config,
-        false,
-        false,
+        service::InstallFlags::default(),
         &env,
         &mut out,
         &mut err,

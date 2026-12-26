@@ -26,6 +26,7 @@ code not_prepared
 code not_quarantined
 code not_started
 code not_terminal
+code nothing_to_abandon
 code nothing_to_issue
 code observation_mismatch
 code operator_only
@@ -36,6 +37,9 @@ code questions_spent
 code stale_run
 code startup_only
 code terminal
+case abandon_drops_an_unknown_clone accepted
+  attempt_abandoned/v1 {}
+case abandon_startup_only refused startup_only
 case adopt_held_cleanup_makes_sent_delete_unknown accepted
   attempt_adopted/v1 {"epoch":2,"inventory_ref":"0000000000000000000000000000e003"}
   directive_outcome_unknown/v1 {"directive_id":"0000000000000000000000000000d008","since":1000}
@@ -135,6 +139,7 @@ case not_prepared refused not_prepared
 case not_quarantined refused not_quarantined
 case not_started refused not_started
 case not_terminal refused not_terminal
+case nothing_to_abandon refused nothing_to_abandon
 case nothing_to_issue refused nothing_to_issue
 case observation_mismatch refused observation_mismatch
 case operator_only refused operator_only

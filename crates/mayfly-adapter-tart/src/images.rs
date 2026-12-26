@@ -1304,13 +1304,22 @@ impl<M: ManifestSource> ImageStore for TartImageStore<M> {
                 record.prune_clone_disks(&names);
             }
             if let Some(entry) = record.bases.get_mut(name) {
-                entry.clones.retain(|clone, _| live.contains(clone));
+                let (kept, dropped): (BTreeMap<_, _>, BTreeMap<_, _>) =
+                    std::mem::take(&mut entry.clones)
+                        .into_iter()
+                        .partition(|(clone, _)| live.contains(clone));
+                entry.clones = kept;
                 if prune {
                     entry.clone_disks.retain(|clone, _| names.contains(clone));
+                } else {
+                    // another folder shares the record: its listing says nothing of them
+                    record.keep_names(dropped);
                 }
-                if live.is_empty() {
-                    entry.state = BaseState::Retiring;
-                }
+            }
+            if live.is_empty()
+                && let Some(entry) = record.bases.get_mut(name)
+            {
+                entry.state = BaseState::Retiring;
             }
         });
         if !live.is_empty() || pruned.is_err() {

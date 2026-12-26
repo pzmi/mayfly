@@ -93,7 +93,11 @@ nothing. Then kickstart. A `mayfly-home-id` that does not read takes back the 32
 the last entry for that folder in `places.json`.
 
 **With Homebrew:** run `mayfly service uninstall` *before* `brew uninstall`, and
-`launchctl kickstart -k gui/$(id -u)/io.github.pzmi.mayfly` after `brew upgrade`. If `mayfly` is
+`launchctl kickstart -k gui/$(id -u)/io.github.pzmi.mayfly` after `brew upgrade`. A
+`service install --replace` that changes neither `state_dir`, `tart_home` nor the socket, as one
+after an upgrade does, goes through even while a former Tart folder is missing or only unmounted:
+it warns, names the folder and the command that gives it up. An edit that changes one of them is
+refused until that folder is back or given up. If `mayfly` is
 already gone: `launchctl bootout gui/$(id -u)/io.github.pzmi.mayfly`, then remove
 `~/Library/LaunchAgents/io.github.pzmi.mayfly.plist` and
 `~/Library/Application Support/mayfly/service.json`. If the service does not start after an
@@ -126,8 +130,7 @@ The service goes on looking in every folder it has used, finishes and deletes th
 and a VM already prepared there may still take a job before it is deleted. A `mayflyd` run by
 hand by the same user, with the same `state_dir`, looks in the same folders. While one cannot be
 read it takes no new job; `mayfly status` and the `tart_folders` row of `mayfly doctor` name the
-folder and what to do. An old folder that held no VM when it went away cannot be given up in this
-version either.
+folder and what to do. A folder that is gone for good is given up with a command (below).
 
 A base that was being built when the folder changed is deleted there: `mayflyd` stops its VM and
 deletes it as it starts, and tries again every minute while the folder cannot be read. A finished
@@ -155,8 +158,8 @@ path: fix what it names, or put `tart_home` back.
 
 **What is left in an old folder.** `mayfly status` names the VMs in each folder, and has a line of
 its own while a base there is still being settled; `drained` speaks of VMs with jobs or prepared
-ones only, never of bases. This version cannot give a folder up: keep it even when both are
-empty.
+ones only, never of bases. Keep the folder even when both are empty: only a folder that is gone
+is given up.
 
 A record of the bases is kept for each folder that a service has run in (the file `mayfly-home-id`
 in it): the one in use in `<state_dir>/images/bases.json`, the others beside it in
@@ -215,8 +218,75 @@ directory's device and inode, so a copy is refused and quarantined
 `mayfly-home-id`, and anything of yours. mayfly deletes no finished base and nothing of yours
 there; `status` names a quarantined base it keeps (mayfly's own choice, not yet the owner's). **Never delete the old folder
 itself, its `mayfly-home-id` or its floor file**: the history of places still lists it, and a
-listed folder that cannot be read holds every new job, which this version has no command to end.
-Only its images and `mfb-*` VMs may go, with `TART_HOME='<old>' tart delete <name>`.
+listed folder that cannot be read holds every new job until you give it up (below). Only its images and `mfb-*` VMs may go, with `TART_HOME='<old>' tart delete <name>`.
+
+## A former Tart folder that is gone for good
+
+First make sure it is gone and not only unmounted: nothing tells the two apart, and **giving a
+folder up cannot be undone**. Then run `mayfly --config <config> service install --replace`. It
+refuses, and names the folder, its id and the VMs on record there. Run it again with
+`--leave-vms`; when more than one folder cannot be managed, name each:
+`--leave-vms=<path or id>`. A folder that is there and does not read is not given up: fix it.
+The command can be run again, after it succeeded or was cut short: a folder named that was given
+up already counts as done. A folder that only a record of bases names, the list of places being
+lost, is named by its id.
+
+**A folder restored from a backup at another path** has the id of the lost one. Set `tart_home` to
+it and give the old path up the same way: the VMs that the restored copy holds are not among the
+names, and mayfly goes on managing them there. mayfly's base in the copy is refused like any copy
+(below).
+
+The command unloads the service, records the names, and loads it again. The next `mayflyd`
+records each of those jobs as lost, never as deleted, and takes new jobs. It does nothing to a VM
+with one of those names afterwards, and makes none with such a name. If the folder turns up after
+all, its VMs may still be running and using memory: stop and delete them with
+`TART_HOME='<folder>' tart stop <name>` and `tart delete <name>`; `mayfly status` and `doctor`
+name those it can see. A quarantine case of such a job is closed as given up, and cannot be
+resolved any other way. Set it back as `tart_home` and
+it is used again, the named VMs still left alone; moved away from once more, it is an old folder
+like any other. Until then `mayfly doctor` says when the folder was given up and how to use it
+again. That line is `ok`, also when the folder is there again. It is a warning only while given-up
+VMs are still seen in the folder.
+
+The limits:
+
+- The names come from mayfly's record of clones for that folder, which also takes every `mf-*`
+  name a complete listing showed there. A VM you moved there by hand that no complete listing
+  has shown since, or one whose record you deleted, is not among them.
+- A VM whose `tart clone` was still running when mayfly was killed, and whose image base mayfly
+  then evicted before a listing showed the VM, can be missing from the record until the next
+  listing. A folder lost in between reads it as gone.
+- A VM you copied by hand into a folder mayfly still uses is taken to be that folder's.
+- A VM you moved by hand into a folder that mayfly then forgets (the list of places lost, and no
+  record of bases naming the folder) is recorded as gone, and stays on disk. mayfly does not see
+  it there and never deletes it: delete it with `TART_HOME='<folder>' tart delete <name>`.
+- A job that had already ended when you ran the command is not marked as given up. If the list of
+  places (`places.json`) is then lost and the folder set back, mayfly reports its VM and does not
+  delete it.
+- A list of places that names a given-up folder is refused by an earlier build of mayfly.
+
+<!-- Pinned by crates/mayfly-composition/tests/service.rs
+     should_name_the_vms_and_the_way_out_when_a_former_folder_is_gone,
+     should_give_the_folder_up_with_its_names_when_told_to_leave_the_vms,
+     should_ask_for_each_folder_by_name_when_two_are_gone,
+     should_warn_and_go_through_when_an_upgrade_finds_a_former_folder_missing,
+     should_give_nothing_new_up_when_the_command_is_repeated_after_a_cut_install,
+     should_give_the_old_path_up_when_a_copy_holding_some_vms_is_configured,
+     should_give_nothing_up_when_another_former_folder_has_the_lost_folders_id and
+     should_leave_out_a_name_when_a_remaining_folder_holds_it_on_disk;
+     crates/mayfly-composition/tests/daemon.rs
+     should_record_the_job_lost_and_serve_on_when_its_folder_was_given_up;
+     crates/mayfly-adapter-tart/tests/tart/homes.rs
+     should_neither_list_nor_touch_a_given_up_vm_when_its_folder_is_older_again;
+     crates/mayfly-composition/src/service/places.rs
+     should_be_refused_by_the_first_format_when_a_home_was_given_up;
+     crates/mayfly-composition/src/tart_folders.rs
+     should_say_how_to_delete_them_when_given_up_vms_are_still_there,
+     should_only_note_it_when_a_given_up_folder_is_away and
+     should_only_note_it_when_a_given_up_folder_is_there_again;
+     crates/mayfly-control/tests/store/quarantine.rs
+     should_resolve_the_case_as_given_up_when_its_attempt_is_abandoned. No test runs it under
+     launchd. -->
 
 ## `mayfly status` says the image listing keeps failing after `tart_home` changed
 
@@ -455,8 +525,12 @@ deleted (`crates/mayfly-cli/tests/e2e_mayflyd/lost_base.rs`,
 `mayfly status` says `cleaning up` (`crates/mayfly-cli/src/operate_tests.rs`,
 `should_say_it_is_cleaning_up_when_recovery_waits_for_the_images`). `mayfly status` and the `listing` row of `doctor` name the host and
 since when. The causes: `tart list --source oci` failing for `mayflyd`'s user and `[provider]
-tart_home` (an unmounted disk, permissions); the base registry file not reading; a listing that
-does not finish within 30 s. A data plane of its own process older than protocol 1.5 sends no
+tart_home` (an unmounted disk, permissions); a listing that
+does not finish within 30 s. A base registry file (`<state_dir>/images/bases*.json`) that does not
+read, or cannot be written when a listing shows a VM that is in no record (a full disk), holds back
+the VM listing too, and then, after a restart, no finished VM is deleted either until it is mended
+(`crates/mayfly-adapter-tart/tests/tart/homes.rs`,
+`should_call_the_listing_incomplete_when_the_one_home_s_record_does_not_read`). A data plane of its own process older than protocol 1.5 sends no
 listing at all: recovery does not wait for it, and it never records a base as lost, so upgrade it.
 A refresh's previous base,
 kept beside a lost one, is forgotten with it. The VM listing fails the same way while `vms` in

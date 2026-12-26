@@ -262,9 +262,17 @@ impl<P: Rules> Driver for QuarantineDriver<P> {
             "answers" => self.kit.answer_late(n),
             "quarantined" => self.kit.quarantine(n, QuarantineReason::ForensicRetention),
             "vmVanishes" => self.kit.vanish(n),
+            // no remaining home lists it: it leaves the listings, wherever its VM is
+            "abandons" => {
+                self.kit.abandon(n);
+                self.kit.vanish(n);
+            }
             "deletes" => {
                 self.kit.work_off(n);
             }
+            // the policy is delivered the abandonment
+            "givesUp" => P::deliver(&mut self.kit, n)
+                .map_err(|e| DriverError::Harness(e.code().to_owned()))?,
             "deliver" => P::deliver(&mut self.kit, n)
                 .map_err(|e| DriverError::Harness(e.code().to_owned()))?,
             "releases" => self.resolved(n, Resolution::Release)?,
@@ -326,6 +334,7 @@ impl<P: Rules> Driver for QuarantineDriver<P> {
                 CasePhase::Resolved(Disposition::DeleteWithProof) => "delete",
                 CasePhase::Resolved(Disposition::ReleasedObservedAbsent) => "released",
                 CasePhase::Resolved(Disposition::Keep) => "keep",
+                CasePhase::Resolved(Disposition::GivenUp) => "given_up",
             };
             let level = match case.escalation {
                 None => 0,

@@ -10,10 +10,10 @@ use mayfly_control_domain::pool::{FailureCause, PoolFailure, first_failure};
 use mayfly_domain::{Deadline, Millis};
 
 use crate::support::{
-    SAGA, Step, activating, apply, at, backoff_holding_registration, booting, busy, directive,
-    event, facts, finished_without_a_job, give_up, handle, issue, jit_issued, listening, observe,
-    observe_in, prepared, quarantined, reach, retiring, saga, spent_verification, started, then,
-    vanished, verifying,
+    SAGA, Step, activating, apply, at, backoff_holding_registration, booting, busy, cloning,
+    directive, event, facts, finished_without_a_job, give_up, handle, issue, jit_issued, listening,
+    observe, observe_in, prepared, quarantined, reach, retiring, saga, spent_verification, started,
+    then, unknown_clone, vanished, verifying,
 };
 
 fn history(path: &[Step]) -> Vec<AttemptEvent> {
@@ -159,6 +159,39 @@ fn should_count_a_spent_budget_when_a_listing_shows_the_last_try_not_applied() {
             .any(|e| matches!(e, AttemptEvent::DirectiveObservedNotApplied(_)))
     );
     assert_eq!(found, Some((FailureCause::StageFailed, Stage::Clone)));
+}
+
+#[test]
+fn should_count_nothing_when_the_attempt_was_given_up_with_its_folder() {
+    // given: an attempt given up while its clone was unanswered
+    let mut path = unknown_clone();
+    path.push(at(2, Actor::Startup, AttemptCommand::Abandon));
+
+    // when
+    let found = counted(&path);
+
+    // then: the breaker sees no failure of the pool in it
+    assert_eq!(found, None);
+}
+
+#[test]
+fn should_count_nothing_when_an_effect_that_never_began_was_given_up_with_its_folder() {
+    // given: a clone whose folder was never seen, then the folder given up
+    let mut path = cloning();
+    path.push(at(
+        1,
+        SAGA,
+        observe(Fact::NotBegun {
+            directive_id: directive(1),
+        }),
+    ));
+    path.push(at(2, Actor::Startup, AttemptCommand::Abandon));
+
+    // when
+    let found = counted(&path);
+
+    // then
+    assert_eq!(found, None);
 }
 
 #[test]

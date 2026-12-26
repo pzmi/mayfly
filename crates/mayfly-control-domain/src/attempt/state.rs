@@ -436,6 +436,10 @@ pub struct AttemptState {
     /// active"). While it holds, `IssueNext` issues nothing and the relay's sink sends nothing;
     /// `CleanupReleased` ends it. The model is `formal/lifecycle.qnt`'s `hold`.
     pub cleanup_held: bool,
+    /// The attempt was given up with its folder (`attempt_abandoned`). The list of names given up
+    /// is lost with the places history and the journal is not: its VM, seen again, is reported
+    /// and never deleted as leaked.
+    pub abandoned: bool,
 }
 
 impl AttemptState {
@@ -462,6 +466,7 @@ impl AttemptState {
             stop_deregistration: StopDeregistration::NotNeeded,
             vanished: None,
             cleanup_held: false,
+            abandoned: false,
         }
     }
 }

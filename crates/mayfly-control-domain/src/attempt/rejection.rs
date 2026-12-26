@@ -91,8 +91,11 @@ pub enum AttemptRejection {
     NoCleanupToHold,
     /// `ReleaseCleanup` with no cleanup held.
     CleanupNotHeld,
-    /// Only start-up recovery holds or releases a cleanup (CP-04C).
+    /// Only start-up recovery holds or releases a cleanup (CP-04C) or gives an attempt up
+    /// (OPS-01C).
     StartupOnly,
+    /// `Abandon` on a reservation: it has no VM to give up and goes on.
+    NothingToAbandon,
 }
 
 impl Rejection for AttemptRejection {
@@ -134,6 +137,7 @@ impl Rejection for AttemptRejection {
         "no_cleanup_to_hold",
         "cleanup_not_held",
         "startup_only",
+        "nothing_to_abandon",
     ];
 
     fn code(&self) -> &'static str {
@@ -175,6 +179,7 @@ impl Rejection for AttemptRejection {
             Self::NoCleanupToHold => "no_cleanup_to_hold",
             Self::CleanupNotHeld => "cleanup_not_held",
             Self::StartupOnly => "startup_only",
+            Self::NothingToAbandon => "nothing_to_abandon",
         }
     }
 }

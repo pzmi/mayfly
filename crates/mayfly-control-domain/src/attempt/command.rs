@@ -101,6 +101,10 @@ pub enum AttemptCommand {
     ReleaseCleanup,
     /// An operator resolved the quarantine case with a delete with proof.
     ResolveQuarantine,
+    /// Give the attempt up: the operator gave up the Tart folder that may hold its VM
+    /// (`install --replace --leave-vms`, OPS-01C), and no other folder lists it. Start-up only,
+    /// whatever is pending and under a newer run epoch, as it takes the adoption's place.
+    Abandon,
     /// Close the stream once the VM is deleted or lost.
     Close,
 }
@@ -126,6 +130,7 @@ impl CommandBody for AttemptCommand {
         "record_directive_sent",
         "hold_cleanup",
         "release_cleanup",
+        "abandon",
     ];
 
     fn command_type(&self) -> &'static str {
@@ -149,6 +154,7 @@ impl CommandBody for AttemptCommand {
             Self::GiveUpVerification { .. } => "give_up_verification",
             Self::HoldCleanup => "hold_cleanup",
             Self::ReleaseCleanup => "release_cleanup",
+            Self::Abandon => "abandon",
         }
     }
 }

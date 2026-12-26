@@ -119,6 +119,8 @@ fn decide_propose(
         let needs_evidence = match action.kind {
             ActionKind::Adopt => true,
             ActionKind::MarkLost
+            // its evidence is the name the data plane reports as left behind
+            | ActionKind::Abandon
             | ActionKind::Quarantine(_)
             | ActionKind::Keep
             | ActionKind::Report

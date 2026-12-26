@@ -63,7 +63,7 @@ use mayfly_domain::{Deadline, DirectiveId, Epoch, HostId, ImageDigest, Millis, O
 use mayfly_protocol::{
     BaseName, CapacityReport, DiagnosticsLoss, Directive, DirectiveKind, DirectiveRef,
     DirectiveSource, DirectiveTag, GuestOs, HandshakeInitiator, Hello, ImageStoreListing,
-    InventoryGap, LinkError, ListedBase, Observation, ObservationKind, ObservationSink,
+    InventoryGap, LeftVm, LinkError, ListedBase, Observation, ObservationKind, ObservationSink,
     ProtocolVersion, ResourceDimension, SUPPORTED, UnknownReason,
 };
 
@@ -316,6 +316,7 @@ fn local_due<C: ProcessClock>(clock: &C, deadlines: DeadlineClock, deadline: Dea
 struct Pass {
     ticket: Ticket,
     inventory: Inventory,
+    left: Vec<LeftVm>,
     images: Option<ImageListing>,
     probe: Option<Result<mayfly_data_domain::HostProbe, ProbeFailed>>,
 }
@@ -886,18 +887,24 @@ fn store_listing(listing: &ImageListing) -> ImageStoreListing {
     }
 }
 
-/// A complete inventory with the image store's listing of the same clean pass beside it, when
+/// A complete inventory with the VMs left behind beside it, and the image store's listing of the
+/// same clean pass, when
 /// that listing was complete; anything else as it is. Only a pass the listing gate kept reaches
 /// here, so the listing ran while no effect that changes it did, and the control plane may
 /// resolve an unknown placement from it (DP-08). A session older than 1.5 gets the inventory
 /// alone (`ObservationKind::written_in`). Pinned by
 /// `tests/executor/effects.rs::should_send_the_image_listing_beside_the_inventory_when_a_pass_is_clean`
 /// and `should_send_no_image_listing_when_the_store_cannot_be_listed`.
-fn beside(observed: ObservationKind, listing: Option<&ImageListing>) -> ObservationKind {
+fn beside(
+    observed: ObservationKind,
+    listing: Option<&ImageListing>,
+    left: Vec<LeftVm>,
+) -> ObservationKind {
     match observed {
         ObservationKind::Inventory { vms, .. } => ObservationKind::Inventory {
             vms,
             image_store: listing.map(store_listing),
+            left,
         },
         other => other,
     }
@@ -1228,6 +1235,7 @@ impl Core {
                     .unwrap_or(Inventory::Incomplete {
                         reason: InventoryGap::Deadline,
                     });
+                let left = ports.provider.left_behind();
                 let mut images = bounded(clock, due, ports.images.list())
                     .await
                     .and_then(Result::ok);
@@ -1238,6 +1246,7 @@ impl Core {
                 Work::Observed(Pass {
                     ticket,
                     inventory,
+                    left,
                     images,
                     probe,
                 })
@@ -1515,7 +1524,11 @@ impl Core {
         }
         self.runners
             .observed(&pass.inventory, &self.plane.ledger.vms);
-        let observed = beside(pass.inventory.observation(), pass.images.as_ref());
+        let observed = beside(
+            pass.inventory.observation(),
+            pass.images.as_ref(),
+            pass.left,
+        );
         run.unsolicited(observed.clone());
         let (missed, answered): (Vec<Waiter>, Vec<Waiter>) = std::mem::take(&mut run.waiters)
             .into_iter()

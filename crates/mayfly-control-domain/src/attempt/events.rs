@@ -528,6 +528,19 @@ impl DomainEvent for AttemptLost {
     const SCHEMA_VERSION: u32 = 1;
 }
 
+/// The attempt was given up with the Tart folder that may hold its VM, which the operator said
+/// is gone for good (OPS-01C): the attempt is lost and its slot released, its pending outcome
+/// is left unknown for good, and its VM is recorded as neither deleted nor gone. A build that
+/// does not know this type cannot read the stream and enters safe mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct AttemptAbandoned {}
+
+impl DomainEvent for AttemptAbandoned {
+    const EVENT_TYPE: &'static str = "attempt_abandoned";
+    const SCHEMA_VERSION: u32 = 1;
+}
+
 /// The VM this attempt recorded cloning (`VmCloned`), and mayfly did not delete, is absent from
 /// a complete listing: the journal and the provider have desynced (ADR 0066 as amended
 /// 2026-11-11, DEC-07). A fact kept for debugging and surfaced to the operator (the `attempts`
@@ -713,5 +726,7 @@ event_set! {
         StaleObservationIgnored(StaleObservationIgnored),
         /// See [`AttemptClosed`].
         AttemptClosed(AttemptClosed),
+        /// See [`AttemptAbandoned`].
+        AttemptAbandoned(AttemptAbandoned),
     }
 }

@@ -139,6 +139,7 @@ mod tests {
         ObservationKind::Inventory {
             vms: Vec::new(),
             image_store,
+            left: Vec::new(),
         }
     }
 

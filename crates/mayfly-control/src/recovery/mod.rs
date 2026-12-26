@@ -111,7 +111,7 @@ use mayfly_domain::{
     VmNameClass, classify_vm_name,
 };
 use mayfly_protocol::{
-    HandshakeRefusal, HandshakeRefused, HandshakeResponder, IMAGE_LISTING, LinkError, Mode,
+    HandshakeRefusal, HandshakeRefused, HandshakeResponder, IMAGE_LISTING, LeftVm, LinkError, Mode,
     Observation, ObservationKind, ProtocolVersion, SUPPORTED, VmObservation, Welcome, negotiate,
 };
 
@@ -516,8 +516,8 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Startup<'s, J, C, R, N>
         github: &BTreeMap<AttemptId, GithubView>,
         saga: &AttemptSaga<'_, J, C, R, N>,
     ) -> Result<Recovery, StartupError> {
-        let vms = match &inventory.kind {
-            ObservationKind::Inventory { vms, .. } => vms,
+        let (vms, left) = match &inventory.kind {
+            ObservationKind::Inventory { vms, left, .. } => (vms, left),
             ObservationKind::InventoryIncomplete { .. } => {
                 return Ok(Recovery::Waiting {
                     waiting: host_attempts(self.store, &self.config.host)
@@ -542,7 +542,7 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Startup<'s, J, C, R, N>
                 let decision = classify(
                     &JournalView {
                         trust,
-                        subject: Subject::Attempt(record_of(&state)),
+                        subject: Subject::Attempt(record_of(&state, given_up(&state, left))),
                     },
                     &provider_view(&state, vms),
                     github.get(&id).copied().unwrap_or(GithubView::Unreachable),
@@ -570,7 +570,7 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Startup<'s, J, C, R, N>
         let epoch = run.epoch;
         let mut recovered = self.lock().clone();
         let passed = self
-            .pass(inventory, &decisions, epoch, saga, &mut recovered)
+            .pass(inventory, left, &decisions, epoch, saga, &mut recovered)
             .await;
         // what the pass did before it failed counts too: its adoptions are not repeated
         *self.lock() = recovered.clone();
@@ -756,6 +756,7 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Startup<'s, J, C, R, N>
     async fn pass(
         &self,
         inventory: &Observation,
+        left: &[LeftVm],
         decisions: &[(AttemptId, AttemptState, Decision)],
         epoch: Epoch,
         saga: &AttemptSaga<'_, J, C, R, N>,
@@ -765,6 +766,12 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Startup<'s, J, C, R, N>
             &self.config.host,
             InventorySeen::Observation(inventory.observation_id),
         );
+        // given up before the inventory is recorded, so none of them reads as vanished
+        for (id, state, decision) in decisions {
+            if matches!(decision, Decision::Abandon) {
+                self.abandon(*id, state, left, epoch, recovered).await?;
+            }
+        }
         let mut adopted = Vec::new();
         for (id, state, decision) in decisions {
             if matches!(decision, Decision::SuspendCleanup) && !state.cleanup_held {
@@ -915,6 +922,8 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Startup<'s, J, C, R, N>
             | Decision::Keep
             | Decision::Report
             | Decision::Ignore
+            // applied by the pass, before the inventory
+            | Decision::Abandon
             | Decision::SafeMode { .. } => None,
         };
         let Some(command) = command else {
@@ -934,6 +943,35 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Startup<'s, J, C, R, N>
             } else {
                 recovered.counts.retired = recovered.counts.retired.saturating_add(1);
             }
+        }
+        Ok(())
+    }
+
+    /// Records that `id` was given up with the folder that listed its name. The command id
+    /// comes from the attempt and the folder, not from the run, so a repeat meets its receipt.
+    async fn abandon(
+        &self,
+        id: AttemptId,
+        state: &AttemptState,
+        left: &[LeftVm],
+        epoch: Epoch,
+        recovered: &mut Recovered,
+    ) -> Result<(), StartupError> {
+        let Some(vm) = left_entry(state, left) else {
+            return Ok(());
+        };
+        let command_id = self.id(&[b"abandon", &id.as_u128().to_be_bytes(), vm.home.as_bytes()]);
+        let outcome = self
+            .save::<Attempt>(&id.to_string(), command_id, epoch, AttemptCommand::Abandon)
+            .await?;
+        if matches!(
+            outcome,
+            Outcome::Accepted {
+                replayed: false,
+                ..
+            }
+        ) {
+            recovered.counts.lost = recovered.counts.lost.saturating_add(1);
         }
         Ok(())
     }
@@ -1105,8 +1143,20 @@ const fn safe_cause(reason: SafeModeReason) -> SafeModeCause {
     }
 }
 
-fn record_of(state: &AttemptState) -> AttemptRecord {
+/// The entry of `state`'s VM among the names left behind.
+fn left_entry<'l>(state: &AttemptState, left: &'l [LeftVm]) -> Option<&'l LeftVm> {
+    let name = state.identity.as_ref()?.vm_name.to_string();
+    left.iter().find(|vm| vm.name == name)
+}
+
+/// Whether `state`'s VM was given up: listed as left behind, or abandoned before.
+fn given_up(state: &AttemptState, left: &[LeftVm]) -> bool {
+    state.abandoned || left_entry(state, left).is_some()
+}
+
+fn record_of(state: &AttemptState, given_up: bool) -> AttemptRecord {
     AttemptRecord {
+        given_up,
         phase: state.phase,
         instance_id: state.instance_id.clone(),
         pending: state.pending.as_ref().map(|p| p.tag),
@@ -1191,7 +1241,12 @@ const fn proposal(decision: &Decision) -> Option<Proposal> {
 /// `tests/store/recovery.rs::should_suspend_the_cleanup_when_a_deleting_vm_runs_a_busy_runner`).
 const fn adopts(decision: &Decision) -> bool {
     match decision {
-        Decision::Wait | Decision::Report | Decision::Ignore | Decision::SafeMode { .. } => false,
+        // an abandonment takes the adoption's place
+        Decision::Wait
+        | Decision::Report
+        | Decision::Ignore
+        | Decision::Abandon
+        | Decision::SafeMode { .. } => false,
         Decision::Adopt(_)
         | Decision::SuspendCleanup
         | Decision::RetryClone

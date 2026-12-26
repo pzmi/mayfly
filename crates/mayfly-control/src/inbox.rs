@@ -293,7 +293,9 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Inbox<'s, J, C, R, N> {
                     .await;
                 recorded.add(saved)?;
             }
-            ObservationKind::Inventory { vms, image_store } => {
+            ObservationKind::Inventory {
+                vms, image_store, ..
+            } => {
                 let mut spoiled = Spoiled::default();
                 let read = read_attempts(self.store, &self.host).await?;
                 for (attempt, state) in read {

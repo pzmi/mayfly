@@ -145,18 +145,16 @@ module recovery_scenarios {
     classifiedWithoutImages(recWith(DELETED, 2)).then(beginCleanup).then(classifyAt(1, "absent"))
       .expect(not(classifiedOncePerRun))
 
-  // An abandonment is recorded by the completion only, so until then an absence is its own and
-  // no observation reads one.
-  run noObservationUnderAPendingAbandonmentWhileCleaningUpTest = {
-    initHomes(recWith(DELETING, 1), recWith(DELETED, 2), stopped(1), R_ABSENT, R_ABSENT, 1, true,
-              Set(), { unlisted: false, abandoned: true, back: false, forgotten: false, pathLost: false })
-      .then(start).then(verify).then(mint).then(welcome)
+  // The abandonment is recorded before anything reads the listing for absences: while the run
+  // cleans up, no observation is left to read the given-up VM as deleted.
+  run noObservationReadsAGivenUpAbsenceWhileCleaningUpTest = {
+    initHomes(recWith(DELETING, 1), recWith(DELETED, 2), inOld(stopped(1)), R_ABSENT, R_ABSENT, 1,
+              true, Set(), HOME_GONE)
+      .then(abandonHome).then(start).then(verify).then(mint).then(welcome)
       .then(inventoryListing(true, false))
       .then(classifyWith(1, "absent")).then(classifyWith(2, "unreachable"))
       .then(classifyStrayWith("unreachable")).then(beginCleanup)
-      .then(issueNextWith(1))
-      .then(worldChangeWith(1, "vanish", 1))
-      .then(inventoryListing(true, false))
+      .expect(j.recs.get(1).phase == LOST)
       .then(observeWith(1).fail())
   }
 
@@ -686,7 +684,7 @@ module recovery_scenarios {
 
   // ---- two homes (OPS-01C) ------------------------------------------------------------------
 
-  pure val HOME_GONE: OldHome = { unlisted: true, abandoned: false, back: false, forgotten: false, pathLost: false }
+  pure val HOME_GONE: OldHome = { unlisted: true, abandoned: false, back: false, forgotten: false, pathLost: false, lifted: false, frozenHere: false }
 
   // ---- a missing floor file (OPS-01C) -------------------------------------------------------
 
@@ -733,6 +731,207 @@ module recovery_scenarios {
       .expect(world.get(1).old and daemon.inv.get(1).exists and allInvariants)
 
   // Negative control: the run in the new folder notes nothing, and the way back hides its VM.
+  /// A VM moved by hand into the former folder, then `places.json` lost and a new run.
+  action movedByHandThenForgotten: bool =
+    initWith(recWith(DELETED, 1), recWith(BUSY, 2), R_ABSENT, running(2), R_ABSENT, 1, true, Set())
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .then(inventoryRaced(2, true, false, true, true))
+      .then(crash).then(loseHistory)
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+
+  /// A folder that only a base record names, the history lost, can be given up: the command
+  /// accepts it (`abandonHome` refuses a forgotten folder alone).
+  run aFolderOnlyARecordNamesCanBeGivenUpTest = {
+    initWith(recWith(BUSY, 1), recWith(DELETED, 2), R_ABSENT, R_ABSENT, R_ABSENT, 1, true, Set())
+      .then(editHome)
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .then(crash).then(loseHistory)
+      .expect(old.pathLost)
+      .then(abandonHome)
+      .expect(allInvariants and old.abandoned)
+  }
+
+  /// A move by hand into the former folder that no complete listing shows, then `places.json`
+  /// lost: the folder is forgotten and the VM in it unknown. Nothing of it is deleted, adopted or
+  /// launched.
+  run aVmMovedByHandBeforeTheHistoryIsLostIsOnlyUnknownTest = {
+    initWith(recWith(DELETED, 1), recWith(BUSY, 2), R_ABSENT, running(2), R_ABSENT, 1, true, Set())
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .then(inventoryRaced(2, true, false, true, true))
+      .expect(world.get(2).old)
+      .then(crash).then(loseHistory)
+      .expect(old.forgotten and g.handled == Set(2))
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .expect(allInvariants
+        and world.get(2) == { ...running(2), old: true }
+        and not(daemon.inv.get(2).exists)
+        and j.recs.get(2).instance == 2
+        and j.recs.get(2).phase != BUSY
+        and net.filter(f => f.name == 2) == Set())
+  }
+
+  /// The same VM looked for once more, two passes, the way the trace of a bounded search had it:
+  /// its folder is forgotten, so no pass is to show it.
+  run aLookupOfAVmInAForgottenFolderMissesNothingTest = {
+    movedByHandThenForgotten
+      .then(inventoryRaced(2, true, false, true, true))
+      .expect(allInvariants and not(daemon.inv.get(2).exists))
+  }
+
+  /// What the exemption hides, said: a VM being deleted that was moved by hand into a folder
+  /// forgotten since is recorded deleted by the next run, and stays on disk.
+  run aVmBeingDeletedInAForgottenFolderIsRecordedDeletedTest = {
+    initWith(recWith(DELETING, 1), recWith(DELETED, 2), stopped(1), R_ABSENT, R_ABSENT, 1, true,
+             Set())
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .then(inventoryRaced(1, true, false, true, true))
+      .then(issueNextWith(1))
+      .then(crash).then(loseHistory)
+      .expect(old.forgotten)
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .expect(allInvariants and j.recs.get(1).phase == DELETED
+        and world.get(1) == { ...stopped(1), old: true })
+  }
+
+  // Control: a listing that drops a VM of the home in use, a forgotten folder beside it.
+  run aVmOfTheHomeInUseDroppedBesideAForgottenFolderViolatesTest = {
+    initWith(recWith(BUSY, 1), recWith(BUSY, 2), running(1), running(2), R_ABSENT, 1, true, Set())
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .then(inventoryRaced(2, true, false, true, true))
+      .then(crash).then(loseHistory)
+      .expect(old.forgotten and not(world.get(1).old))
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .then(inventoryPasses(1, false, false, true, true, true, true))
+      .expect(not(noAbsenceForAMovedVm))
+  }
+
+  /// An operator copies a VM into the former folder while it cannot be listed, the data plane
+  /// deletes the listed one, and `places.json` is lost: the copy is unknown. Nothing of it is
+  /// deleted, adopted or launched.
+  run aCopyLeftBeforeTheHistoryIsLostIsOnlyUnknownTest = {
+    initWith(recWith(DELETING, 1), recWith(DELETED, 2), stopped(1), R_ABSENT, R_ABSENT, 1, true,
+             Set())
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .then(homeUnlistedWith(true)).then(copyWith(1))
+      .then(issueNextWith(1))
+      .then(dpExecuteWith({ epoch: 2, name: 1, kind: DELETE_VM, proof: 1 }, false, 0))
+      .expect(world.get(1) == { ...stopped(1), old: true })
+      .then(crash).then(loseHistory)
+      .expect(old.forgotten and g.handled == Set(1))
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .expect(allInvariants
+        and world.get(1) == { ...stopped(1), old: true }
+        and not(daemon.inv.get(1).exists)
+        and j.recs.get(1).instance == 1
+        and net.filter(f => f.name == 1) == Set())
+  }
+
+  /// A VM moved by hand out of the given-up folder into one mayfly never worked in, then
+  /// `places.json` lost and `tart_home` set back: the folder it lies in is forgotten. Nothing of
+  /// it is deleted, adopted or launched.
+  run aVmMovedOutOfTheAbandonedHomeAndForgottenIsOnlyUnknownTest = {
+    initWith(recWith(DELETING, 1), recWith(RESERVED, 1), stopped(1), running(2), R_ABSENT, 1, true,
+             Set())
+      .then(editHome).then(abandonHome)
+      .expect(g.frozen == Set(1))
+      .then(moveWith(2)).then(loseHistory).then(editBack)
+      .expect(old.forgotten and world.get(2) == { ...running(2), old: true }
+        and g.handled.contains(2))
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .expect(allInvariants
+        and world.get(2) == { ...running(2), old: true }
+        and not(daemon.inv.get(2).exists)
+        and net.filter(f => f.name == 2) == Set())
+  }
+
+  // Control: a delete that reaches into a forgotten folder.
+  run aDeleteThatReachesAForgottenHomeViolatesTest = {
+    initWith(recWith(DELETED, 1), recWith(BUSY, 2), R_ABSENT, running(2), R_ABSENT, 1, true, Set())
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .then(inventoryRaced(2, true, false, true, true))
+      .then(crash).then(loseHistory)
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .expect(nothingForgottenIsTouched)
+      .then(putFrame({ epoch: dp.session, name: 2, kind: DELETE_VM, proof: 2 }))
+      .then(dpExecuteUnder({ epoch: dp.session, name: 2, kind: DELETE_VM, proof: 2 }, false, 0,
+                           "reaches"))
+      .expect(not(world.get(2).exists) and not(nothingForgottenIsTouched))
+  }
+
+  // Control: a clone made under the name of a VM in a forgotten folder.
+  run aCloneUnderAForgottenNameViolatesTest = {
+    initWith(recWith(DELETED, 1), recWith(BUSY, 2), R_ABSENT, running(2), R_ABSENT, 1, true, Set())
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .then(inventoryRaced(2, true, false, true, true))
+      .then(crash).then(loseHistory)
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .expect(nothingForgottenIsTouched)
+      .then(putFrame({ epoch: dp.session, name: 2, kind: CLONE_VM, proof: 0 }))
+      .then(dpExecuteWith({ epoch: dp.session, name: 2, kind: CLONE_VM, proof: 0 }, false, 3))
+      .expect(not(nothingForgottenIsTouched))
+  }
+
+  // Control: a listing that reads a forgotten folder, as an adoption would need.
+  run aListingThatReadsAForgottenHomeViolatesTest = {
+    initWith(recWith(DELETED, 1), recWith(BUSY, 2), R_ABSENT, running(2), R_ABSENT, 1, true, Set())
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .then(inventoryRaced(2, true, false, true, true))
+      .then(crash).then(loseHistory)
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .then(listForgottenToo)
+      .expect(not(nothingForgottenIsTouched))
+  }
+
+  /// A given-up folder used again: the mark is off, a clone is made there.
+  action madeInASetBackHome(rule: str): bool =
+    initHomes(recWith(DELETING, 1), recWith(RESERVED, 2), inOld(stopped(1)), R_ABSENT, R_ABSENT, 1,
+              true, Set(), HOME_GONE)
+      .then(abandonHome).then(homeUnlistedWith(false)).then(setBack)
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .then(if (rule == "unlifted") keepTheMark else liftMark)
+      .then(startCloning(2)).then(issueNextWith(2)).then(raiseOldFloor)
+      .then(dpExecuteUnder({ epoch: dp.session, name: 2, kind: CLONE_VM, proof: 0 }, false, 3, rule))
+      .expect(world.get(2).exists and world.get(2).old)
+      .then(crash).then(leaveAfterSetBack)
+
+  /// A scenario's: the saga moves a reservation on to its clone.
+  action startCloning(a: int): bool = all {
+    j' = { ...j, recs: j.recs.set(a, { ...j.recs.get(a), phase: CLONING, epoch: daemon.epoch }),
+           heads: bump(j.heads, a) },
+    backup' = backup, homeFloor' = homeFloor, places' = places, oldFloor' = oldFloor, world' = world, net' = net,
+    daemon' = daemon, dp' = dp, plan' = plan, gh' = gh, old' = old, spared' = spared, left' = left,
+    g' = ghostAfter(g, "saga", j, { ...j, recs: j.recs.set(a, { ...j.recs.get(a), phase: CLONING }) }),
+  }
+
+  action keepTheMark = all {
+    j' = j, backup' = backup, homeFloor' = homeFloor, places' = places, oldFloor' = oldFloor, world' = world, net' = net,
+    daemon' = daemon, dp' = dp, plan' = plan, gh' = gh, old' = old, spared' = spared, left' = left,
+    g' = ghostAfter(g, "env", j, j),
+  }
+
+  // The folder given up, set back, used and left is a former folder: what was made there is
+  // listed and managed.
+  run aVmMadeAfterTheSetBackIsManagedWhenTheFolderIsLeftTest = {
+    madeInASetBackHome("decided")
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .expect(allInvariants and daemon.inv.get(2).exists and world.get(2).old
+        // the frozen name is still not listed, and its VM still there
+        and world.get(1).exists and not(daemon.inv.get(1).exists))
+      // and the same once the folder is the one in use
+      .then(crash).then(editBack)
+      .expect(old.frozenHere and world.get(1).exists and not(world.get(1).old))
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .expect(allInvariants and daemon.inv.get(2).exists and not(daemon.inv.get(1).exists))
+  }
+
+  // Negative control: a clone made with the mark still on is read as absent once the folder is
+  // left.
+  run aVmMadeUnderTheMarkReadsAbsentViolatesTest = {
+    madeInASetBackHome("unlifted")
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .expect(not(noRecordReadsAGivenUpVmAbsent))
+  }
+
   run runNotingNothingLosesItsHomeViolatesTest =
     madeInTheNewHomeThenSetBack(false)
       .then(startTo(true))
@@ -1008,9 +1207,8 @@ module recovery_scenarios {
       .expect(not(world.get(1).exists) and allInvariants)
   }
 
-  // The old home is gone for good and abandoned: what no home lists is lost by the abandonment,
-  // a quarantined record included, never confirmed deleted; the abandonment is recorded when
-  // recovery completes.
+  // The old home is gone for good and abandoned: the listed names no home shows are lost by the
+  // abandonment, a quarantined record included, never confirmed deleted.
   run abandonedHomeIsRecordedLostTest = {
     initHomes(recWith(DELETING, 1), recWith(QUARANTINED, 2), inOld(stopped(1)), inOld(running(2)),
               R_ABSENT, 1, true, Set(), HOME_GONE)
@@ -1018,19 +1216,21 @@ module recovery_scenarios {
       .then(startTo(true)).expect(daemon.invOk)
       .then(finish("unreachable", "unreachable"))
       .expect(j.recs.get(1).phase == LOST and j.recs.get(2).phase == LOST)
-      .expect(j.abandonRecorded and world.get(1).exists and world.get(2).exists)
+      .expect(places.givenUp == Set(1, 2) and world.get(1).exists and world.get(2).exists)
       .expect(daemon.phase == OPERATING and allInvariants)
   }
 
-  // A crash between an abandonment and recovery's completion records it again on the next start.
+  // A crash between two of the abandonments: the next start records the rest, and a clone of
+  // unknown outcome, which no listing ever showed, is one of them.
   run abandonmentSurvivesACrashTest = {
     initHomes(recWith(BUSY, 1), recWith(CLONING, 2), inOld(running(1)), R_ABSENT, R_ABSENT, 1,
               true, Set(), HOME_GONE)
+      .then(noteOld(2))
       .then(abandonHome).then(startTo(true)).then(classifyWith(1, "unreachable"))
-      .then(crash).expect(not(j.abandonRecorded))
+      .then(crash).expect(j.recs.get(1).phase == LOST and j.recs.get(2).phase == CLONING)
       .then(startTo(true)).then(finish("unreachable", "unreachable"))
-      .expect(j.recs.get(1).phase == LOST and j.recs.get(2).phase == LOST and j.abandonRecorded)
-      .expect(allInvariants)
+      .expect(j.recs.get(1).phase == LOST and j.recs.get(2).phase == LOST)
+      .expect(daemon.phase == OPERATING and allInvariants)
   }
 
   // A VM of the old home is deleted there, by its proof, once its retirement continues.
@@ -1088,8 +1288,8 @@ module recovery_scenarios {
       .expect(not(world.get(1).exists) and allInvariants)
   }
 
-  // A quarantined VM given up with its home comes back under a listed one, its runner busy: it
-  // is reported, and no directive deletes it.
+  // A quarantined VM given up with its home, the folder configured again, its runner busy: its
+  // name is left out of the listing, and no directive reaches it.
   run givenUpVmThatReturnsIsOnlyReportedTest = {
     initHomes(recWith(QUARANTINED, 1), recWith(DELETED, 2), inOld(running(1)), R_ABSENT, R_ABSENT,
               1, true, Set(), HOME_GONE)
@@ -1101,7 +1301,8 @@ module recovery_scenarios {
       .then(issueNextWith(1).fail())
   }
 
-  // The same when a copy of it appears in the current home: the copy is reported too.
+  // The same when a copy of it appears in the current home by hand: the copy is reported, never
+  // deleted as leaked.
   run givenUpVmThatIsCopiedBackIsOnlyReportedTest = {
     initHomes(recWith(QUARANTINED, 1), recWith(DELETED, 2), inOld(running(1)), R_ABSENT, R_ABSENT,
               1, true, Set(), HOME_GONE)
@@ -1153,68 +1354,69 @@ module recovery_scenarios {
       .expect(j.recs.get(1).phase == QUARANTINED and allInvariants)
   }
 
-  // A restore to before the abandonment was recorded arms it again: the safe-mode plan gives
-  // the records up, never "vanished".
+  // A restore to before the abandonments were recorded: the list is outside the journal, and the
+  // safe-mode plan gives the records up again, never "vanished".
   run restoreAfterAbandonmentRearmsTest = {
     initHomes(recWith(BUSY, 1), recWith(QUARANTINED, 2), inOld(running(1)), inOld(running(2)),
               R_ABSENT, 1, true, Set(), HOME_GONE)
       .then(abandonHome).then(startTo(true)).then(finish("unreachable", "unreachable"))
       .then(crash).then(restore).then(startTo(true))
-      .expect(daemon.safe and not(j.abandonRecorded))
+      .expect(daemon.safe and j.recs.get(1).phase == BUSY)
       .then(proposePlan)
       .expect(plan.actions == Map(1 -> ABANDON, 2 -> ABANDON) and allInvariants)
   }
 
-  // A restored journal knows as live a VM whose listed copy was deleted since; the copy left in
-  // the abandoned home comes back: the plan proposes quarantine.
-  run restoredRecordOfACopyIsQuarantinedTest = {
+  // A name the command did not list, as a VM of the current home carried it: the copy left in the
+  // abandoned home, moved over after a restore, is taken for that VM. The limit: nothing tells
+  // them apart.
+  run restoredRecordOfACopyIsAdoptedTest = {
     initHomes(recWith(DELETING, 1), recWith(DELETED, 2), { ...stopped(1), twin: true }, R_ABSENT,
               R_ABSENT, 1, true, Set(), HOME_GONE)
       .then(abandonHome).then(startTo(true)).then(finish("offline", "unreachable"))
+      .expect(places.givenUp == Set())
       .then(issueNextWith(1))
       .then(dpExecuteWith({ epoch: 2, name: 1, kind: DELETE_VM, proof: 1 }, false, 1))
+      .then(crash).then(restore).then(moveWith(1)).then(startTo(true))
+      .then(proposePlan)
+      .expect(plan.actions.get(1) == ADOPT and allInvariants)
+  }
+
+  // A restored journal knows a given-up VM as live, and it was moved into the current home by
+  // hand: the plan proposes quarantine, so mayfly never deletes it.
+  run restoredRecordOfAReturnedVmIsQuarantinedTest = {
+    initHomes(recWith(BUSY, 1), recWith(DELETED, 2), inOld(running(1)), R_ABSENT, R_ABSENT, 1,
+              true, Set(), HOME_GONE)
+      .then(abandonHome).then(startTo(true)).then(finish("unreachable", "unreachable"))
       .then(crash).then(restore).then(moveWith(1)).then(startTo(true))
       .then(proposePlan)
       .expect(plan.actions.get(1) == QUARANTINE and allInvariants)
   }
 
-  // A restored journal knows a given-up VM as live, and it is listed again: the plan proposes
-  // quarantine, so mayfly never deletes it.
-  run restoredRecordOfAReturnedVmIsQuarantinedTest = {
-    initHomes(recWith(BUSY, 1), recWith(DELETED, 2), inOld(running(1)), R_ABSENT, R_ABSENT, 1,
-              true, Set(), HOME_GONE)
-      .then(abandonHome).then(startTo(true)).then(finish("unreachable", "unreachable"))
-      .then(crash).then(restore).then(homeUnlistedWith(false)).then(setBack).then(startTo(true))
-      .then(proposePlan)
-      .expect(plan.actions.get(1) == QUARANTINE and allInvariants)
+  // A duplicate frame reaches a data plane whose abandoned folder is configured again: it does
+  // not act on a given-up name there.
+  run duplicateFrameSparesAGivenUpVmInASetBackHomeTest = {
+    givenUpAndSetBack
+      .then(dpExecuteWith({ epoch: 1, name: 1, kind: DELETE_VM, proof: 1 }, false, 1))
+      .expect(world.get(1).exists and allInvariants)
   }
 
-  // `tart_home` set back under a running daemon: the duplicate of a delete already done, in its
-  // own session, does not delete the copy left in the abandoned folder.
-  run duplicateFrameSparesTheCopyInASetBackHomeTest = {
+  // Negative control: the executor without the guard.
+  run unguardedExecutorViolatesTest = {
+    givenUpAndSetBack
+      .then(dpExecuteUnder({ epoch: 1, name: 1, kind: DELETE_VM, proof: 1 }, false, 1, "unguarded"))
+      .expect(not(givenUpNeverDeleted))
+  }
+
+  // A copy of a VM mayfly still manages, left in the abandoned folder: set back, the two homes
+  // show the name and nothing acts on it.
+  run setBackCopyOfAManagedVmIsNotActedOnTest = {
     initHomes(recWith(DELETING, 1), recWith(DELETED, 2), { ...stopped(1), twin: true }, R_ABSENT,
               R_ABSENT, 1, true, Set(), HOME_GONE)
       .then(abandonHome).then(startTo(true)).then(finish("offline", "unreachable"))
       .then(issueNextWith(1))
-      .then(dpExecuteWith({ epoch: 2, name: 1, kind: DELETE_VM, proof: 1 }, true, 1))
       .then(homeUnlistedWith(false)).then(setBack)
-      .then(dpExecuteWith({ epoch: 2, name: 1, kind: DELETE_VM, proof: 1 }, false, 1))
-      .expect(world.get(1).exists and allInvariants)
-  }
-
-  // The same after a restart: the record is still being deleted, is taken up again and the delete
-  // issued again; the data plane does not act on the VM in the abandoned folder.
-  run reissuedDeleteSparesTheCopyInASetBackHomeTest = {
-    initHomes(recWith(DELETING, 1), recWith(DELETED, 2), { ...stopped(1), twin: true }, R_ABSENT,
-              R_ABSENT, 1, true, Set(), HOME_GONE)
-      .then(abandonHome).then(startTo(true)).then(finish("offline", "unreachable"))
-      .then(issueNextWith(1))
-      .then(dpExecuteWith({ epoch: 2, name: 1, kind: DELETE_VM, proof: 1 }, false, 1))
-      .then(crash).then(homeUnlistedWith(false)).then(setBack).then(startTo(true)).then(finish("offline", "unreachable"))
-      .expect(j.recs.get(1).phase == DELETING)
-      .then(issueNextWith(1))
-      .then(dpExecuteWith({ epoch: 3, name: 1, kind: DELETE_VM, proof: 1 }, false, 1))
-      .expect(world.get(1).exists and allInvariants)
+      .then(dpExecuteWith({ epoch: 2, name: 1, kind: DELETE_VM, proof: 1 }, true, 1))
+      .expect(world.get(1).exists and world.get(1).twin and allInvariants)
   }
 
   // The limit: the copy moved by hand into the current home cannot be told from the VM mayfly
@@ -1230,15 +1432,175 @@ module recovery_scenarios {
       .expect(not(world.get(1).exists) and allInvariants)
   }
 
-  // A journal that does not verify was not rolled back: the safe-mode plan proposes no
-  // quarantine for a listed VM of the current home.
-  run safeModeWithoutRollbackAdoptsAfterAbandonmentTest = {
-    initHomes(recWith(BUSY, 1), recWith(DELETED, 2), running(1), R_ABSENT, R_ABSENT, 1, false,
+  /// The control's data plane that outlived the command, at the epoch of its frame.
+  action keepTheSession = all {
+    j' = j, backup' = backup, homeFloor' = homeFloor, places' = places, oldFloor' = oldFloor,
+    world' = world, net' = net, daemon' = daemon, dp' = { session: 1, safe: false }, plan' = plan,
+    gh' = gh, old' = old, spared' = spared, left' = left,
+    g' = ghostAfter(g, "env", j, j),
+  }
+
+  /// A given-up VM's folder configured again, a delete of it still on a link: the guard's own
+  /// check, whatever brought the frame.
+  action givenUpAndSetBack: bool =
+    initHomes(recWith(DELETING, 1), recWith(DELETED, 2), inOld(stopped(1)), R_ABSENT, R_ABSENT, 1,
+              true, Set(), HOME_GONE)
+      .then(abandonHomeKeeping(Set(oldFrame(1, recWith(DELETING, 1))))).then(homeUnlistedWith(false))
+      .then(setBack).then(keepTheSession)
+
+  // The command lists no name that a VM of the current home carries: the copy stays managed.
+  run copyInTheCurrentHomeIsNotGivenUpTest = {
+    initHomes(recWith(BUSY, 1), recWith(BUSY, 2), { ...running(1), twin: true }, inOld(running(2)),
+              R_ABSENT, 1, true, Set(), HOME_GONE)
+      .then(abandonHome)
+      .expect(places.givenUp == Set(2))
+      .then(startTo(true)).then(finish("busy", "unreachable"))
+      .expect(j.recs.get(1).phase == BUSY and j.recs.get(2).phase == LOST and allInvariants)
+  }
+
+  // The command twice: the list only grows, and nothing is recorded anew.
+  run abandoningTwiceAddsNothingTest = {
+    initHomes(recWith(BUSY, 1), recWith(DELETED, 2), inOld(running(1)), R_ABSENT, R_ABSENT, 1,
+              true, Set(), HOME_GONE)
+      .then(abandonHome).then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .then(crash).then(abandonHome).then(startTo(true))
+      .expect(places.givenUp == Set(1))
+      .then(finish("unreachable", "unreachable"))
+      .expect(j.recs.get(1).phase == LOST and allInvariants)
+  }
+
+  // A VM of the current home that vanishes after an abandonment is not given up with it: it
+  // reads as vanished.
+  run vanishedVmOfAnotherHomeIsNotGivenUpTest = {
+    initHomes(recWith(DELETING, 1), recWith(BUSY, 2), stopped(1), inOld(running(2)), R_ABSENT, 1,
+              true, Set(), HOME_GONE)
+      .then(abandonHome).then(worldChangeWith(1, "vanish", 1))
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .expect(j.recs.get(1).phase == DELETED and j.recs.get(2).phase == LOST and allInvariants)
+  }
+
+  // Negative control: the rule "every VM no home lists, while a home is abandoned".
+  run givingUpEveryUnlistedVmViolatesTest = {
+    initHomes(recWith(BUSY, 1), recWith(BUSY, 2), running(1), inOld(running(2)), R_ABSENT, 1, true,
               Set(), HOME_GONE)
+      .then(abandonHome).then(worldChangeWith(1, "vanish", 1)).then(startTo(true))
+      .then(classifyGiving(1, "unreachable", true))
+      .expect(not(givenUpOnlyByEvidence))
+  }
+
+  // Negative control: the listing applied to a given-up record before it is given up.
+  run listingBeforeTheAbandonmentViolatesTest = {
+    initHomes(recWith(DELETING, 1), recWith(DELETED, 2), inOld(stopped(1)), R_ABSENT, R_ABSENT, 1,
+              true, Set(), HOME_GONE)
       .then(abandonHome).then(startTo(true))
-      .expect(daemon.safe and not(j.rolledBack))
-      .then(proposePlan)
-      .expect(plan.actions.get(1) != QUARANTINE and allInvariants)
+      .then(observeBeforeAbandonments(1))
+      .expect(not(abandonedIsLostNeverDeleted))
+  }
+
+  // Negative control: the list read from the record at each start, after a clone made since.
+  run readingTheRecordAgainViolatesTest = {
+    initHomes(recWith(BUSY, 1), recWith(RESERVED, 2), inOld(running(1)), R_ABSENT, R_ABSENT, 1,
+              true, Set(), HOME_GONE)
+      .then(abandonHome).then(homeUnlistedWith(false)).then(setBack)
+      .then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .then(issueNewClone(2))
+      .expect(places.notedOld.contains(2) and places.givenUp == Set(1) and allInvariants)
+      .then(crash).then(readTheRecordAgain)
+      .expect(not(givenUpIsFrozen))
+  }
+
+  // A data plane that does not send the list yields no complete inventory while names are given
+  // up.
+  run oldSessionNeverReadsAGivenUpAbsenceTest = {
+    initHomes(recWith(BUSY, 1), recWith(DELETED, 2), inOld(running(1)), R_ABSENT, R_ABSENT, 1,
+              true, Set(), HOME_GONE)
+      .then(abandonHome).then(start).then(verify).then(mint).then(welcome)
+      .then(inventoryOf(true, true, false, false))
+      .expect(not(daemon.invOk) and allInvariants)
+      .then(complete.fail())
+  }
+
+  // Negative control: the control plane takes that listing at its word.
+  run believingAnOldSessionViolatesTest = {
+    initHomes(recWith(BUSY, 1), recWith(DELETED, 2), inOld(running(1)), R_ABSENT, R_ABSENT, 1,
+              true, Set(), HOME_GONE)
+      .then(abandonHome).then(start).then(verify).then(mint).then(welcome)
+      .then(inventoryOf(true, true, false, true))
+      .expect(not(noAbsenceBelowTheList))
+  }
+
+  // A given-up VM moved by hand into the current home before recovery recorded it: quarantined,
+  // never adopted and deleted.
+  run shownGivenUpNameIsQuarantinedTest = {
+    movedBeforeRecovery
+      .then(classifyWith(1, "unreachable"))
+      .expect(j.recs.get(1).phase == QUARANTINED)
+      .then(classifyWith(2, "unreachable")).then(classifyStrayWith("unreachable")).then(complete)
+      .expect(world.get(1).exists and allInvariants)
+      .then(issueNextWith(1).fail())
+  }
+
+  // Negative control: the rule of a journal that was not rolled back adopts it, and it is deleted.
+  run adoptingAShownGivenUpNameViolatesTest = {
+    movedBeforeRecovery
+      .then(classifyGiving(1, "unreachable", false))
+      .then(classifyWith(2, "unreachable")).then(classifyStrayWith("unreachable")).then(complete)
+      .then(issueNextWith(1))
+      .then(dpExecuteWith({ epoch: 2, name: 1, kind: DELETE_VM, proof: 1 }, false, 1))
+      .expect(not(givenUpNeverDeleted))
+  }
+
+  action movedBeforeRecovery: bool =
+    initHomes(recWith(DELETING, 1), recWith(DELETED, 2), inOld(stopped(1)), R_ABSENT, R_ABSENT, 1,
+              true, Set(), HOME_GONE)
+      .then(abandonHome).then(moveWith(1)).then(startTo(true))
+
+  // A record ended by an abandonment remembers it: with the history lost, and the folder
+  // configured again, its VM is reported, never deleted as leaked.
+  run givenUpRecordSurvivesALostHistoryTest = {
+    initHomes(recWith(BUSY, 1), recWith(DELETED, 2), inOld(running(1)), R_ABSENT, R_ABSENT, 1,
+              true, Set(), HOME_GONE)
+      .then(abandonHome).then(startTo(true)).then(finish("unreachable", "unreachable"))
+      .then(crash).then(loseHistoryNaming(false)).then(moveForgottenVmBack(1))
+      .then(startTo(true)).then(classifyWith(1, "unreachable"))
+      .expect(j.recs.get(1).phase == LOST and world.get(1).exists and allInvariants)
+  }
+
+  // A VM moved by hand between two managed homes is named by the next listing, so that giving
+  // that folder up gives it up.
+  run aListingNamesAHandedOverVmTest = {
+    initHomes(recWith(BUSY, 1), recWith(DELETED, 2), running(1), R_ABSENT, R_ABSENT, 1, true,
+              Set(), ONE_HOME)
+      .then(handOver(1)).then(startTo(true))
+      .expect(places.notedOld.contains(1))
+      .then(crash).then(abandonHome)
+      .expect(places.givenUp == Set(1) and allInvariants)
+  }
+
+  // Negative control: a record that dropped its names with its base leaves the VM to read as
+  // gone.
+  run losingNamesViolatesTest = {
+    initWith(recWith(BUSY, 1), recWith(DELETED, 2), running(1), R_ABSENT, R_ABSENT, 1, true, Set())
+      .then(dropBasesLosingNames).then(editHome).then(abandonHome)
+      .then(startTo(true)).then(classifyWith(1, "unreachable"))
+      .expect(not(noRecordReadsAGivenUpVmAbsent))
+  }
+
+  // The same with the names kept: given up, not read as gone.
+  run keptNamesAreGivenUpTest = {
+    initWith(recWith(BUSY, 1), recWith(DELETED, 2), running(1), R_ABSENT, R_ABSENT, 1, true, Set())
+      .then(dropBases).then(editHome).then(abandonHome)
+      .then(startTo(true)).then(classifyWith(1, "unreachable"))
+      .expect(j.recs.get(1).phase == LOST and allInvariants)
+  }
+
+  // A name a remaining record also holds, its VM in the given-up folder (a retry went
+  // elsewhere): still listed.
+  run aNameInBothRecordsIsGivenUpByTheDiskTest = {
+    initHomes(recWith(BUSY, 1), recWith(DELETED, 2), inOld(running(1)), R_ABSENT, R_ABSENT, 1,
+              true, Set(), HOME_GONE)
+      .then(noteHere(1)).then(abandonHome)
+      .expect(places.givenUp == Set(1) and allInvariants)
   }
 
   // The abandoned folder is configured again while it cannot be read: a listed home that cannot
@@ -1250,20 +1612,6 @@ module recovery_scenarios {
       .then(crash).then(setBack).then(startTo(true))
       .expect(not(daemon.invOk) and allInvariants)
       .then(complete.fail())
-  }
-
-  // The rollback stays recorded over a restart: the second start no longer finds the journal
-  // below the floor, and the plan still proposes quarantine.
-  run rollbackIsRememberedAcrossRestartsTest = {
-    initHomes(recWith(BUSY, 1), recWith(DELETED, 2), inOld(running(1)), R_ABSENT, R_ABSENT, 1,
-              true, Set(), HOME_GONE)
-      .then(abandonHome).then(startTo(true)).then(finish("unreachable", "unreachable"))
-      .then(crash).then(restore).then(homeUnlistedWith(false)).then(setBack)
-      .then(start).then(verify).then(mint).then(crash)
-      .then(startTo(true))
-      .expect(daemon.safe and j.epoch >= homeFloor)
-      .then(proposePlan)
-      .expect(plan.actions.get(1) == QUARANTINE and allInvariants)
   }
 
   /// A finished VM of the current home, its delete on the link, and then the old home unmounted.
@@ -1317,7 +1665,7 @@ module recovery_scenarios {
   // Control: one pass reads the moved VM as absent.
   run oneListingPassViolatesTest = {
     operatingWithAVmInTheOldHome
-      .then(inventoryPasses(1, true, false, true, true, false))
+      .then(inventoryPasses(1, true, false, true, true, false, false))
       .expect(not(noAbsenceForAMovedVm))
   }
 
@@ -1460,4 +1808,38 @@ module recovery_scenarios {
                                false, true, true))
       .expect(not(noAbsenceWhileAHomeIsUnlisted))
   }
+
+  // A clone delivered after its VM vanished, into a folder that had not noted the name: the data
+  // plane's note puts it on record there, so that giving the folder up gives it up.
+  run cloneDeliveredAfterItsVmVanished(rule: str): bool = {
+    val frame = oldFrame(2, recWith(CLONING, 2))
+    initHomes(recWith(RESERVED, 1), recWith(CLONING, 2), R_ABSENT, inOld(stopped(1)), R_ABSENT, 1,
+              true, Set(frame), ONE_HOME)
+      .then(worldChangeWith(2, "vanish", 1))
+      .then(dpExecuteUnder(frame, true, 1, rule))
+      .then(editHome).then(abandonHome)
+      .then(startTo(true)).then(classifyWith(2, "unreachable"))
+  }
+
+  run aCloneDeliveredAfterItsVmVanishedIsNamedInItsFolderTest = {
+    cloneDeliveredAfterItsVmVanished("decided")
+      .expect(places.givenUp == Set(2) and j.recs.get(2).phase == LOST and allInvariants)
+  }
+
+  // Negative control: a clone that notes nothing leaves its VM to read as absent in the folder
+  // given up.
+  run aCloneThatNotesNothingViolatesTest = {
+    cloneDeliveredAfterItsVmVanished("unnoting")
+      .expect(places.givenUp == Set() and not(noRecordReadsAGivenUpVmAbsent))
+  }
+
+  // Each name's part of `noVmInAForgottenHome` fails for its own VM, and only for it.
+  run eachNamesPartFailsForItsOwnVmViolatesTest = {
+    initHomes(recWith(BUSY, 1), recWith(DELETED, 2), inOld(running(1)), R_ABSENT, R_ABSENT, 1,
+              true, Set(), HOME_GONE)
+      .then(loseHistoryNaming(false))
+      .expect(not(noFirstVmInAForgottenHome) and noSecondVmInAForgottenHome
+        and noStrayVmInAForgottenHome and noBaseInAForgottenHome and not(noVmInAForgottenHome))
+  }
 }
+

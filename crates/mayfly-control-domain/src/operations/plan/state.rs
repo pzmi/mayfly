@@ -165,6 +165,10 @@ pub enum ActionKind {
     Quarantine(QuarantineReason),
     /// Already quarantined: nothing to do.
     Keep,
+    /// The attempt's VM was given up with its folder: recorded as lost, never as deleted
+    /// (`Attempt.Abandon`), and only if it is still left behind and shown nowhere when applied.
+    /// Irreversible.
+    Abandon,
     /// Report the name for operator review.
     Report,
     /// Nothing to do.
@@ -182,6 +186,7 @@ impl ActionKind {
             Proposal::MarkLost => Some(Self::MarkLost),
             Proposal::Quarantine(reason) => Some(Self::Quarantine(reason)),
             Proposal::Keep => Some(Self::Keep),
+            Proposal::Abandon => Some(Self::Abandon),
             Proposal::Report => Some(Self::Report),
             Proposal::Ignore => Some(Self::Ignore),
         }
@@ -191,7 +196,7 @@ impl ActionKind {
     #[must_use]
     pub const fn irreversible(self) -> bool {
         match self {
-            Self::MarkLost => true,
+            Self::MarkLost | Self::Abandon => true,
             Self::Adopt | Self::Quarantine(_) | Self::Keep | Self::Report | Self::Ignore => false,
         }
     }

@@ -181,7 +181,10 @@ fn decide_resolve(
     absence: Option<ObservationId>,
 ) -> Decision {
     open(state.phase)?;
-    let operator_uid = operator(actor)?;
+    if disposition == Disposition::GivenUp {
+        return given_up(actor);
+    }
+    let operator_uid = Some(operator(actor)?);
     let (absence, instance_id) = match disposition {
         Disposition::DeleteWithProof => {
             match state.case.as_ref().and_then(|c| c.instance_id.clone()) {
@@ -193,7 +196,7 @@ fn decide_resolve(
             Some(observation) => (Some(observation), None),
             None => return Err(QuarantineCaseRejection::AbsenceNotObserved),
         },
-        Disposition::Keep => (None, None),
+        Disposition::Keep | Disposition::GivenUp => (None, None),
     };
     Ok(vec![QuarantineCaseEvent::QuarantineCaseResolved(
         QuarantineCaseResolved {
@@ -203,6 +206,22 @@ fn decide_resolve(
             instance_id,
         },
     )])
+}
+
+/// The one resolution that is not an operator's on the case: it carries their command on the
+/// folder. Pinned by `tests/quarantine/rules.rs::should_give_a_case_up_only_when_the_policy_asks`.
+fn given_up(actor: Actor) -> Decision {
+    match actor {
+        Actor::Automation { .. } => Ok(vec![QuarantineCaseEvent::QuarantineCaseResolved(
+            QuarantineCaseResolved {
+                disposition: Disposition::GivenUp,
+                operator_uid: None,
+                absence: None,
+                instance_id: None,
+            },
+        )]),
+        Actor::Operator { .. } | Actor::Startup => Err(QuarantineCaseRejection::PolicyOnly),
+    }
 }
 
 /// Applies one recorded event.

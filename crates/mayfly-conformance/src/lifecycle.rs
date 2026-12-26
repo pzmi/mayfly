@@ -29,6 +29,7 @@
 //! | `diagnostics` | `diagnostics` | `diagnostics` |
 //! | `runner_exited` | `runnerExited` | `runner_exited` |
 //! | `vanished` | `vanished` | `vanished` is set (`VmVanished` recorded) |
+//! | `abandoned` | `abandoned` | `abandoned` (`AttemptAbandoned` recorded, OPS-01C) |
 //! | `dereg` | `dereg` | `stop_deregistration` (`none`, `requested`, `confirmed`, `busy`) |
 //! | `hold` | `hold` | `cleanup_held` (`CleanupHeld` recorded, `CleanupReleased` not after it) |
 //! | `issues_while_held` | `false`: `nextDirective` answers none while `hold` | `cleanup_held` and the saga's table (`next_step`, or a control's) answers `Issue` |
@@ -198,6 +199,7 @@ pub fn expected(state: &State) -> Result<Observation, DriverError> {
         },
     );
     o.set("vanished", flag("vanished")?);
+    o.set("abandoned", flag("abandoned")?);
     o.set("phase", phase);
     o.set("tries", int("tries")?);
     o.set("pending", text("pending")?);
@@ -348,6 +350,7 @@ pub fn observe_with(
         },
     );
     o.set("vanished", state.vanished.is_some());
+    o.set("abandoned", state.abandoned);
     o.set("hold", state.cleanup_held);
     o.set(
         "issues_while_held",
@@ -1018,6 +1021,9 @@ impl<A: AttemptLike> crate::replay::Driver for LifecycleDriver<A> {
             }
             "close" => {
                 self.send(POLICY, AttemptCommand::Close)?;
+            }
+            "abandon" => {
+                self.send(Actor::Startup, AttemptCommand::Abandon)?;
             }
             "prepareAtOnce" => self.prepare_at_once(step)?,
             "unansweredAtOnce" => self.unanswered_at_once(step)?,

@@ -178,12 +178,44 @@ pub struct CloneDisk {
 }
 
 impl Record {
-    /// Removes the entry of the base `name`. The disks recorded for its clones stay on record,
-    /// whatever becomes of the base: a running clone's disk may not be readable (TART-01).
+    /// Removes the entry of the base `name`. The names and disks recorded for its clones stay
+    /// on record, whatever becomes of the base: a running clone's disk may not be readable
+    /// (TART-01), and a name dropped would read as gone once its folder is given up.
     pub fn forget_base(&mut self, name: &str) {
         if let Some(entry) = self.bases.remove(name) {
             self.former_clone_disks.extend(entry.clone_disks);
+            self.keep_names(entry.clones);
         }
+    }
+
+    /// Adds `names` to [`Record::former_clones`]; an instance id known is not lost to one that
+    /// is not.
+    pub fn keep_names(&mut self, names: impl IntoIterator<Item = (String, Option<String>)>) {
+        for (name, instance) in names {
+            let slot = self.former_clones.entry(name).or_default();
+            if instance.is_some() {
+                *slot = instance;
+            }
+        }
+    }
+
+    /// Those of `shown`, names a listing showed with their instance ids, that the record does
+    /// not hold as shown.
+    fn unnoted(&self, shown: &[(String, Option<String>)]) -> Vec<(String, Option<String>)> {
+        shown
+            .iter()
+            .filter(|(name, instance)| {
+                !self
+                    .bases
+                    .values()
+                    .any(|base| base.clones.contains_key(name))
+                    && self
+                        .former_clones
+                        .get(name)
+                        .is_none_or(|kept| instance.is_some() && kept != instance)
+            })
+            .cloned()
+            .collect()
     }
 
     /// Records `entry` as the base `name`, over the one there, whose clones' disks stay.
@@ -192,8 +224,10 @@ impl Record {
         self.bases.insert(name.to_owned(), entry);
     }
 
-    /// Drops the disks of the clones `listed`, a complete listing, no longer names.
+    /// Drops the disks, and the names kept, of the clones `listed`, a complete listing of the
+    /// record's folder, no longer names.
     pub fn prune_clone_disks(&mut self, listed: &BTreeSet<String>) {
+        self.former_clones.retain(|clone, _| listed.contains(clone));
         self.former_clone_disks
             .retain(|clone, _| listed.contains(clone));
     }
@@ -251,6 +285,14 @@ pub struct Record {
     /// list them. An older build drops them, and counts such a clone's disk as unknown.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub former_clone_disks: BTreeMap<String, CloneDisk>,
+    /// Every other name of a clone this folder may hold, with its instance id where known:
+    /// those of a base's entry that was removed or built again, and those a listing showed
+    /// that no entry names (a VM moved here by hand). With [`BaseEntry::clones`] it is what
+    /// giving the folder up gives up (`formal/recovery.qnt`'s `noted`), so a name leaves only
+    /// when a complete listing lacks it. An older build drops them, and it gives nothing up.
+    /// Pinned by `tests::should_keep_the_name_of_a_clone_when_its_base_is_forgotten`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub former_clones: BTreeMap<String, Option<String>>,
 }
 
 impl Default for Record {
@@ -261,6 +303,7 @@ impl Default for Record {
             bases: BTreeMap::new(),
             images: BTreeMap::new(),
             former_clone_disks: BTreeMap::new(),
+            former_clones: BTreeMap::new(),
         }
     }
 }
@@ -309,9 +352,11 @@ impl Record {
                 }
             } else if holds(&name, entry) && !holds(&name, &kept) {
                 self.former_clone_disks.append(&mut kept.clone_disks);
+                self.keep_names(kept.clones);
             } else {
                 self.former_clone_disks.append(&mut entry.clone_disks);
-                *entry = kept;
+                let dropped = std::mem::replace(entry, kept);
+                self.keep_names(dropped.clones);
             }
         }
         for (digest, entry) in aside.images {
@@ -324,6 +369,7 @@ impl Record {
             }
         }
         self.former_clone_disks.extend(aside.former_clone_disks);
+        self.keep_names(aside.former_clones);
     }
 }
 
@@ -474,6 +520,20 @@ impl BaseRecords {
 
     fn load(&self) -> Result<Record, Unreadable> {
         Ok(read_at(&self.path)?.unwrap_or_default())
+    }
+
+    /// Notes the clones' names a listing of the record's folder showed, each with its instance
+    /// id. Pinned by `tests/tart/homes.rs::
+    /// should_note_the_names_in_that_homes_own_record_when_an_older_home_is_listed`.
+    ///
+    /// # Errors
+    /// [`Unreadable`]: the record could not be read or written.
+    pub fn note(&self, shown: &[(String, Option<String>)]) -> Result<(), Unreadable> {
+        let new = self.read()?.unnoted(shown);
+        if new.is_empty() {
+            return Ok(());
+        }
+        self.update(|record| record.keep_names(new))
     }
 
     /// Whether a base of the record is half made or half deleted. A record that does not read
@@ -733,6 +793,7 @@ mod tests {
             bases: BTreeMap::from([("mfb-a".to_owned(), entry())]),
             images: BTreeMap::new(),
             former_clone_disks: BTreeMap::new(),
+            former_clones: BTreeMap::new(),
         };
         assert_eq!(reopened, Ok(expected));
     }
@@ -797,6 +858,21 @@ mod tests {
         let a = records.aside(A).expect("a path");
         assert_eq!(others, [(A.to_owned(), a.clone())]);
         assert_eq!(ids, [(A.to_owned(), a), (empty.to_owned(), aside)]);
+    }
+
+    #[test]
+    fn should_keep_the_name_of_a_clone_when_its_base_is_forgotten() {
+        // given: a base with one clone whose instance is not known
+        let mut record = Record::default();
+        record.bases.insert("mfb-a".to_owned(), entry());
+
+        // when
+        record.forget_base("mfb-a");
+
+        // then: kept until a complete listing lacks it
+        assert_eq!(record.former_clones.keys().collect::<Vec<_>>(), ["mf-a"]);
+        record.prune_clone_disks(&BTreeSet::new());
+        assert!(record.former_clones.is_empty());
     }
 
     #[test]

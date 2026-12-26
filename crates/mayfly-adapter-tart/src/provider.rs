@@ -582,6 +582,11 @@ impl VmProvider for TartProvider {
                 return Err(VmError::Definite);
             }
         }
+        // The name is on record before `tart` is asked, and no clone is made when it cannot be:
+        // giving this folder up names the VMs on record, so one the record lacked would read as
+        // gone (`formal/recovery.qnt`, `dpExecute`). Pinned by
+        // `tests/tart/calls.rs::should_have_the_name_on_record_when_tart_clone_is_still_running` and
+        // `should_start_no_tart_clone_when_the_record_cannot_be_written`.
         self.bases
             .update(|record| {
                 if let Some(entry) = record.bases.get_mut(base.as_str()) {

@@ -340,6 +340,7 @@ pub fn applied(kind: &DirectiveKind) -> ObservationKind {
         DirectiveKind::ReportInventory => ObservationKind::Inventory {
             vms: Vec::new(),
             image_store: None,
+            left: Vec::new(),
         },
         DirectiveKind::ReportCapacity => {
             ObservationKind::CapacityReported(mayfly_protocol::CapacityReport {

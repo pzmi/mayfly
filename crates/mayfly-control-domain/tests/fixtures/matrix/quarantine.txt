@@ -32,6 +32,9 @@ not_opened x resolve_released_unobserved/startup -> refused not_open
 not_opened x resolve_keep/operator -> refused not_open
 not_opened x resolve_keep/automation -> refused not_open
 not_opened x resolve_keep/startup -> refused not_open
+not_opened x resolve_given_up/operator -> refused not_open
+not_opened x resolve_given_up/automation -> refused not_open
+not_opened x resolve_given_up/startup -> refused not_open
 not_opened x stale_run -> refused not_open
 open x open/operator -> accepted, no event
 open x open/automation -> accepted, no event
@@ -66,6 +69,9 @@ open x resolve_released_unobserved/startup -> refused operator_only
 open x resolve_keep/operator -> accepted quarantine_case_resolved/v2
 open x resolve_keep/automation -> refused operator_only
 open x resolve_keep/startup -> refused operator_only
+open x resolve_given_up/operator -> refused policy_only
+open x resolve_given_up/automation -> accepted quarantine_case_resolved/v2
+open x resolve_given_up/startup -> refused policy_only
 open x stale_run -> refused stale_run
 open/unproven x open/operator -> refused already_open
 open/unproven x open/automation -> refused already_open
@@ -100,6 +106,9 @@ open/unproven x resolve_released_unobserved/startup -> refused operator_only
 open/unproven x resolve_keep/operator -> accepted quarantine_case_resolved/v2
 open/unproven x resolve_keep/automation -> refused operator_only
 open/unproven x resolve_keep/startup -> refused operator_only
+open/unproven x resolve_given_up/operator -> refused policy_only
+open/unproven x resolve_given_up/automation -> accepted quarantine_case_resolved/v2
+open/unproven x resolve_given_up/startup -> refused policy_only
 open/unproven x stale_run -> refused stale_run
 open/paged x open/operator -> accepted, no event
 open/paged x open/automation -> accepted, no event
@@ -134,6 +143,9 @@ open/paged x resolve_released_unobserved/startup -> refused operator_only
 open/paged x resolve_keep/operator -> accepted quarantine_case_resolved/v2
 open/paged x resolve_keep/automation -> refused operator_only
 open/paged x resolve_keep/startup -> refused operator_only
+open/paged x resolve_given_up/operator -> refused policy_only
+open/paged x resolve_given_up/automation -> accepted quarantine_case_resolved/v2
+open/paged x resolve_given_up/startup -> refused policy_only
 open/paged x stale_run -> refused stale_run
 inspected x open/operator -> accepted, no event
 inspected x open/automation -> accepted, no event
@@ -168,6 +180,9 @@ inspected x resolve_released_unobserved/startup -> refused operator_only
 inspected x resolve_keep/operator -> accepted quarantine_case_resolved/v2
 inspected x resolve_keep/automation -> refused operator_only
 inspected x resolve_keep/startup -> refused operator_only
+inspected x resolve_given_up/operator -> refused policy_only
+inspected x resolve_given_up/automation -> accepted quarantine_case_resolved/v2
+inspected x resolve_given_up/startup -> refused policy_only
 inspected x stale_run -> refused stale_run
 resolved/delete_with_proof x open/operator -> accepted quarantine_case_opened/v1
 resolved/delete_with_proof x open/automation -> accepted quarantine_case_opened/v1
@@ -202,6 +217,9 @@ resolved/delete_with_proof x resolve_released_unobserved/startup -> refused reso
 resolved/delete_with_proof x resolve_keep/operator -> refused resolved
 resolved/delete_with_proof x resolve_keep/automation -> refused resolved
 resolved/delete_with_proof x resolve_keep/startup -> refused resolved
+resolved/delete_with_proof x resolve_given_up/operator -> refused resolved
+resolved/delete_with_proof x resolve_given_up/automation -> refused resolved
+resolved/delete_with_proof x resolve_given_up/startup -> refused resolved
 resolved/delete_with_proof x stale_run -> refused stale_run
 resolved/released_observed_absent x open/operator -> accepted quarantine_case_opened/v1
 resolved/released_observed_absent x open/automation -> accepted quarantine_case_opened/v1
@@ -236,6 +254,9 @@ resolved/released_observed_absent x resolve_released_unobserved/startup -> refus
 resolved/released_observed_absent x resolve_keep/operator -> refused resolved
 resolved/released_observed_absent x resolve_keep/automation -> refused resolved
 resolved/released_observed_absent x resolve_keep/startup -> refused resolved
+resolved/released_observed_absent x resolve_given_up/operator -> refused resolved
+resolved/released_observed_absent x resolve_given_up/automation -> refused resolved
+resolved/released_observed_absent x resolve_given_up/startup -> refused resolved
 resolved/released_observed_absent x stale_run -> refused stale_run
 resolved/keep x open/operator -> accepted quarantine_case_opened/v1
 resolved/keep x open/automation -> accepted quarantine_case_opened/v1
@@ -270,4 +291,44 @@ resolved/keep x resolve_released_unobserved/startup -> refused resolved
 resolved/keep x resolve_keep/operator -> refused resolved
 resolved/keep x resolve_keep/automation -> refused resolved
 resolved/keep x resolve_keep/startup -> refused resolved
+resolved/keep x resolve_given_up/operator -> refused resolved
+resolved/keep x resolve_given_up/automation -> refused resolved
+resolved/keep x resolve_given_up/startup -> refused resolved
 resolved/keep x stale_run -> refused stale_run
+resolved/given_up x open/operator -> accepted quarantine_case_opened/v1
+resolved/given_up x open/automation -> accepted quarantine_case_opened/v1
+resolved/given_up x open/startup -> accepted quarantine_case_opened/v1
+resolved/given_up x open_other_reason/operator -> accepted quarantine_case_opened/v1
+resolved/given_up x open_other_reason/automation -> accepted quarantine_case_opened/v1
+resolved/given_up x open_other_reason/startup -> accepted quarantine_case_opened/v1
+resolved/given_up x open_other_attempt/operator -> refused wrong_attempt
+resolved/given_up x open_other_attempt/automation -> refused wrong_attempt
+resolved/given_up x open_other_attempt/startup -> refused wrong_attempt
+resolved/given_up x open_vanished/operator -> refused vanished_not_quarantined
+resolved/given_up x open_vanished/automation -> refused vanished_not_quarantined
+resolved/given_up x open_vanished/startup -> refused vanished_not_quarantined
+resolved/given_up x inspect/operator -> refused resolved
+resolved/given_up x inspect/automation -> refused resolved
+resolved/given_up x inspect/startup -> refused resolved
+resolved/given_up x escalate_ticket/operator -> refused resolved
+resolved/given_up x escalate_ticket/automation -> refused resolved
+resolved/given_up x escalate_ticket/startup -> refused resolved
+resolved/given_up x escalate_page/operator -> refused resolved
+resolved/given_up x escalate_page/automation -> refused resolved
+resolved/given_up x escalate_page/startup -> refused resolved
+resolved/given_up x resolve_delete/operator -> refused resolved
+resolved/given_up x resolve_delete/automation -> refused resolved
+resolved/given_up x resolve_delete/startup -> refused resolved
+resolved/given_up x resolve_released/operator -> refused resolved
+resolved/given_up x resolve_released/automation -> refused resolved
+resolved/given_up x resolve_released/startup -> refused resolved
+resolved/given_up x resolve_released_unobserved/operator -> refused resolved
+resolved/given_up x resolve_released_unobserved/automation -> refused resolved
+resolved/given_up x resolve_released_unobserved/startup -> refused resolved
+resolved/given_up x resolve_keep/operator -> refused resolved
+resolved/given_up x resolve_keep/automation -> refused resolved
+resolved/given_up x resolve_keep/startup -> refused resolved
+resolved/given_up x resolve_given_up/operator -> refused resolved
+resolved/given_up x resolve_given_up/automation -> refused resolved
+resolved/given_up x resolve_given_up/startup -> refused resolved
+resolved/given_up x stale_run -> refused stale_run

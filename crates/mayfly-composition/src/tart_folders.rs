@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use mayfly_adapter_tart::{HomesReport, Unread};
+use mayfly_adapter_tart::{HomesReport, LeftAlone, Unread};
 
 use crate::daemon::TartFolders;
 use crate::operator::wire::TartFolderProblem;
@@ -79,6 +79,7 @@ fn problem(folders: &[PathBuf], blocks: bool, message: String) -> TartFolderProb
             .map(|folder| folder.display().to_string())
             .collect(),
         blocks,
+        note: false,
         message,
     }
 }
@@ -156,13 +157,19 @@ fn unread(folder: &Path, why: Unread, started: bool) -> TartFolderProblem {
         }
         (false, true) => "mayfly started while this was so, so it deletes no VM either.",
     };
+    // a folder with no recorded id cannot be named to the command
+    let gone = if unrecorded {
+        ""
+    } else {
+        " If the folder is gone for good, `mayfly service install --replace --leave-vms` gives \
+         it up: that cannot be undone."
+    };
     problem(
         &[folder.to_path_buf()],
         true,
         format!(
             "mayfly cannot read the Tart folder {at}: {what}. It may hold VMs mayfly made. \
-             {blocked} no new job starts. {deleting} {way_out} If the folder is gone for \
-             good, this version has no command to give it up."
+             {blocked} no new job starts. {deleting} {way_out}{gone}"
         ),
     )
 }
@@ -177,11 +184,79 @@ fn forgotten_folder(record: &Path, id: &str) -> TartFolderProblem {
              one whose mayfly-home-id holds {id}: its records of the folders it used were lost \
              or removed. VMs mayfly made may still be \
              there, so no new job starts. Put that folder back in `[provider] tart_home`, start \
-             mayfly once, then change it again. This version has no command to \
-             give the folder up.",
+             mayfly once, then change it again. If the folder is gone for good, \
+             `mayfly service install --replace --leave-vms` gives it up: that cannot be undone.",
             record.display()
         ),
     )
+}
+
+/// VMs given up with `folder` that are still in it: mayfly never acts on them, and they may run
+/// and use memory. It holds no job back. Pinned by
+/// `tests::should_say_how_to_delete_them_when_given_up_vms_are_still_there`.
+pub(crate) fn left_there(folder: &Path, names: &[String]) -> TartFolderProblem {
+    let at = folder.display();
+    let quoted = crate::trusted_file::shell_quoted(folder);
+    problem(
+        &[folder.to_path_buf()],
+        false,
+        format!(
+            "VMs given up with a Tart folder are still in {at}: {}. mayfly never acts on them, \
+             and they may be running. Stop and delete each with `TART_HOME={quoted} tart stop <name>` \
+             and `TART_HOME={quoted} tart delete <name>`.",
+            names.join(", ")
+        ),
+    )
+}
+
+/// A folder given up that is no home of this run. It holds no job back and asks nothing of
+/// anyone, there again or not (the disk may stay plugged in), so it is a note. Given-up VMs seen
+/// in it are [`left_there`]'s, which warns. Pinned by
+/// `tests::should_only_note_it_when_a_given_up_folder_is_away` and
+/// `tests::should_only_note_it_when_a_given_up_folder_is_there_again`.
+pub(crate) fn given_up(folder: &LeftAlone) -> TartFolderProblem {
+    let nowhere = folder.path.as_os_str().is_empty();
+    let at = folder.path.display();
+    let quoted = crate::trusted_file::shell_quoted(&folder.path);
+    let vms = match folder.names.join(", ") {
+        none if none.is_empty() => "none".to_owned(),
+        names => names,
+    };
+    let when = folder.since_ms.map_or_else(String::new, |ms| {
+        format!(" on {}", crate::logging::timestamp(ms))
+    });
+    let way_back = if folder.back {
+        "It is there again: set `tart_home` to it to use it again."
+    } else {
+        "To use it again, put it back there and set `tart_home` to it."
+    };
+    if nowhere {
+        return TartFolderProblem {
+            note: true,
+            ..problem(
+                &[],
+                false,
+                format!(
+                    "A Tart folder that only its id {} names was given up with `--leave-vms`\
+                     {when}. VMs given up with it: {vms}. Delete one that is left with \
+                     `TART_HOME=<that folder> tart delete <name>`.",
+                    folder.id
+                ),
+            )
+        };
+    }
+    TartFolderProblem {
+        note: true,
+        ..problem(
+            std::slice::from_ref(&folder.path),
+            false,
+            format!(
+                "The Tart folder {at} was given up with `--leave-vms`{when}: mayfly does not \
+                 look into it. {way_back} VMs given up with it: {vms}. Delete one that is left \
+                 with `TART_HOME={quoted} tart delete <name>`."
+            ),
+        )
+    }
 }
 
 /// The problems of `report`, and of the folders `unknown` that can be told nothing of.
@@ -367,5 +442,91 @@ mod tests {
         assert_eq!(found[0].folders, ["/a", "/b"]);
         assert!(found[0].message.contains("same mayfly-home-id"));
         assert!(found[0].message.contains("tart delete mf-x"));
+    }
+
+    #[test]
+    fn should_say_how_to_delete_them_when_given_up_vms_are_still_there() {
+        // given
+        let names = ["mf-a".to_owned()];
+
+        // when
+        let found = left_there(Path::new("/old"), &names);
+
+        // then
+        assert!(!found.blocks);
+        assert!(found.message.contains("mf-a"), "{}", found.message);
+        assert!(
+            found
+                .message
+                .contains("TART_HOME='/old' tart delete <name>"),
+            "{}",
+            found.message
+        );
+    }
+
+    fn left(back: bool) -> LeftAlone {
+        LeftAlone {
+            id: "a".repeat(32),
+            path: "/my disk/tart".into(),
+            names: vec!["mf-a".to_owned()],
+            since_ms: Some(86_400_000),
+            back,
+        }
+    }
+
+    #[test]
+    fn should_only_note_it_when_a_given_up_folder_is_away() {
+        // given
+        let folder = left(false);
+
+        // when
+        let found = given_up(&folder);
+
+        // then
+        assert!(!found.blocks && found.note);
+        for part in [
+            "on 1970-01-02T00:00:00.000Z",
+            "does not look into it",
+            "mf-a",
+            "TART_HOME='/my disk/tart' tart delete <name>",
+            "set `tart_home` to it",
+        ] {
+            assert!(found.message.contains(part), "{part}: {}", found.message);
+        }
+    }
+
+    #[test]
+    fn should_note_it_by_its_id_when_a_given_up_folder_has_no_path() {
+        // given
+        let folder = LeftAlone {
+            path: PathBuf::new(),
+            ..left(false)
+        };
+
+        // when
+        let found = given_up(&folder);
+
+        // then
+        assert!(found.note && found.folders.is_empty());
+        for part in [&folder.id[..], "mf-a", "<that folder>"] {
+            assert!(found.message.contains(part), "{part}: {}", found.message);
+        }
+    }
+
+    #[test]
+    fn should_only_note_it_when_a_given_up_folder_is_there_again() {
+        // given
+        let folder = left(true);
+
+        // when
+        let found = given_up(&folder);
+
+        // then
+        assert!(!found.blocks && found.note);
+        assert!(
+            found.message.contains("is there again"),
+            "{}",
+            found.message
+        );
     }
 }

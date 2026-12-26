@@ -343,3 +343,13 @@ retried delete or at the next start.
 - Requiring signatures by default: no stock Tart image is signed.
 - Booting the base with a bounded `tart run` killed at its deadline: signals `tart run`, which
   ADR 0037 forbids.
+
+## Amended 2026-12-26 (orchestrator, OPS-01C): a given-up folder's record (proposed)
+
+No record drops a clone name while its VM may be there: the names of a base that is evicted,
+forgotten or restored stay until a complete listing of that home lacks them, and a complete listing
+notes the names it shows. They are what an abandonment lists (ADR 0095 decision 10). A given-up
+folder's record is not settled, and is restored when the folder is configured as `tart_home` again,
+its listing leaving the given-up names out. Pinned by `mayfly-adapter-tart`'s
+`tests/tart/homes.rs::should_neither_list_nor_touch_a_given_up_vm_when_its_folder_is_set_back` and
+`should_say_what_a_given_up_folder_holds_when_it_is_listed`.

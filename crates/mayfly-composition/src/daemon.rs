@@ -171,9 +171,10 @@ use mayfly_adapter_secrets::UriSecretProvider;
 use mayfly_adapter_sqlite::{OpenError, SqliteJournal, SqliteLedger, SqliteOptions};
 use mayfly_adapter_tart::bases::SignaturePolicy;
 use mayfly_adapter_tart::{
-    BaseRecords, Deadlines, FloorFile, FloorUnreadable, GuestConfig, GuestDeadlines, GuestLauncher,
-    Home, Homes, HomesGuest, HomesProvider, ImageConfig, ImageDeadlines, RegistryManifests,
-    RunnerPlatform, ShimProgram, TartConfig, TartGuestTransport, TartImageStore, TartProvider,
+    BaseRecords, Deadlines, FloorFile, FloorUnreadable, GivenUpFolder, GuestConfig, GuestDeadlines,
+    GuestLauncher, Home, Homes, HomesGuest, HomesProvider, ImageConfig, ImageDeadlines,
+    RegistryManifests, RunnerPlatform, ShimProgram, TartConfig, TartGuestTransport, TartImageStore,
+    TartProvider,
 };
 use mayfly_control::breaker::BreakerPolicy;
 use mayfly_control::delivery::{
@@ -434,8 +435,8 @@ fn floor_advice(held: bool, before: Option<&Path>) -> String {
     if held {
         "This folder held a floor: mount its disk, or restore the file from a backup. If it was \
          wiped for good, name another, empty folder in `[provider] tart_home`: mayfly starts \
-         there, but starts no new job while the wiped one is listed, and this version has no \
-         command to give it up."
+         there, but starts no new job while the wiped one is listed. `mayfly service install \
+         --replace --leave-vms` then gives it up, for good."
             .to_owned()
     } else if let Some(before) = before {
         format!(
@@ -1419,12 +1420,25 @@ impl TartFolders {
 
     /// What is wrong with them; `started` says that the run finished starting.
     pub(crate) fn problems(&self, started: bool) -> Vec<crate::operator::wire::TartFolderProblem> {
-        crate::tart_folders::problems(
+        let mut found = crate::tart_folders::problems(
             &self.homes.report(),
             &self.unknown,
             &self.forgotten,
             started,
-        )
+        );
+        found.extend(
+            self.homes
+                .still_there()
+                .iter()
+                .map(|(folder, names)| crate::tart_folders::left_there(folder, names)),
+        );
+        found.extend(
+            self.homes
+                .left_alone()
+                .iter()
+                .map(crate::tart_folders::given_up),
+        );
+        found
     }
 }
 
@@ -1526,6 +1540,7 @@ fn tart_homes(
         Some(id) == in_use.as_ref()
             || Some(id) == used.current.as_ref()
             || used.older.iter().any(|(_, older)| older == id)
+            || used.abandoned.iter().any(|given_up| given_up.id == *id)
     };
     // a directory that cannot be listed holds the images back already, as a registry that does
     // not read
@@ -1617,8 +1632,18 @@ fn tart_homes(
                 }),
         )
         .collect();
+    let given_up = used
+        .abandoned
+        .into_iter()
+        .map(|folder| GivenUpFolder {
+            id: folder.id,
+            path: folder.tart_home,
+            names: folder.vms.into_iter().map(|vm| vm.name).collect(),
+            since_ms: folder.given_up_at.map(|at| at.get()),
+        })
+        .collect();
     Ok((
-        Arc::new(Homes::new(current, older)),
+        Arc::new(Homes::new(current, older).giving_up(given_up)),
         used.unknown,
         forgotten,
         former,

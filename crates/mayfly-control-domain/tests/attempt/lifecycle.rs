@@ -5,7 +5,7 @@ use mayfly_control_domain::attempt::{
     AttemptCommand, AttemptEvent, AttemptRejection, AttemptState, DiagnosticsLoss, DirectiveKind,
     Fact, Jit, Outcome, Pending, Phase, QuarantineReason, RefusalReason, RetireReason,
     RunnerRequestId, SagaStep, Stage, StopDeregistration, VanishDiscovery, VmCondition, VmVanished,
-    next_step,
+    issuable, next_step,
 };
 use mayfly_control_domain::{Actor, Rejection};
 
@@ -16,7 +16,8 @@ use super::support::{
     finished_without_a_job, handle, held_delete_adopted, held_delete_not_applied,
     held_unsent_delete_adopted, instance, issue, jit_issued, listening, observe, observe_in,
     other_instance, prepared, quarantined, quarantined_busy, quarantined_registered, reach,
-    retiring, saga, stimuli, stopped, then, unknown, unknown_clone, verified_activation, verifying,
+    retiring, saga, started, stimuli, stopped, then, unknown, unknown_clone, verified_activation,
+    verifying,
 };
 
 fn issued_kind(events: &[AttemptEvent]) -> Option<DirectiveKind> {
@@ -60,7 +61,8 @@ fn issued_kind(events: &[AttemptEvent]) -> Option<DirectiveKind> {
         | AttemptEvent::CleanupReleased(..)
         | AttemptEvent::StaleObservationIgnored(..)
         | AttemptEvent::VerificationGivenUp(..)
-        | AttemptEvent::AttemptClosed(..) => None,
+        | AttemptEvent::AttemptClosed(..)
+        | AttemptEvent::AttemptAbandoned(..) => None,
     })
 }
 
@@ -164,12 +166,15 @@ fn should_leave_unknown_only_on_an_observation_when_every_command_is_tried() {
             running: false,
         })),
     );
-    // then
-    assert_eq!(after_commands.len(), 22);
-    assert!(
-        after_commands.iter().all(|(_, unknown)| *unknown),
-        "{after_commands:?}"
-    );
+    // then: but for the abandonment, which gives the whole attempt up and asserts no outcome
+    // (OPS-01C)
+    assert_eq!(after_commands.len(), 23);
+    let left: Vec<&str> = after_commands
+        .iter()
+        .filter(|(_, unknown)| !unknown)
+        .map(|(name, _)| *name)
+        .collect();
+    assert_eq!(left, ["abandon"], "{after_commands:?}");
     assert!(repeated.is_ok_and(|(state, events)| events.is_empty() && still_unknown(&state)));
     let (state, _) = observed.unwrap_or_else(|r| panic!("{r:?}"));
     assert_eq!(state.pending, None);
@@ -2296,6 +2301,78 @@ fn should_issue_no_delete_while_the_cleanup_is_held_when_an_adopted_delete_was_r
             assert_eq!(proof.instance_id, instance());
         }
         other => panic!("not a delete: {other:?}"),
+    }
+}
+
+#[test]
+fn should_drop_an_unknown_outcome_and_issue_nothing_when_the_attempt_is_given_up() {
+    // given
+    let (unknown, _) = reach(&unknown_clone());
+    let (reserved, _) = reach(&started());
+
+    // when: given up by start-up under the next run's epoch
+    let (lost, events) = apply(&unknown, at(2, Actor::Startup, AttemptCommand::Abandon))
+        .unwrap_or_else(|r| panic!("{r:?}"));
+    let refused = [
+        code(apply(
+            &reserved,
+            at(1, Actor::Startup, AttemptCommand::Abandon),
+        )),
+        code(apply(&unknown, at(1, OPERATOR, AttemptCommand::Abandon))),
+        code(apply(&lost, at(2, Actor::Startup, AttemptCommand::Abandon))),
+    ];
+
+    // then
+    assert_eq!(events.len(), 1);
+    assert_eq!(lost.phase, Phase::Lost);
+    assert!(lost.pending.is_none() && !lost.vm_running);
+    assert_eq!(issuable(&lost), Ok(None));
+    assert_eq!(
+        refused,
+        [
+            Some("nothing_to_abandon"),
+            Some("startup_only"),
+            Some("terminal")
+        ]
+    );
+}
+
+#[test]
+fn should_change_nothing_when_an_answer_or_a_listing_comes_late_for_a_given_up_attempt() {
+    // given: given up with its clone unanswered
+    let (unknown, _) = reach(&unknown_clone());
+    let (lost, _) = apply(&unknown, at(2, Actor::Startup, AttemptCommand::Abandon))
+        .unwrap_or_else(|r| panic!("{r:?}"));
+    let late = [
+        Fact::VmCloned {
+            directive_id: directive(1),
+            instance_id: instance(),
+        },
+        Fact::DirectiveRefused {
+            directive_id: directive(1),
+            reason: RefusalReason::EffectFailed,
+        },
+        Fact::VmPresent {
+            instance_id: instance(),
+            running: true,
+        },
+        Fact::VmAbsent,
+        Fact::NotBegun {
+            directive_id: directive(1),
+        },
+    ];
+
+    for fact in late {
+        // when
+        let after = apply(&lost, at(2, SAGA, observe_in(2, fact.clone())));
+
+        // then: refused, or recorded without a change to what the attempt is
+        if let Ok((after, _)) = after {
+            assert_eq!(after.phase, Phase::Lost, "{fact:?}");
+            assert!(after.pending.is_none() && !after.vm_running, "{fact:?}");
+            assert!(after.stalled.is_none(), "{fact:?}");
+            assert_eq!(issuable(&after), Ok(None), "{fact:?}");
+        }
     }
 }
 

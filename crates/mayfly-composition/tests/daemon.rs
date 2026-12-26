@@ -3856,6 +3856,7 @@ mod roles {
                     images: bases.iter().map(|b| b.digest.clone()).collect(),
                     bases: bases.clone(),
                 }),
+                left: Vec::new(),
             }),
             DirectiveKind::PullImage { digest } => Some(ObservationKind::ImagePulled {
                 digest: digest.clone(),
@@ -7072,7 +7073,125 @@ mod placement {
             replace: false,
             start_looks: 3,
             leave_vms: false,
+            leave: Vec::new(),
         }
+    }
+
+    /// `from` copied to `to`, as a backup is restored: files, folders and links.
+    fn copy_tree(from: &Path, to: &Path, without: &str) {
+        private_dir_if_missing(to);
+        for entry in std::fs::read_dir(from).expect("the folder") {
+            let entry = entry.expect("an entry");
+            if entry.file_name() == without {
+                continue;
+            }
+            let (source, target) = (entry.path(), to.join(entry.file_name()));
+            let kind = entry.file_type().expect("its kind");
+            if kind.is_dir() {
+                copy_tree(&source, &target, without);
+            } else if kind.is_symlink() {
+                let link = std::fs::read_link(&source).expect("the link");
+                drop(std::fs::remove_file(&target));
+                std::os::unix::fs::symlink(link, &target).expect("the link copied");
+            } else if kind.is_file() {
+                std::fs::copy(&source, &target).expect("the file copied");
+            }
+        }
+    }
+
+    fn private_dir_if_missing(path: &Path) {
+        if !path.is_dir() {
+            private_dir(path);
+        }
+    }
+
+    /// The service installed and a job run; its folder then lost and restored elsewhere, with
+    /// the job's VM when `whole`, which `service install --replace --leave-vms` gives up. The
+    /// daemon the command starts takes the old job's slot back or keeps managing its VM.
+    fn gives_up_the_original_of_a_restored_copy(whole: bool) {
+        // given
+        let started = std::time::Instant::now();
+        let (image, registry) = registry();
+        let github = ServedGithub::start(daemon_knobs());
+        let mut world = serving(&registry, &image, true);
+        world.serve_github(&github);
+        world.key_in_file();
+        std::fs::write(world.tart_home().join("faults.toml"), runner_rule(3_000))
+            .expect("the rule");
+        let _reaped = Reaped(&world);
+        let former = world.tart_home();
+        let mut request = install_request(&world);
+        let env = PlatformEnv {
+            home: Some(world.path("home")),
+            ..PlatformEnv::default()
+        };
+        let mut agent = AgentOf {
+            world: &world,
+            running: None,
+            stopped_with: Vec::new(),
+        };
+        let installed = service::install(&request, &env, &mut agent, &service::ask_vms);
+        assert!(installed.is_ok(), "{installed:?}");
+        let host = host_of(&world);
+        let (old_run, _) = job_taken(&world, &github, &host, 9, &[], started);
+        let daemon = agent.running.take().expect("running");
+        assert_eq!(daemon.terminate(), Some(0));
+        let new = edit_tart_home(&world);
+        let without = if whole { "" } else { old_run.vm.as_str() };
+        copy_tree(&former, &new, without);
+        let _leash = mayfly_testkit_shared::world::leash(&new).expect("the leash");
+        let _stopped = StoppedIn(&world, new.clone());
+        std::fs::rename(&former, former.with_extension("gone")).expect("the disk dies");
+        (request.replace, request.leave_vms) = (true, true);
+
+        // when
+        let done = service::install(&request, &env, &mut agent, &service::ask_vms);
+
+        // then: the old path is given up, with the job's VM only when the copy lacks it
+        let done = done.expect("given up");
+        let given: Vec<&str> = done.given_up.iter().flat_map(|f| f.names()).collect();
+        assert_eq!(given.contains(&old_run.vm.as_str()), !whole, "{given:?}");
+        until(&world, &host, started, "nothing to say of folders", || {
+            folder_messages(&world).is_empty()
+        });
+        if !whole {
+            until(&world, &host, started, "the old slot released", || {
+                released(&open_journal(&world), &host, old_run.attempt)
+            });
+            let events = attempt_events(&open_journal(&world), old_run.attempt);
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, AttemptEvent::AttemptAbandoned(..))),
+                "{events:?}"
+            );
+        } else {
+            let events = attempt_events(&open_journal(&world), old_run.attempt);
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, AttemptEvent::AttemptAbandoned(..))),
+                "{events:?}"
+            );
+        }
+        let daemon = agent.running.take().expect("running");
+        assert_eq!(daemon.terminate(), Some(0));
+    }
+
+    #[test]
+    fn should_serve_on_when_the_original_of_a_copy_with_all_vms_is_given_up() {
+        // given: the whole world of the steps below
+        // when
+        // then
+        gives_up_the_original_of_a_restored_copy(true);
+    }
+
+    #[test]
+    fn should_record_the_job_lost_when_the_original_of_a_copy_without_its_vm_is_given_up() {
+        // given: the whole world of the steps below
+        // when
+        // then
+        gives_up_the_original_of_a_restored_copy(false);
     }
 
     #[test]
@@ -7248,6 +7367,72 @@ mod placement {
         });
         let kept = world.names_in(former);
         assert!(!kept.contains(&old_run.vm), "{kept:?}");
+        assert_eq!(daemon.terminate(), Some(0));
+    }
+
+    /// Writes into the history what `service install --replace --leave-vms` writes for `former`
+    /// with `vm` on record there.
+    fn give_up(world: &World, former: &Path, vm: &str) {
+        let path = places::history_path(&world.path("home"));
+        let text = std::fs::read_to_string(&path).expect("the history");
+        let mut history: Value = serde_json::from_str(&text).expect("the history reads");
+        history["v"] = serde_json::json!(2);
+        for used in history["places"].as_array_mut().expect("the places") {
+            if used["tart_home"] == serde_json::json!(former) {
+                used["abandoned"] = serde_json::json!(1);
+                used["given_up"] = serde_json::json!([{ "name": vm }]);
+            }
+        }
+        std::fs::write(&path, history.to_string()).expect("the folder given up");
+    }
+
+    #[test]
+    fn should_record_the_job_lost_and_serve_on_when_its_folder_was_given_up() {
+        // given: the former folder is gone for good, and the operator gave it up
+        let started = std::time::Instant::now();
+        let moved = moved_while_a_job_ran(started);
+        let Moved {
+            github,
+            world,
+            host,
+            old_run,
+            former,
+            new,
+            ..
+        } = &moved;
+        let _reaped = Reaped(world);
+        let _stopped = StoppedIn(world, new.clone());
+        let away = former.with_extension("gone");
+        std::fs::rename(former, &away).expect("the folder is gone");
+        give_up(world, former, &old_run.vm);
+
+        // when
+        let daemon = start_installed(world, new);
+        daemon.ready();
+        until(world, host, started, "the old slot released", || {
+            released(&open_journal(world), host, old_run.attempt)
+        });
+        let (new_run, _) = job_taken(world, github, host, 10, &[old_run.attempt], started);
+
+        // then: lost, never deleted or waited for, and the next job runs in the folder in use
+        let events = attempt_events(&open_journal(world), old_run.attempt);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AttemptEvent::AttemptAbandoned(..))),
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AttemptEvent::VmDeleted(..))),
+            "{events:?}"
+        );
+        assert!(world.names_in(new).contains(&new_run.vm));
+        // only that the folder is left alone is said
+        let said = folder_messages(world);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("was given up"), "{said:?}");
         assert_eq!(daemon.terminate(), Some(0));
     }
 

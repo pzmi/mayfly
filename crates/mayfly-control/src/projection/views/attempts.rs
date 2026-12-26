@@ -4,8 +4,8 @@
 use mayfly_control_domain::EventKind;
 use mayfly_control_domain::EventSet;
 use mayfly_control_domain::attempt::{
-    Attempt, AttemptBackedOff, AttemptEvent, AttemptLost, AttemptQuarantined, AttemptRetired,
-    AttemptState, DiagnosticsExported, DiagnosticsLost, DirectiveIssued,
+    Attempt, AttemptAbandoned, AttemptBackedOff, AttemptEvent, AttemptLost, AttemptQuarantined,
+    AttemptRetired, AttemptState, DiagnosticsExported, DiagnosticsLost, DirectiveIssued,
     DirectiveObservedNotApplied, DirectiveOutcomeUnknown, DirectiveRefused, DirectiveSent,
     DirectiveTag, GuestRejected, GuestVerified, Outcome, Phase, QuarantineReason, RefusalReason,
     RetireReason, RunnerLaunchUnknown, RunnerLaunched, RunnerRequestId, Stage, VanishDiscovery,
@@ -465,6 +465,7 @@ impl ProjectionSpec for PendingEffects {
         EventKind::of::<VmStopped>(),
         EventKind::of::<VmDeleted>(),
         EventKind::of::<AttemptLost>(),
+        EventKind::of::<AttemptAbandoned>(),
         EventKind::of::<VmVanished>(),
         EventKind::of::<AttemptQuarantined>(),
     ];

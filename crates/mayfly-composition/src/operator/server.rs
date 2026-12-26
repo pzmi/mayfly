@@ -827,6 +827,11 @@ where
                 "not_open" => {
                     "that attempt has no quarantine case; see `mayfly quarantine list`".to_owned()
                 }
+                "given_up_with_folder" => {
+                    "the attempt was given up with its Tart folder: nothing is left to resolve, \
+                     and mayfly never acts on its VM"
+                        .to_owned()
+                }
                 "resolved" => {
                     "the case is already resolved; see `mayfly quarantine inspect`".to_owned()
                 }

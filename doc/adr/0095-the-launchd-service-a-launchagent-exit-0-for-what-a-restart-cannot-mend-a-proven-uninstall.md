@@ -266,12 +266,32 @@ disk at the start still only warns, but no longer because nothing depends on the
 - **A forgotten home is listed as unread.** A base record set aside for a home that is neither in
   use nor listed by the history (or the record in use, while it still names one), with a base in it or none, keeps the inventory incomplete and admission closed. Pinned by
   `crates/mayfly-composition/tests/daemon.rs::should_start_no_job_when_a_record_is_of_a_folder_the_history_forgot`.
-- **Limits.** This version has no command to give up a former home that is gone for good: it holds
-  new jobs for as long as it is listed (planned with OPS-01C's commit 8). A folder lost together
-  with its record of bases and the history leaves no trace. A VM moved by hand into a folder
-  mayfly never worked in is read as gone. A build older than the mark does not raise it, so after
-  a downgrade it can be behind. Going back to a folder that has lost its floor file is not
-  modelled.
+- **A folder gone for good is given up by name** (decision 10's `--leave-vms`; the orchestrator's
+  design with an advisor). The history's entry gets when, and the list of clone names the folder's
+  record of bases held, less any a remaining folder holds on disk; no run adds to it. The command
+  reads no journal and runs no `tart`, and writes nothing when the folder or its VMs may still be
+  there, when what is lost cannot be told, or, without `--leave-vms=<path or id>`, when more than
+  one folder is lost. The next recovery over a trusted, complete inventory records each live
+  attempt on the list that no listed folder shows as given up (`attempt_abandoned`), before the
+  inventory; a name shown all the same is quarantined, and a journal behind the history only
+  proposes it. A given-up folder gets one listing of its `vms` and a read of its id file, and no
+  `tart` call. Pinned by
+  `tests/service.rs::should_give_the_folder_up_with_its_names_when_told_to_leave_the_vms`,
+  `should_give_nothing_up_when_the_folder_reads`,
+  `should_give_nothing_up_when_the_folder_at_the_path_holds_its_vms`,
+  `should_give_nothing_up_when_what_is_lost_cannot_be_told`,
+  `tests/daemon.rs::should_record_the_job_lost_and_serve_on_when_its_folder_was_given_up` and
+  `mayfly-control`'s `tests/store/recovery.rs::should_abandon_once_and_assert_no_outcome_when_the_vm_was_left_behind`,
+  `should_quarantine_and_never_abandon_when_a_left_name_is_shown` and
+  `should_only_propose_the_abandonment_when_the_journal_is_untrusted`.
+- **Limits.** A folder lost together with its record of bases and the history leaves no trace. A VM
+  moved by hand into a folder mayfly never worked in is read as gone, as is one moved into a folder
+  that is then forgotten or given up and that no listing showed. A copy of a managed VM cannot be
+  told from it. A clone that was still running when mayflyd was killed, its base evicted before a
+  listing showed the VM, loses its name from the record; the next listing notes it again, so only a
+  folder lost in between reads it as gone (until CP-26 locks the base for that clone; a lock counts
+  only for the folder in use). A build older than the mark does not raise it, so after a downgrade it can be
+  behind. Going back to a folder that has lost its floor file is not modelled.
 - **The note is tried before a session is entered.** In the service's run a note that fails does
   not stop it: the session is entered all the same, as the floor file in `TART_HOME` holds its epoch, and the note
   is retried.

@@ -226,6 +226,12 @@ impl HeldAttempts {
         self.world.attempt(n, AttemptCommand::Quarantine { reason });
     }
 
+    /// Start-up recovery gives attempt `n` up with the folder of its VM (OPS-01C).
+    pub fn abandon(&mut self, n: u128) {
+        self.world
+            .save::<Attempt>(&instance(n), Actor::Startup, AttemptCommand::Abandon);
+    }
+
     /// Something other than mayfly removes the VM of attempt `n`.
     pub fn vanish(&mut self, n: u128) {
         self.present.remove(&n);
@@ -318,6 +324,7 @@ impl HeldAttempts {
                 ObservationKind::Inventory {
                     vms: vms.collect(),
                     image_store: None,
+                    left: Vec::new(),
                 }
             } else {
                 ObservationKind::InventoryIncomplete {

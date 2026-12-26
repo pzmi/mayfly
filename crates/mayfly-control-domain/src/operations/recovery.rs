@@ -92,6 +92,9 @@ pub struct AttemptRecord {
     /// `crates/mayfly-control/tests/store/recovery.rs::should_move_past_cloning_at_recovery_when_a_clone_sent_before_the_crash_is_listed`
     /// and `should_send_a_held_directive_under_the_new_epoch_when_its_attempt_is_adopted`.
     pub pending: Option<DirectiveTag>,
+    /// Its VM's name was given up with a folder (the data plane lists it as left behind), or the
+    /// attempt was abandoned before (OPS-01C).
+    pub given_up: bool,
 }
 
 /// Whose name it is, by the journal.
@@ -213,6 +216,9 @@ pub enum Decision {
     Report,
     /// Nothing to do.
     Ignore,
+    /// The VM was given up with its folder and no listed folder shows it: the use case records
+    /// the attempt abandoned. It claims nothing about the VM.
+    Abandon,
     /// The journal is not trusted: nothing is executed; this is the action the recovery plan
     /// proposes for the name.
     SafeMode {
@@ -238,6 +244,9 @@ pub enum Proposal {
     Quarantine(QuarantineReason),
     /// Already quarantined: keep.
     Keep,
+    /// The VM was given up with its folder and no listed folder shows it: record the attempt
+    /// abandoned, never as deleted.
+    Abandon,
     /// Report for operator review.
     Report,
     /// Nothing to do.
@@ -250,7 +259,8 @@ impl Decision {
     pub const fn deletes(&self) -> bool {
         match self {
             Self::DeleteLeaked => true,
-            Self::Wait
+            Self::Abandon
+            | Self::Wait
             | Self::Adopt(_)
             | Self::RetryClone
             | Self::Retire(_)
@@ -271,7 +281,11 @@ impl Decision {
     #[must_use]
     pub const fn is_destructive(&self) -> bool {
         match self {
-            Self::RetryClone | Self::Retire(_) | Self::PresumeLeaked | Self::DeleteLeaked => true,
+            Self::RetryClone
+            | Self::Retire(_)
+            | Self::PresumeLeaked
+            | Self::DeleteLeaked
+            | Self::Abandon => true,
             Self::Wait
             | Self::Adopt(_)
             | Self::ConfirmDeleted
@@ -289,9 +303,9 @@ impl Decision {
     #[must_use]
     pub const fn releases(&self) -> bool {
         match self {
-            Self::ConfirmDeleted | Self::MarkLost => true,
+            Self::ConfirmDeleted | Self::MarkLost | Self::Abandon => true,
             Self::SafeMode { proposal, .. } => match proposal {
-                Proposal::MarkLost => true,
+                Proposal::MarkLost | Proposal::Abandon => true,
                 Proposal::WaitForInventory
                 | Proposal::Adopt
                 | Proposal::Quarantine(_)
@@ -347,6 +361,44 @@ const fn unrecorded(class: NameClass, vm: Option<&ObservedVm>) -> Decision {
     }
 }
 
+/// What a row of a given-up name asks; the trusted table and the safe-mode proposals read the
+/// same rows.
+enum GivenUp {
+    Abandon,
+    Keep,
+    Report,
+    Quarantine(QuarantineReason),
+}
+
+/// The rows of an attempt whose VM name was given up, `vm` being what the listed folders show;
+/// `None` leaves the ordinary row. A live attempt no folder shows is abandoned whatever instance
+/// id it recorded, never read as vanished; one a folder shows all the same is quarantined; a
+/// settled one is reported and never deleted as leaked. A reservation has no VM to give up.
+/// Pinned by
+/// `tests/recovery.rs::should_abandon_or_quarantine_when_the_name_was_given_up`.
+fn given_up(record: &AttemptRecord, vm: Option<&ObservedVm>) -> Option<GivenUp> {
+    if record.phase == Phase::Reserved {
+        return None;
+    }
+    match (terminal(record.phase), quarantined(record.phase), vm) {
+        (true, _, Some(_)) => Some(GivenUp::Report),
+        (true, _, None) => None,
+        (false, true, Some(_)) => Some(GivenUp::Keep),
+        (false, _, None) => Some(GivenUp::Abandon),
+        (false, false, Some(vm)) => Some(GivenUp::Quarantine(
+            if record
+                .instance_id
+                .as_ref()
+                .is_some_and(|recorded| *recorded != vm.instance_id)
+            {
+                QuarantineReason::ProviderIdentityMismatch
+            } else {
+                QuarantineReason::OwnershipDoubt
+            },
+        )),
+    }
+}
+
 /// Phases with no live use of a VM: a present VM is a stranger or a leak.
 const fn terminal(phase: Phase) -> bool {
     match phase {
@@ -397,6 +449,16 @@ const fn running(vm: &ObservedVm) -> bool {
 }
 
 fn attempt(record: &AttemptRecord, vm: Option<&ObservedVm>, github: GithubView) -> Decision {
+    if record.given_up
+        && let Some(row) = given_up(record, vm)
+    {
+        return match row {
+            GivenUp::Abandon => Decision::Abandon,
+            GivenUp::Keep => Decision::Keep,
+            GivenUp::Report => Decision::Report,
+            GivenUp::Quarantine(reason) => Decision::Quarantine(reason),
+        };
+    }
     if quarantined(record.phase) {
         return Decision::Keep;
     }
@@ -602,6 +664,16 @@ fn propose(subject: &Subject, provider: &ProviderView) -> Proposal {
         }
         Subject::Attempt(record) => record,
     };
+    if record.given_up
+        && let Some(row) = given_up(record, vm)
+    {
+        return match row {
+            GivenUp::Abandon => Proposal::Abandon,
+            GivenUp::Keep => Proposal::Keep,
+            GivenUp::Report => Proposal::Report,
+            GivenUp::Quarantine(reason) => Proposal::Quarantine(reason),
+        };
+    }
     if quarantined(record.phase) {
         return Proposal::Keep;
     }

@@ -728,3 +728,71 @@ fn should_refuse_definite_when_tart_delete_fails_and_the_vm_remains() {
     assert_eq!(deleted, Err(mayfly_data::VmError::Definite));
     assert_eq!(fake.exists(&vm(1).to_string()), Some(false));
 }
+
+/// Whether the record of bases holds `name` as a clone of the base.
+fn on_record(fake: &Fake, name: &str) -> bool {
+    let record = fake.records().read().expect("the record");
+    record
+        .bases
+        .get(base().as_str())
+        .is_some_and(|entry| entry.clones.contains_key(name))
+}
+
+#[test]
+fn should_have_the_name_on_record_when_tart_clone_is_still_running() {
+    // given: a `tart clone` that does not come back by itself, under patient deadlines
+    let fake = Fake::new();
+    fake.seed_base(base().as_str());
+    fake.faults("[[rule]]\ncommand = \"clone\"\ntimes = 1\naction = \"hang\"\n");
+    let provider = fake.provider();
+    let name = vm(1).to_string();
+
+    // when: what is on record is read while the call hangs
+    let (held, running, answer) = std::thread::scope(|scope| {
+        let clone = scope.spawn(|| runtime().block_on(provider.clone_vm(&base(), &vm(1))));
+        mayfly_testkit_shared::poll::wait_until(
+            // only a bound on a failing run: the hang is seen as soon as it starts
+            std::time::Duration::from_secs(60),
+            "`tart clone` to hang",
+            || !fake.events("fault").is_empty(),
+        );
+        let held = on_record(&fake, &name);
+        let running = !clone.is_finished();
+        // killed before anything is asserted, so that no call outlives a failing test
+        let calls = fake.events("invoke");
+        let hung = calls.iter().rfind(|call| argv(call)[0] == "clone");
+        let pid = hung
+            .and_then(|call| call["pid"].as_i64())
+            .and_then(|pid| i32::try_from(pid).ok())
+            .and_then(rustix::process::Pid::from_raw)
+            .expect("its pid");
+        rustix::process::kill_process(pid, rustix::process::Signal::KILL).expect("killed");
+        (held, running, clone.join().expect("the clone"))
+    });
+
+    // then
+    assert_eq!((held, running), (true, true));
+    assert!(answer.is_err(), "{answer:?}");
+}
+
+#[test]
+fn should_start_no_tart_clone_when_the_record_cannot_be_written() {
+    // given: a directory where the record's next write would make its file
+    let fake = Fake::new();
+    fake.seed_base(base().as_str());
+    let record = fake.records().path().to_path_buf();
+    let next = record.with_file_name(format!(".bases.json.{}.tmp", std::process::id()));
+    std::fs::create_dir(&next).expect("in the way");
+    let provider = fake.provider();
+
+    // when
+    let answer = runtime().block_on(provider.clone_vm(&base(), &vm(1)));
+
+    // then
+    assert_eq!(answer, Err(VmError::Definite));
+    let cloned = fake
+        .events("invoke")
+        .iter()
+        .any(|call| argv(call).contains(&vm(1).to_string()));
+    assert!(!cloned);
+}

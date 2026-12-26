@@ -11,9 +11,9 @@ use super::command::{
     AttemptCommand, DiagnosticsLoss, Fact, GuestFacts, Observation, RefusalReason, StartAttempt,
 };
 use super::events::{
-    ActivationStarted, AttemptAdopted, AttemptBackedOff, AttemptClosed, AttemptEvent, AttemptLost,
-    AttemptPrepared, AttemptQuarantined, AttemptRetired, AttemptStarted, CleanupHeld,
-    CleanupReleased, DiagnosticsExported, DiagnosticsLost, DirectiveIssued,
+    ActivationStarted, AttemptAbandoned, AttemptAdopted, AttemptBackedOff, AttemptClosed,
+    AttemptEvent, AttemptLost, AttemptPrepared, AttemptQuarantined, AttemptRetired, AttemptStarted,
+    CleanupHeld, CleanupReleased, DiagnosticsExported, DiagnosticsLost, DirectiveIssued,
     DirectiveObservedNotApplied, DirectiveOutcomeUnknown, DirectiveRefused, DirectiveSent,
     GuestRejected, GuestVerified, JitHandleIssued, JitHandleOrphaned, JitHandleTaken, JobBound,
     LostEvidence, RetirementRequested, RetirementWithdrawn, RunnerExited, RunnerLaunchUnknown,
@@ -86,6 +86,7 @@ fn decide_not_started(run_epoch: Epoch, body: AttemptCommand) -> Decision {
         | AttemptCommand::ReleaseCleanup
         | AttemptCommand::ResolveQuarantine
         | AttemptCommand::GiveUpVerification { .. }
+        | AttemptCommand::Abandon
         | AttemptCommand::Close => Err(AttemptRejection::NotStarted),
     }
 }
@@ -145,6 +146,7 @@ fn decide_started(
             | AttemptCommand::HoldCleanup
             | AttemptCommand::ReleaseCleanup
             | AttemptCommand::ResolveQuarantine
+            | AttemptCommand::Abandon
             | AttemptCommand::Close => Err(AttemptRejection::StaleRun),
         };
     }
@@ -159,6 +161,10 @@ fn decide_started(
         AttemptCommand::HoldCleanup => {
             startup_only(actor)?;
             decide_hold_cleanup(state)
+        }
+        AttemptCommand::Abandon => {
+            startup_or_repair(actor)?;
+            decide_abandon(state)
         }
         AttemptCommand::ReleaseCleanup => {
             startup_only(actor)?;
@@ -276,7 +282,8 @@ fn decide_command(state: &AttemptState, actor: Actor, body: AttemptCommand) -> D
         | AttemptCommand::AskAgain { .. }
         | AttemptCommand::GiveUpVerification { .. }
         | AttemptCommand::HoldCleanup
-        | AttemptCommand::ReleaseCleanup => Err(AttemptRejection::ObservationMismatch),
+        | AttemptCommand::ReleaseCleanup
+        | AttemptCommand::Abandon => Err(AttemptRejection::ObservationMismatch),
     }
 }
 
@@ -1199,6 +1206,34 @@ fn decide_hold_cleanup(state: &AttemptState) -> Decision {
     }
 }
 
+/// `Abandon` (OPS-01C): the attempt is lost, and whatever was pending is dropped unanswered,
+/// I10's one exception besides a verification given up: no observation can come from a folder
+/// no one looks into. Its VM, if it has one, stays where it is, and nothing names it again. A
+/// reservation has no VM to give up. Pinned by
+/// `tests/attempt/lifecycle.rs::should_drop_an_unknown_outcome_and_issue_nothing_when_the_attempt_is_given_up`.
+fn decide_abandon(state: &AttemptState) -> Decision {
+    match state.phase {
+        Phase::Cloning
+        | Phase::Booting
+        | Phase::Verifying
+        | Phase::Prepared
+        | Phase::Activating
+        | Phase::Listening
+        | Phase::Busy
+        | Phase::Finished
+        | Phase::Retiring
+        | Phase::Deleting
+        | Phase::Backoff { .. }
+        | Phase::Quarantined { .. } => {
+            Ok(vec![AttemptEvent::AttemptAbandoned(AttemptAbandoned {})])
+        }
+        Phase::Reserved => Err(AttemptRejection::NothingToAbandon),
+        Phase::Deleted | Phase::Lost => Err(AttemptRejection::Terminal),
+        Phase::NotStarted => Err(AttemptRejection::NotStarted),
+        Phase::Closed => Err(AttemptRejection::Closed),
+    }
+}
+
 /// Only start-up recovery holds or releases a cleanup (CP-04C): the hold rests on GitHub's view
 /// of the runner that start-up reads, and no operator or automation command releases it.
 /// Pinned by
@@ -1207,6 +1242,17 @@ fn startup_only(actor: Actor) -> Result<(), AttemptRejection> {
     match actor {
         Actor::Startup => Ok(()),
         Actor::Automation { .. } | Actor::Operator { .. } => Err(AttemptRejection::StartupOnly),
+    }
+}
+
+/// An abandonment is start-up's, or an operator's applied recovery plan's: in safe mode start-up
+/// writes nothing and the plan proposes it.
+fn startup_or_repair(actor: Actor) -> Result<(), AttemptRejection> {
+    match actor {
+        Actor::Automation {
+            policy: "recovery_plan",
+        } => Ok(()),
+        Actor::Startup | Actor::Automation { .. } | Actor::Operator { .. } => startup_only(actor),
     }
 }
 

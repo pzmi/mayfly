@@ -106,6 +106,11 @@ in `tools/xtask/src/formal.rs`); the model compiles to about 14 MB without them 
 `formal-typecheck` compiles every verified model and fails above 18 MB. That needs no Java: whether
 Apalache accepts what it is sent only `formal-verify` shows.
 
+**Invariants verified apart.** `noVmInAForgottenHome` costs Apalache more than the other invariants
+of `recovery` together. It is checked name by name (the four `no...VmInAForgottenHome`), in runs of
+their own, to their own depth (`APART` in `tools/xtask/src/formal_verify.rs`), so that neither set
+cuts the other off; `formal.yml` has a job for each relation of them.
+
 | Model | File | Governs | Invariants (`allInvariants`) | Step relations | Bounded depth | Duration | Task |
 |:--|:--|:--|:--|:--|:--|:--|:--|
 | smoke | `formal/smoke.qnt` | nothing in mayfly: a bounded counter that exercises every stage of the toolchain | `withinLimit` | `step` | 6 steps | about 5 s (Apalache; 4-CPU sandbox, measured at FND-06) | FND-06 |
@@ -1119,21 +1124,35 @@ plane routes by effect: a delete acts on the VM a readable home shows, with the 
 while the other home cannot be read, and on no name two readable homes show (in a run that has
 completed recovery: after a restart with a home unread nothing is classified, so nothing is deleted
 until it reads or is given up, `afterARestartNothingIsDeletedWhileAHomeIsUnreadTest`); it removes
-that home's copy only and never acts on a VM in an abandoned home. A clone waits for every home. `abandonHome` (only while the daemon is down) makes the next recovery decide
-`abandon` for every unsettled record with a VM that no remaining home lists, a quarantined one
-included, in place of any reading of absence; a safe-mode plan proposes the same; `complete`
-records the abandonment in the journal, so a crash or a restore to before it decides again. That the
-home was abandoned stays in the places history, outside the journal: a settled record's listed VM is
-then only reported, and after a rolled-back journal (`rolledBack`) a safe-mode plan proposes
-quarantine for a live record's. `givenUpNeverDeleted` reads `spared` and `left`: the decision to
-`abandon` fills `spared`, `complete` fills `left` with what the abandoned home then holds, and only
-the environment empties them. So the deciding guard is also what marks a VM; a decision that gives
-up too early is pinned by `abandonedIsLostNeverDeleted` and `listedVmIsNeverGivenUpTest`.
-`homeChange` (the old home unreadable or back, a copy made or removed, the abandoned folder listed
-again with `setBack`, a VM moved by hand out of it with `moveWith`, an abandonment) is in all three
-relations; a stray is never in the old home. The limit: a copy moved by hand out of the abandoned
-home into a listed one cannot be told from the VM mayfly manages under its name, leaves `left` and
-may be deleted (`copyMovedByHandIsDeletedAsTheManagedVmTest`). The same holds of a hand-made copy,
+that home's copy only and never acts on a VM in an abandoned home. A clone waits for every home. `abandonHome` (only while the daemon is down) freezes the names the
+given-up home's base record holds, less any a VM of the current home carries (`toGiveUp`,
+`givenUp`); it has no other evidence, so no other name is ever given up (`givenUpOnlyByEvidence`,
+`givenUpIsFrozen`). The next recovery decides `abandon` for a live record with a frozen name that no
+remaining home lists, a quarantined one included, in place of any reading of absence; a safe-mode
+plan proposes the same; `complete` records the abandonment in the journal, so a crash or a restore
+to before it decides again. The list stays in the places history, outside the journal. A frozen name
+is never shown in the folder it was given up with, also once that folder is in use again; shown
+elsewhere it is quarantined, never adopted, and a settled record's is only reported. A data plane
+that does not send the list never yields a complete inventory while names are given up
+(`noAbsenceBelowTheList`). `setBack` lists the folder again, `liftMark` is the run that uses it
+taking its mark off before it makes anything there, and `leaveAfterSetBack` leaves it: a former
+folder like any other once lifted, given up as before if not; the names stay frozen either way.
+`givenUpNeverDeleted` reads `spared` and `left`: the command and `setBack` fill `spared` with the
+given-up VMs that exist in the folder, `complete` fills `left` with what it then holds, and only the
+environment empties them. A run that noted nothing in a folder, or a lost history, can leave that
+folder forgotten: nothing names it, so no run looks into it, no effect reaches it and no listing
+shows it (`nothingForgottenIsTouched`), and a VM mayfly made and nobody has handled since is never
+in one unless its folder or its name was given up (`noVmInAForgottenHome`). What those two
+exemptions hide, `noAbsenceForAMovedVm` does not flag either: a VM that lay only in a forgotten
+folder before it was looked for is not missed, its attempt is recorded as gone and the VM stays on
+disk (`aVmBeingDeletedInAForgottenFolderIsRecordedDeletedTest`; a VM of the home in use stays
+checked, `aVmOfTheHomeInUseDroppedBesideAForgottenFolderViolatesTest`). `homeChange` (the old
+home unreadable or back, a copy made or removed, the folder set back with `setBack`, a VM moved by
+hand out of it with `moveWith`, an abandonment) is in all three relations; a stray is never in the
+old home. The limit: a copy moved by hand out of the given-up home into a listed one cannot be told
+from the VM mayfly manages under its name, leaves `left` and may be deleted
+(`copyMovedByHandIsDeletedAsTheManagedVmTest`).
+The same holds of a hand-made copy,
 in another home that cannot be read, of a VM being deleted: nothing tells it apart once that home
 reads again, and it is deleted by the retried delete or, at the next start, as a leaked VM
 (`aCopyInAnUnreadFolderIsLeftUntilItIsReadAgainTest`). With both homes read neither copy is touched. Scenarios of the routing and the two passes:
@@ -1149,14 +1168,39 @@ Their negative controls: `waitingWithDeletesLeavesTheFinishedVmTest`, `oneListin
 `cloningOverAnotherHomesNameViolatesTest`, `deletingADoubledNameViolatesTest`,
 `answeringAbsentFromOnePassViolatesTest` and `answeringAbsentOverAnUnreadHomeViolatesTest`. The rest: `oldHomeVmStaysManagedTest`,
 `oldHomeVmIsDeletedThereTest`, `unlistedHomeKeepsAdmissionClosedTest`,
-`duplicateNameIsNeverActedOnTest`, `abandonedHomeIsRecordedLostTest`,
-`abandonmentSurvivesACrashTest`, `givenUpVmThatReturnsIsOnlyReportedTest`,
-`givenUpVmThatIsCopiedBackIsOnlyReportedTest`, `deleteLeavesTheAbandonedCopyTest`,
-`listedVmIsNeverGivenUpTest`, `unlistedQuarantineWithoutAbandonmentIsKeptTest`,
-`restoreAfterAbandonmentRearmsTest`, `restoredRecordOfAReturnedVmIsQuarantinedTest`,
-`restoredRecordOfACopyIsQuarantinedTest`, `duplicateFrameSparesTheCopyInASetBackHomeTest`,
-`reissuedDeleteSparesTheCopyInASetBackHomeTest`, `safeModeWithoutRollbackAdoptsAfterAbandonmentTest`, `unreadableSetBackHomeKeepsAdmissionClosedTest`,
-`rollbackIsRememberedAcrossRestartsTest`.
+`noObservationReadsAGivenUpAbsenceWhileCleaningUpTest`, `editedHomeStartsAboveEverySessionTest`,
+`editedHomeWithARestoredJournalIsSafeModeTest`, `lostFloorOfAFolderThatHeldOneRefusesTheStartTest`,
+`aVmOfANotedHomeIsManagedAfterTheWayBackTest`,
+`aVmMovedByHandBeforeTheHistoryIsLostIsOnlyUnknownTest`,
+`aCopyLeftBeforeTheHistoryIsLostIsOnlyUnknownTest`,
+`aVmMovedOutOfTheAbandonedHomeAndForgottenIsOnlyUnknownTest`,
+`aDeleteThatReachesAForgottenHomeViolatesTest`, `aCloneUnderAForgottenNameViolatesTest`,
+`aListingThatReadsAForgottenHomeViolatesTest`,
+`aVmMadeAfterTheSetBackIsManagedWhenTheFolderIsLeftTest`,
+`aVmMadeUnderTheMarkReadsAbsentViolatesTest`, `runNotingNothingLosesItsHomeViolatesTest`,
+`anEmptyRecordStillNamesItsFolderTest`, `onlyABaseNamingAFolderViolatesTest`,
+`theMarkHoldsTheNumberOfAnUnnotedSessionTest`, `numberOfASessionThatMadeNothingComesBackTest`,
+`unnotedSessionThatMakesViolatesTest`, `restoredJournalBelowTheMarkIsSafeModeTest`,
+`markIgnoredViolatesTest`, `unnotedSessionsLostFloorRefusesTheStartTest`, `heldIgnoredViolatesTest`,
+`heldRefusesAfterAnUnnotedSessionThatMadeTest`,
+`anotherFoldersBasesRefuseTheStartWithNoHistoryTest`, `otherEvidenceIgnoredViolatesTest`,
+`theMarkDoesNotExcuseAnotherFoldersBasesTest`, `oneStartInTheOldFolderMendsALostHistoryTest`,
+`theNextStartMintsAboveAFileWrittenWithoutItsMarkTest`,
+`theNumberOfASessionCutBeforeItsMarkComesBackTest`,
+`evidenceInAFolderThatNeverHeldAFloorRefusesTheStartTest`,
+`evidenceIgnoredWithARecordedFloorViolatesTest`, `thisFoldersBasesRefuseTheStartWithNoFloorTest`,
+`evidenceIgnoredWithNoFloorViolatesTest`, `linkThatOutlivesItsDataPlaneViolatesTest`,
+`unreadHomesUnnotedSessionMakesNothingTest`, `unreadHomeAloneHoldsAnUnmarkedStartTest`,
+`theUnmarkedStartCompletesOnceTheOldHomeReadsTest`, `restoredPlanIsNotBoundByARepeatedEpochTest`,
+`restoredRecordOfACopyIsAdoptedTest`, `duplicateFrameSparesAGivenUpVmInASetBackHomeTest`,
+`unguardedExecutorViolatesTest`, `setBackCopyOfAManagedVmIsNotActedOnTest`,
+`copyInTheCurrentHomeIsNotGivenUpTest`, `abandoningTwiceAddsNothingTest`,
+`vanishedVmOfAnotherHomeIsNotGivenUpTest`, `givingUpEveryUnlistedVmViolatesTest`,
+`listingBeforeTheAbandonmentViolatesTest`, `readingTheRecordAgainViolatesTest`,
+`oldSessionNeverReadsAGivenUpAbsenceTest`, `believingAnOldSessionViolatesTest`,
+`shownGivenUpNameIsQuarantinedTest`, `adoptingAShownGivenUpNameViolatesTest`,
+`givenUpRecordSurvivesALostHistoryTest`, `aListingNamesAHandedOverVmTest`,
+`losingNamesViolatesTest`, `keptNamesAreGivenUpTest` and `aNameInBothRecordsIsGivenUpByTheDiskTest`.
 
 **The floor of each home (OPS-01C).** `floor` is the current home's floor file and what the places
 history keeps of it; `oldFloor` is the old home's own file. A start reads the highest of what it
@@ -1245,14 +1289,25 @@ rolled back, with the home's file lost, rolled back or in a folder left unread a
 covering the session, can bring a number back (`markLost`); and state restored together with the
 journal (`restoreWithHistory`) is not judged.
 
-Each was seen to fail on a copy of the model broken for it (not committed): a listing that skips an
-unreadable home and calls itself complete, a data plane that routes without looking at the homes, a
-recovery that ignores the abandonment; `abandon` allowed for a listed quarantined VM, for any
-listed VM, or with no abandonment; a returned VM still deleted as leaked, a delete that removes
-every copy, a data plane that acts in an abandoned home, a restored live record not quarantined or
-one quarantined in any safe mode, a rollback forgotten at the next restart, an unreadable
-folder listed again that counts as read; and a restore that keeps the journal's record of the
-abandonment.
+The negative controls that OPS-01C added are scenarios of the model, each a rule taken out and an
+invariant seen to fail: `aDeleteThatReachesAForgottenHomeViolatesTest`,
+`aCloneUnderAForgottenNameViolatesTest`, `aListingThatReadsAForgottenHomeViolatesTest`,
+`aVmMadeUnderTheMarkReadsAbsentViolatesTest`, `runNotingNothingLosesItsHomeViolatesTest`,
+`onlyABaseNamingAFolderViolatesTest`, `unnotedSessionThatMakesViolatesTest`,
+`markIgnoredViolatesTest`, `heldIgnoredViolatesTest`, `otherEvidenceIgnoredViolatesTest`,
+`evidenceIgnoredWithARecordedFloorViolatesTest`, `evidenceIgnoredWithNoFloorViolatesTest`,
+`linkThatOutlivesItsDataPlaneViolatesTest`, `unguardedExecutorViolatesTest`,
+`givingUpEveryUnlistedVmViolatesTest`, `listingBeforeTheAbandonmentViolatesTest`,
+`readingTheRecordAgainViolatesTest`, `believingAnOldSessionViolatesTest`,
+`adoptingAShownGivenUpNameViolatesTest` and `losingNamesViolatesTest`.
+
+One difference between the model and the code: the model has one former folder, so two folders
+with one id (a folder restored from a backup at another path, the lost one still on record) are not
+in it. The code gives up, lifts and lists by path and id; the tests that carry it are
+`crates/mayfly-composition/tests/service.rs`,
+`should_give_the_old_path_up_when_a_copy_holding_some_vms_is_configured`,
+`should_give_the_old_path_up_when_a_copy_holding_all_vms_is_configured` and
+`should_give_nothing_up_when_another_former_folder_has_the_lost_folders_id`.
 
 Not modelled: home ids and renames; a drained home (it is the current home alone); several old
 homes at once (OPS-01C commits 6 and 8); a move back to a home that was never abandoned; a VM

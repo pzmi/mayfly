@@ -33,12 +33,12 @@ pub use link::{
 };
 pub use observation::{
     Capacity, CapacityConstraint, CapacityReport, DiagnosticsLoss, DirectiveOutcome, DirectiveRef,
-    GuestFacts, GuestOs, GuestRejection, HostFacts, ImageStoreListing, InventoryGap, ListedBase,
-    Observation, ObservationKind, RefusalReason, ResourceDimension, UnknownCapacity, UnknownCause,
-    UnknownReason, VmObservation,
+    GuestFacts, GuestOs, GuestRejection, HostFacts, ImageStoreListing, InventoryGap, LeftVm,
+    ListedBase, Observation, ObservationKind, RefusalReason, ResourceDimension, UnknownCapacity,
+    UnknownCause, UnknownReason, VmObservation,
 };
 pub use version::{
-    CURRENT, GUEST_IDENTITY, IMAGE_LISTING, LAUNCH_CONFIG, LAUNCH_CONFIG_ABSENT,
+    CURRENT, GUEST_IDENTITY, IMAGE_LISTING, LAUNCH_CONFIG, LAUNCH_CONFIG_ABSENT, LEFT_BEHIND,
     MEASURED_BASE_DISK, NOT_BEGUN, ProtocolVersion, SUPPORTED, UNKNOWN_FACTS, VersionRefusal,
     admit_frame, handshake_version, negotiate,
 };

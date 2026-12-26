@@ -72,15 +72,15 @@ impl DomainEvent for QuarantineCaseEscalated {
     const SCHEMA_VERSION: u32 = 1;
 }
 
-/// An operator resolved the case. Version 2 records the instance id a `delete_with_proof`
+/// A case was resolved, by an operator or as given up. Version 2 records the instance id a `delete_with_proof`
 /// relied on: the proof the later `DeleteVm` must carry (KER-10F).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct QuarantineCaseResolved {
     /// How.
     pub disposition: Disposition,
-    /// The operator's uid.
-    pub operator_uid: u32,
+    /// The operator's uid; none for [`Disposition::GivenUp`].
+    pub operator_uid: Option<u32>,
     /// For a release: the complete inventory that did not list the VM.
     pub absence: Option<ObservationId>,
     /// For a delete: the case's recorded instance id, the proof the delete carries.
@@ -92,12 +92,24 @@ impl DomainEvent for QuarantineCaseResolved {
     const SCHEMA_VERSION: u32 = 2;
 }
 
+/// The dispositions version 1 could record: every one an operator chooses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispositionV1 {
+    /// See [`Disposition::DeleteWithProof`].
+    DeleteWithProof,
+    /// See [`Disposition::ReleasedObservedAbsent`].
+    ReleasedObservedAbsent,
+    /// See [`Disposition::Keep`].
+    Keep,
+}
+
 /// Version 1 of [`QuarantineCaseResolved`] (KER-10), without the instance id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct QuarantineCaseResolvedV1 {
     /// How.
-    pub disposition: Disposition,
+    pub disposition: DispositionV1,
     /// The operator's uid.
     pub operator_uid: u32,
     /// For a release: the complete inventory that did not list the VM.
@@ -113,8 +125,12 @@ impl DomainEvent for QuarantineCaseResolvedV1 {
 /// proof is the attempt's own record, as before KER-10F.
 fn upcast_resolved_v1(old: QuarantineCaseResolvedV1) -> QuarantineCaseEvent {
     QuarantineCaseEvent::QuarantineCaseResolved(QuarantineCaseResolved {
-        disposition: old.disposition,
-        operator_uid: old.operator_uid,
+        disposition: match old.disposition {
+            DispositionV1::DeleteWithProof => Disposition::DeleteWithProof,
+            DispositionV1::ReleasedObservedAbsent => Disposition::ReleasedObservedAbsent,
+            DispositionV1::Keep => Disposition::Keep,
+        },
+        operator_uid: Some(old.operator_uid),
         absence: old.absence,
         instance_id: None,
     })

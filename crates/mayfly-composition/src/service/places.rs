@@ -2,8 +2,8 @@
 //! `places.json`, beside the install record, and a random id in each `TART_HOME`.
 //!
 //! The record of an install holds where the service was installed; this holds where its daemon
-//! has been. The daemon reads the epoch floors from it ([`highest_floor`]); the folders it names
-//! are not read yet: the commits that let a moved `TART_HOME` or state directory start will.
+//! has been. The daemon reads the epoch floors from it ([`highest_floor`]) and the former and
+//! given-up folders of its journal ([`homes`]).
 //! `service uninstall` leaves it, as it leaves the state it speaks of.
 //!
 //! **One entry** is what one host did in one state directory and `TART_HOME`. Another host id at
@@ -24,10 +24,15 @@
 //! records them again once a session raised its floor; it starts no lower than the highest one
 //! for its journal and host ([`highest_floor`]).
 //!
+//! **Format.** A history that names a VM given up is written as version 2, which a build without
+//! the abandonment refuses: it would take the folder for one to look into again and act on the
+//! names left alone.
+//!
 //! **Writers** take the lock `places.lock` beside the file, never the `service` commands' own,
 //! and replace the file whole. Fields a newer build added to the history, an entry or a home's
 //! identity are kept.
 
+use std::collections::BTreeSet;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
@@ -35,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use mayfly_adapter_tart::FloorFile;
-use mayfly_domain::{Epoch, HostId};
+use mayfly_domain::{Epoch, HostId, Millis};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -46,8 +51,11 @@ use crate::trusted_file;
 
 pub use mayfly_adapter_tart::HOME_ID_FILE;
 
-/// The history's format. A higher one is a newer build's and is refused.
+/// The history's format while no home was given up. A higher one than [`GIVEN_UP`] is a newer
+/// build's and is refused.
 const VERSION: u32 = 1;
+/// The format of a history with a home given up.
+const GIVEN_UP: u32 = 2;
 
 /// How many times, [`LOCK_PAUSE`] apart, a held lock is looked at before giving up.
 const LOCK_LOOKS: u32 = 50;
@@ -80,6 +88,30 @@ impl HomeId {
     }
 }
 
+/// A VM given up with its folder: its name, and its instance id where the folder's base record
+/// held one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GivenUp {
+    /// The VM's name.
+    pub name: String,
+    /// The instance id of its clone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    /// What a newer build added.
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
+}
+
+/// Adds the VMs of `more` to `into`, each name once, an instance id once known staying.
+fn unite(into: &mut Vec<GivenUp>, more: &[GivenUp]) {
+    for vm in more {
+        match into.iter_mut().find(|known| known.name == vm.name) {
+            Some(known) => known.instance = known.instance.take().or_else(|| vm.instance.clone()),
+            None => into.push(vm.clone()),
+        }
+    }
+}
+
 /// One state directory and `TART_HOME` the daemon has used.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Used {
@@ -98,6 +130,14 @@ pub struct Used {
     /// The highest epoch floor seen in this home.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub floor: Option<Epoch>,
+    /// When the operator gave this home up for good ([`abandon`]); cleared when a run uses the
+    /// folder again ([`record`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abandoned: Option<Millis>,
+    /// The VMs given up with it, frozen by the command that did ([`abandon`]): no later run adds
+    /// one, so a clone made after it is never among them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub given_up: Vec<GivenUp>,
     /// What a newer build added.
     #[serde(flatten)]
     pub more: Map<String, Value>,
@@ -242,7 +282,7 @@ pub fn read(home: &Path, uid: u32) -> Result<Option<History>, HistoryError> {
     if value
         .get("v")
         .and_then(Value::as_u64)
-        .is_some_and(|v| v > u64::from(VERSION))
+        .is_some_and(|v| v > u64::from(GIVEN_UP))
     {
         return Err(refused(
             &path,
@@ -252,7 +292,7 @@ pub fn read(home: &Path, uid: u32) -> Result<Option<History>, HistoryError> {
     }
     serde_json::from_value::<History>(value)
         .ok()
-        .filter(|history| history.v == VERSION)
+        .filter(|history| (VERSION..=GIVEN_UP).contains(&history.v))
         .map(Some)
         .ok_or_else(corrupt)
 }
@@ -372,6 +412,129 @@ fn found(tart_home: &Path, uid: u32) -> Result<Option<HomeId>, HistoryError> {
     }))
 }
 
+/// The history's lock for a writer outside a run, waited for.
+fn writing(home: &Path) -> Result<Writing, HistoryError> {
+    let mut looks = 0;
+    loop {
+        if let Some(writing) = Writing::take(home)? {
+            return Ok(writing);
+        }
+        looks += 1;
+        if looks >= LOCK_LOOKS {
+            return Err(io_at(&history_path(home))(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "another run holds the history of places",
+            )));
+        }
+        std::thread::sleep(LOCK_PAUSE);
+    }
+}
+
+/// Gives up the home with `id` that was at `at`, and the VMs `vms`, as of `now`: every entry of
+/// its journal and host with that id is marked, and one is made when the history has none, the id
+/// then being known from the registry of bases. A home given up again takes the later time and
+/// the union of the VMs. The time and the names are one replacement of the history. Nothing is
+/// read from the folder, which is gone. Pinned by
+/// `tests::should_keep_every_vm_once_when_a_home_is_given_up_again`,
+/// `tests::should_look_into_a_home_no_more_when_it_was_given_up`.
+///
+/// # Errors
+/// [`HistoryError`].
+pub(crate) fn abandon(
+    home: &Path,
+    uid: u32,
+    new: &Whereabouts,
+    host: &str,
+    folders: &[Abandoned<'_>],
+    now: Millis,
+) -> Result<(), HistoryError> {
+    let path = history_path(home);
+    let _writing = writing(home)?;
+    let mut history = read(home, uid)?.unwrap_or_else(|| History {
+        v: VERSION,
+        ..History::default()
+    });
+    for folder in folders {
+        let at = folder.tart_home.unwrap_or(Path::new(""));
+        let mut known = false;
+        for used in &mut history.places {
+            let same = used.state_dir == new.state_dir
+                && used.tart_home == at
+                && of_host(used, host)
+                && used.home.as_ref().is_some_and(|home| home.id == folder.id);
+            if same {
+                used.abandoned = used.abandoned.max(Some(now));
+                unite(&mut used.given_up, folder.vms);
+                known = true;
+            }
+        }
+        if !known {
+            // the latest used stays last
+            history.places.insert(
+                0,
+                Used {
+                    state_dir: new.state_dir.clone(),
+                    tart_home: at.to_path_buf(),
+                    socket: new.socket.clone(),
+                    host_id: Some(host.to_owned()),
+                    home: Some(HomeId {
+                        id: folder.id.to_owned(),
+                        dev: 0,
+                        ino: 0,
+                        more: Map::new(),
+                    }),
+                    floor: None,
+                    abandoned: Some(now),
+                    given_up: folder.vms.to_vec(),
+                    more: Map::new(),
+                },
+            );
+        }
+    }
+    save(&path, history)
+}
+
+/// A folder [`abandon`] gives up.
+pub(crate) struct Abandoned<'a> {
+    /// Its id.
+    pub id: &'a str,
+    /// The path recorded for it, when one was.
+    pub tart_home: Option<&'a Path>,
+    /// The VMs given up with it.
+    pub vms: &'a [GivenUp],
+}
+
+/// Whether the folder at `tart_home` was given up for the journal in `state_dir` and not used
+/// since: the one there, by its id, when it reads, else the one the history last had there.
+/// Pinned by `tests::should_not_call_a_path_given_up_when_another_folder_is_there`.
+#[must_use]
+pub fn given_up_at(history: &History, state_dir: &Path, tart_home: &Path, uid: u32) -> bool {
+    let mut there = history
+        .places
+        .iter()
+        .rev()
+        .filter(|used| used.state_dir == state_dir && used.tart_home == tart_home);
+    match found(tart_home, uid).ok().flatten() {
+        Some(here) => there.any(|used| {
+            used.abandoned.is_some() && used.home.as_ref().is_some_and(|home| home.id == here.id)
+        }),
+        None => there.next().is_some_and(|used| used.abandoned.is_some()),
+    }
+}
+
+/// Writes `history` at `path`, in the format its entries need. Pinned by
+/// `tests::should_be_refused_by_the_first_format_when_a_home_was_given_up`.
+fn save(path: &Path, mut history: History) -> Result<(), HistoryError> {
+    let left_alone = history
+        .places
+        .iter()
+        .any(|used| used.abandoned.is_some() || !used.given_up.is_empty());
+    history.v = if left_alone { GIVEN_UP } else { VERSION };
+    let bytes =
+        serde_json::to_vec_pretty(&history).map_err(|e| io_at(path)(io::Error::other(e)))?;
+    replace(path, &bytes)
+}
+
 /// Whether `history` lists the folder now at the `TART_HOME` of `at` under its id; refuses when
 /// it lists the path under another.
 fn listed(history: &History, uid: u32, at: &Whereabouts, host: &str) -> Result<bool, HistoryError> {
@@ -428,20 +591,7 @@ pub(crate) fn note_former(
     host: &str,
 ) -> Result<(), HistoryError> {
     let path = history_path(home);
-    let mut looks = 0;
-    let _writing = loop {
-        if let Some(writing) = Writing::take(home)? {
-            break writing;
-        }
-        looks += 1;
-        if looks >= LOCK_LOOKS {
-            return Err(io_at(&path)(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "another run holds the history of places",
-            )));
-        }
-        std::thread::sleep(LOCK_PAUSE);
-    };
+    let _writing = writing(home)?;
     let mut history = read(home, uid)?.unwrap_or_else(|| History {
         v: VERSION,
         ..History::default()
@@ -457,9 +607,7 @@ pub(crate) fn note_former(
     see_floor(&mut used);
     // the latest used stays last
     history.places.insert(0, used);
-    let bytes =
-        serde_json::to_vec_pretty(&history).map_err(|e| io_at(&path)(io::Error::other(e)))?;
-    replace(&path, &bytes)
+    save(&path, history)
 }
 
 /// The id of the `TART_HOME` at `tart_home`, `None` when the folder has none that reads.
@@ -595,13 +743,34 @@ pub struct Homes {
     pub unrecorded: Vec<PathBuf>,
     /// The same, where no session ran.
     pub unknown: Vec<PathBuf>,
+    /// The homes given up, the one in use too when it was given up and is configured again.
+    /// None of them is among the homes above.
+    pub abandoned: Vec<GivenUpHome>,
+}
+
+/// A home given up, as a run reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GivenUpHome {
+    /// Where it was last recorded.
+    pub tart_home: PathBuf,
+    /// Its id.
+    pub id: String,
+    /// The VMs given up with it.
+    pub vms: Vec<GivenUp>,
+    /// Whether the folder is looked into no more; `false` once a run used it again.
+    pub left_alone: bool,
+    /// When it was last given up; `None` once a run used it again.
+    pub given_up_at: Option<Millis>,
 }
 
 /// The homes `history` has for the journal in `state_dir` on `host`, the one in use being at
 /// `tart_home`. Of one path recorded several times with one id the last entry speaks; another
 /// id at a path is another folder, which may have moved away. An entry without an id at the
-/// path in use is the folder in use. Pinned by
-/// `tests::should_give_the_other_homes_of_the_journal_and_host_when_several_are_recorded`.
+/// path in use is the folder in use. A home given up is looked into no more, until a run uses it
+/// again; its names are given in [`Homes::abandoned`] for good. Pinned by
+/// `tests::should_give_the_other_homes_of_the_journal_and_host_when_several_are_recorded`,
+/// `should_look_into_a_home_no_more_when_it_was_given_up`
+/// and `should_keep_the_names_when_a_given_up_home_is_used_and_left`.
 #[must_use]
 pub fn homes(history: &History, state_dir: &Path, tart_home: &Path, host: &str) -> Homes {
     let mut found = Homes::default();
@@ -615,8 +784,50 @@ pub fn homes(history: &History, state_dir: &Path, tart_home: &Path, host: &str) 
         .find(|used| used.tart_home == tart_home)
         .and_then(|used| used.home.as_ref())
         .map(|home| home.id.clone());
+    let ids_where = |test: fn(&Used) -> bool| -> Vec<&str> {
+        history
+            .places
+            .iter()
+            .filter(ours)
+            .filter(|used| test(used))
+            .filter_map(|used| used.home.as_ref())
+            .map(|home| home.id.as_str())
+            .collect()
+    };
+    let left_alone = ids_where(|used| used.abandoned.is_some());
+    let left: BTreeSet<(&Path, &str)> = history
+        .places
+        .iter()
+        .filter(ours)
+        .filter(|used| used.abandoned.is_some())
+        .filter_map(|used| Some((used.tart_home.as_path(), used.home.as_ref()?.id.as_str())))
+        .collect();
+    let named = ids_where(|used| used.abandoned.is_some() || !used.given_up.is_empty());
     for used in history.places.iter().rev().filter(ours) {
         let id = used.home.as_ref().map(|home| home.id.as_str());
+        if let Some(id) = id.filter(|id| named.contains(id)) {
+            // every entry of the id speaks for its VMs, the latest for its path
+            match found.abandoned.iter_mut().find(|home| home.id == id) {
+                Some(home) => {
+                    // an entry made from a record alone has no path
+                    if home.tart_home.as_os_str().is_empty() {
+                        home.tart_home.clone_from(&used.tart_home);
+                    }
+                    unite(&mut home.vms, &used.given_up);
+                    home.given_up_at = home.given_up_at.max(used.abandoned);
+                }
+                None => found.abandoned.push(GivenUpHome {
+                    tart_home: used.tart_home.clone(),
+                    id: id.to_owned(),
+                    vms: used.given_up.clone(),
+                    left_alone: left_alone.contains(&id),
+                    given_up_at: used.abandoned,
+                }),
+            }
+            if left.contains(&(used.tart_home.as_path(), id)) {
+                continue;
+            }
+        }
         let in_use =
             used.tart_home == tart_home && (id.is_none() || id == found.current.as_deref());
         if in_use || seen.contains(&(used.tart_home.as_path(), id)) {
@@ -672,7 +883,8 @@ fn follow(history: &mut History, tart_home: &Path, here: &HomeId) {
 }
 
 /// Puts the entry of `host` at `at` last in `history`, made if there is none. Of several, the one
-/// that recorded `home` is taken.
+/// that recorded `home` is taken. A folder given up speaks for no other: another folder at its
+/// path gets an entry of its own, and the given-up one keeps its names.
 fn enter(history: &mut History, at: &Whereabouts, home: Option<HomeId>, host: &str) -> Used {
     let there = |used: &Used| {
         used.state_dir == at.state_dir && used.tart_home == at.tart_home && of_host(used, host)
@@ -683,7 +895,12 @@ fn enter(history: &mut History, at: &Whereabouts, home: Option<HomeId>, host: &s
         .places
         .iter()
         .rposition(|used| there(used) && same(used))
-        .or_else(|| history.places.iter().rposition(there))
+        .or_else(|| {
+            history
+                .places
+                .iter()
+                .rposition(|used| there(used) && used.abandoned.is_none())
+        })
         .map(|known| history.places.remove(known));
     let mut used = known.unwrap_or_else(|| Used {
         state_dir: at.state_dir.clone(),
@@ -692,6 +909,8 @@ fn enter(history: &mut History, at: &Whereabouts, home: Option<HomeId>, host: &s
         host_id: None,
         home: None,
         floor: None,
+        abandoned: None,
+        given_up: Vec::new(),
         more: Map::new(),
     });
     // one folder once recorded under two names is one entry from here on
@@ -700,6 +919,8 @@ fn enter(history: &mut History, at: &Whereabouts, home: Option<HomeId>, host: &s
             && matches!((&other.home, &used.home), (Some(one), Some(two)) if one.is(two));
         if doubled {
             used.floor = used.floor.max(other.floor);
+            used.abandoned = used.abandoned.max(other.abandoned);
+            unite(&mut used.given_up, &other.given_up);
             for (key, value) in &other.more {
                 used.more
                     .entry(key.clone())
@@ -714,7 +935,8 @@ fn enter(history: &mut History, at: &Whereabouts, home: Option<HomeId>, host: &s
     used
 }
 
-/// Records that the daemon of the service is about to use `current`, on host `host`, and gives
+/// Records that the daemon of the service is about to use `current`, on host `host`, takes the
+/// given-up mark off a folder there that carries the id given up, and gives
 /// its `TART_HOME` an id if this host records none for that path. The `installed` places are
 /// recorded first when no entry names them
 /// (`tests::should_record_the_installed_folder_when_another_run_made_the_history_first`). The caller holds the state directory's lock and the
@@ -754,8 +976,12 @@ pub fn record(
         see_floor(&mut used);
         history.places.push(used);
     }
+    // a folder given up is not the one at its path now unless it reads as that one
     let recorded = history.places.iter().any(|used| {
-        used.tart_home == current.tart_home && of_host(used, &host) && used.home.is_some()
+        used.tart_home == current.tart_home
+            && of_host(used, &host)
+            && used.home.is_some()
+            && used.abandoned.is_none()
     });
     if !recorded && found(&current.tart_home, uid)?.is_none() {
         mint(&current.tart_home)?;
@@ -764,6 +990,19 @@ pub fn record(
     if let Some(here) = &here {
         follow(&mut history, &current.tart_home, here);
     }
+    // a folder given up and used again is one to look into again, from before anything is made
+    // there; the names given up with it stay
+    if let Some(here) = &here {
+        for used in &mut history.places {
+            if used.state_dir == current.state_dir
+                && of_host(used, &host)
+                && used.tart_home == current.tart_home
+                && used.home.as_ref().is_some_and(|home| home.id == here.id)
+            {
+                used.abandoned = None;
+            }
+        }
+    }
     let mut used = enter(&mut history, current, here, &host);
     used.host_id = Some(host);
     see_floor(&mut used);
@@ -771,13 +1010,29 @@ pub fn record(
     if !first && history == unchanged {
         return Ok(());
     }
-    let bytes =
-        serde_json::to_vec_pretty(&history).map_err(|e| io_at(&path)(io::Error::other(e)))?;
-    replace(&path, &bytes)
+    save(&path, history)
 }
 
 #[cfg(test)]
 mod tests {
+    /// [`super::abandon`] of one folder.
+    fn abandon(
+        home: &Path,
+        uid: u32,
+        at: &Whereabouts,
+        id: &str,
+        host: &str,
+        vms: &[GivenUp],
+        now: Millis,
+    ) -> Result<(), HistoryError> {
+        let folder = Abandoned {
+            id,
+            tart_home: Some(&at.tart_home),
+            vms,
+        };
+        super::abandon(home, uid, at, host, &[folder], now)
+    }
+
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
@@ -851,6 +1106,8 @@ mod tests {
             host_id: host.map(str::to_owned),
             home: None,
             floor: Some(Epoch::new(floor)),
+            abandoned: None,
+            given_up: Vec::new(),
             more: Map::new(),
         };
         let history = History {
@@ -881,6 +1138,8 @@ mod tests {
             host_id: Some("h".to_owned()),
             home: None,
             floor: Some(Epoch::new(3)),
+            abandoned: None,
+            given_up: Vec::new(),
             more: Map::new(),
         };
         let history = History {
@@ -918,6 +1177,8 @@ mod tests {
                 more: Map::new(),
             }),
             floor: None,
+            abandoned: None,
+            given_up: Vec::new(),
             more: Map::new(),
         };
         let ran = |mut used: Used| {
@@ -953,7 +1214,265 @@ mod tests {
                 ],
                 unrecorded: vec![PathBuf::from("/ran")],
                 unknown: vec![PathBuf::from("/never")],
+                abandoned: Vec::new(),
             }
+        );
+    }
+
+    fn given_up(name: &str, instance: Option<&str>) -> GivenUp {
+        GivenUp {
+            name: name.to_owned(),
+            instance: instance.map(str::to_owned),
+            more: Map::new(),
+        }
+    }
+
+    #[test]
+    fn should_keep_the_floor_of_a_home_when_it_is_given_up() {
+        // given: a history whose only home holds a floor
+        let user = ok(mayfly_testkit_shared::world::private_tempdir());
+        let at = Whereabouts {
+            state_dir: PathBuf::from("/a"),
+            tart_home: PathBuf::from("/gone"),
+            socket: PathBuf::from("/s"),
+        };
+        let give_up = || {
+            ok(abandon(
+                user.path(),
+                uid(),
+                &at,
+                "1",
+                "h",
+                &[],
+                Millis::new(1),
+            ));
+        };
+        give_up();
+        let mut history = ok(read(user.path(), uid())).unwrap_or_default();
+        for used in &mut history.places {
+            used.abandoned = None;
+            used.floor = Some(Epoch::new(7));
+        }
+        ok(replace(
+            &history_path(user.path()),
+            &ok(serde_json::to_vec(&history)),
+        ));
+
+        // when
+        give_up();
+        let history = ok(read(user.path(), uid())).unwrap_or_default();
+
+        // then
+        assert_eq!(
+            highest_floor(&history, Path::new("/a"), "h"),
+            Some(Epoch::new(7))
+        );
+    }
+
+    #[test]
+    fn should_look_into_a_home_no_more_when_it_was_given_up() {
+        // given: a history that lists two former homes and the one in use
+        let user = ok(mayfly_testkit_shared::world::private_tempdir());
+        let at = |tart_home: &str| Whereabouts {
+            state_dir: PathBuf::from("/a"),
+            tart_home: PathBuf::from(tart_home),
+            socket: PathBuf::from("/s"),
+        };
+        for (home, id) in [("/gone", "1"), ("/kept", "2"), ("/now", "3")] {
+            ok(abandon(
+                user.path(),
+                uid(),
+                &at(home),
+                id,
+                "h",
+                &[],
+                Millis::new(1),
+            ));
+        }
+        let mut history = ok(read(user.path(), uid())).unwrap_or_default();
+        for used in &mut history.places {
+            used.abandoned = None;
+        }
+        ok(replace(
+            &history_path(user.path()),
+            &ok(serde_json::to_vec(&history)),
+        ));
+
+        // when
+        ok(abandon(
+            user.path(),
+            uid(),
+            &at("/gone"),
+            "1",
+            "h",
+            &[given_up("mf-a", None)],
+            Millis::new(7),
+        ));
+        let history = ok(read(user.path(), uid())).unwrap_or_default();
+        let found = homes(&history, Path::new("/a"), Path::new("/now"), "h");
+        let set_back = homes(&history, Path::new("/a"), Path::new("/gone"), "h");
+
+        // then: given up wherever it is configured, the others as before
+        assert_eq!(found.older, [(PathBuf::from("/kept"), "2".to_owned())]);
+        assert_eq!(
+            found.abandoned,
+            [GivenUpHome {
+                tart_home: PathBuf::from("/gone"),
+                id: "1".to_owned(),
+                vms: vec![given_up("mf-a", None)],
+                left_alone: true,
+                given_up_at: Some(Millis::new(7)),
+            }]
+        );
+        assert_eq!(set_back.current.as_deref(), Some("1"));
+        assert_eq!(set_back.abandoned, found.abandoned);
+    }
+
+    #[test]
+    fn should_not_call_a_path_given_up_when_another_folder_is_there() {
+        // given: the folder at a path given up
+        let world = World::new();
+        let at = world.at("used");
+        let history = world.used(&at);
+        let id = history.places[0]
+            .home
+            .clone()
+            .unwrap_or_else(|| panic!("no id"))
+            .id;
+        ok(abandon(
+            world.0.path(),
+            uid(),
+            &at,
+            &id,
+            "h1",
+            &[],
+            Millis::new(7),
+        ));
+        let history = ok(read(world.0.path(), uid())).unwrap_or_default();
+        let given_up = || given_up_at(&history, &at.state_dir, &at.tart_home, uid());
+        let same = given_up();
+
+        // when: another folder takes the path
+        let other = format!("{}\n", "e".repeat(32));
+        ok(fs::write(at.tart_home.join(HOME_ID_FILE), other));
+
+        // then
+        assert_eq!((same, given_up()), (true, false));
+    }
+
+    #[test]
+    fn should_keep_the_names_when_a_given_up_home_is_used_and_left() {
+        // given: a home given up
+        let world = World::new();
+        let used_at = world.at("used");
+        let other = world.at("other");
+        world.used(&used_at);
+        let id = id_of(&used_at).unwrap_or_default().trim_end().to_owned();
+        ok(abandon(
+            world.0.path(),
+            uid(),
+            &used_at,
+            &id,
+            "h1",
+            &[given_up("mf-a", None)],
+            Millis::new(7),
+        ));
+
+        // when: a run uses it again, and a later one another folder
+        let again = world.used(&used_at);
+        let left = world.used(&other);
+
+        // then: looked into again from the first run on, the name left alone in both
+        for (history, at) in [(&again, &used_at), (&left, &other)] {
+            let found = homes(history, &at.state_dir, &at.tart_home, "h1");
+            assert_eq!(found.abandoned.len(), 1);
+            assert!(!found.abandoned[0].left_alone);
+            assert_eq!(found.abandoned[0].vms, [given_up("mf-a", None)]);
+        }
+        let found = homes(&left, &other.state_dir, &other.tart_home, "h1");
+        assert_eq!(found.older, [(used_at.tart_home.clone(), id)]);
+    }
+
+    #[test]
+    fn should_be_refused_by_the_first_format_when_a_home_was_given_up() {
+        // given
+        let world = World::new();
+        let at = world.at("used");
+        world.used(&at);
+        let format = || {
+            let text = ok(std::fs::read_to_string(history_path(world.0.path())));
+            ok(serde_json::from_str::<Value>(&text))["v"].as_u64()
+        };
+        let before = format();
+
+        // when: given up, then used again, which takes the mark off and keeps the names
+        let id = id_of(&at).unwrap_or_default().trim_end().to_owned();
+        let names = [given_up("mf-a", None)];
+        ok(abandon(
+            world.0.path(),
+            uid(),
+            &at,
+            &id,
+            "h1",
+            &names,
+            Millis::new(7),
+        ));
+        let given = format();
+        world.used(&at);
+
+        // then: a build that knows version 1 alone refuses both
+        assert_eq!((before, given, format()), (Some(1), Some(2), Some(2)));
+    }
+
+    #[test]
+    fn should_keep_every_vm_once_when_a_home_is_given_up_again() {
+        // given
+        let user = ok(mayfly_testkit_shared::world::private_tempdir());
+        let at = Whereabouts {
+            state_dir: PathBuf::from("/a"),
+            tart_home: PathBuf::from("/gone"),
+            socket: PathBuf::from("/s"),
+        };
+
+        // when
+        let first = [given_up("mf-a", None), given_up("mf-b", Some("2"))];
+        let second = [given_up("mf-a", Some("1")), given_up("mf-c", None)];
+        ok(abandon(
+            user.path(),
+            uid(),
+            &at,
+            "1",
+            "h",
+            &first,
+            Millis::new(7),
+        ));
+        ok(abandon(
+            user.path(),
+            uid(),
+            &at,
+            "1",
+            "h",
+            &second,
+            Millis::new(5),
+        ));
+        let history = ok(read(user.path(), uid())).unwrap_or_default();
+
+        // then: one entry, with the later time, and every VM once
+        let marks: Vec<_> = history
+            .places
+            .iter()
+            .map(|used| (used.abandoned, used.given_up.clone()))
+            .collect();
+        assert_eq!(
+            marks,
+            [(
+                Some(Millis::new(7)),
+                vec![
+                    given_up("mf-a", Some("1")),
+                    given_up("mf-b", Some("2")),
+                    given_up("mf-c", None),
+                ]
+            )]
         );
     }
 
@@ -1402,7 +1921,7 @@ mod tests {
             ),
             (b"\xff\xfe", "Restore it from a backup"),
             (br#"{"v":1,"places":7}"#, "Restore it from a backup"),
-            (br#"{"v":2,"places":7}"#, "Run that newer mayfly again"),
+            (br#"{"v":3,"places":7}"#, "Run that newer mayfly again"),
         ];
         for (bytes, way_out) in cases {
             ok(fs::write(&path, bytes));

@@ -209,6 +209,36 @@ pub const BOUNDED: &[Bound] = &[
     },
 ];
 
+/// Invariants verified apart from the rest of their model's, under every step relation of the
+/// model, to a depth of their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Apart {
+    /// File name in `formal/`.
+    pub file: &'static str,
+    /// The invariants, of the model's `allInvariants`.
+    pub invariants: &'static [&'static str],
+    /// The depth of its runs.
+    pub steps: u32,
+}
+
+/// The invariants that alone cost Apalache far more than all the others of their model together.
+/// The model's runs of [`BOUNDED`] check the others to the full depth, and these get a job of
+/// their own in `formal.yml`, so that neither cuts the other off. Pinned by
+/// `should_check_an_invariant_apart_from_the_rest_when_it_is_listed_so`.
+pub const APART: &[Apart] = &[Apart {
+    file: "recovery.qnt",
+    invariants: &[
+        "noBaseInAForgottenHome",
+        "noFirstVmInAForgottenHome",
+        "noSecondVmInAForgottenHome",
+        "noStrayVmInAForgottenHome",
+    ],
+    steps: APART_STEPS,
+}];
+
+/// The depth of `recovery`'s apart runs (doc/formal-models.md).
+const APART_STEPS: u32 = 9;
+
 /// Seeds of the multi-seed simulation, derived from one printed base seed.
 pub const SIM_SEEDS: u32 = 3;
 
@@ -270,13 +300,22 @@ pub fn stages() -> Vec<Stage> {
 struct Choice {
     file: &'static str,
     step: Option<&'static str>,
+    /// Only the runs of the model's [`APART`] invariants.
+    apart: bool,
 }
 
 impl Choice {
-    /// Whether the run of `file` under `step` is part of it. Pinned by
-    /// `should_run_only_the_chosen_relation_when_a_step_is_named`.
-    fn covers(self, file: &str, step: &str) -> bool {
-        self.file == file && self.step.is_none_or(|only| only == step)
+    /// Whether the run of `file` under `step`, of the [`APART`] invariants when `apart`, is
+    /// part of it: a named relation alone leaves those out, and `--apart` runs nothing else.
+    /// Pinned by `should_run_only_the_chosen_relation_when_a_step_is_named` and
+    /// `should_check_an_invariant_apart_from_the_rest_when_it_is_listed_so`.
+    fn covers(self, file: &str, step: &str, apart: bool) -> bool {
+        let chosen = if apart {
+            self.apart || self.step.is_none()
+        } else {
+            !self.apart
+        };
+        self.file == file && self.step.is_none_or(|only| only == step) && chosen
     }
 }
 
@@ -307,7 +346,7 @@ fn model_file(name: &str) -> Result<&'static str, String> {
 
 /// The registered model `model` names, and its step relation `step`. Pinned by
 /// `should_run_only_the_chosen_relation_when_a_step_is_named`.
-fn choice(model: &str, step: Option<&str>) -> Result<Choice, String> {
+fn choice(model: &str, step: Option<&str>, apart: bool) -> Result<Choice, String> {
     let file = model_file(model)?;
     let steps = MODELS
         .iter()
@@ -322,20 +361,23 @@ fn choice(model: &str, step: Option<&str>) -> Result<Choice, String> {
             )
         })?),
     };
-    Ok(Choice { file, step })
+    if apart && !APART.iter().any(|listed| listed.file == file) {
+        return Err(format!("{file} has no invariant verified apart"));
+    }
+    Ok(Choice { file, step, apart })
 }
 
-/// Whether the run of `file` under `step` is part of this invocation.
-fn selected(file: &str, step: &str) -> bool {
-    ONLY.get().is_none_or(|only| only.covers(file, step))
+/// Whether the run of `file` under `step`, `apart` or not, is part of this invocation.
+fn selected(file: &str, step: &str, apart: bool) -> bool {
+    ONLY.get().is_none_or(|only| only.covers(file, step, apart))
 }
 
 /// Runs `formal-verify`, of every model or of the one `model` names, under all its step
-/// relations or the one `step` names, and returns the exit code (2 for a model or a relation
-/// that is not registered).
-pub fn run(model: Option<&str>, step: Option<&str>) -> i32 {
+/// relations or the one `step` names, or only the runs of its [`APART`] invariants, and returns
+/// the exit code (2 for a model or a relation that is not registered).
+pub fn run(model: Option<&str>, step: Option<&str>, apart: bool) -> i32 {
     if let Some(name) = model {
-        match choice(name, step) {
+        match choice(name, step, apart) {
             Ok(chosen) => {
                 let _ = ONLY.set(chosen);
             }
@@ -569,9 +611,49 @@ fn echo_tail(output: &Output) {
 }
 
 /// One bounded run to execute.
-struct Job<'a> {
-    bound: &'a Bound,
+struct Job {
+    bound: Bound,
     invariants: Vec<String>,
+    /// A run of [`APART`] invariants: its log and directory say so.
+    apart: bool,
+}
+
+impl Job {
+    fn name(&self) -> String {
+        label(
+            "run",
+            self.bound.file,
+            self.bound.step,
+            if self.apart { "-apart" } else { "" },
+        )
+    }
+}
+
+/// The runs of `bound`, of a model whose invariants are `all`: the others', then those listed
+/// [`APART`].
+fn jobs_of(bound: Bound, all: &[String]) -> Vec<Job> {
+    let apart = APART.iter().find(|a| a.file == bound.file);
+    let is_apart = |name: &String| apart.is_some_and(|a| a.invariants.contains(&name.as_str()));
+    let mut jobs = vec![Job {
+        bound,
+        invariants: all.iter().filter(|name| !is_apart(name)).cloned().collect(),
+        apart: false,
+    }];
+    jobs.extend(apart.map(|apart| {
+        Job {
+            bound: Bound {
+                steps: apart.steps,
+                ..bound
+            },
+            invariants: apart
+                .invariants
+                .iter()
+                .map(|&name| name.to_owned())
+                .collect(),
+            apart: true,
+        }
+    }));
+    jobs
 }
 
 /// The working directory of one bounded run: its own child of [`out_dir`], so the Apalache
@@ -579,8 +661,8 @@ struct Job<'a> {
 /// creating `_apalache-out/server` at once failed a run with "Could not find or create
 /// directory", which verified nothing). Pinned by
 /// `should_give_each_bounded_run_its_own_dir_when_runs_execute_at_once`.
-fn run_dir(out: &Path, bound: &Bound) -> PathBuf {
-    out.join(label("run", bound.file, bound.step, ""))
+fn run_dir(out: &Path, job: &Job) -> PathBuf {
+    out.join(job.name())
 }
 
 /// The `quint verify` command of one bounded run. It runs in its [`run_dir`]: the Apalache
@@ -588,27 +670,27 @@ fn run_dir(out: &Path, bound: &Bound) -> PathBuf {
 /// `_apalache-out` under it, inside the ignored `target/`, never into the checkout (DEC-06
 /// committed 37 such files from runs started at the repository root). Pinned by
 /// `should_run_apalache_under_the_target_dir_when_a_bounded_run_starts`.
-fn verify_command(ctx: &Context, job: &Job<'_>, port: u16) -> Command {
+fn verify_command(ctx: &Context, job: &Job, port: u16) -> Command {
     let file = ctx.formal.join(job.bound.file);
     let mut command = quint(&ctx.formal);
     command
         .args(verify_args(
             &file,
-            job.bound,
+            &job.bound,
             &job.invariants,
             &ctx.apalache,
             &ctx.out.join(APALACHE_CONFIG_FILE),
             port,
         ))
-        .current_dir(run_dir(&ctx.out, job.bound))
+        .current_dir(run_dir(&ctx.out, job))
         .env("JVM_ARGS", jvm_args());
     command
 }
 
 /// Runs one bounded verification and returns its output and duration.
-fn verify_one(ctx: &Context, job: &Job<'_>) -> (Option<Output>, Duration) {
+fn verify_one(ctx: &Context, job: &Job) -> (Option<Output>, Duration) {
     let start = Instant::now();
-    let apalache_out = run_dir(&ctx.out, job.bound).join(APALACHE_OUT);
+    let apalache_out = run_dir(&ctx.out, job).join(APALACHE_OUT);
     if let Err(err) = std::fs::create_dir_all(&apalache_out) {
         eprintln!("xtask: cannot create {}: {err}", apalache_out.display());
         return (None, start.elapsed());
@@ -616,11 +698,7 @@ fn verify_one(ctx: &Context, job: &Job<'_>) -> (Option<Output>, Duration) {
     let command = verify_command(ctx, job, free_port());
     let output = output_of(command, "quint verify");
     if let Some(output) = &output {
-        keep_log(
-            &ctx.out,
-            &label("verify", job.bound.file, job.bound.step, ""),
-            output,
-        );
+        keep_log(&ctx.out, &job.name().replacen("run", "verify", 1), output);
     }
     (output, start.elapsed())
 }
@@ -644,9 +722,13 @@ fn bounded() -> i32 {
         Err(err) => return fail(&err),
     };
     let mut jobs = Vec::new();
-    for bound in BOUNDED.iter().filter(|b| selected(b.file, b.step)) {
+    for bound in BOUNDED {
         match invariants_of(&ctx.formal, bound.file) {
-            Ok(invariants) => jobs.push(Job { bound, invariants }),
+            Ok(all) => jobs.extend(
+                jobs_of(*bound, &all)
+                    .into_iter()
+                    .filter(|job| selected(bound.file, bound.step, job.apart)),
+            ),
             Err(err) => return fail(&err),
         }
     }
@@ -670,7 +752,8 @@ fn bounded() -> i32 {
     }));
     let mut failed = Vec::new();
     for (job, (output, took)) in jobs.iter().zip(results) {
-        let name = format!("{} --step {}", job.bound.file, job.bound.step);
+        let apart = if job.apart { " (apart)" } else { "" };
+        let name = format!("{} --step {}{apart}", job.bound.file, job.bound.step);
         let depth = job.bound.steps;
         match output {
             Some(output) if output.status.success() => println!(
@@ -761,7 +844,7 @@ fn simulate() -> i32 {
             .steps
             .iter()
             .copied()
-            .filter(|step| selected(model.file, step))
+            .filter(|step| selected(model.file, step, false))
             .collect();
         if chosen.is_empty() {
             continue;
@@ -860,7 +943,7 @@ mod tests {
             "{unknown}"
         );
         assert!(
-            selected("lifecycle.qnt", "step"),
+            selected("lifecycle.qnt", "step", false),
             "nothing chosen: every model runs"
         );
     }
@@ -869,16 +952,16 @@ mod tests {
     fn should_run_only_the_chosen_relation_when_a_step_is_named() {
         // given
         // when
-        let one = choice("pace", Some("rowStep")).unwrap();
-        let all = choice("pace", None).unwrap();
-        let unknown = choice("pace", Some("serveStep")).unwrap_err();
+        let one = choice("pace", Some("rowStep"), false).unwrap();
+        let all = choice("pace", None, false).unwrap();
+        let unknown = choice("pace", Some("serveStep"), false).unwrap_err();
 
         // then
         let covered = |c: Choice| -> Vec<(&str, &str)> {
             BOUNDED
                 .iter()
                 .map(|b| (b.file, b.step))
-                .filter(|(file, step)| c.covers(file, step))
+                .filter(|(file, step)| c.covers(file, step, false))
                 .collect()
         };
         assert_eq!(covered(one), [("pace.qnt", "rowStep")]);
@@ -937,11 +1020,12 @@ mod tests {
             .iter()
             .flat_map(|row| {
                 let model = row["model"].as_str().expect("a model");
-                let chosen = choice(model, row["step"].as_str()).expect("a registered run");
+                let apart = row["apart"].as_bool().unwrap_or(false);
+                let chosen = choice(model, row["step"].as_str(), apart).expect("a registered run");
                 MODELS
                     .iter()
                     .flat_map(|m| m.steps.iter().map(|step| (m.file, *step)))
-                    .filter(move |(file, step)| chosen.covers(file, step))
+                    .filter(move |(file, step)| chosen.covers(file, step, false))
             })
             .collect();
         let timeouts: Vec<i64> = include
@@ -973,7 +1057,8 @@ mod tests {
         assert!(
             runs.contains(
                 &"cargo xtask formal-verify --model ${{ matrix.model }} \
-                  ${{ matrix.step && format('--step {0}', matrix.step) }}"
+                  ${{ matrix.step && format('--step {0}', matrix.step) }} \
+                  ${{ matrix.apart && '--apart' || '' }}"
             ),
             "{runs:?}"
         );
@@ -1121,8 +1206,9 @@ mod tests {
             steps: 8,
         };
         let job = Job {
-            bound: &bound,
+            bound,
             invariants: Vec::new(),
+            apart: false,
         };
 
         // when
@@ -1140,11 +1226,54 @@ mod tests {
         let out = out_dir();
 
         // when
-        let dirs: BTreeSet<PathBuf> = BOUNDED.iter().map(|b| run_dir(&out, b)).collect();
+        let jobs: Vec<Job> = BOUNDED.iter().flat_map(|b| jobs_of(*b, &[])).collect();
+        let dirs: BTreeSet<PathBuf> = jobs.iter().map(|job| run_dir(&out, job)).collect();
 
         // then
-        assert_eq!(dirs.len(), BOUNDED.len());
+        assert_eq!(dirs.len(), jobs.len());
         assert!(dirs.iter().all(|d| d.parent() == Some(out.as_path())));
+    }
+
+    #[test]
+    fn should_check_an_invariant_apart_from_the_rest_when_it_is_listed_so() {
+        // given
+        let listed = APART[0];
+        let bound = *BOUNDED
+            .iter()
+            .find(|b| b.file == listed.file)
+            .expect("a bound");
+        let all = invariants_of(&formal_dir(), listed.file).expect("its invariants");
+
+        // when
+        let jobs = jobs_of(bound, &all);
+        let alone = choice(listed.file, None, true).expect("apart");
+        let named = choice(listed.file, Some(bound.step), false).expect("a relation");
+
+        // then: each invariant in exactly one run, the listed ones to their own depth
+        assert_eq!(jobs.len(), 2);
+        let mut both = [&jobs[0].invariants[..], &jobs[1].invariants[..]].concat();
+        both.sort();
+        let mut sorted = all.clone();
+        sorted.sort();
+        assert_eq!(both, sorted);
+        assert_eq!(jobs[1].invariants, listed.invariants);
+        assert_eq!(jobs[1].bound.steps, listed.steps);
+        let covers =
+            |c: Choice| [false, true].map(|apart| c.covers(listed.file, bound.step, apart));
+        assert_eq!(
+            (covers(alone), covers(named)),
+            ([false, true], [true, false])
+        );
+        let rows = formal_workflow();
+        let apart = rows["jobs"]["verify"]["strategy"]["matrix"]["include"]
+            .as_vec()
+            .expect("a matrix")
+            .iter()
+            .filter(|row| row["apart"].as_bool() == Some(true))
+            .filter_map(|row| row["model"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(apart, ["recovery"; 3]);
+        assert!(choice("pace", None, true).is_err(), "nothing apart there");
     }
 
     #[test]

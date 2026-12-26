@@ -40,6 +40,10 @@ pub enum Disposition {
     ReleasedObservedAbsent,
     /// Keep the VM (and its capacity) as it is.
     Keep,
+    /// The attempt was given up with its Tart folder (`service install --replace --leave-vms`):
+    /// nothing is left to resolve, and nothing is said of the VM. The quarantine policy records
+    /// it, never an operator on the case.
+    GivenUp,
 }
 
 /// The case's phase.
@@ -168,6 +172,8 @@ pub enum QuarantineCaseRejection {
     WrongAttempt,
     /// An open case is reopened for another reason.
     AlreadyOpen,
+    /// [`Disposition::GivenUp`] by anyone but the policy.
+    PolicyOnly,
 }
 
 impl Rejection for QuarantineCaseRejection {
@@ -181,6 +187,7 @@ impl Rejection for QuarantineCaseRejection {
         "absence_not_observed",
         "wrong_attempt",
         "already_open",
+        "policy_only",
     ];
 
     fn code(&self) -> &'static str {
@@ -194,6 +201,7 @@ impl Rejection for QuarantineCaseRejection {
             Self::AbsenceNotObserved => "absence_not_observed",
             Self::WrongAttempt => "wrong_attempt",
             Self::AlreadyOpen => "already_open",
+            Self::PolicyOnly => "policy_only",
         }
     }
 }

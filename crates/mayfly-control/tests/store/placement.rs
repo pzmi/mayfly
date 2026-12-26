@@ -439,6 +439,7 @@ fn should_resolve_an_unknown_materialisation_only_when_its_base_is_absent() {
                 })
                 .collect(),
             image_store: None,
+            left: Vec::new(),
         },
     };
 
@@ -510,6 +511,7 @@ fn inventory(n: u128, names: &[&str], image_store: Option<ImageStoreListing>) ->
                 })
                 .collect(),
             image_store,
+            left: Vec::new(),
         },
     }
 }

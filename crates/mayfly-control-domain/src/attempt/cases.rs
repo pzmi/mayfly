@@ -1333,6 +1333,23 @@ pub(super) fn cases() -> Vec<DeterminismCase<Attempt>> {
             at(2, Actor::Startup, AttemptCommand::ReleaseCleanup),
             Expect::Refused,
         ),
+        case(
+            "abandon_drops_an_unknown_clone",
+            unknown_clone(),
+            startup(AttemptCommand::Abandon),
+            Expect::Accepted,
+        ),
+        case(
+            "nothing_to_abandon",
+            vec![saga(start())],
+            startup(AttemptCommand::Abandon),
+            Expect::Refused,
+        ),
+        refused(
+            "abandon_startup_only",
+            unknown_clone(),
+            AttemptCommand::Abandon,
+        ),
         refused(
             "startup_only",
             then(stopped(), [issue(8)]),

@@ -164,6 +164,10 @@ pub fn matrix_states() -> Vec<(&'static str, QuarantineCaseState)> {
             "resolved/keep",
             with(vec![by_operator(resolve(Disposition::Keep, false))]),
         ),
+        (
+            "resolved/given_up",
+            with(vec![auto(resolve(Disposition::GivenUp, false))]),
+        ),
     ]
 }
 
@@ -196,6 +200,7 @@ pub fn stimuli() -> Vec<(String, Step)> {
             resolve(Disposition::ReleasedObservedAbsent, false),
         ),
         ("resolve_keep", resolve(Disposition::Keep, false)),
+        ("resolve_given_up", resolve(Disposition::GivenUp, false)),
     ];
     let mut stimuli: Vec<(String, Step)> = bodies
         .into_iter()

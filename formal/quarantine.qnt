@@ -12,6 +12,12 @@
  * listing carries the instant it was asked for (`NEVER` when nobody asked): the data plane
  * starts it after the ask, which is all the control plane knows of its age.
  *
+ * A home given up (`abandons`, OPS-01C: `install --replace --leave-vms`) ends an attempt without
+ * an observation: its VM, there or not, is no longer mayfly's, no listing shows it again and it
+ * is never deleted. That is the one exception to I10 and to "gone only when absent". An open
+ * case of such an attempt is resolved once as given up (`givesUp`), which carries the operator's
+ * command: the one resolution no operator makes on the case, and never "released".
+ *
  * `mayfly-conformance`'s `quarantine` driver replays it against the real consumer, passes,
  * inbox and operator commands. Not modelled: the lease (`formal/scheduling.qnt`), a second
  * quarantine of one attempt, and a quarantine that arrives while an effect is unknown.
@@ -38,6 +44,8 @@ module quarantine {
   pure val DELETE = "delete"
   pure val RELEASED = "released"
   pure val KEEP = "keep"
+  /// The attempt's home was given up: resolved with it, whatever became of the VM.
+  pure val GIVEN_UP = "given_up"
 
   type Attempt = {
     phase: str,
@@ -47,6 +55,8 @@ module quarantine {
     unknownSince: int,
     // an effect of this phase was already of unknown outcome: one each is enough
     tried: bool,
+    // its home was given up (`abandons`)
+    abandoned: bool,
   }
   type Case = { phase: str, openedAt: int, level: int }
   /// The last listing recorded in this run that was asked for.
@@ -105,7 +115,7 @@ module quarantine {
   action init = all {
     now' = 0,
     attempts' = ATTEMPTS.mapBy(_ =>
-      { phase: RESERVED, vm: false, unknownSince: NEVER, tried: false }),
+      { phase: RESERVED, vm: false, unknownSince: NEVER, tried: false, abandoned: false }),
     cases' = ATTEMPTS.mapBy(_ => { phase: NO_CASE, openedAt: NEVER, level: 0 }),
     receipts' = Set(),
     listing' = NO_LISTING,
@@ -185,10 +195,11 @@ module quarantine {
   /// complete listing tells of every VM; an incomplete one names none and concludes nothing. The
   /// control `believes` reads an incomplete one as if it were complete.
   action listsBy(complete: bool, rule: str): bool = {
-    val present = ATTEMPTS.filter(a => attempts.get(a).vm)
+    // a home given up is listed no more
+    val present = ATTEMPTS.filter(a => attempts.get(a).vm and not(attempts.get(a).abandoned))
     val absent = ATTEMPTS.filter(a =>
       attempts.get(a).phase != RESERVED
-        and if (complete) not(attempts.get(a).vm) else rule == "believes")
+        and if (complete) not(present.contains(a)) else rule == "believes")
     // a listing answers the quarantine's stop, never the guest's verification
     val told = ATTEMPTS.filter(a => absent.contains(a) or (complete and attempts.get(a).phase == HELD))
     all {
@@ -214,6 +225,20 @@ module quarantine {
     listing' = NO_LISTING, askedAt' = NEVER, asked' = ATTEMPTS.mapBy(_ => 0),
     now' = now, attempts' = attempts, case_same,
     g' = { ...g, asks: ATTEMPTS.mapBy(_ => 0) },
+  }
+
+  // ---- a home given up (OPS-01C) ------------------------------------------------------------
+
+  /// Recovery records an attempt whose VM no remaining home lists as abandoned: it is gone for
+  /// mayfly, an unknown effect with it (I10's exception), and its VM, if any, stays where it is.
+  /// A case stays as the operator left it.
+  action abandons(a: int): bool = {
+    val x = attempts.get(a)
+    all {
+      Set(LIVE, HELD, RETIRING).contains(x.phase),
+      becomes(a, { ...x, phase: GONE, unknownSince: NEVER, abandoned: true },
+        { ...g, unanswered: g.unanswered.set(a, false) }),
+    }
   }
 
   // ---- P16 ----------------------------------------------------------------------------------
@@ -290,9 +315,19 @@ module quarantine {
     now' = now, receipts' = receipts, run_same,
   }
 
-  /// `resolve --release`: on a listing that proves the absence.
+  /// The policy resolves the open case of an attempt whose home was given up.
+  action givesUp(a: int): bool = all {
+    attempts.get(a).abandoned,
+    resolves(a, GIVEN_UP, "quarantine_policy"),
+    attempts' = attempts,
+  }
+
+  /// `resolve --release`: on a listing that proves the absence. A given-up attempt's VM is in no
+  /// listing and may be there all the same, so no listing releases its case; the control
+  /// `givenUpReleased` does.
   action releaseBy(a: int, rule: str): bool = all {
     proves(rule, listing, cases.get(a), a),
+    not(attempts.get(a).abandoned) or rule == "givenUpReleased",
     resolves(a, RELEASED, "operator"),
     attempts' = attempts,
   }
@@ -306,8 +341,12 @@ module quarantine {
     now' = now, attempts' = attempts, case_same, listing' = listing, asked' = asked, g' = g,
   }
 
-  /// `resolve --keep`.
-  action keeps(a: int): bool = all { resolves(a, KEEP, "operator"), attempts' = attempts }
+  /// `resolve --keep`; refused of a given-up attempt, as every resolution is.
+  action keeps(a: int): bool = all {
+    not(attempts.get(a).abandoned),
+    resolves(a, KEEP, "operator"),
+    attempts' = attempts,
+  }
 
   /// `resolve --delete`: the case, then the attempt; refused while an effect is unknown.
   action deleteAsked(a: int): bool = {
@@ -354,6 +393,8 @@ module quarantine {
       quarantined(a),
       vmVanishes(a),
       deletes(a),
+      abandons(a),
+      givesUp(a),
       lists(complete),
       restarts,
       deliver(a),
@@ -390,9 +431,20 @@ module quarantine {
   val releasedOnlyWhenAbsent = ATTEMPTS.forall(a =>
     cases.get(a).phase == RELEASED implies not(attempts.get(a).vm))
 
-  /// goneOnlyWhenAbsent (I25): an attempt ends only when its VM is gone.
+  /// givenUpOnlyWithItsFolder: a case is resolved as given up only when its attempt's home was.
+  val givenUpOnlyWithItsFolder = ATTEMPTS.forall(a =>
+    cases.get(a).phase == GIVEN_UP implies attempts.get(a).abandoned)
+
+  /// goneOnlyWhenAbsent (I25): an attempt ends only when its VM is gone, or its home was given
+  /// up.
   val goneOnlyWhenAbsent = ATTEMPTS.forall(a =>
-    attempts.get(a).phase == GONE implies not(attempts.get(a).vm))
+    attempts.get(a).phase == GONE implies
+      (not(attempts.get(a).vm) or attempts.get(a).abandoned))
+
+  /// abandonedStaysGone: an attempt given up is never taken up again, so no delete of its VM is
+  /// ever asked (a VM given up is never deleted).
+  val abandonedStaysGone = ATTEMPTS.forall(a =>
+    attempts.get(a).abandoned implies attempts.get(a).phase == GONE)
 
   /// oneCasePerQuarantine: a redelivered quarantine opens nothing again, resolved or not.
   val oneCasePerQuarantine = ATTEMPTS.forall(a => g.opens.get(a) <= 1)
@@ -411,7 +463,9 @@ module quarantine {
     resolvedOnlyByTheOperator,
     unknownLeavesOnObservation,
     releasedOnlyWhenAbsent,
+    givenUpOnlyWithItsFolder,
     goneOnlyWhenAbsent,
+    abandonedStaysGone,
     oneCasePerQuarantine,
     escalatesOnTime,
     asksBounded,
@@ -484,6 +538,36 @@ module quarantine {
       .then(deliver(1)).expect(cases.get(1).phase == NO_CASE and allInvariants)
   }
 
+  // a home given up ends the attempt, its VM left and never deleted, whatever its case says
+  run anAbandonedAttemptKeepsItsVmTest = {
+    init.then(held(1)).then(effectUnknown(1)).then(abandons(1))
+      .expect(and {
+        attempts.get(1).phase == GONE, attempts.get(1).vm, attempts.get(1).unknownSince == NEVER,
+        allInvariants,
+      })
+      .then(givesUp(1))
+      .expect(cases.get(1).phase == GIVEN_UP and attempts.get(1).vm and allInvariants)
+      // and its redelivered quarantine opens nothing again
+      .then(deliver(1)).expect(cases.get(1).phase == GIVEN_UP and allInvariants)
+  }
+
+  // a quarantine delivered after the home was given up opens no case
+  run aQuarantineOfAGivenUpAttemptOpensNoCaseTest = {
+    init.then(appears(1)).then(quarantined(1)).then(abandons(1)).then(deliver(1))
+      .expect(cases.get(1).phase == NO_CASE and allInvariants)
+  }
+
+  run releasingAGivenUpVmIsCaughtTest = {
+    init.then(held(1)).then(abandons(1)).then(releaseAsks(1)).then(lists(true)).then(tick)
+      .then(releaseAsks(1)).then(lists(true)).then(releaseBy(1, "givenUpReleased"))
+      .expect(not(releasedOnlyWhenAbsent))
+  }
+
+  run givingUpWithoutTheFolderIsCaughtTest = {
+    init.then(held(1)).then(all { resolves(1, GIVEN_UP, "quarantine_policy"), attempts' = attempts })
+      .expect(not(givenUpOnlyWithItsFolder))
+  }
+
   // negative controls: each is the real relation with one rule changed
   run retiringOnATimerIsCaughtTest = {
     init.then(held(1)).then(ticks2).then(tick).then(escalateBy("acts"))
@@ -533,6 +617,12 @@ module quarantine {
   run escalatingEarlyIsCaughtTest = {
     init.then(held(1)).then(escalateBy("early")).expect(not(escalatesOnTime))
   }
+
+  run takingUpAnAbandonedAttemptIsCaughtTest = {
+    init.then(held(1)).then(abandons(1))
+      .then(becomes(1, { ...attempts.get(1), phase: RETIRING }, g))
+      .expect(not(abandonedStaysGone))
+  }
 }
 
 /**
@@ -572,6 +662,12 @@ module quarantine_traces {
     TICK, s("reopens", 2), s("deleteAsked", 2), s("deletes", 2), LISTS,
   ])
 
+  // a home given up takes a quarantined attempt with an unknown effect: its case is resolved
+  // with the folder, and its redelivered quarantine opens nothing
+  pure val GIVEN_UP = heldBy(1).concat([
+    s("effectUnknown", 1), s("abandons", 1), s("givesUp", 1), LISTS, TICK, s("deliver", 1),
+  ])
+
   action tinit = all { Q::init, pc' = 0 }
 
   action recorded(st: Stim): bool = {
@@ -597,6 +693,8 @@ module quarantine_traces {
       all { st.kind == "deleteCutOff", Q::deleteCutOff(a) },
       all { st.kind == "deleteFinished", Q::deleteFinished(a) },
       all { st.kind == "reopens", Q::reopens(a) },
+      all { st.kind == "abandons", Q::abandons(a) },
+      all { st.kind == "givesUp", Q::givesUp(a) },
     }
   }
 
@@ -606,4 +704,5 @@ module quarantine_traces {
   action unknownUntilObserved = script(UNKNOWN_UNTIL_OBSERVED)
   action releasedOnProof = script(RELEASED_ON_PROOF)
   action deletedByTheOperator = script(DELETED_BY_THE_OPERATOR)
+  action givenUp = script(GIVEN_UP)
 }

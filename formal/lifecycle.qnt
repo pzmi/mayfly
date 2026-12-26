@@ -111,6 +111,8 @@ module lifecycle {
     // recorded (`VmVanished`) and surfaced, and the attempt closed for good; the reconciler
     // provisions a fresh one for the remaining demand (ADR 0066 as amended 2026-11-11, DEC-07)
     vanished: bool,
+    // the attempt was given up with its home (`abandon`, OPS-01C)
+    abandoned: bool,
     // the quarantine stop's deregistration (ADR 0076): "none" (nothing to wait for), "requested"
     // (a runner of the attempt's registration may be registered and idle in the running VM, so
     // P11 deregisters it before the stop), "confirmed" (P11 had the answer: removed or not
@@ -564,7 +566,8 @@ module lifecycle {
         name: name, generation: generation, instance: NONE, vmRunning: false, epoch: 1,
         granted: false, freshEpoch: NONE, jit: "none", jitLeaked: false, job: NONE,
         retireRequested: false,
-        diagnostics: "none", runnerExited: false, vanished: false, dereg: "none", hold: false,
+        diagnostics: "none", runnerExited: false, vanished: false, abandoned: false, dereg: "none",
+        hold: false,
         heldBeforeAdoption: false,
       },
       w' = { exists: false, instance: NONE, running: false, applied: false, jobOver: false,
@@ -1357,6 +1360,22 @@ module lifecycle {
     commit("command", { ...a, phase: CLOSED }, g),
   }
 
+  // ---- a home given up (OPS-01C) ------------------------------------------------------------
+
+  /// `Abandon`: recovery, after the operator gave up a home (`install --replace --leave-vms`),
+  /// for an attempt whose VM no remaining home lists (`recovery.qnt`'s ABANDON). The attempt is
+  /// lost, its slot released, and whatever was pending is dropped unanswered: I10's one
+  /// exception. Its VM, if any, stays where it is, and no directive names it again. A
+  /// reservation has no VM to give up and goes on.
+  action abandon = all {
+    a.phase != RESERVED,
+    not(terminal(a)),
+    commit("abandonment",
+      { ...a, phase: LOST, vmRunning: false, pending: NO_DIRECTIVE, unknown: false,
+        abandoned: true, dereg: "none" },
+      g),
+  }
+
   // ---- the relation -------------------------------------------------------------------------
 
   action step = any {
@@ -1403,6 +1422,7 @@ module lifecycle {
     releaseCleanup,
     resolveQuarantine,
     close,
+    abandon,
   }
 
   /// The serving path, biased towards a job: the stimuli that move an attempt through
@@ -1594,9 +1614,10 @@ module lifecycle {
   /// I10: `Unknown` leaves only on an observation: no command, no saga step, no timeout, and no refusal
   /// of a verification that never began. One decision stops the waiting without an answer: a verification
   /// is given up (`giveUp`, the owner's decision), which claims none (`givenUpOnlyUnanswered`). And one of
-  /// which no question ever began has no outcome to wait for (`onlyAnUnaskedVerificationIsDropped`).
-  val i10UnknownLeavesOnlyOnObservation =
-    (g.prevUnknown and not(a.unknown)) implies Set("observation", "giveUp", "unasked").contains(g.lastKind)
+  /// which no question ever began has no outcome to wait for (`onlyAnUnaskedVerificationIsDropped`). A home
+  /// given up (`abandon`) drops its attempts' outcomes unanswered too.
+  val i10UnknownLeavesOnlyOnObservation = (g.prevUnknown and not(a.unknown))
+    implies Set("observation", "giveUp", "unasked", "abandonment").contains(g.lastKind)
 
   /// CP-17: only a verification is given up, before any launch, and only after `QUESTIONS` questions that
   /// began and nobody answered; and what it leaves is a retirement, never a verified guest: no launch
@@ -1662,6 +1683,7 @@ module lifecycle {
       w.exists,
       a.instance != NONE,
       w.instance != a.instance,
+      not(a.abandoned),
     }) implies a.phase == QUARANTINED
 
   /// vanishedClosedForGood (DEC-07, (ii)): a VM the attempt recorded and did not delete, found
@@ -1673,7 +1695,7 @@ module lifecycle {
     a.vanished implies (Set(LOST, CLOSED).contains(a.phase) and a.instance != NONE),
     g.vanishedEver implies a.vanished,
     not(g.actedAfterVanish),
-    (a.phase == LOST and a.instance != NONE) implies a.vanished,
+    (a.phase == LOST and a.instance != NONE) implies (a.vanished or a.abandoned),
   }
 
   /// noAbsenceFromIncomplete (DEC-07, (iii); I25): an incomplete listing moves no phase and
@@ -1766,6 +1788,11 @@ module lifecycle {
   /// CP-35: a retirement drops a verification only when none of its questions was carried out.
   val onlyAnUnaskedVerificationIsDropped = not(g.droppedAQuestion)
 
+  /// abandonedStaysGivenUp (OPS-01C): an attempt given up is lost, then closed, with nothing
+  /// pending: no directive, so no delete, reaches its VM again.
+  val abandonedStaysGivenUp =
+    a.abandoned implies (Set(LOST, CLOSED).contains(a.phase) and idle(a))
+
   // Every invariant of the model, so a new one cannot be left out of a stage.
   val allInvariants = and {
     aTryIsAnEffect,
@@ -1794,6 +1821,7 @@ module lifecycle {
     absenceIsObserved,
     deletionIsObserved,
     retryKeepsNameAndGeneration,
+    abandonedStaysGivenUp,
   }
 
   // ---- scenarios ----------------------------------------------------------------------------
@@ -3129,6 +3157,52 @@ module lifecycle {
         { ...a, pending: DELETE_VM, unknown: false, sent: false, tries: a.tries + 1 },
         { ...w, applied: false }, g))
       .expect(a.hold and a.pending == DELETE_VM and not(heldCleanupIssuesAndSendsNothing))
+  }
+
+  // ---- a home given up (OPS-01C) ------------------------------------------------------------
+
+  // a serving attempt given up with its home: lost, its VM left running, never deleted
+  run abandonedAttemptIsLostAndItsVmLeftTest = {
+    initWith(1, 1).then(toPrepared).then(toListening).then(abandon)
+      .expect(a.phase == LOST and a.abandoned and w.exists and allInvariants)
+      .then(close).expect(a.phase == CLOSED and w.exists and allInvariants)
+  }
+
+  // an unknown outcome is dropped unanswered, I10's one exception besides giving up
+  run abandonedAttemptDropsAnUnknownOutcomeTest = {
+    initWith(1, 1).then(issueNext).then(replyLostWith(1, true)).then(abandon)
+      .expect(a.phase == LOST and not(a.unknown) and allInvariants)
+  }
+
+  // one that waited for its folder is given up with it: no listing gave the try back (CP-35)
+  run abandonedDeleteThatWaitedForItsFolderTest = {
+    toDelete.then(replyHomeUnseen).then(abandon)
+      .expect(and { a.phase == LOST, idle(a), a.tries == 1, allInvariants })
+      .then(close).expect(a.phase == CLOSED and allInvariants)
+  }
+  run abandonedVerificationThatWaitedForItsFolderTest = {
+    toVerification.then(relaySend).then(replyHomeUnseen).then(abandon)
+      .expect(and { a.phase == LOST, idle(a), a.tries == 1, allInvariants })
+  }
+
+  // given up while its question is open: on its way, and after nobody answered it
+  run abandonedVerificationWithAnOpenQuestionTest = {
+    toVerification.then(relaySend).then(abandon).expect(a.phase == LOST and idle(a) and allInvariants)
+  }
+  run abandonedVerificationNobodyAnsweredTest = {
+    toVerification.then(relaySend).then(directiveTimeoutWith(1, false)).expect(a.unknown).then(abandon)
+      .expect(and { a.phase == LOST, idle(a), not(a.unknown), allInvariants })
+  }
+
+  // an answer that comes after it is about nothing that is pending any more
+  run noHomeUnseenIsHeardAfterTheAbandonmentTest = {
+    toDelete.then(relaySend).then(abandon).then(replyHomeUnseen.fail())
+  }
+
+  run takingUpAnAbandonedAttemptIsFlaggedTest = {
+    initWith(1, 1).then(toPrepared).then(abandon)
+      .then(commit("command", retire(a), g))
+      .expect(not(abandonedStaysGivenUp))
   }
 }
 

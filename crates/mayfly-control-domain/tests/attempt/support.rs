@@ -944,6 +944,7 @@ pub fn stimuli(state: &AttemptState) -> Vec<(&'static str, Step)> {
         ),
         ("hold_cleanup", startup(AttemptCommand::HoldCleanup)),
         ("release_cleanup", startup(AttemptCommand::ReleaseCleanup)),
+        ("abandon", startup(AttemptCommand::Abandon)),
         // the same two kinds by another actor: only start-up holds or releases (CP-04C)
         ("hold_cleanup_by_saga", cmd(AttemptCommand::HoldCleanup)),
         (

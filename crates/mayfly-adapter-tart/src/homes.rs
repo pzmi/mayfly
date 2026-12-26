@@ -25,6 +25,11 @@
 //! that listing incomplete and does not mark the home, so a look for a name goes on. With one
 //! home every call goes straight to its provider, unchecked.
 //!
+//! A home **given up** ([`Homes::giving_up`]) gets no provider and no `tart` call: a listing
+//! reads its `vms` to say which of the names given up with it are there ([`Homes::left`]). Used
+//! again, as the current home and later as an older one, it is a home like any other, but its
+//! listing leaves those names out and nothing acts on them there, or makes a VM with one.
+//!
 //! Pinned by `tests/tart/homes.rs`, and the provider and guest contracts run over two homes
 //! there.
 
@@ -40,6 +45,7 @@ use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
 
 use mayfly_data::FloorStore as _;
+use mayfly_data::LeftVm;
 use mayfly_data::{
     Ambiguity, BaseName, Diagnostics, DiagnosticsLoss, GuestAnswer, GuestTransport, Inventory,
     InventoryGap, LaunchAnswer, LaunchSecrets, Nonce, OwnershipProof, Reobserved, RunOptions,
@@ -91,6 +97,34 @@ impl Home {
     }
 }
 
+/// A folder the operator gave up (`install --replace --leave-vms`).
+#[derive(Debug, Clone)]
+pub struct GivenUpFolder {
+    /// The id it held.
+    pub id: String,
+    /// Where it was last recorded.
+    pub path: PathBuf,
+    /// The names given up with it.
+    pub names: BTreeSet<String>,
+    /// When it was given up, Unix-epoch milliseconds; `None` when no place says.
+    pub since_ms: Option<u64>,
+}
+
+/// A given-up folder that is no home of this run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftAlone {
+    /// The id it held.
+    pub id: String,
+    /// Where it was last recorded; empty when only a record of bases named it.
+    pub path: PathBuf,
+    /// The names given up with it.
+    pub names: Vec<String>,
+    /// When it was given up, Unix-epoch milliseconds.
+    pub since_ms: Option<u64>,
+    /// The last listing found the folder at that path, with its id: it could be used again.
+    pub back: bool,
+}
+
 /// The homes, the current one first.
 #[derive(Debug)]
 pub struct Homes {
@@ -111,6 +145,15 @@ pub struct Homes {
     report: Mutex<HomesReport>,
     /// The home each `mf-*` VM was last listed in.
     seen: Mutex<BTreeMap<String, usize>>,
+    /// The folders given up, each with a gate for its own disk.
+    given_up: Vec<(GivenUpFolder, Gate)>,
+    /// The names nothing acts on in each home, in the homes' order: those given up with its
+    /// folder.
+    masked: Vec<BTreeSet<String>>,
+    /// What the last listing found of the names given up.
+    left: Mutex<Vec<LeftVm>>,
+    /// The ids of the given-up folders the last listing found where they were recorded.
+    back: Mutex<BTreeSet<String>>,
 }
 
 /// An older home's floor file and the floor already raised into it, so that a session writes it
@@ -184,6 +227,20 @@ impl Unread {
             NoAnswer::Queue => Self::Busy(bound),
         }
     }
+}
+
+/// The names of the entries of `directory`; none when it does not read.
+async fn names_in(directory: PathBuf) -> BTreeSet<String> {
+    blocking(move || {
+        std::fs::read_dir(directory).map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .collect::<BTreeSet<_>>()
+        })
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// Whether a VM of this name is one mayfly may have made.
@@ -395,7 +452,159 @@ impl Homes {
             ahead: watch::channel(0).0,
             report: Mutex::default(),
             seen: Mutex::default(),
+            given_up: Vec::new(),
+            masked: Vec::new(),
+            left: Mutex::default(),
+            back: Mutex::default(),
         }
+    }
+
+    /// The homes with the folders given up. A folder used again since may also be among the
+    /// homes, current or older: it keeps its names. Pinned by
+    /// `tests/tart/homes.rs::should_neither_list_nor_touch_a_given_up_vm_when_its_folder_is_set_back`,
+    /// `should_neither_list_nor_touch_a_given_up_vm_when_its_folder_is_older_again`
+    /// and `should_say_what_a_given_up_folder_holds_when_it_is_listed`.
+    #[must_use]
+    pub fn giving_up(mut self, folders: Vec<GivenUpFolder>) -> Self {
+        self.masked = self
+            .list
+            .iter()
+            .map(|home| {
+                folders
+                    .iter()
+                    .filter(|folder| home.id.as_ref() == Some(&folder.id))
+                    .flat_map(|folder| folder.names.iter().cloned())
+                    .collect()
+            })
+            .collect();
+        self.given_up = folders
+            .into_iter()
+            .map(|folder| (folder, Gate::new()))
+            .collect();
+        self
+    }
+
+    /// What the last listing found of the names given up, one entry per name and folder.
+    #[must_use]
+    pub fn left(&self) -> Vec<LeftVm> {
+        self.left
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The given-up VMs the last listing saw, by folder: where each folder is now and the names.
+    /// Pinned by
+    /// `tests/tart/homes.rs::should_say_what_a_given_up_folder_holds_when_it_is_listed`.
+    #[must_use]
+    pub fn still_there(&self) -> Vec<(PathBuf, Vec<String>)> {
+        let left = self.left();
+        self.given_up
+            .iter()
+            .filter_map(|(folder, _)| {
+                let names: Vec<String> = left
+                    .iter()
+                    .filter(|vm| vm.seen && vm.home == folder.id)
+                    .map(|vm| vm.name.clone())
+                    .collect();
+                (!names.is_empty()).then(|| (self.where_is(folder).to_path_buf(), names))
+            })
+            .collect()
+    }
+
+    /// Where `folder` is now, when it is one of the homes; else where it was last recorded.
+    fn where_is<'a>(&'a self, folder: &'a GivenUpFolder) -> &'a Path {
+        self.list
+            .iter()
+            .find(|home| home.id.as_ref() == Some(&folder.id))
+            .map_or(folder.path.as_path(), |home| home.path())
+    }
+
+    /// Whether nothing may be done to `name` in home `index`.
+    fn gave_up(&self, index: usize, name: &str) -> bool {
+        self.masked
+            .get(index)
+            .is_some_and(|names| names.contains(name))
+    }
+
+    /// Whether `name` is left alone in some home: nothing is read as absent or made under it.
+    fn frozen(&self, name: &str) -> bool {
+        // a given-up folder that is not listed counts too: its VM may run there unseen
+        self.masked.iter().any(|names| names.contains(name))
+            || self
+                .given_up
+                .iter()
+                .any(|(folder, _)| folder.names.contains(name))
+    }
+
+    /// The folders given up that are no home of this run, each with the names given up with it.
+    /// Pinned by
+    /// `tests/tart/homes.rs::should_say_which_folders_are_left_alone_when_one_is_not_listed`.
+    #[must_use]
+    pub fn left_alone(&self) -> Vec<LeftAlone> {
+        let back = self.back.lock().unwrap_or_else(PoisonError::into_inner);
+        self.given_up
+            .iter()
+            .filter(|(folder, _)| {
+                !self
+                    .list
+                    .iter()
+                    .any(|home| home.id.as_ref() == Some(&folder.id))
+            })
+            .map(|(folder, _)| LeftAlone {
+                id: folder.id.clone(),
+                path: folder.path.clone(),
+                names: folder.names.iter().cloned().collect(),
+                since_ms: folder.since_ms,
+                back: back.contains(&folder.id),
+            })
+            .collect()
+    }
+
+    /// Reads the `vms` and the id file of each folder given up, and nothing else of it. One that
+    /// does not answer within an older home's bound shows nothing: its names are then not seen,
+    /// and it is not told to be back.
+    async fn look_left(&self) {
+        let (bound, again) = self.older;
+        // side by side: folders that hang must not use up a listing's time one after another
+        let looks = self
+            .given_up
+            .iter()
+            .map(|(folder, gate)| {
+                let path = self.where_is(folder);
+                // known by a record of bases alone: there is no path to look at
+                let vms = (!path.as_os_str().is_empty()).then(|| path.join("vms"));
+                let gate = gate.clone();
+                let (path, id) = (path.to_path_buf(), folder.id.clone());
+                async move {
+                    match vms {
+                        Some(vms) => gate
+                            .ask(bound, again, async move {
+                                (names_in(vms).await, holds_home_id(&path, &id).await)
+                            })
+                            .await
+                            .ok(),
+                        None => None,
+                    }
+                }
+            })
+            .collect();
+        let held: Vec<_> = side_by_side(looks).await;
+        let mut left = Vec::new();
+        let mut back = BTreeSet::new();
+        for ((folder, _), held) in self.given_up.iter().zip(held) {
+            let (held, there) = held.flatten().unwrap_or_default();
+            if there {
+                back.insert(folder.id.clone());
+            }
+            left.extend(folder.names.iter().map(|name| LeftVm {
+                name: name.clone(),
+                home: folder.id.clone(),
+                seen: held.contains(name),
+            }));
+        }
+        *self.left.lock().unwrap_or_else(PoisonError::into_inner) = left;
+        *self.back.lock().unwrap_or_else(PoisonError::into_inner) = back;
     }
 
     /// The session's floor is `epoch`: an older home gets it in its own floor file before
@@ -479,6 +688,38 @@ impl Homes {
         index == 0
             || self.floors[index].raised.load(Ordering::Acquire)
                 >= self.floor.load(Ordering::Acquire)
+    }
+
+    /// Whether nothing may be done for `name` with home `index`: it is left alone there, or in
+    /// another home while no home shows it, so that no call answers as if it had acted on it.
+    /// Pinned by `tests/tart/homes.rs::
+    /// should_neither_list_nor_touch_a_given_up_vm_when_its_folder_is_older_again` and
+    /// `should_reach_no_guest_of_a_given_up_vm_when_its_folder_is_older_again`.
+    fn refuses(&self, index: usize, name: &str, seen: Option<&Seen>) -> bool {
+        self.gave_up(index, name)
+            || seen.is_some_and(|seen| seen.holders.is_empty() && self.frozen(name))
+    }
+
+    /// The home a call for `name` goes to, `pick` choosing among what a look saw (`None`: one
+    /// home only). A name left alone is [`VmError::Definite`] before an unread home is
+    /// [`VmError::Unseen`]: waiting would not change the answer.
+    fn route(
+        &self,
+        name: &str,
+        seen: Option<&Seen>,
+        pick: fn(&Seen) -> Option<usize>,
+    ) -> Result<usize, VmError> {
+        if seen.is_some_and(|seen| seen.holders.is_empty() && self.frozen(name)) {
+            return Err(VmError::Definite);
+        }
+        let index = match seen {
+            None => 0,
+            Some(seen) => pick(seen).ok_or_else(|| seen.refused())?,
+        };
+        if self.gave_up(index, name) {
+            return Err(VmError::Definite);
+        }
+        Ok(index)
     }
 
     /// How many homes there are.
@@ -585,8 +826,15 @@ impl Homes {
 
     /// The names each home shows.
     async fn all_names(&self) -> Vec<Looked<Option<Vec<String>>>> {
-        self.each(|home| async move { home.provider.names().await })
-            .await
+        let mut looked = self
+            .each(|home| async move { home.provider.names().await })
+            .await;
+        for (index, looked) in looked.iter_mut().enumerate() {
+            if let Looked::Own(Some(names)) = looked {
+                names.retain(|name| !self.gave_up(index, name));
+            }
+        }
+        looked
     }
 
     /// One pass over the homes for `name`.
@@ -604,6 +852,16 @@ impl Homes {
             }
         }
         seen
+    }
+
+    /// The look a call for `name` is routed by; none with one home, unless the name is left
+    /// alone, when only the home showing it lets the call through. Pinned by `tests/tart/
+    /// homes.rs::should_act_on_a_given_up_name_only_when_the_one_home_shows_it`.
+    async fn seen_for(&self, name: &str) -> Option<Seen> {
+        if self.count() == 1 && !self.frozen(name) {
+            return None;
+        }
+        Some(self.look(name).await)
     }
 
     /// Who shows `name`. That nobody does is believed only from two passes.
@@ -707,7 +965,8 @@ impl Homes {
         for (index, looked) in looked.into_iter().enumerate() {
             match looked {
                 Looked::Repeat => {}
-                Looked::Own(Listing::Described(Inventory::Complete { vms })) => {
+                Looked::Own(Listing::Described(Inventory::Complete { mut vms })) => {
+                    vms.retain(|vm| !self.gave_up(index, &vm.name));
                     readable.take(index, vms);
                 }
                 Looked::Own(Listing::Described(Inventory::Incomplete { reason })) => {
@@ -724,7 +983,8 @@ impl Homes {
                 // are not this deployment's any more, and a base listed there would read as
                 // one the current home still has
                 Looked::Own(Listing::Named(Some(names))) => {
-                    older.push((index, names.into_iter().filter(|n| ours(n)).collect()));
+                    let kept = |n: &String| ours(n) && !self.gave_up(index, n);
+                    older.push((index, names.into_iter().filter(kept).collect()));
                 }
                 Looked::Own(Listing::Named(None)) => {
                     readable.own.push(index);
@@ -780,7 +1040,38 @@ impl Homes {
                 reason: InventoryGap::ListFailed,
             };
         }
+        if !self.note_names(&readable.vms) {
+            return Inventory::Incomplete {
+                reason: InventoryGap::ListFailed,
+            };
+        }
         Inventory::Complete { vms: readable.vms }
+    }
+
+    /// Notes each `mf-*` VM of a complete listing in the record of the home it was last seen in
+    /// (`formal/recovery.qnt`'s `noted`): without it a VM moved there by hand is in no record of
+    /// that folder, and reads as gone once the folder is given up. `false` when a record could
+    /// not be written, which leaves the listing incomplete. Pinned by `tests/tart/homes.rs::
+    /// should_note_the_names_in_that_homes_own_record_when_an_older_home_is_listed` and
+    /// `should_call_the_listing_incomplete_when_a_name_cannot_be_noted`.
+    fn note_names(&self, vms: &[VmObservation]) -> bool {
+        let seen = self
+            .seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let mut homes: BTreeMap<usize, Vec<(String, Option<String>)>> = BTreeMap::new();
+        for vm in vms.iter().filter(|vm| ours(&vm.name)) {
+            let index = seen.get(&vm.name).copied().unwrap_or(0);
+            let instance = vm.instance_id.as_ref().map(ToString::to_string);
+            homes
+                .entry(index)
+                .or_default()
+                .push((vm.name.clone(), instance));
+        }
+        homes
+            .iter()
+            .all(|(&index, shown)| self.list[index].provider.bases().note(shown).is_ok())
     }
 
     /// What `readable` and the list say is wrong.
@@ -901,12 +1192,8 @@ impl HomesProvider {
 
     /// The provider an effect on the existing VM `name` goes to.
     async fn existing(&self, name: &str) -> Result<&TartProvider, VmError> {
-        let index = if self.homes.count() == 1 {
-            0
-        } else {
-            let seen = self.homes.look(name).await;
-            seen.existing().ok_or_else(|| seen.refused())?
-        };
+        let seen = self.homes.seen_for(name).await;
+        let index = self.homes.route(name, seen.as_ref(), Seen::existing)?;
         // the floor rose since the look: nothing was done
         if !self.homes.ready(index) {
             return Err(VmError::Unseen);
@@ -917,17 +1204,42 @@ impl HomesProvider {
 
 impl VmProvider for HomesProvider {
     async fn inventory(&self) -> Inventory {
-        if self.homes.count() == 1 {
-            return self.homes.current().provider.inventory().await;
+        self.homes.look_left().await;
+        if self.homes.count() > 1 {
+            return self.homes.inventory_of_all().await;
         }
-        self.homes.inventory_of_all().await
+        let mut inventory = self.homes.current().provider.inventory().await;
+        if let Inventory::Complete { vms } = &mut inventory {
+            vms.retain(|vm| !self.homes.gave_up(0, &vm.name));
+            if !self.homes.note_names(vms) {
+                return Inventory::Incomplete {
+                    reason: InventoryGap::ListFailed,
+                };
+            }
+        }
+        inventory
+    }
+
+    fn left_behind(&self) -> Vec<LeftVm> {
+        self.homes.left()
     }
 
     async fn reobserve(&self, target: &OwnedVmName) -> Reobserved {
+        // nothing is claimed of a name given up here: it is neither shown nor read as absent
+        let given_up = self.homes.frozen(&target.to_string());
         if self.homes.count() == 1 {
-            return self.homes.current().provider.reobserve(target).await;
+            if self.homes.gave_up(0, &target.to_string()) {
+                return Reobserved::Incomplete;
+            }
+            return match self.homes.current().provider.reobserve(target).await {
+                Reobserved::Absent if given_up => Reobserved::Incomplete,
+                found => found,
+            };
         }
-        self.homes.reobserve(target).await
+        match self.homes.reobserve(target).await {
+            Reobserved::Absent if given_up => Reobserved::Incomplete,
+            found => found,
+        }
     }
 
     async fn clone_vm(
@@ -936,6 +1248,9 @@ impl VmProvider for HomesProvider {
         name: &OwnedVmName,
     ) -> Result<ProviderInstanceId, VmError> {
         let current = &self.homes.current().provider;
+        if self.homes.frozen(&name.to_string()) {
+            return Err(VmError::Definite);
+        }
         if self.homes.count() > 1 {
             let seen = self.homes.look(&name.to_string()).await;
             // a name an older home shows exists, as one the current home shows does (VP-02)
@@ -950,12 +1265,10 @@ impl VmProvider for HomesProvider {
     }
 
     async fn start(&self, name: &OwnedVmName, options: &RunOptions) -> Result<(), VmError> {
-        let index = if self.homes.count() == 1 {
-            0
-        } else {
-            let seen = self.homes.look(&name.to_string()).await;
-            seen.new_work().ok_or_else(|| seen.refused())?
-        };
+        let seen = self.homes.seen_for(&name.to_string()).await;
+        let index = self
+            .homes
+            .route(&name.to_string(), seen.as_ref(), Seen::new_work)?;
         if !self.homes.ready(index) {
             return Err(VmError::Unseen);
         }
@@ -1006,19 +1319,16 @@ impl<S: LaunchSecrets> HomesGuest<S> {
     }
 
     async fn seen(&self, vm: &OwnedVmName) -> Option<Seen> {
-        if self.homes.count() == 1 {
-            return None;
-        }
-        Some(self.homes.look(&vm.to_string()).await)
+        self.homes.seen_for(&vm.to_string()).await
     }
 }
 
 impl<S: LaunchSecrets> GuestTransport for HomesGuest<S> {
     async fn verify(&self, vm: &OwnedVmName, nonce: Nonce) -> Result<GuestAnswer, VmError> {
-        let index = match self.seen(vm).await {
-            None => 0,
-            Some(seen) => seen.new_work().ok_or_else(|| seen.refused())?,
-        };
+        let seen = self.seen(vm).await;
+        let index = self
+            .homes
+            .route(&vm.to_string(), seen.as_ref(), Seen::new_work)?;
         if !self.homes.ready(index) {
             return Err(VmError::Unseen);
         }
@@ -1031,9 +1341,11 @@ impl<S: LaunchSecrets> GuestTransport for HomesGuest<S> {
         instance_id: &ProviderInstanceId,
         launch: SecretHandle,
     ) -> Result<LaunchAnswer, VmError> {
-        let mut index = self.seen(vm).await.map_or(Some(0), |seen| seen.new_work());
+        let seen = self.seen(vm).await;
+        let mut index = seen.as_ref().map_or(Some(0), Seen::new_work);
         if let Some(found) = index
-            && !self.homes.ready(found)
+            && (!self.homes.ready(found)
+                || self.homes.refuses(found, &vm.to_string(), seen.as_ref()))
         {
             index = None;
         }
@@ -1046,7 +1358,10 @@ impl<S: LaunchSecrets> GuestTransport for HomesGuest<S> {
     }
 
     async fn runner_status(&self, vm: &OwnedVmName) -> Result<RunnerStatus, VmError> {
-        let index = self.seen(vm).await.map_or(Some(0), |seen| seen.existing());
+        let seen = self.seen(vm).await;
+        let index = seen.as_ref().map_or(Some(0), Seen::existing);
+        let index =
+            index.filter(|&index| !self.homes.refuses(index, &vm.to_string(), seen.as_ref()));
         self.guests[index.ok_or(VmError::Definite)?]
             .runner_status(vm)
             .await
@@ -1059,11 +1374,16 @@ impl<S: LaunchSecrets> GuestTransport for HomesGuest<S> {
         vm: &OwnedVmName,
         within: Duration,
     ) -> Result<Diagnostics, VmError> {
+        let lost = Ok(Diagnostics::Lost(DiagnosticsLoss::GuestUnreachable));
         let began = tokio::time::Instant::now();
-        let seen = tokio::time::timeout(within, self.seen(vm)).await;
-        let index = seen.map_or(None, |seen| seen.map_or(Some(0), |seen| seen.existing()));
-        let Some(index) = index else {
-            return Ok(Diagnostics::Lost(DiagnosticsLoss::GuestUnreachable));
+        let Ok(seen) = tokio::time::timeout(within, self.seen(vm)).await else {
+            return lost;
+        };
+        let Ok(index) = self
+            .homes
+            .route(&vm.to_string(), seen.as_ref(), Seen::existing)
+        else {
+            return lost;
         };
         let left = within.saturating_sub(began.elapsed());
         self.guests[index].export_diagnostics(vm, left).await

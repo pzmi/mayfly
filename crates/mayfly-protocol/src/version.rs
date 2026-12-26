@@ -92,6 +92,13 @@ pub const LAUNCH_CONFIG_ABSENT: ProtocolVersion = ProtocolVersion::new(1, 7);
 /// `effect_failed` with several, which spent it too.
 pub const NOT_BEGUN: ProtocolVersion = ProtocolVersion::new(1, 8);
 
+/// The minor that added the VMs left behind beside a complete inventory
+/// (`ObservationKind::Inventory::left`, OPS-01C): the names given up with a `tart_home` folder,
+/// which the listing leaves out. A session below it cannot be told, so a listing that has any is
+/// written incomplete ([`crate::ObservationKind::written_in`]): an older control plane must
+/// never read those VMs as absent.
+pub const LEFT_BEHIND: ProtocolVersion = NOT_BEGUN;
+
 /// What this build speaks: the highest minor of each major, one entry per major.
 pub const SUPPORTED: &[ProtocolVersion] = &[CURRENT];
 

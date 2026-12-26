@@ -137,6 +137,7 @@ fn should_hold_no_destructive_action_when_built_from_proposals() {
         Proposal::WaitForInventory,
         Proposal::Adopt,
         Proposal::MarkLost,
+        Proposal::Abandon,
         Proposal::Keep,
         Proposal::Report,
         Proposal::Ignore,
@@ -147,7 +148,7 @@ fn should_hold_no_destructive_action_when_built_from_proposals() {
         .iter()
         .map(|p| (*p, ActionKind::from_proposal(*p)))
         .collect();
-    // then: an incomplete inventory binds no plan, and each kind is one of the six safe ones,
+    // then: an incomplete inventory binds no plan, and each kind is one of the seven the table has,
     // matched exhaustively, so a destructive kind added later does not compile here unseen
     for (proposal, kind) in kinds {
         match kind {
@@ -162,6 +163,10 @@ fn should_hold_no_destructive_action_when_built_from_proposals() {
             Some(ActionKind::MarkLost) => {
                 assert_eq!(proposal, Proposal::MarkLost);
                 assert!(ActionKind::MarkLost.irreversible());
+            }
+            Some(ActionKind::Abandon) => {
+                assert_eq!(proposal, Proposal::Abandon);
+                assert!(ActionKind::Abandon.irreversible());
             }
         }
     }

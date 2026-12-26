@@ -151,6 +151,10 @@ pub enum Command {
         /// relations do not fit one job together do. An unknown one exits 2 and lists them.
         #[arg(long, value_name = "RELATION", requires = "model")]
         step: Option<String>,
+        /// Run only the invariants of the model that are verified apart from the rest
+        /// (`APART`), as their own job does.
+        #[arg(long, requires = "model")]
+        apart: bool,
     },
     /// Generate seeded model-based traces with `quint run --mbt` and replay them, with the
     /// committed regression traces, through the conformance drivers (verification.md section
@@ -428,18 +432,19 @@ mod tests {
         // then
         assert!(matches!(
             &parsed[0],
-            Command::FormalVerify { model: Some(m), step: None } if m == "lifecycle"
+            Command::FormalVerify { model: Some(m), step: None, .. } if m == "lifecycle"
         ));
         assert!(matches!(
             &parsed[1],
             Command::FormalVerify {
                 model: None,
-                step: None
+                step: None,
+                ..
             }
         ));
         assert!(matches!(
             &parsed[2],
-            Command::FormalVerify { model: Some(m), step: Some(s) } if m == "pace" && s == "rowStep"
+            Command::FormalVerify { model: Some(m), step: Some(s), .. } if m == "pace" && s == "rowStep"
         ));
         assert!(Cli::try_parse_from(orphan).is_err(), "a step needs a model");
     }

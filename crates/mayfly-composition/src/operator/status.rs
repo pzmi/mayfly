@@ -314,12 +314,18 @@ pub fn quarantined(
         .values()
         .filter_map(|case| {
             let attempt = view.attempts.get(&case.attempt_id)?;
-            (case.open || attempt.phase == QUARANTINED).then(|| case_of(case, attempt))
+            (case.open || attempt.phase == QUARANTINED || given_up(case))
+                .then(|| case_of(case, attempt))
         })
         .collect()
 }
 
 const QUARANTINED: &str = "quarantined";
+
+/// Whether the case was resolved with its folder.
+fn given_up(case: &QuarantineCaseRow) -> bool {
+    case.resolution == Some(Disposition::GivenUp)
+}
 
 /// Whether an operator's delete was recorded on the case and never reached the attempt, as a
 /// crash between the two saves leaves it: only the same delete again goes on.
@@ -332,6 +338,9 @@ fn cut_off(case: &QuarantineCaseRow, attempt: &AttemptRow) -> bool {
 #[must_use]
 pub fn already_resolved(case: &QuarantineCaseRow, attempt: &AttemptRow) -> Option<String> {
     let resolution = case.resolution?;
+    if given_up(case) {
+        return Some(format!("the case is closed: {GIVEN_UP_NOTE}"));
+    }
     let left = if cut_off(case, attempt) {
         CUT_OFF_NOTE
     } else if attempt.phase == QUARANTINED {
@@ -348,7 +357,9 @@ pub fn already_resolved(case: &QuarantineCaseRow, attempt: &AttemptRow) -> Optio
 /// A case and its attempt, as `quarantine list` and `quarantine inspect` answer them.
 #[must_use]
 pub fn case_of(case: &QuarantineCaseRow, attempt: &AttemptRow) -> QuarantinedVm {
-    let note = if let Some(found) = &attempt.desync {
+    let note = if given_up(case) {
+        Some(GIVEN_UP_NOTE.to_owned())
+    } else if let Some(found) = &attempt.desync {
         Some(format!("{}; {GONE_NOTE}", desync_note(&code(found))))
     } else if case.open && attempt.phase != QUARANTINED {
         Some(GONE_NOTE.to_owned())
@@ -382,6 +393,10 @@ pub fn case_of(case: &QuarantineCaseRow, attempt: &AttemptRow) -> QuarantinedVm 
         note,
     }
 }
+
+/// A case resolved with its folder.
+const GIVEN_UP_NOTE: &str = "resolved by mayfly, with its folder, which was given up: nothing is left to resolve, and mayfly \
+     never acts on its VM; if the folder turns up, stop and delete the VM with `tart`";
 
 /// An open case whose VM an observation already took out of quarantine.
 const GONE_NOTE: &str = "the VM is no longer in quarantine: `mayfly quarantine resolve <attempt> \

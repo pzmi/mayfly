@@ -5574,8 +5574,8 @@ Eight commits, each safe alone:
    The attempt pass does not run again: the first listing with the images completes recovery with
    that pass's counts (`Startup::complete_placements`). `status` says `run.cleanup`. An
    incomplete inventory of the VMs stays fully closed. The quarantine and attention consumers
-   still start with recovery. For commit 6: while cleaning up, no observation may read an absence
-   under a pending abandonment, which only the completion records (the model's `observe`).
+   still start with recovery. Abandonments are recorded before the inventory is read for absences
+   (item 8), so no observation of the cleanup reads a given-up VM as vanished.
 5. Adapter: a composite over one `TartProvider` and guest transport per home (clones to the
    current home; an operation acts only where exactly one home lists the name, every home
    readable), an ordered list of shim directories, a base registry per home (restored on a move
@@ -5756,66 +5756,128 @@ Eight commits, each safe alone:
    scenarios.
    **The message about a name in two homes (commit 3)** names both folders and, where they have
    one id, says so, with the way out once commit 8 has built it.
-8. Abandonment: `install --replace --leave-vms` marks the old home (and refuses when the old
-   home's id and file identity are those of the new one: a renamed folder is not abandoned;
-   today's `uninstall --leave-vms` abandons nothing, it only skips the question); the next recovery records each
-   attempt whose VM no remaining home lists with a new `Abandon` command
-   (`AttemptLost{HomeAbandoned}`), **before** the inventory is recorded, else it reads as
-   `VmVanished`. Until this lands, a home gone for good keeps admission closed, which is safe.
-   - **`--leave-vms` is for a folder that is gone for good.** `install --replace --leave-vms`
-     refuses while the folder at the old path reads and holds the old home's id, and names the
-     normal way (the edit, then a restart): used there it would forget running VMs.
-     A folder with no id file is wiped only if Tart also lists no VM there that the journal knows
-     (an id file deleted by hand, a folder restored without it): with such VMs it refuses too and
-     names them, and a listing that fails proves neither, so it refuses with that reason. A test
-     for each of the three: the id there, the id gone with VMs listed, the listing failing.
-   - **A former folder wiped and made again empty** is refused (`FormerFolderLost`, another folder
-     at its path) with no way out named. Close it here: the refusal names this command, with a
-     test.
-   - **With no history too** (the orchestrator's, 2026-12-25): the command gives up an old folder
-     the history does not list, naming it by the id in the base registry. Until this commit is
-     there, no refusal or message names it.
-   - **A folder wiped at the same path** (the orchestrator's, 2026-12-25) is accepted by the
-     command, with a test.
-   - **A copied folder has the id of its original** (the orchestrator's, 2026-12-25). Recording
-     the original as given up by id would also give up the copy, and refusing it would strand
-     someone who moved the folder by copying and then wiped the old disk. So `install --replace
-     --leave-vms` first gives the remaining copy a new id of its own, carrying its floor, history
-     and base record over durably, and only then records the old one as given up; a crash in
-     between leaves one of the two safe states. Model first, like the switch of the base record.
-   - **First step, model first:** make `Lost` by abandonment legal where the models and their
-     drivers say `Lost` means the VM is gone: `formal/lifecycle.qnt`'s
-     `(LOST and instance != NONE) implies vanished` and `formal/quarantine.qnt`'s
-     `releasedOnlyWhenAbsent` and `goneOnlyWhenAbsent`, with the conformance drivers of both
-     (`lifecycle`, `quarantine`; `breaker` is the third driven model). Never drop an invariant:
-     state the abandoned case in it.
-   - **A VM given up is never deleted**, also when its disk comes back or `tart_home` is set back.
-     The history keeps the abandoned home's id and when. **The guard, built in this commit:** the
-     data plane (commit 5's composite) never acts on a VM it finds in a home whose id is recorded
-     abandoned, for an attempt older than the abandonment; tested on `mayfly-fake-tart` with the
-     abandoned folder configured again, a delete issued anew and a duplicate frame included.
-   - For an attempt reserved before the abandonment: a settled one's leaked VM is reported; after
-     a rolled-back journal (`EpochBelowFloor` among the recorded reasons, not only the first) a
-     safe-mode plan proposes quarantine for a live one's listed VM, and otherwise adopts, since
-     `Lost` is final and only a restore makes a given-up attempt look live; a delete removes only
-     the listing home's copy.
-   - **The limit:** a copy moved by hand into a listed home has the name and MAC of a VM mayfly
-     still manages and cannot be told apart. It is spared only while it stays in the abandoned
-     home.
-   - **First step, with the models above:** a live record whose VM is found only in an abandoned
-     home is given up, not adopted, so its slot does not stay taken (an abandonment followed by
-     the folder configured again before the abandonment was recorded). The data plane reports
-     which VMs are in an abandoned home.
-   - The rollback is read from `SafeMode.needs_plan` (true today only for `EpochBelowFloor`), or
-     from a flag of its own should another reason come to need a plan: `SafeMode.reason` keeps
-     only the latest reason.
-   - Several old homes at once are abandoned one by one or together: tested here.
-   - That the abandonment was recorded is the journal's fact (an event), so a restore to before it
-     records it again; the safe-mode plan proposes `abandon`, never `lost`.
-   - Accepted: a crash between the history's mark and the journal's records can give up a clone the
-     next run makes before it records the abandonment; it is reported, not deleted.
-   - Amendments in the same commit: dm I10 (the exception), I17, I25, I28, the "Lost" glossary
-     entry, a proposed I34 (a VM given up is never deleted), ADRs 0025 and 0087.
+8. Abandonment: `mayfly service install --replace --leave-vms` gives up a former Tart folder gone
+   for good. The design is the orchestrator's, with an advisor (2026-12-25), inside the owner's
+   decision (ADR 0095 decision 10); every rule below is their choice, not the owner's.
+   - **The evidence is a list of names, frozen by the command.** The mark in `places.json` carries,
+     on the same entry and in one replace, when the folder was given up and `given_up: [{name,
+     instance?}]`: every clone name in that folder's base record, less a name a remaining folder
+     **holds on disk** (a plain read of its `vms`). A record elsewhere that names it too is no
+     reason to drop it: a name stays in a record after a retry elsewhere. A second run takes the
+     union and the later time. No daemon run adds to the list, so a clone made later is never in
+     it. The preview and the final text print the frozen list.
+   - **No record drops a name while its VM may be there** (the model's review): the names of a
+     forgotten base (`evict`, `forget_base`, a restore of the record) stay until a complete listing
+     of that home lacks them, and a complete listing notes the names it shows (written only on a
+     change), so a VM moved by hand between managed folders is named too. Both are code of this
+     commit (`images.rs`, `bases.rs`). A VM moved by hand that no listing showed, and one whose
+     base record was deleted by hand, are in no record and read as absent; so does the VM of a clone
+     that outlived a killed `mayflyd`, when its base was evicted before a listing showed it and the
+     folder is lost before the next one. That lasts until CP-26, which locks the base for the per-VM
+     clone and has to add the test that a clone left running keeps its base from eviction; after it,
+     the limit remains for a former folder (a lock counts only for the folder in use) and for a
+     process an older build started. The runbook says so, and
+     names the limit of a leftover copy (a copy of a managed VM cannot be told from it).
+   - **Recovery** (trusted, complete inventory) saves `Abandon` (event `attempt_abandoned`,
+     `Actor::Startup` only) for each live attempt, quarantined ones included, whose VM name is in
+     the list and is shown by no listed folder, **before** the inventory is recorded, whatever
+     instance id the list holds: never absence. The command id comes from the attempt and the
+     folder id, so a repeat meets its receipt. There is no journal flag "an abandonment is
+     pending" and no "abandonment recorded" fact: the list and one event per attempt are enough,
+     and the rule runs at every start.
+   - **A given-up name shown all the same** (moved or copied by hand into another folder; agreed
+     by the orchestrator, 2026-12-25): the recovery reads the list here too. A live record's is
+     **always** quarantined, rolled-back journal or not, and so is one whose instance id
+     disagrees; a settled record's is reported, never deleted as leaked.
+   - **An attempt ended by an abandonment keeps that in its own state** (from
+     `attempt_abandoned`) and its VM is always reported, never deleted as leaked: the list is lost
+     with the places history (`loseHistory` in the model), the journal is not.
+   - **A quarantined attempt's case is closed** (the orchestrator's choice, in ADR 0025's proposed
+     amendment): the quarantine policy resolves an open case on `attempt_abandoned` as
+     `Disposition::GivenUp`, once however often the event is delivered, and never as
+     `released_observed_absent`. It claims nothing about the VM. `status`, `quarantine list` and
+     `doctor` show it as given up with its folder, neither open nor released; a later `resolve
+     --release` or delete request is refused with that reason; the metric counts it apart. A
+     quarantine after the abandonment cannot happen (the attempt is `Lost`), pinned by a test.
+     `quarantine.qnt`: an invariant that a given-up case never reads as released or deleted, with
+     the mutant that releases it. The ADR says what an older build does with the unknown word: it
+     is already in safe mode from `attempt_abandoned`.
+   - A session is a run (`daemon.rs`, "A session that ends is a run that ends"), so there is no
+     list to compare between sessions: a data plane that restarts with a longer list is read by the
+     new run's recovery, pinned by a daemon test.
+   - **The command reads no journal and runs no `tart`.** Plain `install --replace` is the
+     preview: for each former folder that cannot be managed it names the path, the id, why, to
+     mount its volume or move it back (under `/Volumes/<X>` with `/Volumes/<X>` missing, that the
+     volume is not mounted: a hint, never a decision), and, if it is gone for good, the
+     `--leave-vms` command with the VM names on record there: each is recorded lost, never deleted,
+     one that still runs keeps running, uses memory mayfly no longer counts and is the operator's
+     to delete with `tart`, and this cannot be undone. **No text of the command, `doctor` or the
+     runbook tells the operator to create a folder** (pinned by a test).
+   - **More than one former folder cannot be managed** (the orchestrator's addition): a bare
+     `--leave-vms` refuses, lists each with its reason (not mounted, missing, ...), and asks for
+     `--leave-vms=<path or id>`, repeatable, so that a folder that is only unmounted is never given
+     up by accident; a name that is no such folder is refused. With one folder the flag works
+     alone.
+   - `--leave-vms` checks again after the old job is unloaded and before the mark. It refuses,
+     writing nothing: `FolderStillThere` (a folder with the id reads, at any path on record or as
+     the new `tart_home`); `FolderHoldsItsVms` (the path has no id file or another id and its `vms`
+     holds a recorded name); `FolderUnread`; `BaseRecordUnread`; `SameIdInAFormerFolder` (another
+     former folder reads with that id); `UnnamedRecord` (the record in use names no folder and
+     holds clones). Accepted: the path is missing, or holds none of the recorded names (wiped, or
+     an empty mount point); that it is gone is the operator's word. The folders are those of the
+     install record, the history and, with no history, the base records set aside under an id no
+     entry lists. It prints each folder given up and its names. With nothing to give up the flag
+     changes nothing and says so. For a `state_dir` change `--leave-vms` keeps today's meaning
+     (no mark, no journal written); `uninstall --leave-vms` is unchanged and removes no entry.
+   - **A copied folder as the new `tart_home` is accepted, with no new id:** its VMs are on disk in
+     a remaining folder, so they are not in the list and stay managed. Folders are given up, lifted
+     and listed by path and id, so the lost original can be given up beside its copy. The model has
+     one former folder and does not cover two with one id: the service tests do (formal-models.md).
+   - **The limit of a forgotten folder:** a VM moved by hand into a folder that is then forgotten
+     (the history lost, no base record naming it) is recorded as gone and stays on disk.
+   - **The data plane** reads the given-up folders and names at start. A given-up folder at a
+     former path gets no provider and no `tart` call, one `read_dir` of its `vms` and one read of
+     its id file per listing. One
+     configured again as `tart_home` is used and its record restored, its listing leaving the
+     given-up names out. No stop, delete, start, verification, launch, status, diagnostics or
+     re-observation acts on a given-up name in a given-up folder. `Inventory` gains an optional
+     `left: [{name, home, seen}]`, omitted when empty, at protocol 1.8 (shared with CP-35's
+     `not_begun`, landed together); a session below it with a non-empty list gets
+     `InventoryIncomplete`. A given-up VM seen in the folder in use counts as foreign in the host
+     probe; settling and the drained mark skip a given-up id; `doctor` says when it was given up
+     (`ok`, a warning only while given-up VMs are seen),
+     that mayfly does not look into it, which VMs it holds, and how to delete them or use the
+     folder again (set `tart_home` to it). Nothing is taken up again when it comes back.
+   - **Compatibility:** an older build over a journal with `attempt_abandoned` enters safe mode for
+     the whole host, names the kind and deletes nothing. No release has shipped, so one landing.
+     `places.json`'s `abandoned` and `given_up` are optional and kept by an older build.
+   - **Models first:** `recovery.qnt` (the frozen list, the invariants `noRecordReadsAGivenUpVmAbsent`, `givenUpOnlyByEvidence`,
+     `abandonedIsLostNeverDeleted`, `givenUpIsFrozen`, `givenUpNeverDeleted`,
+     `noAbsenceBelowTheList`, each with its mutant), `lifecycle.qnt` with its driver (after CP-17
+     is on main), `quarantine.qnt`, and one scenario in `image_homes.qnt` (a given-up folder's
+     record is never settled and is restored on a move back). Never drop an invariant.
+   - **Amendments**, all proposed for the owner: ADR 0095 decision 10, ADRs 0025, 0026, 0087; dm
+     I10 (the exception), I17, I25, I28, a proposed I34 (a VM given up is never deleted), the
+     "Lost" entry.
+   - **Pinned too:** a name in both records with the VM in either folder; folder A given up and C
+     later.
+   - **Accept:** six sequences. (1) A crash between two `Abandon`s: the next start records the
+     rest and the inventory is complete. (2) The folder returns: before the command it reads and
+     nothing is given up, and the command refuses `FolderStillThere`; after it, it is not looked
+     into and `doctor` names it. (3) Two folders lost: both given up, one start records both; only
+     one given up, the other is unread, nothing is recorded and admission stays closed. (4) The
+     command twice: lists unioned, no new event. (5) A job running in the given-up folder: its
+     attempt is `Lost`, the slot free, no directive names the VM, the reaper removes the runner
+     later, the VM stays until the operator deletes it. (6) A rolled-back journal: safe mode, and
+     the plan proposes `abandon` for the listed names no folder shows. And one row per crash
+     point:
+
+     | Crash after | Next start |
+     |:--|:--|
+     | the command's checks | as before the command: nothing was written |
+     | the mark and list, job not loaded | recovery records every `Abandon` |
+     | some `Abandon`s | the `Lost` ones are skipped, the rest recorded; no inventory was recorded |
+     | all of them, or `CompleteRecovery` | no live attempt is in the list; recovery goes on |
 
 Intake findings (read at 95fc8fb, for the commit named):
 - **(8) A lost attempt's registration** is removed by the reaper: a journaled runner id whose
@@ -5833,7 +5895,7 @@ Intake findings (read at 95fc8fb, for the commit named):
   this on 2026-12-24 as a small exception to the rule that nobody declares an outcome (the
   explicit command: the VMs are recorded lost, never deleted, and memory may be over-committed if
   any still run). State it where I10 is: "no longer managed" claims nothing about the VM. In safe
-  mode a recovery plan must propose `abandon` too, not `lost`.
+  mode a recovery plan must propose `abandon` too, not `lost` (item 8).
 
 (owner, on the Mac; with HW-01) still to confirm, none of it checkable here: `tart` calls against
 two homes, `tart stop` and `tart exec` on a VM whose shim runs with the old `TART_HOME` included;

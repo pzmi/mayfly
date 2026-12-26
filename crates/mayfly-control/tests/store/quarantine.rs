@@ -365,6 +365,44 @@ fn should_open_nothing_again_when_the_quarantine_is_redelivered_after_a_resoluti
 }
 
 #[test]
+fn should_resolve_the_case_as_given_up_when_its_attempt_is_abandoned() {
+    // given: an open case whose attempt was given up with its folder
+    let mut kit = held();
+    kit.abandon(1);
+
+    // when: the operator asks before the policy has seen it, then the policy does, twice
+    let asked = ask(&kit, 1, Resolution::Release);
+    let delivered = [kit.deliver(1), kit.deliver(1)];
+    let again = ask(&kit, 1, Resolution::Keep);
+
+    // then: given up once, never released as observed absent
+    assert_eq!(asked, Err(CommandError::Refused("given_up_with_folder")));
+    assert!(delivered.iter().all(Result::is_ok), "{delivered:?}");
+    assert_eq!(kit.case(1).phase, CasePhase::Resolved(Disposition::GivenUp));
+    assert_eq!(again, Err(CommandError::Refused("given_up_with_folder")));
+}
+
+#[test]
+fn should_give_the_case_up_in_a_later_run_when_the_first_delivery_was_lost() {
+    // given: the run that abandoned the attempt ended before its policy delivered that
+    let mut kit = held();
+    kit.abandon(1);
+
+    // when: the next run delivers the stream
+    let policy: Policy<'_> = QuarantinePolicy::new(kit.store(), Epoch::new(2));
+    let delivered: Vec<_> = kit
+        .world
+        .stream(&attempt_stream(1))
+        .iter()
+        .map(|event| kit.world.deliver(&policy, event))
+        .collect();
+
+    // then: nothing is left waiting for an operator
+    assert!(delivered.iter().all(Result::is_ok), "{delivered:?}");
+    assert_eq!(kit.case(1).phase, CasePhase::Resolved(Disposition::GivenUp));
+}
+
+#[test]
 fn should_open_no_case_when_an_observation_ended_the_quarantine_first() {
     // given
     let mut kit = HeldAttempts::new();

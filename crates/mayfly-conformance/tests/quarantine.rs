@@ -129,6 +129,7 @@ fn should_replay_every_committed_quarantine_trace_when_the_policies_conform() {
         "unknownUntilObserved",
         "releasedOnProof",
         "deletedByTheOperator",
+        "givenUp",
     ] {
         // given: a committed script
 

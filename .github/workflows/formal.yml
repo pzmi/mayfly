@@ -37,10 +37,14 @@ jobs:
   # 240 minutes would leave step little room on a runner of unknown speed: 330 there, until a
   # weekly run measures it. Breaker's step took 7585 s and its exitStep 8389 s (one at a time, in
   # the loaded sandbox), so 300 minutes: twice the longer one and its setup.
+  # A row with `apart` runs the invariants of the model that are verified apart from the rest
+  # (APART in formal_verify.rs), under every relation, to their own depth.
+  # Lifecycle's relations at depth 8, beside other work: step 6116 s, giveUpStep 6488 s,
+  # activationStep 2756 s, serveStep 1700 s, so each has a job of about twice its own.
   # An xtask test keeps each relation in exactly one row:
   # should_verify_every_relation_in_one_job_when_the_formal_workflow_is_read (formal_verify.rs).
   verify:
-    name: Formal verification (${{ matrix.model }}${{ matrix.step && format(' {0}', matrix.step) }})
+    name: Formal verification (${{ matrix.model }}${{ matrix.step && format(' {0}', matrix.step) }}${{ matrix.apart && ' apart' || '' }})
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
@@ -50,7 +54,17 @@ jobs:
           - model: smoke
             timeout: 20
           - model: lifecycle
+            step: step
+            timeout: 240
+          - model: lifecycle
+            step: serveStep
+            timeout: 90
+          - model: lifecycle
+            step: activationStep
             timeout: 120
+          - model: lifecycle
+            step: giveUpStep
+            timeout: 240
           - model: link
             timeout: 45
           - model: scheduling
@@ -64,6 +78,18 @@ jobs:
           - model: recovery
             step: repairStep
             timeout: 240
+          - model: recovery
+            step: step
+            apart: true
+            timeout: 330
+          - model: recovery
+            step: restartStep
+            apart: true
+            timeout: 330
+          - model: recovery
+            step: repairStep
+            apart: true
+            timeout: 330
           - model: registration
             timeout: 120
           - model: scaleset
@@ -124,7 +150,7 @@ jobs:
       # simulation is printed; QUINT_SEED=<seed> cargo xtask formal-verify --model <model>
       # repeats it. A missing JVM or Apalache fails here with what to install, never a skip.
       - name: Verify
-        run: cargo xtask formal-verify --model ${{ matrix.model }} ${{ matrix.step && format('--step {0}', matrix.step) }}
+        run: cargo xtask formal-verify --model ${{ matrix.model }} ${{ matrix.step && format('--step {0}', matrix.step) }} ${{ matrix.apart && '--apart' || '' }}
 
       # The log of every run, Apalache's run directories with a counterexample as ITF and TLA+
       # when it found one, and the ITF trace of a failing simulation.
@@ -132,7 +158,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: formal-verify-${{ matrix.model }}${{ matrix.step && format('-{0}', matrix.step) }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: formal-verify-${{ matrix.model }}${{ matrix.step && format('-{0}', matrix.step) }}${{ matrix.apart && '-apart' || '' }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: target/formal-verify/
           if-no-files-found: warn
           retention-days: 30

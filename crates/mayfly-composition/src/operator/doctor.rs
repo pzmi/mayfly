@@ -358,7 +358,7 @@ fn service_hint(
 }
 
 /// `tart_folders`: what is wrong with the Tart folders, a `fail` when it keeps jobs from
-/// starting; no row when nothing is. Pinned by
+/// starting, `ok` when all that is said is a note; no row when there is nothing to say. Pinned by
 /// `tests::should_fail_the_folder_check_only_when_a_problem_keeps_jobs_from_starting`.
 fn tart_folders_check(problems: &[TartFolderProblem]) -> Option<Check> {
     if problems.is_empty() {
@@ -366,6 +366,8 @@ fn tart_folders_check(problems: &[TartFolderProblem]) -> Option<Check> {
     }
     let verdict = if problems.iter().any(|problem| problem.blocks) {
         Verdict::Fail
+    } else if problems.iter().all(|problem| problem.note) {
+        Verdict::Ok
     } else {
         Verdict::Warn
     };
@@ -390,7 +392,8 @@ fn listing_check(hosts: &[HostStatus]) -> Check {
             (
                 "VM",
                 "that `tart list` answers for mayflyd's user with [provider] tart_home as TART_HOME, \
-                 that `vms` in that folder, if there, is a folder that reads",
+                 that `vms` in that folder, if there, is a folder that reads, that \
+                 <state_dir>/images/bases*.json read and can be written (the disk is not full)",
             )
         } else {
             (
@@ -1220,7 +1223,12 @@ mod tests {
         let problem = |blocks| TartFolderProblem {
             folders: vec!["/a".to_owned()],
             blocks,
+            note: false,
             message: "about /a".to_owned(),
+        };
+        let note = TartFolderProblem {
+            note: true,
+            ..problem(false)
         };
 
         // when
@@ -1228,10 +1236,14 @@ mod tests {
             vec![],
             vec![problem(false)],
             vec![problem(false), problem(true)],
+            vec![note.clone()],
+            vec![note, problem(false)],
         ]
         .map(|problems| tart_folders_check(&problems).map(|found| found.verdict));
 
         // then
-        assert_eq!(found, [None, Some(Verdict::Warn), Some(Verdict::Fail)]);
+        let said = [Verdict::Warn, Verdict::Fail, Verdict::Ok, Verdict::Warn].map(Some);
+        assert_eq!(found[0], None);
+        assert_eq!(found[1..], said);
     }
 }

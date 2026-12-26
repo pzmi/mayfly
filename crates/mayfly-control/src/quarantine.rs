@@ -31,8 +31,8 @@
 use std::collections::BTreeMap;
 
 use mayfly_control_domain::attempt::{
-    Attempt, AttemptCommand, AttemptQuarantined, AttemptState, GuestOs, Phase, QuarantineReason,
-    VmCondition, says_stopped,
+    Attempt, AttemptAbandoned, AttemptCommand, AttemptQuarantined, AttemptState, GuestOs, Phase,
+    QuarantineReason, VmCondition, says_stopped,
 };
 use mayfly_control_domain::host::{Host, HostCommand};
 use mayfly_control_domain::operations::quarantine::{
@@ -83,6 +83,31 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> QuarantinePolicy<'s, J,
         Self { store, run_epoch }
     }
 
+    /// Resolves the open case of an abandoned attempt as given up, once. Pinned by
+    /// `tests/store/quarantine.rs::should_resolve_the_case_as_given_up_when_its_attempt_is_abandoned`.
+    async fn give_up(&self, instance: &str, event_id: u128) -> Result<(), ConsumerError> {
+        let case = self
+            .store
+            .load::<QuarantineCase>(instance)
+            .await
+            .map_err(|_| ConsumerError::new("case_unreadable"))?;
+        if !matches!(case.phase, CasePhase::Open | CasePhase::Inspected) {
+            return Ok(());
+        }
+        if case.epoch > self.run_epoch {
+            return Err(ConsumerError::new("stale_run"));
+        }
+        self.issue::<QuarantineCase>(
+            instance,
+            derive(ID_DOMAIN, &[b"given_up", &event_id.to_be_bytes()]),
+            QuarantineCaseCommand::ResolveCase {
+                disposition: Disposition::GivenUp,
+                absence: None,
+            },
+        )
+        .await
+    }
+
     /// Issues `body`; a refusal is the aggregate's answer and handled. The caller read the
     /// stream's epoch first: a stale refusal saved here would answer the newer run too.
     async fn issue<A: Aggregate>(
@@ -125,6 +150,9 @@ impl<J: Journal, C: Clock, R: Rng, N: StoreNotifier> Consumer for QuarantinePoli
         };
         let kind = event.kind.event_type.as_str();
         let quarantined = kind == AttemptQuarantined::EVENT_TYPE;
+        if kind == AttemptAbandoned::EVENT_TYPE {
+            return self.give_up(instance, event.event_id.as_u128()).await;
+        }
         if !quarantined && !says_stopped(kind) {
             return Ok(());
         }
@@ -413,6 +441,11 @@ where
         Ok((case, store.load::<Attempt>(&instance).await?))
     };
     let (mut case, state) = load().await.map_err(CommandError::Save)?;
+    // no resolution is an operator's to make of a case whose folder they gave up, also before
+    // the policy has recorded that: its VM is in no listing, and may be there all the same
+    if state.abandoned {
+        return Err(CommandError::Refused("given_up_with_folder"));
+    }
     let held = matches!(state.phase, Phase::Quarantined { .. });
     if resolution == Resolution::Delete {
         retirable(&case, &state, store.clock().now(), actor, run_epoch)?;

@@ -64,7 +64,8 @@ fn should_say_listed_or_absent_when_the_inventory_is_complete() {
         complete.observation(),
         ObservationKind::Inventory {
             vms,
-            image_store: None
+            image_store: None,
+            left: Vec::new(),
         }
     );
 }

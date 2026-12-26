@@ -414,6 +414,9 @@ pub struct TartFolderProblem {
     pub folders: Vec<String>,
     /// No new job starts while it lasts.
     pub blocks: bool,
+    /// Nothing is to do about it: it is only said.
+    #[serde(default)]
+    pub note: bool,
     /// What is wrong, what it holds back and what ends it, for an operator.
     pub message: String,
 }

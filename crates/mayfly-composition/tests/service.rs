@@ -9,8 +9,8 @@ use mayfly_composition::service::launchctl::{Launchctl, LaunchctlError, Launchd}
 use mayfly_composition::service::places;
 use mayfly_composition::service::plist::{EXIT_TIMEOUT, LABEL, Plist};
 use mayfly_composition::service::{
-    self, Done, Installed, NextStart, Request, ServiceError, State, Told, Uninstalled, log_path,
-    plist_path, record_path,
+    self, Done, Installed, NextStart, Request, ServiceError, State, Told, Uninstalled,
+    abandonment::Refusal, log_path, plist_path, record_path,
 };
 use mayfly_composition::state_dir::StateDirLock;
 
@@ -24,6 +24,17 @@ fn set_mode(path: &Path, mode: u32) {
         path,
         std::fs::Permissions::from_mode(mode),
     ));
+}
+
+/// The Tart folder `folder` with the VMs `vms`, made if need be: private whatever the umask,
+/// since a `vms` the group can write in is refused.
+fn private_tart_folder(folder: &Path, vms: &[&str]) {
+    ok(std::fs::create_dir_all(folder.join("vms")));
+    set_mode(folder, 0o700);
+    set_mode(&folder.join("vms"), 0o700);
+    for vm in vms {
+        ok(std::fs::create_dir_all(folder.join("vms").join(vm)));
+    }
 }
 
 fn mode(path: &Path) -> u32 {
@@ -212,6 +223,7 @@ max_running = 2
             replace: false,
             start_looks: 3,
             leave_vms: false,
+            leave: Vec::new(),
         };
         Self {
             dir,
@@ -590,10 +602,7 @@ fn should_leave_the_daemon_running_when_the_new_tart_home_has_no_floor() {
 fn installed_and_used(world: &mut World, launchd: &mut Fake) -> PathBuf {
     ok(world.install(launchd));
     let old = world.state().join("tart");
-    ok(std::fs::create_dir_all(old.join("vms").join("mfb-1")));
-    // whatever the umask: a group-writable `vms` is refused
-    set_mode(&old.join("vms"), 0o700);
-    set_mode(&old, 0o700);
+    private_tart_folder(&old, &["mfb-1"]);
     write(
         &old.join("mayfly-epoch-floor.json"),
         r#"{"v":1,"epoch":1}"#,
@@ -2397,7 +2406,7 @@ fn should_refuse_the_replacement_when_another_folder_took_the_former_ones_path()
 
     // then
     assert!(
-        matches!(refused, Err(ServiceError::FormerFolderLost { .. })),
+        matches!(refused, Err(ServiceError::FoldersLost { .. })),
         "{refused:?}"
     );
     assert_eq!(launchd.calls, ["bootstrap"]);
@@ -2998,4 +3007,859 @@ fn should_keep_the_daemons_history_when_the_service_is_uninstalled() {
     // then
     assert_eq!(ok(removed), Uninstalled::Removed { left: None });
     assert!(history.exists());
+}
+
+/// A base record of the folder with `id` naming `clones`.
+fn record_clones(world: &World, id: &str, clones: &[&str]) {
+    record_a_base(world, "ready");
+    let record = world.state().join("images").join("bases.json");
+    let registry = ok(std::fs::read_to_string(&record));
+    let clones: Vec<String> = clones
+        .iter()
+        .map(|name| format!(r#""{name}":null"#))
+        .collect();
+    let registry = registry
+        .replacen(r#"{"v":1,"#, &format!(r#"{{"v":1,"home":"{id}","#), 1)
+        .replace(
+            r#""clones":{}"#,
+            &format!(r#""clones":{{{}}}"#, clones.join(",")),
+        );
+    write(&record, &registry, 0o600);
+}
+
+/// Installed and used, then `tart_home` moved and the former folder removed, its record naming
+/// two VMs. Gives the former folder and its id.
+fn lost_after_a_move(world: &mut World, launchd: &mut Fake) -> (PathBuf, String) {
+    let (old, _new) = used_then_moved(world, launchd);
+    let id = ok(std::fs::read_to_string(old.join("mayfly-home-id")))
+        .trim_end()
+        .to_owned();
+    record_clones(world, &id, &["mf-a", "mf-b"]);
+    ok(std::fs::remove_dir_all(&old));
+    (old, id)
+}
+
+/// The names the history gives up for the folder with `id`.
+fn given_up(world: &World, id: &str) -> Vec<String> {
+    ok(places::read(&world.request.home, world.request.uid))
+        .into_iter()
+        .flat_map(|history| history.places)
+        .filter(|used| {
+            used.abandoned.is_some() && used.home.as_ref().is_some_and(|home| home.id == id)
+        })
+        .flat_map(|used| used.given_up)
+        .map(|vm| vm.name)
+        .collect()
+}
+
+#[test]
+fn should_name_the_vms_and_the_way_out_when_a_former_folder_is_gone() {
+    // given
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let (old, id) = lost_after_a_move(&mut world, &mut launchd);
+    let history = places::history_path(&world.request.home);
+    let before = std::fs::read(&history).ok();
+
+    // when
+    let refused = world.install(&mut launchd);
+
+    // then: nothing written, and no text says to make a folder
+    let said = refused.expect_err("refused").to_string();
+    for part in [
+        old.display().to_string().as_str(),
+        &id,
+        "mf-a, mf-b",
+        "--leave-vms",
+        "never as deleted",
+        "cannot be undone",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert!(
+        !said.contains("create") && !said.contains("mkdir"),
+        "{said}"
+    );
+    assert_eq!(std::fs::read(&history).ok(), before);
+    assert_eq!(launchd.calls, ["bootstrap"]);
+}
+
+#[test]
+fn should_give_the_folder_up_with_its_names_when_told_to_leave_the_vms() {
+    // given
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let (_old, id) = lost_after_a_move(&mut world, &mut launchd);
+    world.request.leave_vms = true;
+
+    // when
+    let done = ok(world.done(&mut launchd));
+
+    // then
+    assert_eq!(done.installed, Installed::Replaced);
+    assert_eq!(done.given_up.len(), 1);
+    assert_eq!(done.given_up[0].names(), ["mf-a", "mf-b"]);
+    assert_eq!(given_up(&world, &id), ["mf-a", "mf-b"]);
+}
+
+#[test]
+fn should_leave_out_a_name_when_a_remaining_folder_holds_it_on_disk() {
+    // given: `mf-a` copied by hand into the folder in use
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let (_old, id) = lost_after_a_move(&mut world, &mut launchd);
+    private_tart_folder(&world.dir.path().join("tart-new"), &["mf-a"]);
+    world.request.leave_vms = true;
+
+    // when
+    let done = ok(world.done(&mut launchd));
+
+    // then
+    assert_eq!(done.given_up[0].names(), ["mf-b"]);
+    assert_eq!(given_up(&world, &id), ["mf-b"]);
+}
+
+#[test]
+fn should_give_nothing_up_when_the_folder_reads() {
+    // given: the former folder is there
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let (_old, _new) = used_then_moved(&mut world, &mut launchd);
+    (world.request.leave_vms, world.vms) = (true, Ok(1));
+
+    // when
+    let refused = world.install(&mut launchd);
+
+    // then
+    assert!(
+        matches!(&refused, Err(ServiceError::NotGivenUp { why, .. })
+            if matches!(**why, Refusal::FolderStillThere { .. })),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn should_give_nothing_up_when_the_folder_at_the_path_holds_its_vms() {
+    // given: another folder at the path, holding a recorded name
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let (old, id) = lost_after_a_move(&mut world, &mut launchd);
+    private_tart_folder(&old, &["mf-a"]);
+    set_mode(&old, 0o700);
+    world.request.leave_vms = true;
+
+    // when
+    let refused = world.install(&mut launchd);
+
+    // then
+    assert!(
+        matches!(&refused, Err(ServiceError::NotGivenUp { why, .. })
+            if matches!(**why, Refusal::FolderHoldsItsVms { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(given_up(&world, &id), Vec::<String>::new());
+}
+
+#[test]
+fn should_ask_for_each_folder_by_name_when_two_are_gone() {
+    // given: two former folders, both removed
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let (first, id) = lost_after_a_move(&mut world, &mut launchd);
+    let second = world.dir.path().join("second");
+    ok(std::fs::create_dir(&second));
+    set_mode(&second, 0o700);
+    write(&second.join("mayfly-home-id"), &"b".repeat(32), 0o600);
+    used(&world, &second);
+    ok(std::fs::remove_dir_all(&second));
+    world.request.leave_vms = true;
+
+    // when
+    let bare = world.install(&mut launchd);
+    world.request.leave = vec![first.display().to_string()];
+    let named = ok(world.done(&mut launchd));
+
+    // then
+    let said = bare.expect_err("refused").to_string();
+    assert!(
+        said.contains("--leave-vms=") && said.contains(&id),
+        "{said}"
+    );
+    assert_eq!(named.given_up.len(), 1);
+    assert_eq!(named.given_up[0].id, id);
+    assert_eq!(given_up(&world, &"b".repeat(32)), Vec::<String>::new());
+}
+
+#[test]
+fn should_give_nothing_up_when_a_daemon_started_between_the_unload_and_the_mark() {
+    // given: a mayflyd takes the state directory once the job is unloaded
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let (_old, id) = lost_after_a_move(&mut world, &mut launchd);
+    world.request.leave_vms = true;
+    let state = world.state();
+    let held = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let holder = held.clone();
+    launchd.on_bootout = Some(Box::new(move || {
+        *holder.borrow_mut() = StateDirLock::acquire(&state).ok();
+    }));
+
+    // when
+    let refused = world.install(&mut launchd);
+
+    // then: refused, nothing marked, the old job loaded again
+    let said = refused.expect_err("refused").to_string();
+    assert!(said.contains("nothing was given up"), "{said}");
+    assert!(held.borrow().is_some());
+    assert_eq!(given_up(&world, &id), Vec::<String>::new());
+    assert_eq!(launchd.calls, ["bootstrap", "bootout", "bootstrap"]);
+}
+
+/// A folder made where a lost one was looks like the lost one emptied: no text may ask for it.
+#[test]
+fn should_never_say_to_make_a_folder_when_the_runbook_and_messages_are_read() {
+    // given: the runbook and the sources that word the command's and doctor's messages
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let texts = [
+        "../../doc/runbook.md",
+        "src/service/mod.rs",
+        "src/service/abandonment.rs",
+        "src/tart_folders.rs",
+    ];
+
+    // when
+    let said: Vec<(&str, String)> = texts
+        .iter()
+        .map(|at| {
+            (
+                *at,
+                ok(std::fs::read_to_string(root.join(at))).to_lowercase(),
+            )
+        })
+        .collect();
+
+    // then
+    for (at, text) in said {
+        let told = [
+            "mkdir",
+            "create a folder",
+            "create the folder",
+            "make a folder",
+        ];
+        for told in told {
+            assert!(!text.contains(told), "{at}: {told}");
+        }
+    }
+}
+
+/// The folders the daemon of the world's state directory would look into or has left, with
+/// `tart_home` in use, as it reads them from the history of places.
+fn homes_read(world: &World, tart_home: &Path) -> places::Homes {
+    let history = ok(places::read(&world.request.home, world.request.uid)).expect("a history");
+    places::homes(&history, &world.state(), tart_home, HOST)
+}
+
+/// The former folders a run with `tart_home` in use would look into, and so keep jobs from
+/// starting while they are away.
+fn looked_into(world: &World, tart_home: &Path) -> Vec<PathBuf> {
+    let homes = homes_read(world, tart_home);
+    homes
+        .older
+        .into_iter()
+        .map(|(path, _)| path)
+        .chain(homes.unrecorded)
+        .collect()
+}
+
+/// A private folder under the world's directory holding the id `id`.
+fn folder_with_id(world: &World, name: &str, id: &str) -> PathBuf {
+    let folder = world.dir.path().join(name);
+    ok(std::fs::create_dir(&folder));
+    set_mode(&folder, 0o700);
+    write(&folder.join("mayfly-home-id"), &format!("{id}\n"), 0o600);
+    folder
+}
+
+fn id_in(folder: &Path) -> String {
+    ok(std::fs::read_to_string(folder.join("mayfly-home-id")))
+        .trim_end()
+        .to_owned()
+}
+
+/// The refusal of a command that gave nothing up.
+fn why_not(done: Result<Done, ServiceError>) -> Refusal {
+    match done {
+        Err(ServiceError::NotGivenUp { why, .. }) => *why,
+        other => panic!("not refused so: {other:?}"),
+    }
+}
+
+#[test]
+fn should_give_up_a_folder_only_a_record_names_when_the_history_is_lost() {
+    // given: two folders' records set aside, no history, and the install record on the new one
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let (old, new) = used_then_moved(&mut world, &mut launchd);
+    world.vms = Ok(0);
+    // the daemon ran in the new folder
+    write(
+        &new.join("mayfly-epoch-floor.json"),
+        r#"{"v":1,"epoch":1}"#,
+        0o600,
+    );
+    ok(world.install(&mut launchd));
+    let (one, two) = ("1".repeat(32), "2".repeat(32));
+    record_clones(&world, &one, &["mf-a"]);
+    let images = world.state().join("images");
+    let registry = ok(std::fs::read_to_string(images.join("bases.json")));
+    write(&images.join(format!("bases.{one}.json")), &registry, 0o600);
+    write(
+        &images.join(format!("bases.{two}.json")),
+        &registry.replace(&one, &two).replace("mf-a", "mf-b"),
+        0o600,
+    );
+    ok(std::fs::remove_file(images.join("bases.json")));
+    ok(std::fs::remove_file(places::history_path(
+        &world.request.home,
+    )));
+    ok(std::fs::remove_dir_all(&old));
+    world.request.leave_vms = true;
+    world.request.leave = vec![one.clone(), two.clone()];
+
+    // when
+    let done = ok(world.done(&mut launchd));
+    (world.request.leave_vms, world.request.leave) = (false, Vec::new());
+    world.ask_for_another_config();
+    let next = ok(world.done(&mut launchd));
+
+    // then: both given up with their own names, and nothing is left to say or look into
+    assert_eq!(done.given_up.len(), 2);
+    assert_eq!(given_up(&world, &one), ["mf-a"]);
+    assert_eq!(given_up(&world, &two), ["mf-b"]);
+    assert_eq!(next.unmanaged, []);
+    assert_eq!(looked_into(&world, &new), Vec::<PathBuf>::new());
+}
+
+/// A folder with VMs `mf-a` and `mf-b` on record whose disk dies, restored with the VMs
+/// `restored` at another path, which is configured; `ran` when a daemon ran there before the
+/// command. Gives the lost folder, the restored one and their id.
+fn restored_elsewhere(
+    world: &mut World,
+    launchd: &mut Fake,
+    restored: &[&str],
+    ran: bool,
+) -> (PathBuf, PathBuf, String) {
+    let old = installed_and_used(world, launchd);
+    let id = id_in(&old);
+    record_clones(world, &id, &["mf-a", "mf-b"]);
+    let copy = folder_with_id(world, "copy", &id);
+    write(
+        &copy.join("mayfly-epoch-floor.json"),
+        r#"{"v":1,"epoch":1}"#,
+        0o600,
+    );
+    private_tart_folder(&copy, restored);
+    ok(std::fs::remove_dir_all(&old));
+    configure_tart_home(world, &copy);
+    if ran {
+        used(world, &copy);
+    }
+    (old, copy, id)
+}
+
+#[test]
+fn should_give_the_old_path_up_when_a_copy_holding_some_vms_is_configured() {
+    for ran in [false, true] {
+        // given
+        let mut world = World::new();
+        let mut launchd = Fake::default();
+        let (old, copy, id) = restored_elsewhere(&mut world, &mut launchd, &["mf-a"], ran);
+        world.request.leave_vms = true;
+
+        // when
+        let done = ok(world.done(&mut launchd));
+        used(&world, &copy);
+
+        // then: only the VM the copy lacks, and the old path is looked into no more
+        assert_eq!(done.given_up.len(), 1, "ran: {ran}");
+        assert_eq!(done.given_up[0].path(), Some(old.as_path()));
+        assert_eq!(given_up(&world, &id), ["mf-b"], "ran: {ran}");
+        assert_eq!(
+            looked_into(&world, &copy),
+            Vec::<PathBuf>::new(),
+            "ran: {ran}"
+        );
+    }
+}
+
+#[test]
+fn should_give_the_old_path_up_when_a_copy_holding_all_vms_is_configured() {
+    for ran in [false, true] {
+        // given
+        let mut world = World::new();
+        let mut launchd = Fake::default();
+        let (old, copy, id) = restored_elsewhere(&mut world, &mut launchd, &["mf-a", "mf-b"], ran);
+        assert_eq!(looked_into(&world, &copy), std::slice::from_ref(&old));
+        world.request.leave_vms = true;
+
+        // when
+        let done = ok(world.done(&mut launchd));
+        used(&world, &copy);
+
+        // then: nothing to give up but the path itself
+        assert_eq!(done.given_up.len(), 1, "ran: {ran}");
+        assert_eq!(given_up(&world, &id), Vec::<String>::new(), "ran: {ran}");
+        assert_eq!(
+            looked_into(&world, &copy),
+            Vec::<PathBuf>::new(),
+            "ran: {ran}"
+        );
+    }
+}
+
+#[test]
+fn should_go_through_when_the_state_directory_goes_back_and_a_former_folder_reads() {
+    // given: a state directory that used two folders, both there, and the service since moved
+    // to another state directory, whose daemon does not answer
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let (_old, new) = used_then_moved(&mut world, &mut launchd);
+    world.vms = Ok(0);
+    ok(world.install(&mut launchd));
+    used(&world, &new);
+    let second = world.dir.path().join("state2");
+    ok(std::fs::create_dir(&second));
+    set_mode(&second, 0o700);
+    write(&second.join("host-id"), "h1\n", 0o600);
+    let line = |dir: &Path| format!("state_dir = \"{}\"", dir.display());
+    world.edit_config(&line(&world.state()), &line(&second));
+    world.request.leave_vms = true;
+    ok(world.install(&mut launchd));
+    world.edit_config(&line(&second), &line(&world.state()));
+    world.vms = Err("no daemon answers".to_owned());
+
+    // when
+    let back = world.install(&mut launchd);
+
+    // then
+    assert!(matches!(back, Ok(Installed::Replaced)), "{back:?}");
+}
+
+#[test]
+fn should_give_nothing_new_up_when_the_command_is_repeated_after_a_cut_install() {
+    // given: a lost folder, a healthy former one, and a command cut after the mark and before
+    // the plist was placed: the old plist and install record are back, the job unloaded
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let (old, id) = lost_after_a_move(&mut world, &mut launchd);
+    let healthy = folder_with_id(&world, "healthy", &"c".repeat(32));
+    used(&world, &healthy);
+    let record = world.request.home.join(RECORD);
+    let before = [record, world.plist()].map(|path| (ok(std::fs::read(&path)), path));
+    world.request.leave_vms = true;
+    ok(world.install(&mut launchd));
+    let marked = given_up(&world, &id);
+    let cut = |world: &World| {
+        for (bytes, path) in &before {
+            ok(std::fs::write(path, bytes));
+        }
+        let _ = world;
+        Fake::default()
+    };
+
+    // when: repeated bare, by id, by path, and without the flag
+    let repeats = [
+        (true, Vec::new()),
+        (true, vec![id.clone()]),
+        (true, vec![old.display().to_string()]),
+        (false, Vec::new()),
+    ];
+    for (leave_vms, leave) in repeats {
+        let mut launchd = cut(&world);
+        (world.request.leave_vms, world.request.leave) = (leave_vms, leave.clone());
+        let done = world.done(&mut launchd);
+
+        // then
+        assert!(done.is_ok(), "{leave_vms} {leave:?}: {done:?}");
+        assert_eq!(given_up(&world, &id), marked, "{leave_vms} {leave:?}");
+        let again = ok(done).given_up;
+        assert!(again.iter().all(|folder| folder.again), "{again:?}");
+        assert_eq!(again.len(), usize::from(!leave.is_empty()), "{leave:?}");
+    }
+    assert_eq!(marked, ["mf-a", "mf-b"]);
+}
+
+#[test]
+fn should_warn_and_go_through_when_an_upgrade_finds_a_former_folder_missing() {
+    // given: installed on the new folder, then the former one unmounted
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let (old, _new) = used_then_moved(&mut world, &mut launchd);
+    world.vms = Ok(0);
+    ok(world.install(&mut launchd));
+    ok(std::fs::remove_dir_all(&old));
+    world.ask_for_another_config();
+
+    // when
+    let done = ok(world.done(&mut launchd));
+
+    // then
+    assert_eq!(done.installed, Installed::Replaced);
+    assert_eq!(done.unmanaged.len(), 1);
+    assert_eq!(done.unmanaged[0].path(), Some(old.as_path()));
+}
+
+#[test]
+fn should_give_nothing_up_when_another_folder_is_lost_while_the_service_stops() {
+    // given: one folder lost and one there, which change places once the job is unloaded
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let (old, id) = lost_after_a_move(&mut world, &mut launchd);
+    let second = folder_with_id(&world, "second", &"d".repeat(32));
+    used(&world, &second);
+    let (back, gone, back_id) = (old.clone(), second.clone(), id.clone());
+    launchd.on_bootout = Some(Box::new(move || {
+        private_tart_folder(&back, &[]);
+        write(&back.join("mayfly-home-id"), &back_id, 0o600);
+        ok(std::fs::remove_dir_all(&gone));
+    }));
+    world.request.leave_vms = true;
+
+    // when
+    let refused = world.done(&mut launchd);
+
+    // then: refused after the unload, the old job loaded again
+    assert!(
+        matches!(&refused, Err(ServiceError::Unloaded { error, restored: true })
+            if matches!(&**error, ServiceError::NotGivenUp { why, .. } if **why == Refusal::Changed)),
+        "{refused:?}"
+    );
+    assert_eq!(given_up(&world, &id), Vec::<String>::new());
+    assert_eq!(given_up(&world, &"d".repeat(32)), Vec::<String>::new());
+}
+
+#[test]
+fn should_touch_nothing_when_the_history_of_places_does_not_read() {
+    // given
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let (_old, _id) = lost_after_a_move(&mut world, &mut launchd);
+    write(&places::history_path(&world.request.home), "{", 0o600);
+    world.request.leave_vms = true;
+
+    // when
+    let refused = world.install(&mut launchd);
+
+    // then
+    assert!(
+        matches!(refused, Err(ServiceError::HistoryUnread { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(launchd.calls, ["bootstrap"]);
+}
+
+#[test]
+fn should_give_nothing_up_when_the_new_folders_vms_cannot_be_listed() {
+    // given: what the folder in use holds is not known
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let (_old, id) = lost_after_a_move(&mut world, &mut launchd);
+    // its `vms` becomes a link to a disk that is not mounted once the job is unloaded, after
+    // the checks of the configuration
+    let vms = world.dir.path().join("tart-new").join("vms");
+    let nowhere = world.dir.path().join("nowhere");
+    launchd.on_bootout = Some(Box::new(move || {
+        ok(std::os::unix::fs::symlink(&nowhere, &vms));
+    }));
+    world.request.leave_vms = true;
+
+    // when
+    let refused = world.done(&mut launchd);
+
+    // then
+    assert!(
+        matches!(&refused, Err(ServiceError::Unloaded { error, .. })
+            if matches!(&**error, ServiceError::NotGivenUp { why, .. }
+                if matches!(**why, Refusal::FolderUnread { .. }))),
+        "{refused:?}"
+    );
+    assert_eq!(given_up(&world, &id), Vec::<String>::new());
+}
+
+#[test]
+fn should_give_nothing_up_when_what_is_lost_cannot_be_told() {
+    // the folder's path does not read; its record does not read; the record names no folder;
+    // the name given is none of them
+    type Case = (&'static str, fn(&mut World, &Path, &str));
+    let cases: [Case; 4] = [
+        ("unread", |_, old, _| write(old, "", 0o600)),
+        ("record", |world, _, _| {
+            write(&world.state().join("images").join("bases.json"), "{", 0o600);
+        }),
+        ("unnamed", |world, _, id| {
+            let record = world.state().join("images").join("bases.json");
+            let registry = ok(std::fs::read_to_string(&record));
+            write(
+                &record,
+                &registry.replace(&format!(r#""home":"{id}","#), ""),
+                0o600,
+            );
+        }),
+        ("no such", |world, _, _| {
+            world.request.leave = vec!["nothing".to_owned()];
+        }),
+    ];
+    for (name, spoil) in cases {
+        // given
+        let mut world = World::new();
+        let mut launchd = Fake::default();
+        let (old, id) = lost_after_a_move(&mut world, &mut launchd);
+        spoil(&mut world, &old, &id);
+        world.request.leave_vms = true;
+
+        // when
+        let done = world.done(&mut launchd);
+        assert!(done.is_err(), "{name}: {done:?}");
+        let why = why_not(done);
+
+        // then
+        let expected = match why {
+            Refusal::FolderUnread { .. } => "unread",
+            Refusal::BaseRecordUnread { .. } => "record",
+            Refusal::UnnamedRecord { .. } => "unnamed",
+            Refusal::NoSuchFolder { .. } => "no such",
+            _ => "another",
+        };
+        assert_eq!(expected, name, "{why:?}");
+        assert_eq!(given_up(&world, &id), Vec::<String>::new(), "{name}");
+    }
+}
+
+#[test]
+fn should_give_the_folder_up_again_when_it_was_set_back_and_is_gone_again() {
+    // given: given up, set back as `tart_home` and used, then left and gone once more
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let (old, id) = lost_after_a_move(&mut world, &mut launchd);
+    let new = world.dir.path().join("tart-new");
+    world.request.leave_vms = true;
+    ok(world.install(&mut launchd));
+    let back = folder_with_id(&world, "state/tart", &id);
+    assert_eq!(back, old);
+    used(&world, &back);
+    used(&world, &new);
+    ok(std::fs::remove_dir_all(&old));
+    world.ask_for_another_config();
+
+    // when
+    let done = ok(world.done(&mut launchd));
+
+    // then: its names stay, and it is looked into no more
+    assert_eq!(done.given_up.len(), 1);
+    assert_eq!(given_up(&world, &id), ["mf-a", "mf-b"]);
+    assert_eq!(looked_into(&world, &new), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn should_give_nothing_up_when_another_former_folder_has_the_lost_folders_id() {
+    // given: a copy made and used while the folder was still there, which is then gone
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let (old, _new) = used_then_moved(&mut world, &mut launchd);
+    let id = id_in(&old);
+    record_clones(&world, &id, &["mf-a"]);
+    let copy = folder_with_id(&world, "copy", &id);
+    used(&world, &copy);
+    ok(std::fs::remove_dir_all(&old));
+    world.request.leave_vms = true;
+
+    // when
+    let why = why_not(world.done(&mut launchd));
+
+    // then
+    assert_eq!(why, Refusal::SameIdInAFormerFolder { other: copy });
+    assert_eq!(given_up(&world, &id), Vec::<String>::new());
+}
+
+#[test]
+fn should_go_through_without_the_flag_when_the_given_up_folders_path_holds_a_file() {
+    // given: a command cut before the plist was placed, and a file where the folder was
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let (old, _id) = lost_after_a_move(&mut world, &mut launchd);
+    let record = world.request.home.join(RECORD);
+    let before = [record, world.plist()].map(|path| (ok(std::fs::read(&path)), path));
+    world.request.leave_vms = true;
+    ok(world.install(&mut launchd));
+    for (bytes, path) in &before {
+        ok(std::fs::write(path, bytes));
+    }
+    write(&old, "", 0o600);
+    world.request.leave_vms = false;
+
+    // when
+    let done = world.done(&mut Fake::default());
+
+    // then
+    assert!(done.is_ok(), "{done:?}");
+}
+
+fn write_over(path: &Path, text: &str) {
+    ok(std::fs::write(path, text));
+}
+
+// The config edits after a folder was given up, which `formal/recovery.qnt` does not have (it
+// has two folders, one state directory and no uninstall).
+
+/// A former folder lost and given up, and a run of the new folder since. Returns both and the
+/// lost one's id.
+fn given_up_after_a_move(world: &mut World, launchd: &mut Fake) -> (PathBuf, PathBuf, String) {
+    let (old, id) = lost_after_a_move(world, launchd);
+    let new = world.dir.path().join("tart-new");
+    world.request.leave_vms = true;
+    ok(world.install(launchd));
+    world.request.leave_vms = false;
+    used(world, &new);
+    (old, new, id)
+}
+
+#[test]
+fn should_leave_the_given_up_folder_alone_when_tart_home_moves_to_a_third_folder() {
+    // given
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let (_old, new, id) = given_up_after_a_move(&mut world, &mut launchd);
+    let third = folder_with_id(&world, "third", &"c".repeat(32));
+    configure_tart_home(&world, &third);
+    world.ask_for_another_config();
+
+    // when
+    ok(world.install(&mut launchd));
+    used(&world, &third);
+
+    // then: the second folder is looked into, the given-up one is not
+    assert_eq!(looked_into(&world, &third), [new]);
+    assert_eq!(given_up(&world, &id), ["mf-a", "mf-b"]);
+}
+
+#[test]
+fn should_look_into_the_path_again_when_another_disk_is_at_a_given_up_path() {
+    // given
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let (old, new, id) = given_up_after_a_move(&mut world, &mut launchd);
+    let other = folder_with_id(&world, "state/tart", &"d".repeat(32));
+    assert_eq!(other, old);
+
+    // when: a run uses that path, and leaves it
+    used(&world, &other);
+    let in_use = homes_read(&world, &other).current;
+    used(&world, &new);
+
+    // then: it is another folder, looked into; the names stay with the lost one's id
+    assert_eq!(in_use, Some("d".repeat(32)));
+    assert_eq!(looked_into(&world, &new), [old]);
+    assert_eq!(given_up(&world, &id), ["mf-a", "mf-b"]);
+}
+
+#[test]
+fn should_give_nothing_up_in_another_state_directory_when_a_folder_was_given_up() {
+    // given
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let (_old, new, _id) = given_up_after_a_move(&mut world, &mut launchd);
+    let history = ok(places::read(&world.request.home, world.request.uid)).expect("a history");
+
+    // when
+    let elsewhere = world.dir.path().join("state-new");
+    let homes = places::homes(&history, &elsewhere, &new, HOST);
+
+    // then: what a VM of the lost folder is called there, nothing knows
+    assert_eq!(homes.abandoned, []);
+    assert_eq!(homes.older, []);
+}
+
+#[test]
+fn should_keep_the_first_folders_names_when_a_second_is_given_up_while_the_first_is_in_use() {
+    // given: the first set back as `tart_home` and used, the second then gone
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let (old, new, id) = given_up_after_a_move(&mut world, &mut launchd);
+    let back = folder_with_id(&world, "state/tart", &id);
+    assert_eq!(back, old);
+    write(
+        &back.join("mayfly-epoch-floor.json"),
+        r#"{"v":1,"epoch":1}"#,
+        0o600,
+    );
+    configure_tart_home(&world, &back);
+    world.ask_for_another_config();
+    ok(world.install(&mut launchd));
+    used(&world, &back);
+    let second = id_in(&new);
+    let record = world.state().join("images").join("bases.json");
+    let registry = ok(std::fs::read_to_string(&record));
+    let registry = registry
+        .replace(&id, &second)
+        .replace(r#""mf-a":null,"mf-b":null"#, r#""mf-c":null"#);
+    write_over(&record, &registry);
+    ok(std::fs::remove_dir_all(&new));
+    world.request.leave_vms = true;
+
+    // when
+    let done = ok(world.done(&mut launchd));
+
+    // then: each folder keeps its own names, and the second is looked into no more
+    assert_eq!(done.given_up.len(), 1);
+    assert_eq!(given_up(&world, &second), ["mf-c"]);
+    let homes = homes_read(&world, &back);
+    let kept: Vec<&str> = homes
+        .abandoned
+        .iter()
+        .filter(|home| home.id == id)
+        .flat_map(|home| &home.vms)
+        .map(|vm| vm.name.as_str())
+        .collect();
+    assert_eq!(kept, ["mf-a", "mf-b"]);
+    assert_eq!(looked_into(&world, &back), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn should_keep_the_folder_given_up_when_the_service_is_uninstalled_and_installed_again() {
+    // given
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let (_old, new, id) = given_up_after_a_move(&mut world, &mut launchd);
+    world.vms = Ok(0);
+
+    // when
+    ok(world.uninstall(&mut launchd));
+    world.request.replace = false;
+    ok(world.install(&mut launchd));
+
+    // then
+    assert_eq!(looked_into(&world, &new), Vec::<PathBuf>::new());
+    assert_eq!(given_up(&world, &id), ["mf-a", "mf-b"]);
+}
+
+#[test]
+fn should_warn_of_a_folder_that_does_not_read_when_an_upgrade_changes_no_place() {
+    // given: moved and installed, the former folder's `vms` then leading nowhere
+    let mut world = World::new();
+    let mut launchd = Fake::default();
+    let (old, new) = used_then_moved(&mut world, &mut launchd);
+    ok(world.install(&mut launchd));
+    used(&world, &new);
+    ok(std::fs::remove_dir_all(old.join("vms")));
+    ok(std::os::unix::fs::symlink(
+        world.dir.path().join("away"),
+        old.join("vms"),
+    ));
+
+    // when
+    let done = ok(world.done(&mut launchd));
+
+    // then
+    let said: Vec<_> = done.unmanaged.iter().map(|folder| folder.path()).collect();
+    assert_eq!(said, [Some(old.as_path())]);
 }

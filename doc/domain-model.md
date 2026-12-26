@@ -204,6 +204,10 @@ instance_id, vm}` (Lost) → `AttemptClosed`, `SlotReleased{attempt_lost}`; the 
 fresh attempt for the remaining demand; P15 counts a pool failure, unless the
 attempt was quarantined (owner, 2026-12-23); the `attempts` view, `mayfly status` and the bundle show the desync. An incomplete listing concludes nothing (I25).
 
+**Given up (OPS-01C, ADR 0095 decision 10).** A VM whose Tart folder the operator gave up is not
+lost in this sense: nothing was observed. Its attempt ends with `attempt_abandoned`, the slot is
+released, an open quarantine case closes as given up, and the pool counts no failure.
+
 ---
 
 ## 3. Bounded contexts
@@ -486,8 +490,8 @@ tables. "Anemic" data is the intended shape.
 I01–I16 keep their verification.md meaning, with one refinement: **I14** reads "image revision"
 for "image generation". **I10 stays strict**: an ambiguous effect leaves `Unknown` only on an
 observation; a verification of which no question ever began has none (CP-35, proposed: ADR 0025's note)
-(planned exception, OPS-01C: abandoning a Tart folder records the attempt lost, "no
-longer managed", which claims nothing about its VM); the proposed operator assertion was declined (OD10, ADR 0025).
+(one exception, OPS-01C, ADR 0095 decision 10: giving a Tart folder up records the
+attempt as given up, `attempt_abandoned`, which claims nothing about its VM or the effect); the proposed operator assertion was declined (OD10, ADR 0025).
 
 | Id | Invariant | Protected by |
 |:--|:--|:--|
@@ -499,10 +503,11 @@ longer managed", which claims nothing about its VM); the proposed operator asser
 | I22 | A JIT config is minted only after an activation grant and a guest verification of *this* attempt in the current epoch, and is delivered at most once; a delivery `Unknown` or an orphaned handle means presumed leaked and the attempt never serves a job. | `Attempt`, `RunnerRegistration`, broker |
 | I23 | Acquisition stops when assigned ≥ deliverable: mayfly never holds jobs it cannot serve. | `ScaleSet` (AcquirePolicy) |
 | I24 | Σ `reported_max` over the scale sets a host serves ≤ that host's deliverable (refines I07). | capacity policy + `ScaleSet` |
-| I25 | An incomplete inventory is never read as the absence of any VM. A VM the provider listed and then answered, in its exact documented shape, that it does not exist (Tart: `tart get` exit 2 "does not exist", DP-10) is observed absent and left out of a listing that stays complete; any other failure to describe a listed VM makes the inventory incomplete (ADR 0053's note of 2026-12-21). | DP observer + Tart adapter + inbox policy |
+| I25 | An incomplete inventory is never read as the absence of any VM. A VM given up with its folder is not read as absent either (OPS-01C). A VM the provider listed and then answered, in its exact documented shape, that it does not exist (Tart: `tart get` exit 2 "does not exist", DP-10) is observed absent and left out of a listing that stays complete; any other failure to describe a listed VM makes the inventory incomplete (ADR 0053's note of 2026-12-21). | DP observer + Tart adapter + inbox policy |
 | I26 | No activation grant while host or pool terms are closed (drain, pause, trip, admission closed) (refines I08). | `Host` |
 | I27 | Stage failures per (pool, digest) are bounded per window; at N the breaker trips and nothing is admitted for that digest until an operator resets it. | `Pool` + the reconciler's reads of it (no reservation or grant from the trip on, CP-06d) + `Host` terms |
-| I28 | A quarantined VM is never deleted automatically (no timer, no cap); its lease keeps counting against capacity until an operator resolves the case, and a pool whose capacity is consumed admits nothing (OD9, ADR 0025). | `Host` + `QuarantineCase` + DP refusal of unproven deletes |
+| I28 | A quarantined VM is never deleted automatically (no timer, no cap); its lease keeps counting against capacity until an operator resolves the case or gives its Tart folder up (proposed, OPS-01C), and a pool whose capacity is consumed admits nothing (OD9, ADR 0025). | `Host` + `QuarantineCase` + DP refusal of unproven deletes |
+| I34 | (proposed, OPS-01C) A VM given up with its Tart folder is never deleted, stopped or started, and is never recorded as deleted or observed absent. | recovery + `Attempt` + the given-up list in the DP |
 | I29 | In safe mode no clone, start, stop, delete, pull or evict executes, and no secret is minted or taken. | relay, DP executor, broker (effect boundary) |
 | I30 | Guest-originated data never decides ownership or a job's result and never reaches a VM name, path, argv or shell. | `Attempt` + guest ACL |
 | I31 | A recovery plan applies only against the journal heads, inventory digest and epoch it was drawn from; each action is intent-then-outcome. | `RecoveryPlan` |

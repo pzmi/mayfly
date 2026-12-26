@@ -278,6 +278,18 @@ pub(super) fn cases() -> Vec<DeterminismCase<QuarantineCase>> {
             Refused,
         ),
         case(
+            "resolve_given_up",
+            inspected(),
+            auto(resolve(Disposition::GivenUp, false)),
+            Accepted,
+        ),
+        case(
+            "policy_only",
+            opened(),
+            by_operator(resolve(Disposition::GivenUp, false)),
+            Refused,
+        ),
+        case(
             "absence_not_observed",
             opened(),
             by_operator(resolve(Disposition::ReleasedObservedAbsent, false)),

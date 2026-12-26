@@ -81,9 +81,9 @@ pub use decide::{
     verification_unanswered,
 };
 pub use events::{
-    ActivationStarted, AttemptAdopted, AttemptBackedOff, AttemptClosed, AttemptEvent, AttemptLost,
-    AttemptPrepared, AttemptQuarantined, AttemptRetired, AttemptStarted, CleanupHeld,
-    CleanupReleased, DiagnosticsExported, DiagnosticsLost, DirectiveIssued,
+    ActivationStarted, AttemptAbandoned, AttemptAdopted, AttemptBackedOff, AttemptClosed,
+    AttemptEvent, AttemptLost, AttemptPrepared, AttemptQuarantined, AttemptRetired, AttemptStarted,
+    CleanupHeld, CleanupReleased, DiagnosticsExported, DiagnosticsLost, DirectiveIssued,
     DirectiveObservedNotApplied, DirectiveOutcomeUnknown, DirectiveRefused, DirectiveSent,
     GuestRejected, GuestVerified, JitHandleIssued, JitHandleOrphaned, JitHandleTaken, JobBound,
     LostEvidence, RetirementRequested, RetirementWithdrawn, RunnerExited, RunnerLaunchUnknown,

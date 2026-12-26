@@ -197,6 +197,14 @@ pub fn evolve(state: AttemptState, event: &AttemptEvent) -> AttemptState {
             s.vm_running = false;
             s.phase = Phase::Lost;
         }
+        AttemptEvent::AttemptAbandoned(..) => {
+            s.pending = None;
+            s.vm_running = false;
+            s.phase = Phase::Lost;
+            s.cleanup_held = false;
+            s.abandoned = true;
+            s.stop_deregistration = StopDeregistration::NotNeeded;
+        }
         AttemptEvent::VmVanished(e) => {
             s.pending = None;
             s.vm_running = false;

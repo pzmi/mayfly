@@ -21,6 +21,7 @@
 //! history of the places it used ([`places`]). Pinned by
 //! `tests/service.rs`.
 
+pub mod abandonment;
 pub mod launchctl;
 pub mod places;
 pub mod plist;
@@ -30,11 +31,12 @@ use std::io::{self, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use mayfly_adapter_tart::bases::{BaseState, Record as BasesRecord};
 use mayfly_adapter_tart::verify::{check_path, check_private};
 use mayfly_adapter_tart::{BaseRecords, FloorFile, FloorUnreadable};
-use mayfly_domain::SecretRef;
+use mayfly_domain::{Millis, SecretRef};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -45,8 +47,9 @@ use crate::identity::{HOST_ID_FILE, known_host_id};
 use crate::operator::{client, wire};
 pub use crate::paths::Whereabouts;
 use crate::paths::{self, PlatformEnv, same_places};
-use crate::state_dir::StateDirLock;
+use crate::state_dir::{StateDirError, StateDirLock};
 use crate::trusted_file;
+use abandonment::{LostFolder, Refusal};
 use launchctl::{LaunchctlError, Launchd, PAUSE};
 use plist::{EXIT_TIMEOUT, LABEL, Plist, Unwritable};
 
@@ -143,8 +146,12 @@ pub struct Request {
     pub replace: bool,
     /// How many times, [`PAUSE`] apart, to look for the daemon after the job is loaded.
     pub start_looks: u32,
-    /// Replace although the new daemon would not take over the old one's VMs.
+    /// Replace although the new daemon would not take over the old one's VMs. A former
+    /// `TART_HOME` of the kept state directory that cannot be managed is given up
+    /// ([`abandonment`]).
     pub leave_vms: bool,
+    /// The folders `--leave-vms=<path or id>` named; none when the flag stood alone.
+    pub leave: Vec<String>,
 }
 
 /// What a daemon told of itself.
@@ -272,6 +279,11 @@ pub struct Done {
     pub state_dir: PathBuf,
     /// The operator socket looked at.
     pub socket: PathBuf,
+    /// The folders this command gave up.
+    pub given_up: Vec<LostFolder>,
+    /// The former folders a replacement that changed no place found it cannot manage: said,
+    /// not refused.
+    pub unmanaged: Vec<LostFolder>,
 }
 
 /// What uninstall did. `left` is a half-written plist of an install that was cut short, which
@@ -385,6 +397,32 @@ pub enum ServiceError {
         /// What keeps it from being managed.
         why: String,
     },
+    /// Former folders cannot be managed, and nothing was said about giving them up.
+    FoldersLost {
+        /// Them.
+        folders: Vec<LostFolder>,
+        /// The configuration asked for.
+        config: PathBuf,
+    },
+    /// The history of places does not read, so what the command would leave is not known.
+    HistoryUnread {
+        /// Why.
+        why: String,
+    },
+    /// Nothing is given up.
+    NotGivenUp {
+        /// Why.
+        why: Box<Refusal>,
+        /// The configuration asked for.
+        config: PathBuf,
+    },
+    /// A process holds the state directory, so nothing about its folders can be settled.
+    StateHeld(StateDirError),
+    /// The history of places could not be written.
+    MarkNotWritten {
+        /// Why.
+        why: String,
+    },
     /// Another `service` command is at work for this user.
     Busy,
     /// An `env:` secret reference: the service's environment holds no secret.
@@ -484,6 +522,7 @@ impl ServiceError {
             Self::EnvironmentSecret
             | Self::SocketTooLong(_)
             | Self::SocketFromEnvironment { .. } => crate::exit_code::CONFIG_INVALID,
+            Self::StateHeld(e) => e.exit_code(),
             _ => crate::exit_code::FAILED,
         }
     }
@@ -518,6 +557,49 @@ impl std::fmt::Display for ServiceError {
                 "`tart_home` changes from {}, and mayfly could not go on managing what is in that folder: {why}. Fix that, then install again, or put `tart_home` back. Nothing was changed",
                 old.display()
             ),
+            Self::FoldersLost { folders, config } => {
+                f.write_str("mayfly cannot manage every former Tart folder.")?;
+                folders.iter().try_for_each(|folder| {
+                    describe(f, folder)?;
+                    if folder.unread {
+                        return f.write_str(" Fix that, then install again.");
+                    }
+                    if let Some(at) = folder.path() {
+                        write!(
+                            f,
+                            " If the folder still exists somewhere: mount its volume or move it back to {}, then install again.",
+                            at.display()
+                        )?;
+                        if let Some(volume) = abandonment::unmounted_volume(at) {
+                            write!(f, " The volume {} is not mounted.", volume.display())?;
+                        }
+                    }
+                    let flag = if folders.len() > 1 {
+                        format!("--leave-vms={}", folder.id)
+                    } else {
+                        "--leave-vms".to_owned()
+                    };
+                    write!(
+                        f,
+                        " If it is gone for good: `mayfly --config {} service install --replace {flag}`. mayfly will never look into that folder again. {} Each is recorded as lost, never as deleted. One that still runs keeps running, uses memory mayfly no longer counts, and is yours to delete with `tart`. This cannot be undone.",
+                        trusted_file::shell_quoted(config),
+                        on_record(folder),
+                    )
+                })?;
+                f.write_str(" Nothing was changed")
+            }
+            Self::NotGivenUp { why, config } => not_given_up(f, why, config),
+            Self::HistoryUnread { why } => write!(
+                f,
+                "nothing was changed: the history of places does not read: {why}. Fix that, then run the command again"
+            ),
+            Self::StateHeld(error) => write!(
+                f,
+                "nothing was given up: {error}. Stop that process, then run the command again. Nothing was changed"
+            ),
+            Self::MarkNotWritten { why } => {
+                write!(f, "nothing was given up: the history of places was not written: {why}")
+            }
             Self::Busy => f.write_str(
                 "another `mayfly service` command is at work for this user: wait for it to end",
             ),
@@ -585,7 +667,7 @@ impl std::fmt::Display for ServiceError {
             ),
             Self::UnnamedBaseUnfinished { name, old } => write!(
                 f,
-                "the base {name} is unfinished, in a record that does not say which Tart folder it is in, so a mayflyd on another tart_home would forget it and leave its VM. Start the service once on the old folder first: put `tart_home` back to {}, run `launchctl kickstart -k gui/$(id -u)/{LABEL}`, wait until `mayfly status` answers, then edit `tart_home` again. --leave-vms goes on and leaves it. Nothing was changed",
+                "the base {name} is unfinished, in a record that does not say which Tart folder it is in, so a mayflyd on another tart_home would forget it and leave its VM. Start the service once on the old folder first: put `tart_home` back to {}, run `launchctl kickstart -k gui/$(id -u)/{LABEL}`, wait until `mayfly status` answers, then edit `tart_home` again. Nothing was changed",
                 old.display()
             ),
             Self::FormerFolderNotListed { old, why } => write!(
@@ -968,6 +1050,169 @@ fn answers(launchd: &mut dyn Launchd, socket: &Path, looks: u32) -> bool {
     })
 }
 
+fn describe(f: &mut std::fmt::Formatter<'_>, folder: &LostFolder) -> std::fmt::Result {
+    write!(
+        f,
+        "\n{} (id {}): {}.",
+        folder.shown(),
+        folder.id,
+        folder.why
+    )?;
+    if folder.before.is_empty() {
+        return Ok(());
+    }
+    write!(
+        f,
+        " Given up with it before, and left alone already: {}.",
+        folder.before.join(", ")
+    )
+}
+
+fn on_record(folder: &LostFolder) -> String {
+    let names = folder.names();
+    if names.is_empty() {
+        "No VM is on record there.".to_owned()
+    } else {
+        format!(
+            "{}: {}.",
+            match names.len() {
+                1 => "This VM is on record there".to_owned(),
+                many => format!("These {many} VMs are on record there"),
+            },
+            names.join(", ")
+        )
+    }
+}
+
+fn not_given_up(f: &mut std::fmt::Formatter<'_>, why: &Refusal, config: &Path) -> std::fmt::Result {
+    let command = format!(
+        "mayfly --config {} service install --replace",
+        trusted_file::shell_quoted(config)
+    );
+    match why {
+        Refusal::FolderStillThere { at } => write!(
+            f,
+            "nothing was given up: {} reads, so what is in it can be managed: run `{command}`",
+            at.display()
+        ),
+        Refusal::FolderHoldsItsVms { at, vms } => write!(
+            f,
+            "nothing was given up: {} is not the folder on record and holds VMs on record for it: {}. Delete them with `tart` and run again, or restore its `mayfly-home-id` from a backup",
+            at.display(),
+            vms.join(", ")
+        ),
+        Refusal::FolderUnread { at, why } => write!(
+            f,
+            "nothing was given up: {} is there and cannot be read: {why}. Fix that, then run again",
+            at.display()
+        ),
+        Refusal::BaseRecordUnread { record } => write!(
+            f,
+            "nothing was given up: {} does not read, so the VMs cannot be named. Fix its mode or owner, or restore it, then run again",
+            record.display()
+        ),
+        Refusal::SameIdInAFormerFolder { other } => write!(
+            f,
+            "nothing was given up: {} carries the id of that folder. Set `tart_home` to it and run `{command}`",
+            other.display()
+        ),
+        Refusal::UnnamedRecord { record } => write!(
+            f,
+            "nothing was given up: {} names no folder and holds VMs, which may be in any of them. Start the service once on the folder they are in",
+            record.display()
+        ),
+        Refusal::SeveralLost { folders } => {
+            f.write_str("nothing was given up: more than one folder cannot be managed, and one of them may only be unmounted. Name each to give up:")?;
+            folders.iter().try_for_each(|folder| {
+                describe(f, folder)?;
+                write!(
+                    f,
+                    " {} `{command} --leave-vms={}`",
+                    on_record(folder),
+                    folder.id
+                )
+            })
+        }
+        Refusal::Changed => f.write_str(
+            "nothing was given up: the folders that cannot be managed changed while the service was stopped. Run the command again",
+        ),
+        Refusal::NoSuchFolder { named } => write!(
+            f,
+            "nothing was given up: {named} is no folder that cannot be managed. `{command}` names those"
+        ),
+    }
+}
+
+/// Gives up the folders asked for, with the old job unloaded: both of the state directory's
+/// locks are held from the last checks and the reading of the disk until the history is
+/// replaced and durable, so no daemon clones or records in between, and are released before the
+/// service is loaded again. Pinned by
+/// `tests/service.rs::should_give_nothing_up_when_a_daemon_started_between_the_unload_and_the_mark`.
+fn mark(
+    request: &Request,
+    new: &Whereabouts,
+    installed: &[Whereabouts],
+    giving: &[LostFolder],
+) -> Result<Vec<LostFolder>, ServiceError> {
+    let _control = StateDirLock::acquire(&new.state_dir).map_err(ServiceError::StateHeld)?;
+    let _data = StateDirLock::acquire_data(&new.state_dir).map_err(ServiceError::StateHeld)?;
+    let not_written = |why: String| ServiceError::MarkNotWritten { why };
+    let history =
+        places::read(&request.home, request.uid).map_err(|e| not_written(e.to_string()))?;
+    let folders = abandonment::chosen(
+        new,
+        installed,
+        history.as_ref(),
+        request.uid,
+        &request.leave,
+    )
+    .map_err(|why| ServiceError::NotGivenUp {
+        why: Box::new(why),
+        config: request.config.clone(),
+    })?;
+    // only what the command looked at before it stopped the service is given up
+    let looked_at = |folder: &LostFolder| {
+        giving
+            .iter()
+            .any(|seen| seen.id == folder.id && seen.location == folder.location)
+    };
+    if !folders.iter().all(looked_at) {
+        return Err(ServiceError::NotGivenUp {
+            why: Box::new(Refusal::Changed),
+            config: request.config.clone(),
+        });
+    }
+    let Some(host) = known_host_id(&new.state_dir).map_err(|e| not_written(e.to_string()))? else {
+        return Ok(Vec::new());
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        });
+    let abandoned: Vec<places::Abandoned<'_>> = folders
+        .iter()
+        .filter(|folder| !folder.again)
+        .map(|folder| places::Abandoned {
+            id: &folder.id,
+            tart_home: folder.path(),
+            vms: &folder.vms,
+        })
+        .collect();
+    if !abandoned.is_empty() {
+        places::abandon(
+            &request.home,
+            request.uid,
+            new,
+            &host.to_string(),
+            &abandoned,
+            Millis::new(now),
+        )
+        .map_err(|e| not_written(e.to_string()))?;
+    }
+    Ok(folders)
+}
+
 /// Refuses when the daemon of any recorded state directory and `TART_HOME`, other than
 /// `kept`'s, has VMs or cannot be asked. It is asked on every socket on record for the two and
 /// on `configured`'s, when the configuration still gives them and another socket: a daemon
@@ -1068,12 +1313,13 @@ fn swap(
     existing: Option<&str>,
     loaded: bool,
     launchd: &mut dyn Launchd,
+    unloaded: &mut dyn FnMut() -> Result<(), ServiceError>,
 ) -> Result<(), ServiceError> {
     if loaded {
         unload(launchd, plist)?;
     }
-    existing
-        .map_or(Ok(()), |hash| still(plist, hash))
+    unloaded()
+        .and_then(|()| existing.map_or(Ok(()), |hash| still(plist, hash)))
         .and_then(|()| place(temp, plist, existing.is_some()))
         .map_err(|error| {
             if !loaded {
@@ -1313,16 +1559,57 @@ pub fn install(
     if existing.is_none() && loaded {
         return Err(ServiceError::LoadedElsewhere(request.uid));
     }
-    let done = |installed, answered| Done {
+    let done = |installed, answered, given_up, unmanaged| Done {
+        unmanaged,
         installed,
         answered,
         state_dir: new.state_dir.clone(),
         socket: new.socket.clone(),
+        given_up,
     };
     let moved = old
         .as_ref()
         .is_some_and(|record| record.daemons.iter().any(|daemon| *daemon != new));
-    if existing.as_ref() == Some(&wanted) && !moved {
+    let installed_places = old
+        .as_ref()
+        .map_or(&[][..], |record| record.daemons.as_slice());
+    // read once, and before anything is touched
+    let history = places::read(home, request.uid)
+        .map_err(|e| ServiceError::HistoryUnread { why: e.to_string() })?;
+    let mut unmanaged = Vec::new();
+    let refused = |why| ServiceError::NotGivenUp {
+        why: Box::new(why),
+        config: request.config.clone(),
+    };
+    // what is asked to be given up, or what would have to be: before anything is touched
+    let giving = if request.replace {
+        let history = history.as_ref();
+        if request.leave_vms {
+            abandonment::chosen(&new, installed_places, history, request.uid, &request.leave)
+                .map_err(refused)?
+        } else {
+            let folders =
+                abandonment::lost(&new, installed_places, history, request.uid).map_err(refused)?;
+            // the places stay: an upgrade goes through, and says what is missing
+            if !moved {
+                unmanaged = folders;
+            } else if folders
+                .iter()
+                // one that is there and does not read is refused below, with what to fix;
+                // one the new folder holds every VM of is for the checks below too
+                .any(|folder| !folder.unread && !folder.held_by_new)
+            {
+                return Err(ServiceError::FoldersLost {
+                    folders,
+                    config: request.config.clone(),
+                });
+            }
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    if existing.as_ref() == Some(&wanted) && !moved && giving.is_empty() {
         let answered = if loaded {
             answers(launchd, &new.socket, request.start_looks)
         } else {
@@ -1331,7 +1618,7 @@ pub fn install(
             }
             start(launchd, &plist, &new.socket, request.start_looks)?
         };
-        return Ok(done(Installed::Unchanged, answered));
+        return Ok(done(Installed::Unchanged, answered, Vec::new(), unmanaged));
     }
     if (existing.is_some() || moved) && !request.replace {
         return Err(ServiceError::Differs {
@@ -1345,11 +1632,18 @@ pub fn install(
     if let Some(record) = &old
         && !request.leave_vms
     {
-        let history = places::read(home, request.uid).ok().flatten();
         // a daemon that cannot be asked leaves nothing behind when its `TART_HOME` is the new
         // one, renamed
         let excuse = |old: &Whereabouts, error: ServiceError| {
             let moved = old.state_dir == new.state_dir && old.tart_home != new.tart_home;
+            // a folder given up leaves nothing to ask about
+            if matches!(error, ServiceError::VmsUnknown { .. })
+                && history.as_ref().is_some_and(|history| {
+                    places::given_up_at(history, &old.state_dir, &old.tart_home, request.uid)
+                })
+            {
+                return Ok(());
+            }
             let how = match (&error, &history) {
                 (ServiceError::VmsUnknown { .. }, Some(history)) if moved => places::renamed(
                     history,
@@ -1382,23 +1676,40 @@ pub fn install(
             &excuse,
         )?;
     }
-    let history = places::read(home, request.uid).ok().flatten();
     has_floor(&new, old.as_ref(), history.as_ref())?;
     // every check that can refuse comes before anything is written
     let mut former = Vec::new();
     if !request.leave_vms {
         none_being_built(&new, old.as_ref())?;
+    }
+    // a folder that is kept is listed, whatever else is given up
+    if !request.leave_vms || !giving.is_empty() {
         let folders = former_folders(&new, old.as_ref());
         for folder in &folders {
-            let host = manageable(home, request.uid, folder).map_err(|why| {
-                ServiceError::FormerFolderLost {
-                    old: folder.tart_home.clone(),
-                    why,
+            let left = giving
+                .iter()
+                .any(|lost| lost.path() == Some(&folder.tart_home))
+                || history.as_ref().is_some_and(|history| {
+                    places::given_up_at(history, &folder.state_dir, &folder.tart_home, request.uid)
+                });
+            if left {
+                continue;
+            }
+            match manageable(home, request.uid, folder) {
+                Ok(host) => former.extend(host.map(|host| (*folder, host))),
+                // left as the operator asked
+                Err(_) if request.leave_vms => {}
+                Err(why) => {
+                    return Err(ServiceError::FormerFolderLost {
+                        old: folder.tart_home.clone(),
+                        why,
+                    });
                 }
-            })?;
-            former.extend(host.map(|host| (*folder, host)));
+            }
         }
-        if let Some(last) = folders.last() {
+        if !request.leave_vms
+            && let Some(last) = folders.last()
+        {
             none_unnamed(last)?;
         }
     }
@@ -1450,8 +1761,23 @@ pub fn install(
         return Err(error);
     }
     // 2 to 4
+    let mut given_up = Vec::new();
+    let mut give_up = || {
+        if giving.is_empty() {
+            return Ok(());
+        }
+        given_up = mark(request, &new, installed_places, &giving)?;
+        Ok(())
+    };
     let swapped = staged(&plist, plan.text.as_bytes(), 0o644).and_then(|temp| {
-        let placed = swap(&temp, &plist, existing.as_deref(), loaded, launchd);
+        let placed = swap(
+            &temp,
+            &plist,
+            existing.as_deref(),
+            loaded,
+            launchd,
+            &mut give_up,
+        );
         if placed.is_err() {
             // ours, as this call made it
             let _ = fs::remove_file(&temp);
@@ -1479,7 +1805,7 @@ pub fn install(
     } else {
         Installed::New
     };
-    Ok(done(installed, started?))
+    Ok(done(installed, started?, given_up, unmanaged))
 }
 
 fn remove_if_empty(dir: &Path) -> Result<(), ServiceError> {

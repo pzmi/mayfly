@@ -93,6 +93,22 @@ fn should_release_only_on_absence_and_delete_only_with_proof_when_an_operator_re
 }
 
 #[test]
+fn should_give_a_case_up_only_when_the_policy_asks() {
+    // given
+    let open_case = reach([auto(open())]);
+    // when
+    let outcomes = [
+        outcome(
+            &open_case,
+            by_operator(resolve(Disposition::GivenUp, false)),
+        ),
+        outcome(&open_case, auto(resolve(Disposition::GivenUp, false))),
+    ];
+    // then
+    assert_eq!(outcomes, ["policy_only", "accepted"]);
+}
+
+#[test]
 fn should_change_only_the_level_when_a_case_is_escalated() {
     // given
     let state = reach([auto(open())]);

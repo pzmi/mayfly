@@ -25,7 +25,7 @@ use mayfly_control_domain::operations::recovery::{
 };
 use mayfly_control_domain::{Actor, Command, ControlAggregates};
 use mayfly_domain::{CommandId, Epoch, Generation, Millis, ObservationId, Sample as _};
-use mayfly_protocol::{CURRENT, Mode, VmObservation};
+use mayfly_protocol::{CURRENT, LeftVm, Mode, VmObservation};
 use mayfly_testkit::block_on;
 use mayfly_testkit::clock::{FakeClock, SeededRng};
 use mayfly_testkit::fleet::GIB;
@@ -33,7 +33,8 @@ use mayfly_testkit::fleet::GIB;
 use crate::counter::{CounterBody, NewerCounter, NewerCounters, command as counter_command};
 use crate::recovery_kit::{
     BEFORE, Kit, NOW, Responder, Structure, attempt, build, hello, host, incomplete, instance,
-    inventory, kit, listed, named, other_instance, path, projections,
+    inventory, inventory_leaving, kit, left_behind, listed, named, other_instance, path,
+    projections,
 };
 
 const RUN: Epoch = Epoch::new(2);
@@ -1604,4 +1605,115 @@ fn should_keep_the_counts_of_a_pass_when_it_fails_midway() {
     };
     assert_eq!(recovered.counts.adopted, 2);
     assert_eq!(recovered.counts.retired, 1);
+}
+
+/// One start of a new run over `vms`, `left` reported as left behind.
+fn started_leaving(kit: &Kit, floor: u64, vms: Vec<VmObservation>, left: Vec<LeftVm>) -> Recovery {
+    let (opened, _) = kit.open(floor);
+    let saga = AttemptSaga::new(&kit.store, kit.sessions.clone(), SagaConfig::default());
+    block_on(kit.startup(false).recover(
+        &inventory_leaving(u128::from(floor) + 1, opened.epoch, vms, left),
+        &BTreeMap::new(),
+        &saga,
+    ))
+    .unwrap_or_else(|e| panic!("{e}"))
+}
+
+#[test]
+fn should_abandon_once_and_assert_no_outcome_when_the_vm_was_left_behind() {
+    // given: a delete pending, a clone of unknown outcome and a job running, all left behind
+    let kit = kit();
+    kit.previous_run();
+    kit.drive(1, path::deleting(1));
+    kit.drive(2, path::unknown_clone(2));
+    kit.drive(3, path::busy(3));
+    let left = vec![left_behind(1), left_behind(2), left_behind(3)];
+
+    // when: two starts in a row
+    let first = started_leaving(&kit, 1, Vec::new(), left.clone());
+    let second = started_leaving(&kit, 2, Vec::new(), left);
+
+    // then: lost by the abandonment alone, once, nothing read as deleted or vanished
+    assert!(matches!(first, Recovery::Completed(_)), "{first:?}");
+    assert!(matches!(second, Recovery::Completed(_)), "{second:?}");
+    for n in 1..=3 {
+        let events = kit.events(n);
+        let abandoned = events
+            .iter()
+            .filter(|e| matches!(e, AttemptEvent::AttemptAbandoned(_)))
+            .count();
+        assert_eq!(abandoned, 1, "attempt {n}: {events:?}");
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                AttemptEvent::VmDeleted(_)
+                    | AttemptEvent::VmVanished(_)
+                    | AttemptEvent::AttemptLost(_)
+            )),
+            "attempt {n}: {events:?}"
+        );
+        assert_eq!(kit.state(n).phase, Phase::Lost);
+    }
+}
+
+#[test]
+fn should_quarantine_and_never_abandon_when_a_left_name_is_shown() {
+    // given: a running job's VM, copied by hand into a listed folder
+    let kit = kit();
+    kit.previous_run();
+    kit.drive(1, path::busy(1));
+
+    // when
+    let recovery = started_leaving(
+        &kit,
+        1,
+        vec![listed(1, instance(), true)],
+        vec![left_behind(1)],
+    );
+
+    // then
+    assert!(matches!(recovery, Recovery::Completed(_)), "{recovery:?}");
+    assert!(
+        matches!(kit.state(1).phase, Phase::Quarantined { .. }),
+        "{:?}",
+        kit.state(1).phase
+    );
+}
+
+#[test]
+fn should_only_propose_the_abandonment_when_the_journal_is_untrusted() {
+    // given
+    let kit = kit();
+    kit.previous_run();
+    kit.drive(1, path::busy(1));
+    let before = kit.events(1).len();
+
+    // when
+    let recovery = started_leaving(&kit, 7, Vec::new(), vec![left_behind(1)]);
+
+    // then
+    let Recovery::SafeMode { attempts, .. } = recovery else {
+        panic!("not safe mode: {recovery:?}");
+    };
+    assert_eq!(attempts, vec![(attempt(1), Proposal::Abandon)]);
+    assert_eq!(kit.events(1).len(), before);
+}
+
+#[test]
+fn should_propose_lost_and_no_abandonment_when_a_reservation_s_name_was_left_in_safe_mode() {
+    // given: a reservation with no directive, whose name was given up with a folder
+    let kit = kit();
+    kit.previous_run();
+    kit.drive(1, Vec::new());
+    let before = kit.events(1).len();
+
+    // when
+    let recovery = started_leaving(&kit, 7, Vec::new(), vec![left_behind(1)]);
+
+    // then: an abandonment would be refused for a reservation, so none is proposed
+    let Recovery::SafeMode { attempts, .. } = recovery else {
+        panic!("not safe mode: {recovery:?}");
+    };
+    assert_eq!(attempts, vec![(attempt(1), Proposal::MarkLost)]);
+    assert_eq!(kit.events(1).len(), before);
 }

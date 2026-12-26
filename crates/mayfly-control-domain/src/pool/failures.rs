@@ -250,6 +250,7 @@ fn cause(
         | AttemptEvent::VmStopped(_)
         | AttemptEvent::VmDeleted(_)
         | AttemptEvent::AttemptLost(_)
+        | AttemptEvent::AttemptAbandoned(_)
         | AttemptEvent::AttemptQuarantined(_)
         | AttemptEvent::AttemptAdopted(_)
         | AttemptEvent::CleanupHeld(_)

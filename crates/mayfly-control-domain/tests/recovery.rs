@@ -178,6 +178,7 @@ fn subjects() -> Vec<(String, Subject)> {
                         phase,
                         instance_id: recorded.map(id),
                         pending,
+                        given_up: false,
                     }),
                 ));
             }
@@ -256,6 +257,7 @@ fn proposal_code(proposal: Proposal) -> String {
         Proposal::MarkLost => "mark_lost".to_owned(),
         Proposal::Quarantine(reason) => format!("quarantine({})", quarantine_code(reason)),
         Proposal::Keep => "keep".to_owned(),
+        Proposal::Abandon => "abandon".to_owned(),
         Proposal::Report => "report".to_owned(),
         Proposal::Ignore => "ignore".to_owned(),
     }
@@ -277,6 +279,7 @@ fn code(decision: &Decision) -> String {
         Decision::SuspendCleanup => "suspend_cleanup".to_owned(),
         Decision::Quarantine(reason) => format!("quarantine({})", quarantine_code(*reason)),
         Decision::Keep => "keep".to_owned(),
+        Decision::Abandon => "abandon".to_owned(),
         Decision::Report => "report".to_owned(),
         Decision::Ignore => "ignore".to_owned(),
         Decision::SafeMode { cause, proposal } => {
@@ -311,6 +314,7 @@ fn record(phase: Phase, recorded: Option<&str>, pending: Option<DirectiveTag>) -
         phase,
         instance_id: recorded.map(id),
         pending,
+        given_up: false,
     })
 }
 
@@ -935,5 +939,70 @@ fn should_decide_as_its_stage_when_the_attempt_backs_off() {
             classify(&staged, &provider, github),
             "{journal:?} {provider:?} {github:?}"
         );
+    }
+}
+
+#[test]
+fn should_abandon_or_quarantine_when_the_name_was_given_up() {
+    // given: every phase with a recorded instance `a`, its name given up
+    let shown = [ProviderView::Absent, vm("a", RUNNING), vm("b", STOPPED)];
+    let row = |phase, provider: &ProviderView, trust| {
+        let journal = JournalView {
+            trust,
+            subject: Subject::Attempt(AttemptRecord {
+                phase,
+                instance_id: Some(id("a")),
+                pending: None,
+                given_up: true,
+            }),
+        };
+        code(&classify(&journal, provider, GithubView::Unreachable))
+    };
+
+    // when
+    let rows: Vec<String> = phases()
+        .into_iter()
+        .map(|(name, phase)| {
+            let trusted = shown.each_ref().map(|p| row(phase, p, Trust::Trusted));
+            let safe = shown
+                .each_ref()
+                .map(|p| row(phase, p, Trust::SafeMode(CAUSES[0])));
+            format!("{name}: {} | {}", trusted.join(" "), safe.join(" "))
+        })
+        .collect();
+
+    // then
+    let cause = format!("{:?}", CAUSES[0]);
+    let live = |name: &str| {
+        format!(
+            "{name}: abandon quarantine(ownership_doubt) quarantine(provider_identity_mismatch) | \
+             safe({cause}, abandon) safe({cause}, quarantine(ownership_doubt)) \
+             safe({cause}, quarantine(provider_identity_mismatch))"
+        )
+    };
+    let settled = |name: &str| {
+        format!(
+            "{name}: ignore report report | \
+             safe({cause}, ignore) safe({cause}, report) safe({cause}, report)"
+        )
+    };
+    let held = |name: &str| {
+        format!(
+            "{name}: abandon keep keep | \
+             safe({cause}, abandon) safe({cause}, keep) safe({cause}, keep)"
+        )
+    };
+    for (line, (name, phase)) in rows.iter().zip(phases()) {
+        let expected = match phase {
+            // the ordinary rows: a reservation has no VM to give up
+            Phase::Reserved => {
+                assert!(!line.contains("abandon"), "{line}");
+                continue;
+            }
+            Phase::NotStarted | Phase::Deleted | Phase::Lost | Phase::Closed => settled(name),
+            Phase::Quarantined { .. } => held(name),
+            _ => live(name),
+        };
+        assert_eq!(*line, expected);
     }
 }

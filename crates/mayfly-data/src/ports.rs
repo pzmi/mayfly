@@ -26,7 +26,7 @@ use mayfly_domain::{
     Epoch, ImageDigest, Millis, ObservationId, OwnedVmName, ProviderInstanceId, Secret,
 };
 use mayfly_protocol::{
-    BaseName, DiagnosticsLoss, GuestFacts, GuestOs, GuestRejection, HostFacts, Nonce,
+    BaseName, DiagnosticsLoss, GuestFacts, GuestOs, GuestRejection, HostFacts, LeftVm, Nonce,
     OwnershipProof, RunOptions, SecretHandle, UnknownReason,
 };
 
@@ -85,6 +85,13 @@ pub trait VmProvider: Send + Sync {
     /// listed VM is incomplete (DP-10, ADR 0053's note of 2026-12-21; the Tart adapter's
     /// `tests/tart/calls.rs` pins both).
     fn inventory(&self) -> impl Future<Output = Inventory> + Send;
+
+    /// The names the last [`VmProvider::inventory`] left out because they were given up with
+    /// their folder, and whether each was seen there. By default none: only a provider over
+    /// several homes gives a folder up.
+    fn left_behind(&self) -> Vec<LeftVm> {
+        Vec::new()
+    }
 
     /// What the provider shows of `target`, right before a stop or delete of it (ADR 0026,
     /// ADR 0053). By default it is [`reobserve`] over [`VmProvider::inventory`]. A provider
