@@ -290,6 +290,8 @@ pub struct World {
     dir: tempfile::TempDir,
     registry: FakeRegistry,
     image: TartImage,
+    /// Another image the registries serve, for [`World::swap_the_pin`].
+    other: TartImage,
     moved: std::sync::OnceLock<PathBuf>,
     pub github: Github,
 }
@@ -305,14 +307,18 @@ impl World {
         } = setup.demand;
         let budget = Budget(Instant::now());
         let image = TartImage::synthetic(b"e2e-runner-image", GuestOs::Linux);
-        let registry =
-            FakeRegistry::start(Images::new().publish(IMAGE_NAME, &image)).expect("a registry");
+        let other = TartImage::synthetic(b"e2e-other-image", GuestOs::Linux);
+        let served = Images::new()
+            .publish(IMAGE_NAME, &image)
+            .publish(IMAGE_NAME, &other);
+        let registry = FakeRegistry::start(served).expect("a registry");
         let mut world = Self {
             budget,
             leash: None,
             dir: mayfly_testkit_shared::world::private_tempdir().expect("tempdir"),
             registry,
             image: image.clone(),
+            other: other.clone(),
             moved: std::sync::OnceLock::new(),
             github: Github::start(setup.flow),
         };
@@ -327,7 +333,9 @@ impl World {
         std::os::unix::fs::symlink(sibling("tart"), world.path("bin").join("tart"))
             .expect("the fake tart on PATH");
         let repository = format!("{}/{IMAGE_NAME}", world.registry.host());
-        seed_tart_home(&world.tart_home(), &repository, &image).expect("fake-tart's registry");
+        for image in [&image, &other] {
+            seed_tart_home(&world.tart_home(), &repository, image).expect("fake-tart's registry");
+        }
         std::fs::write(world.path("registry-ca.pem"), world.registry.ca_pem()).expect("the CA");
         std::fs::write(
             world.manifest(),
@@ -470,6 +478,18 @@ max_running = {max_running}
             std::fs::copy(self.tart_home().join(file), home.join(file)).expect("fake-tart's rules");
         }
         mayfly_testkit_shared::world::leash(home).expect("the leash")
+    }
+
+    /// Points the pool's manifest at the other image, or back at the first: the next start pins it.
+    pub fn swap_the_pin(&self) {
+        let text = std::fs::read_to_string(self.manifest()).expect("the manifest");
+        let (first, other) = (self.image.digest(), self.other.digest());
+        let (from, to) = if text.contains(first) {
+            (first, other)
+        } else {
+            (other, first)
+        };
+        std::fs::write(self.manifest(), text.replace(from, to)).expect("the manifest");
     }
 
     pub fn config(&self) -> PathBuf {

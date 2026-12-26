@@ -7,7 +7,7 @@ use std::io::Write;
 
 use mayfly_composition::operator::wire::{
     self, EventLine, Following, Lagged, PoolList, PoolStatus, QuarantineList, QuarantineResolution,
-    QuarantinedVm, Request, Reset, Status, Value, VmList,
+    QuarantinedVm, Request, Reset, Status, Value, VmList, image_notes,
 };
 
 fn json(result: Option<&Value>, out: &mut dyn Write) {
@@ -164,6 +164,11 @@ fn status(s: &Status, out: &mut dyn Write) {
                 "host {}: {} listing failing for {} s{waits}: see `mayfly doctor`",
                 host.host, failing.listing, failing.failing_for_secs
             );
+        }
+        for image in &host.images {
+            for note in image_notes(image) {
+                let _ = writeln!(out, "host {}: image {}: {note}", host.host, image.image);
+            }
         }
     }
     let phases: Vec<String> = s

@@ -4,10 +4,12 @@
 //! placement manager reads both (P17, P18); the composition root fills the clone details'
 //! `Placements` from the materialised rows.
 
-use mayfly_control_domain::image::{Image, ImageEvent, ImageState, ImageStatus, RunnerVersion};
+use mayfly_control_domain::image::{
+    Image, ImageEvent, ImageState, ImageStatus, RunnerVersion, base_name,
+};
 use mayfly_control_domain::placement::{
-    ImagePlacement, PendingOutcome, PlacementDirective, PlacementEvent, PlacementPhase,
-    PlacementState,
+    EvictionScope, ImagePlacement, PendingOutcome, PinMark, PlacementDirective, PlacementEvent,
+    PlacementPhase, PlacementState, Stall, Waiting,
 };
 use mayfly_control_domain::{EventKind, EventSet};
 use mayfly_domain::{Deadline, DirectiveId, HostId, ImageDigest, Millis};
@@ -104,6 +106,28 @@ pub struct PlacementRow {
     pub disk_bytes: Option<u64>,
     /// The pending directive.
     pub pending: Option<PlacementPendingRow>,
+    /// The runner version of the base kept for rollback. Like the fields after it, absent from rows
+    /// written by version 1.
+    #[serde(default)]
+    pub previous: Option<RunnerVersion>,
+    /// What the eviction under way is of.
+    #[serde(default)]
+    pub eviction: Option<EvictionScope>,
+    /// The wait for the host, while its latest answer is a decline.
+    #[serde(default)]
+    pub waiting: Option<Waiting>,
+    /// The pace of the tries without anything done.
+    #[serde(default)]
+    pub stall: Option<Stall>,
+    /// The pins the latest directive was issued for.
+    #[serde(default)]
+    pub issued_for: Option<Vec<PinMark>>,
+    /// The names of the bases it gave up with something under them, until one is built there.
+    #[serde(default)]
+    pub left_behind: Vec<String>,
+    /// The base of the latest directive, when that was an eviction the host refused.
+    #[serde(default)]
+    pub eviction_refused: Option<RunnerVersion>,
     /// The stream revision this row is the fold of.
     pub revision: u64,
 }
@@ -114,7 +138,8 @@ pub struct Placements;
 
 impl ProjectionSpec for Placements {
     const NAME: &'static str = "placements";
-    const VERSION: u32 = 1;
+    /// 2: what a placement waits for and what it left behind (CP-26); compatible additions.
+    const VERSION: u32 = 2;
     const SUBSCRIBES: &'static [EventKind] = <PlacementEvent as EventSet>::KINDS;
     type Source = ImagePlacement;
     type Row = PlacementRow;
@@ -146,10 +171,26 @@ impl ProjectionSpec for Placements {
                     PendingOutcome::Unknown { since } => Some(since),
                 },
             }),
+            previous: after.previous,
+            eviction: after.eviction,
+            waiting: after.waiting,
+            stall: after.stall.clone(),
+            issued_for: after.issued_for.clone(),
+            left_behind: left_behind(after),
+            eviction_refused: after.eviction_refused,
             revision: at.revision.get(),
         };
         sync_rows(rows, [(String::new(), row)].into_iter().collect())
     }
+}
+
+/// The names of the bases `after` gave up with something under them.
+fn left_behind(after: &PlacementState) -> Vec<String> {
+    let Some(digest) = &after.digest else {
+        return Vec::new();
+    };
+    let names = after.left_behind.iter();
+    names.map(|version| base_name(digest, *version)).collect()
 }
 
 /// The phase's `snake_case` code; [`phase_of`] reads it back.

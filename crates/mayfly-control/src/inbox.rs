@@ -54,48 +54,38 @@
 //!   `ImageMaterialised` by their host and digest, `ImageEvicted`, a refusal and an unknown
 //!   outcome by the directive, found in the [`PlacementIndex`] the placement manager keeps; an
 //!   answer whose placement is not known is not routed (`unknown_placement`), and the
-//!   manager's timeout makes its outcome `Unknown`, never a success. A complete inventory also
+//!   manager's timeout makes its outcome `Unknown`, never a success. A refusal is read by
+//!   [`placement_refusal`]: one that says nothing began and nothing is wrong with the image is a
+//!   decline, and the placement waits (CP-26). A complete inventory also
 //!   resolves a placement directive of `Unknown` outcome, from what the data plane observed
 //!   and never by a new directive (P7) or an asserted outcome (ADR 0025):
-//!   - with the image store's listing beside it (protocol 1.5, DP-08), a pull whose image is
-//!     listed (pulled and verified against its digest) completed (`RecordPulled`), and a
-//!     materialisation whose base the listing shows (`Ready` and passing the clone proof, ADR
-//!     0087, matched by name and image digest) completed (`RecordMaterialised`, with the base's
-//!     measured disk), each only from a listing of a later run epoch than the session that sent
-//!     the directive (`Pending::sent_epoch`). Observations carry no order on the link (plan
-//!     §3.2; no sequence number, random observation ids), and what a listing shows can be
-//!     removed after it was taken (a base by eviction; a cache entry by a later pull's failed
-//!     check, which deletes the entry Tart linked it to, or by a change outside mayfly), so a
-//!     listing of the send's own session may predate the effect, even show what an earlier
-//!     directive made before it was removed. A listing of a later session comes after both the
-//!     effect and any such removal: the session that sent the directive ended, and with it
-//!     every registry write it could make (a child that survives a killed data plane may still
-//!     run as a Tart process, but cannot write the registry's Ready or a verified image, and the
-//!     listing names it as open, CP-26), and an eviction that removed an earlier
-//!     base was resolved before this directive was issued (one directive per placement, none
-//!     while one is pending). A directive sent before DP-08 recorded no epoch and is never
-//!     resolved positively from a listing. A pull whose image a listing of any session omits
-//!     did not apply (`RecordNotApplied`);
-//!   - with or without it, a materialisation whose base no VM of the inventory bears did not
-//!     apply (`RecordNotApplied`), and an eviction whose base no VM bears did (`RecordEvicted`);
-//!   - anything else resolves nothing: a VM under the base's name that the listing does not
-//!     show `Ready` may be half made or still being removed (`formal/image_store.qnt`,
-//!     `materialisedOnlyFromReady`), and without the listing (a 1.4 session, or a store that
-//!     could not be listed) a pull is resolved only by its late answer.
+//!   - only a listing that was taken once the effect was over: one of a later run epoch than the
+//!     session that sent the directive (`Pending::sent_epoch`), or the answer to an ask that already
+//!     knew the outcome to be unknown ([`crate::inventories`], CP-26). Observations carry no order on the
+//!     link (plan §3.2), and what a listing shows can be removed after it was taken, so any other may
+//!     predate the effect, even show what an earlier directive made before it was removed;
+//!   - only one with the image store's part (protocol 1.5) that does not name the image or the base as
+//!     still open (protocol 1.9): a directive in the queue, or a process that outlived its run;
+//!   - it is done (`RecordPulled`, `RecordMaterialised` with the base's measured disk, `RecordEvicted`)
+//!     when the image is listed (pulled and verified against its digest), when the base is listed
+//!     (`Ready` and passing the clone proof, ADR 0087, matched by name and image digest), or when no VM
+//!     has the evicted base's name;
+//!   - it did nothing (`RecordNotApplied`) when the image is not listed, when no VM has the name of the
+//!     base to build, or when the evicted base is still `Ready`;
+//!   - a VM under the base's name that is neither `Ready` nor open was left behind (`RecordLeftBehind`),
+//!     also after an eviction the host refused. The host names a base it can still prove as open until it
+//!     settled it, so what is left behind is quarantined.
 //!
 //!   Pinned by `tests/store/placement.rs::should_resolve_an_unknown_materialisation_only_when_its_base_is_absent`,
 //!   `should_resolve_an_unknown_pull_from_the_listing_when_its_image_is_listed`,
 //!   `should_resolve_an_unknown_pull_as_not_applied_when_a_listing_omits_its_image`,
-//!   `should_resolve_an_unknown_materialisation_when_the_listing_shows_its_base_ready` and
-//!   `should_resolve_nothing_when_the_listed_base_is_not_ready`,
+//!   `should_resolve_an_unknown_materialisation_when_the_listing_shows_its_base_ready`,
+//!   `should_fail_the_placement_when_the_listed_base_is_quarantined`,
+//!   `should_resolve_nothing_when_the_listed_base_is_still_to_be_settled`,
 //!   `should_resolve_nothing_when_the_listing_is_of_the_sends_own_epoch` and
-//!   `should_resolve_nothing_from_a_listing_when_the_directive_is_in_flight`. A listing taken
-//!   before an effect ran and read after its outcome became unknown can still make a
-//!   `RecordNotApplied` wrong; it costs one more directive, which the data plane's image store
-//!   makes a no-op (a pull of a present image returns before any fetch, the materialisation of a
-//!   `Ready` base succeeds doing nothing), and is the residual recorded on DP-08's card. An
-//!   unknown materialisation whose effect completed within its own session is resolved only by
-//!   its late answer or a listing of a later session.
+//!   `should_resolve_nothing_from_a_listing_when_the_directive_is_in_flight`, and by
+//!   `tests/store/placement/settled.rs`. A process that an earlier version started holds no lock and is
+//!   named by no listing: "did nothing" can then be wrong, which costs one more directive.
 //!
 //! Host facts are not routed here (`Recorded::not_routed`): their aggregates' inboxes are later
 //! tasks'. The report's own non-VM use (`ReportedCapacity::base`) is not separable from
@@ -111,13 +101,13 @@ use mayfly_control_domain::attempt::{
     GuestRejection, Observation as AttemptObservation, Phase, RefusalReason,
     verification_unanswered,
 };
-use mayfly_control_domain::capacity::ReportedCapacity;
+use mayfly_control_domain::capacity::{Dimension, ReportedCapacity};
 use mayfly_control_domain::host::{Host, HostCommand};
-use mayfly_control_domain::image::base_name;
+use mayfly_control_domain::image::{RunnerVersion, base_name};
 use mayfly_control_domain::operations::hostrun::HostRun;
 use mayfly_control_domain::placement::{
     ImagePlacement, LossEvidence, PendingOutcome, PlacementCommand, PlacementDirective,
-    PlacementPhase, PlacementState, placement_instance,
+    PlacementPhase, PlacementState, WaitReason, placement_instance,
 };
 use mayfly_control_domain::{Actor, Aggregate, Command};
 use mayfly_domain::{
@@ -337,9 +327,12 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Inbox<'s, J, C, R, N> {
                     &mut recorded,
                 );
                 spoiled.keep(resolved.await)?;
+                let given_up =
+                    self.give_up_bases(observation, vms, image_store.as_ref(), open, &mut recorded);
+                spoiled.keep(given_up.await)?;
                 // after what was recorded as sent is resolved: a loss is never recorded over it
                 let lost =
-                    self.record_losses(observation, vms, image_store.as_ref(), &mut recorded);
+                    self.record_losses(observation, vms, image_store.as_ref(), open, &mut recorded);
                 spoiled.keep(lost.await)?;
                 spoiled.answer()?;
             }
@@ -429,19 +422,19 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Inbox<'s, J, C, R, N> {
             ObservationKind::ImageEvicted { .. } => {
                 PlacementCommand::RecordEvicted { directive_id }
             }
-            // A refusal fails a placement for good, and nothing is wrong with a busy image. Until a
-            // placement can wait for its host (CP-26) it is an outcome not known: at its deadline the
-            // directive becomes unknown, and a listing settles it. Pinned by
-            // `tests/store/placement.rs::should_leave_the_outcome_unknown_when_the_host_answers_busy`.
-            ObservationKind::DirectiveRefused {
-                reason: mayfly_protocol::RefusalReason::Busy,
-            }
-            | ObservationKind::OutcomeUnknown { .. } => {
+            ObservationKind::OutcomeUnknown { .. } => {
                 PlacementCommand::RecordOutcomeUnknown { directive_id }
             }
-            ObservationKind::DirectiveRefused { reason } => PlacementCommand::RecordRefused {
-                directive_id,
-                reason: refusal(*reason),
+            ObservationKind::DirectiveRefused { reason } => match placement_refusal(*reason) {
+                PlacementRefusal::Declined(reason, dimension) => PlacementCommand::RecordDeclined {
+                    directive_id,
+                    reason,
+                    dimension,
+                },
+                PlacementRefusal::Refused(reason) => PlacementCommand::RecordRefused {
+                    directive_id,
+                    reason,
+                },
             },
             _ => {
                 recorded.not_routed = Some(kind_name(&observation.kind));
@@ -459,9 +452,83 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Inbox<'s, J, C, R, N> {
             )
             .await;
         if matches!(saved, Ok(Outcome::Accepted { .. })) {
-            self.placements.remove(directive_id);
+            // one whose outcome is unknown stays pending: a listing settles it
+            if !matches!(observation.kind, ObservationKind::OutcomeUnknown { .. }) {
+                self.placements.remove(directive_id);
+            }
+            self.warn_when_a_wait_begins(&instance).await;
         }
         recorded.add(saved)
+    }
+
+    /// One WARNING when a placement begins to wait for its host, none for the declines after it.
+    async fn warn_when_a_wait_begins(&self, instance: &str) {
+        let state = self.store.load::<ImagePlacement>(instance).await;
+        if let Some(waiting) = state
+            .ok()
+            .and_then(|s| s.waiting)
+            .filter(|w| w.declines == 1)
+        {
+            tracing::warn!(
+                placement = instance,
+                reason = waiting.reason.code(),
+                dimension = waiting.dimension.map(Dimension::code),
+                "image_placement_waiting"
+            );
+        }
+    }
+
+    /// Records that a base whose eviction the host refused can never go: `image_store`, a complete
+    /// listing, shows its VM and neither shows it `Ready` nor names it as open: it is quarantined. Nobody
+    /// can prove a base again once it is so, and any listing says it; the placement counts it no more, or it would hold up the eviction of
+    /// the other base and every refresh for ever. Nothing is deleted. Pinned by
+    /// `tests/store/placement/settled.rs::should_give_up_a_previous_base_when_its_refused_eviction_can_never_go`
+    /// and `should_keep_a_base_when_its_eviction_was_refused_for_another_reason`.
+    async fn give_up_bases(
+        &self,
+        observation: &Observation,
+        vms: &[VmObservation],
+        image_store: Option<&ImageStoreListing>,
+        still_open: &[OpenEffect],
+        recorded: &mut Recorded,
+    ) -> Result<(), NotRecorded> {
+        let Some(listing) = image_store else {
+            return Ok(());
+        };
+        let mut spoiled = Spoiled::default();
+        for placement in self.placements.standing_on(&self.host) {
+            let instance = placement.instance.as_str();
+            let state = self.store.load::<ImagePlacement>(instance).await;
+            let state = state.map_err(|e| NotRecorded::on::<ImagePlacement>(instance, e));
+            let Some(state) = spoiled.keep(state)? else {
+                continue;
+            };
+            let Some(version) = state.eviction_refused.filter(|_| state.pending.is_none()) else {
+                continue;
+            };
+            let base = Named::of(&placement.digest, version, vms, listing);
+            if base != Named::NotReady
+                || is_open(base_target(&placement.digest, version).as_ref(), still_open)
+            {
+                continue;
+            }
+            let message = format!("placement-left/{instance}");
+            let saved = self
+                .save::<ImagePlacement>(
+                    instance,
+                    &[b"left/", instance.as_bytes()].concat(),
+                    observation.epoch,
+                    observation.observation_id,
+                    Some(&message),
+                    PlacementCommand::RecordLeftBehind { directive_id: None },
+                )
+                .await;
+            if matches!(saved, Ok(Outcome::Accepted { .. })) {
+                warn_left_behind(instance, &placement.digest, version);
+            }
+            spoiled.keep(recorded.add(saved))?;
+        }
+        spoiled.answer()
     }
 
     /// A complete inventory, with the image store's listing beside it when the session carries
@@ -488,19 +555,35 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Inbox<'s, J, C, R, N> {
             else {
                 continue;
             };
-            let after_send = open.sent_epoch.is_some_and(|sent| observation.epoch > sent);
+            let later_run = open.sent_epoch.is_some_and(|sent| observation.epoch > sent);
+            let asked_since = self
+                .inventories
+                .is_some_and(|i| i.settles(observation, directive_id));
+            if !later_run && !asked_since {
+                continue;
+            }
+            let Some(listing) = image_store else {
+                continue;
+            };
             let Some(body) = resolution(
                 directive_id,
                 open.directive,
                 &pending.digest,
                 Listed {
                     vms,
-                    image_store,
+                    image_store: listing,
                     open: still_open,
-                    after_send,
                 },
             ) else {
                 continue;
+            };
+            let left = match (&body, open.directive) {
+                (
+                    PlacementCommand::RecordLeftBehind { .. },
+                    PlacementDirective::MaterialiseImage { runner_version }
+                    | PlacementDirective::EvictImage { runner_version },
+                ) => Some(runner_version),
+                _ => None,
             };
             let message = format!("placement/{directive_id}");
             let saved = self
@@ -515,6 +598,9 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Inbox<'s, J, C, R, N> {
                 .await;
             if matches!(saved, Ok(Outcome::Accepted { .. })) {
                 self.placements.remove(directive_id);
+                if let Some(version) = left {
+                    warn_left_behind(&pending.instance, &pending.digest, version);
+                }
             }
             spoiled.keep(recorded.add(saved))?;
         }
@@ -525,7 +611,8 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Inbox<'s, J, C, R, N> {
     /// listing, shows standing on nothing (`formal/image_store.qnt`, `recordBaseLost`): from a
     /// listing of a later run than the one that made it, or, mid-run, from one asked for after
     /// it was first seen missing. Observations are unordered (plan §3.2), so the first such
-    /// listing only asks. Pinned by
+    /// listing only asks. One that names what the placement stands on as still open says nothing of it:
+    /// a later one does (`should_record_no_loss_when_the_listing_names_the_base_as_open`). Pinned by
     /// `tests/store/placement/restart/lost.rs::should_pull_again_when_a_later_runs_listing_lacks_the_base`
     /// and `should_record_a_base_lost_when_an_asked_listing_confirms_it`.
     async fn record_losses(
@@ -533,6 +620,7 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Inbox<'s, J, C, R, N> {
         observation: &Observation,
         vms: &[VmObservation],
         image_store: Option<&ImageStoreListing>,
+        still_open: &[OpenEffect],
         recorded: &mut Recorded,
     ) -> Result<(), NotRecorded> {
         let Some(listing) = image_store else {
@@ -549,6 +637,9 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Inbox<'s, J, C, R, N> {
             let Some(state) = spoiled.keep(state)? else {
                 continue;
             };
+            if stands_on_open(&state, &placement.digest, still_open) {
+                continue;
+            }
             if !lacks(&state, &placement.digest, vms, listing) {
                 self.placements.clear(instance);
                 continue;
@@ -571,8 +662,9 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Inbox<'s, J, C, R, N> {
                 continue;
             } else {
                 let now = self.store.clock().now();
-                let noted = self.placements.suspect(instance, &state, now);
-                match self.inventories.and_then(|i| i.asked_at(observation)) {
+                let made = self.inventories.map_or(0, Inventories::made);
+                let noted = self.placements.suspect(instance, &state, now, made);
+                match self.inventories.and_then(|i| i.answered(observation)) {
                     Some(asked) if asked > noted => LossEvidence::Confirmed,
                     Some(_) => {
                         self.placements.want_listing();
@@ -959,7 +1051,7 @@ const fn diagnostics_loss(reason: mayfly_protocol::DiagnosticsLoss) -> Diagnosti
 /// (ADR 0066), `deadline_expired` (a stage that never started) and `launch_config_absent` (CP-23)
 /// are the attempt's own reasons. `busy` answers an image's directive only. What follows from each reason
 /// for an attempt is the table `tests/fixtures/refusals.txt` (CP-18); an image placement reads a
-/// refusal by a rule of its own, which the table leaves out (CP-26). Pinned by
+/// refusal by a rule of its own ([`placement_refusal`]), which has its column there. Pinned by
 /// `tests/store/refusals.rs::should_do_what_the_table_says_when_each_reason_is_walked_through_the_code`.
 #[must_use]
 pub const fn refusal(reason: mayfly_protocol::RefusalReason) -> RefusalReason {
@@ -1021,21 +1113,75 @@ const fn resolvable(outcome: PendingOutcome) -> bool {
     matches!(outcome, PendingOutcome::Unknown { .. })
 }
 
-/// What one complete inventory shows: its VMs, the image store's listing beside it when there
-/// is one, what was still open when it began, and whether it was taken in a later run epoch than
-/// the directive's send.
+/// What one complete inventory shows: its VMs, the image store's listing beside it, and what was
+/// still open when it began.
 #[derive(Clone, Copy)]
 struct Listed<'a> {
     vms: &'a [VmObservation],
-    image_store: Option<&'a ImageStoreListing>,
+    image_store: &'a ImageStoreListing,
     open: &'a [OpenEffect],
-    after_send: bool,
 }
 
-/// What `listed` shows about `directive` of `digest`'s placement, as the command that records
-/// it; `None` when it shows nothing (see the module docs, which name every test). Pinned by
+/// What a listing says of a base's name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Named {
+    /// A `Ready` base of this image, with its measured disk.
+    Ready(Option<u64>),
+    /// A VM that is no `Ready` base: quarantined, unless it is open.
+    NotReady,
+    Nothing,
+}
+
+impl Named {
+    fn of(
+        digest: &ImageDigest,
+        version: RunnerVersion,
+        vms: &[VmObservation],
+        listing: &ImageStoreListing,
+    ) -> Self {
+        let name = base_name(digest, version);
+        let mut bases = listing.bases.iter();
+        match bases.find(|b| b.base_name.as_str() == name && b.digest == *digest) {
+            Some(base) => Self::Ready(base.disk_bytes),
+            None if vms.iter().any(|vm| vm.name == name) => Self::NotReady,
+            None => Self::Nothing,
+        }
+    }
+}
+
+fn base_target(digest: &ImageDigest, version: RunnerVersion) -> Option<OpenTarget> {
+    let name = BaseName::new(&base_name(digest, version)).ok()?;
+    Some(OpenTarget::Base(name))
+}
+
+/// Whether something is still to be done to the image or the base the placement stands on.
+fn stands_on_open(state: &PlacementState, digest: &ImageDigest, open: &[OpenEffect]) -> bool {
+    let base = state.base.map(|version| base_target(digest, version));
+    is_open(Some(&OpenTarget::Image(digest.clone())), open)
+        || base.is_some_and(|base| is_open(base.as_ref(), open))
+}
+
+/// Whether something is still to be done to `target`, or it has no name to look for.
+fn is_open(target: Option<&OpenTarget>, open: &[OpenEffect]) -> bool {
+    target.is_none_or(|target| open.iter().any(|effect| effect.on == *target))
+}
+
+fn warn_left_behind(instance: &str, digest: &ImageDigest, version: RunnerVersion) {
+    tracing::warn!(
+        placement = instance,
+        base = base_name(digest, version),
+        "image_base_left_behind"
+    );
+}
+
+/// What `listed` says became of `directive` of `digest`'s placement, as the command that records
+/// it; `None` while it is still open. The caller gives it only a listing taken once the effect was
+/// over or named in it as open: one of a later run, or the answer to an ask made since the outcome
+/// became unknown. Then it says one of four things, whatever it shows, so that no placement stands still for
+/// ever (`formal/placement.qnt`, `everyOutcomeIsAnswered`): done; not done; or, with a VM under the
+/// base's name that is no `Ready` base, something left behind that mayfly cannot prove. Pinned by
 /// `tests/store/placement.rs::should_resolve_an_unknown_pull_from_the_listing_when_its_image_is_listed`
-/// and `tests/store/placement.rs::should_resolve_nothing_when_the_listed_base_is_not_ready`.
+/// and the table `tests/store/placement/settled.rs::should_settle_every_unknown_outcome_when_an_asked_listing_answers`.
 fn resolution(
     directive_id: DirectiveId,
     directive: PlacementDirective,
@@ -1046,56 +1192,81 @@ fn resolution(
         vms,
         image_store,
         open,
-        after_send,
     } = listed;
-    // what is still under way shows as not done
     let on = match directive {
-        PlacementDirective::PullImage => OpenTarget::Image(digest.clone()),
+        PlacementDirective::PullImage => Some(OpenTarget::Image(digest.clone())),
         PlacementDirective::MaterialiseImage { runner_version }
-        | PlacementDirective::EvictImage { runner_version } => {
-            OpenTarget::Base(BaseName::new(&base_name(digest, runner_version)).ok()?)
-        }
+        | PlacementDirective::EvictImage { runner_version } => base_target(digest, runner_version),
     };
-    if open.iter().any(|effect| effect.on == on) {
+    // what is still under way shows as not done
+    if is_open(on.as_ref(), open) {
         return None;
     }
-    let named = |version| {
-        let name = base_name(digest, version);
-        vms.iter().any(|vm| vm.name == name)
+    let named = |version| Named::of(digest, version, vms, image_store);
+    let not_applied = PlacementCommand::RecordNotApplied { directive_id };
+    let left = PlacementCommand::RecordLeftBehind {
+        directive_id: Some(directive_id),
     };
-    let ready = |version| {
-        let name = base_name(digest, version);
-        image_store
-            .filter(|_| after_send)?
-            .bases
-            .iter()
-            .find(|base| base.base_name.as_str() == name && base.digest == *digest)
-    };
-    match directive {
-        PlacementDirective::PullImage => image_store.and_then(|listing| {
-            if !listing.images.contains(digest) {
-                Some(PlacementCommand::RecordNotApplied { directive_id })
-            } else if after_send {
-                Some(PlacementCommand::RecordPulled { directive_id })
-            } else {
-                None
-            }
-        }),
-        PlacementDirective::MaterialiseImage { runner_version } => {
-            if let Some(base) = ready(runner_version) {
-                Some(PlacementCommand::RecordMaterialised {
-                    directive_id,
-                    disk_bytes: base.disk_bytes,
-                })
-            } else if named(runner_version) {
-                None
-            } else {
-                Some(PlacementCommand::RecordNotApplied { directive_id })
-            }
+    Some(match directive {
+        PlacementDirective::PullImage if image_store.images.contains(digest) => {
+            PlacementCommand::RecordPulled { directive_id }
         }
-        PlacementDirective::EvictImage { runner_version } => {
-            (!named(runner_version)).then_some(PlacementCommand::RecordEvicted { directive_id })
+        PlacementDirective::PullImage => not_applied,
+        PlacementDirective::MaterialiseImage { runner_version } => match named(runner_version) {
+            Named::Ready(disk_bytes) => PlacementCommand::RecordMaterialised {
+                directive_id,
+                disk_bytes,
+            },
+            Named::NotReady => left,
+            Named::Nothing => not_applied,
+        },
+        PlacementDirective::EvictImage { runner_version } => match named(runner_version) {
+            Named::Ready(_) => not_applied,
+            Named::NotReady => left,
+            Named::Nothing => PlacementCommand::RecordEvicted { directive_id },
+        },
+    })
+}
+
+/// How a placement reads a refusal of its directive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlacementRefusal {
+    /// Nothing began, and nothing is wrong with the image: the placement waits.
+    Declined(WaitReason, Option<Dimension>),
+    /// The image or the effect failed.
+    Refused(RefusalReason),
+}
+
+/// The placement's reading of a definite refusal (CP-26): the last column of the first table of
+/// `tests/fixtures/refusals.txt`. Pinned by
+/// `tests/store/refusals.rs::should_do_what_the_table_says_when_each_reason_is_walked_through_the_code`.
+#[must_use]
+pub const fn placement_refusal(reason: mayfly_protocol::RefusalReason) -> PlacementRefusal {
+    use mayfly_protocol::RefusalReason as Wire;
+    match reason {
+        Wire::InsufficientResources { dimension: d } => {
+            PlacementRefusal::Declined(WaitReason::InsufficientResources, Some(dimension(d)))
         }
+        Wire::CapacityUnknown { dimension: d } => {
+            PlacementRefusal::Declined(WaitReason::CapacityUnknown, Some(dimension(d)))
+        }
+        Wire::SafeMode => PlacementRefusal::Declined(WaitReason::SafeMode, None),
+        Wire::DeadlineExpired => PlacementRefusal::Declined(WaitReason::DeadlineExpired, None),
+        Wire::Busy => PlacementRefusal::Declined(WaitReason::Busy, None),
+        Wire::ProofMismatch
+        | Wire::ProtectedTarget
+        | Wire::TargetAbsent
+        | Wire::LaunchConfigAbsent
+        | Wire::EffectFailed => PlacementRefusal::Refused(refusal(reason)),
+    }
+}
+
+const fn dimension(dimension: ResourceDimension) -> Dimension {
+    match dimension {
+        ResourceDimension::VmSlots => Dimension::VmSlots,
+        ResourceDimension::MacosGuests => Dimension::MacosGuests,
+        ResourceDimension::Memory => Dimension::Memory,
+        ResourceDimension::Disk => Dimension::Disk,
     }
 }
 

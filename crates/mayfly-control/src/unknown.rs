@@ -28,13 +28,19 @@
 //! `tests/store/unknown.rs::should_give_the_vm_up_after_the_third_question_when_the_guest_never_answers`
 //! and `should_ask_an_export_again_for_ever_when_nobody_answers`).
 //!
+//! **An image directive of unknown outcome is asked for at the same pace** (CP-26): it is settled by
+//! the answer to an ask made after it became unknown, so without one nothing would settle it within
+//! its run. A listing that settled nothing is followed by the next ask. It is reported by the
+//! placement's own status, never as an effect the provider cannot answer. Pinned by
+//! `tests/store/unknown.rs::should_ask_for_a_placement_when_its_outcome_is_unknown`.
+//!
 //! It runs in safe mode too: a listing changes nothing, and asking or giving up is only recorded (an
-//! attempt this run did not adopt yet refuses both). Unknown placements are P17's
-//! (`crate::placement`), which reads the same listings.
+//! attempt this run did not adopt yet refuses both). Unknown placements are settled
+//! by P17 (`crate::placement`), which reads the same listings.
 //!
 //! The model is `formal/quarantine.qnt` (`watches`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, PoisonError};
 
 use mayfly_control_domain::attempt::{
@@ -42,11 +48,11 @@ use mayfly_control_domain::attempt::{
     provider_limited,
 };
 use mayfly_control_domain::{Actor, Command};
-use mayfly_domain::{AttemptId, CommandId, Deadline, Epoch, Millis};
+use mayfly_domain::{AttemptId, CommandId, Deadline, DirectiveId, Epoch, Millis};
 
 use crate::journal::Journal;
 use crate::projection::ProjectionStore;
-use crate::projection::views::{PendingEffectRow, tag_code};
+use crate::projection::views::{PendingEffectRow, Placements, tag_code};
 use crate::queries::{self, QueryError};
 use crate::saga::{SagaConfig, again_of, directive_of, given_up_of};
 use crate::store::{AggregateStore, Clock, Outcome, Rng, SaveRequest, StoreNotifier};
@@ -61,6 +67,9 @@ pub struct Watched {
     /// The verifications whose last question went unanswered, each to be given up now with
     /// [`give_up`]; named by every pass until it was.
     pub spent: Vec<PendingEffectRow>,
+    /// The image directives of unknown outcome: what a listing asked for now settles
+    /// (`crate::inventories::Inventories::ask_for`).
+    pub placements: BTreeSet<DirectiveId>,
     /// The effects that crossed `T_u2` since the pass before: to be raised once.
     pub newly_limited: Vec<PendingEffectRow>,
     /// The effects whose attempt waits for its Tart folder (CP-35), in every pass.
@@ -91,8 +100,39 @@ const fn age(since: Millis, now: Millis) -> Millis {
 #[derive(Debug, Clone, Copy, Default)]
 struct Seen {
     since: Millis,
-    asks: u64,
+    asked: Asked,
     limited: bool,
+}
+
+/// What this run asked for one effect: how many listings, and when the latest.
+#[derive(Debug, Clone, Copy, Default)]
+struct Asked {
+    asks: u64,
+    last: Option<Millis>,
+}
+
+impl Asked {
+    /// Whether an effect unknown since `since` is due an ask at `now`, when it is next, and what was asked
+    /// once this one is made. The pace counts from `since`, and a clock that was set back would stop it for as
+    /// long as it went back: then the time since the latest ask counts, by this clock. Pinned by
+    /// `tests/store/unknown.rs::should_ask_on_when_the_clock_was_set_back`.
+    fn at(self, pace: Reobserve, since: Millis, now: Millis) -> (bool, Millis, Self) {
+        let asks = asks_at(pace, age(since, now));
+        let longest = pace.longest_gap.get();
+        let is_late = self.last.map_or(now < since, |last| {
+            now < last || last.get().saturating_add(longest) <= now.get()
+        });
+        let ask = asks.due > self.asks || is_late;
+        let made = Self {
+            asks: asks.due.max(self.asks),
+            last: if ask { Some(now) } else { self.last },
+        };
+        let by_pace = since.get().saturating_add(asks.next.get());
+        let next = made.last.map_or(by_pace, |last| {
+            by_pace.min(last.get().saturating_add(longest))
+        });
+        (ask, Millis::new(next), made)
+    }
 }
 
 /// The read a row waits on, if it is one.
@@ -147,6 +187,8 @@ pub struct UnknownWatch {
     /// By attempt, since one directive at most is pending on each, and a read asked again is a new
     /// one of the same silence.
     seen: Mutex<BTreeMap<AttemptId, Seen>>,
+    /// The asks made for each image directive.
+    asked: Mutex<BTreeMap<DirectiveId, Asked>>,
 }
 
 impl UnknownWatch {
@@ -156,6 +198,7 @@ impl UnknownWatch {
         Self {
             pace,
             seen: Mutex::new(BTreeMap::new()),
+            asked: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -170,6 +213,7 @@ impl UnknownWatch {
         now: Millis,
     ) -> Result<Watched, QueryError> {
         let (rows, _) = queries::pending_effects(reads).await?;
+        let placements = queries::all_rows::<Placements, P>(reads).await?;
         let mut before = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
         let mut after = BTreeMap::new();
         let mut out = Watched::default();
@@ -183,16 +227,12 @@ impl UnknownWatch {
                 .copied()
                 .filter(|seen| seen.since == since)
                 .unwrap_or_default();
-            let asks = asks_at(self.pace, age);
+            let (ask, next, asked) = seen.asked.at(self.pace, since, now);
             let alerts = provider_limited(self.pace, age);
             let is_limited = alerts && !row.folder_unseen;
-            let next = if alerts {
-                asks.next
-            } else {
-                asks.next.min(self.pace.alert)
-            };
-            let next = Millis::new(since.get().saturating_add(next.get()));
-            out.ask |= asks.due > seen.asks;
+            let alert = Millis::new(since.get().saturating_add(self.pace.alert.get()));
+            let next = if alerts { next } else { next.min(alert) };
+            out.ask |= ask;
             out.next_due = Some(out.next_due.map_or(next, |due| due.min(next)));
             match read(&row).and_then(|tag| next_of(self.pace, &row, tag, since, now)) {
                 Some(Read::Wait(until)) => {
@@ -206,7 +246,7 @@ impl UnknownWatch {
                 row.attempt_id,
                 Seen {
                     since,
-                    asks: asks.due.max(seen.asks),
+                    asked,
                     limited: is_limited,
                 },
             );
@@ -216,6 +256,20 @@ impl UnknownWatch {
                 out.newly_limited.push(row);
             }
         }
+        let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut asks_made = BTreeMap::new();
+        for (directive_id, since) in placements.into_iter().filter_map(|(_, row)| {
+            let pending = row.pending?;
+            Some((pending.directive_id, pending.unknown_since?))
+        }) {
+            let made = asked.get(&directive_id).copied().unwrap_or_default();
+            let (ask, next, made) = made.at(self.pace, since, now);
+            out.ask |= ask;
+            out.next_due = Some(out.next_due.map_or(next, |due| due.min(next)));
+            out.placements.insert(directive_id);
+            asks_made.insert(directive_id, made);
+        }
+        *asked = asks_made;
         *before = after;
         Ok(out)
     }

@@ -405,6 +405,127 @@ pub struct HostStatus {
     /// daemon older than this field; an older client ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failing_listing: Option<FailingListing>,
+    /// Its images that wait, whose outcome is unknown, that failed or left something behind, or
+    /// that something still works on. An image no pool pins is among them only for what mayfly still does
+    /// about it or left on the disk. Absent when there is none, and from a daemon older than this field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageOnHost>,
+}
+
+/// An image on a host that needs a look, in [`HostStatus::images`]. [`image_notes`] says it in words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageOnHost {
+    /// The image's digest.
+    pub image: String,
+    /// The placement's phase, as in [`PoolOnHost::placement`].
+    pub phase: String,
+    /// Whether a pool pins it: without, it is neither pulled nor built.
+    pub pinned: bool,
+    /// Its wait for the host, which declined the last try: `waiting_for_host`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_for_host: Option<HostWait>,
+    /// Since when the outcome of its latest directive is unknown, Unix-epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_since: Option<u64>,
+    /// How many tries in a row came to nothing: mayfly was stopped in the middle of one, or the eviction was
+    /// refused. Absent from the answer after one that ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fruitless_tries: Option<u32>,
+    /// When it is tried again at the latest: a report that shows room, or another pin, comes first. Absent
+    /// while a try is due or under way, and when none is to come.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_try_in_secs: Option<u64>,
+    /// The VMs that stand under a base's name and are no base mayfly can use, as far as the host's last
+    /// listing has them. It deletes none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_behind: Vec<String>,
+    /// What the host's last listing named as still at work on it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_by: Vec<HeldBy>,
+}
+
+/// Why and until when an image waits, in [`ImageOnHost`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostWait {
+    /// `insufficient_resources`, `capacity_unknown`, `safe_mode`, `deadline_expired` or `busy`.
+    pub reason: String,
+    /// `vm_slots`, `macos_guests`, `memory` or `disk`, for the first two.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimension: Option<String>,
+    /// The first decline in a row, Unix-epoch milliseconds.
+    pub since: u64,
+    /// How many in a row.
+    pub declines: u32,
+}
+
+/// What is still at work on an image or a base, in [`ImageOnHost`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldBy {
+    /// The base's name; absent for the image itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// `queue` (a directive of this run) or `process` (one that outlived the run it was started in).
+    pub by: String,
+    /// The process, when it wrote its id down.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+}
+
+/// What `image` waits for or left behind, a sentence for each. Pinned by
+/// `tests::should_say_what_an_image_waits_for_when_it_needs_a_look`.
+#[must_use]
+pub fn image_notes(image: &ImageOnHost) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Some(wait) = &image.waiting_for_host {
+        let short = wait.dimension.as_deref().unwrap_or("room");
+        let why = match wait.reason.as_str() {
+            "insufficient_resources" => format!("there is not enough {short}"),
+            "capacity_unknown" => format!("the host does not know its free {short}"),
+            "safe_mode" => "the host is in safe mode".to_owned(),
+            "deadline_expired" => "the host did not get to it in time".to_owned(),
+            "busy" => "something else holds it".to_owned(),
+            other => other.to_owned(),
+        };
+        notes.push(format!("waits: {why} (declined {} time(s))", wait.declines));
+    }
+    if let Some(tries) = image.fruitless_tries {
+        notes.push(format!(
+            "the last step came to nothing {tries} time(s) in a row: it was cut off, or the host refused to \
+             evict the base; the host's log says more"
+        ));
+    }
+    if let Some(secs) = image.next_try_in_secs {
+        notes.push(format!("tried again in {secs} s at the latest"));
+    }
+    if image.unknown_since.is_some() {
+        notes.push("it is not known yet what became of the last step".to_owned());
+    }
+    for held in &image.held_by {
+        let what = held.base.as_deref().unwrap_or("the image");
+        notes.push(match (held.by.as_str(), held.pid) {
+            ("process", Some(pid)) => {
+                format!("process {pid}, which an earlier mayflyd started, still works on {what}")
+            }
+            ("process", None) => format!(
+                "a process that an earlier mayflyd started still works on {what}; its id is not known"
+            ),
+            _ => format!("the host has yet to finish its work on {what}, and goes on by itself"),
+        });
+    }
+    for base in &image.left_behind {
+        notes.push(format!(
+            "the VM {base} is there and is no base mayfly can use; mayfly keeps it: see `A \
+             quarantined base` in doc/runbook.md"
+        ));
+    }
+    if image.pinned && image.phase == "failed" {
+        notes.push(
+            "failed, and tried again once it is pinned anew: see `An image's placement is failed` in \
+             doc/runbook.md"
+                .to_owned(),
+        );
+    }
+    notes
 }
 
 /// Something wrong with a `TART_HOME` the service uses, in [`Status::tart_folders`].
@@ -807,6 +928,59 @@ mod tests {
         // then
         assert_eq!(host.unknown_placements, 0);
         assert_eq!(host.failing_listing, None);
+        assert_eq!(host.images, []);
         assert_eq!(host.leases, 1);
+    }
+
+    #[test]
+    fn should_say_what_an_image_waits_for_when_it_needs_a_look() {
+        // given
+        let image = ImageOnHost {
+            image: "sha256:ab".to_owned(),
+            phase: "pulled".to_owned(),
+            pinned: true,
+            waiting_for_host: Some(HostWait {
+                reason: "insufficient_resources".to_owned(),
+                dimension: Some("disk".to_owned()),
+                since: 5,
+                declines: 2,
+            }),
+            unknown_since: None,
+            fruitless_tries: Some(3),
+            next_try_in_secs: Some(90),
+            left_behind: vec!["mfb-1".to_owned()],
+            held_by: vec![HeldBy {
+                base: Some("mfb-2".to_owned()),
+                by: "process".to_owned(),
+                pid: Some(4242),
+            }],
+        };
+        let failed = ImageOnHost {
+            phase: "failed".to_owned(),
+            waiting_for_host: None,
+            fruitless_tries: None,
+            next_try_in_secs: None,
+            left_behind: Vec::new(),
+            held_by: Vec::new(),
+            ..image.clone()
+        };
+
+        // when
+        let (notes, failed) = (image_notes(&image).join("\n"), image_notes(&failed));
+
+        // then
+        for part in [
+            "not enough disk",
+            "2 time(s)",
+            "3 time(s) in a row",
+            "in 90 s",
+            "process 4242",
+            "mfb-2",
+            "mfb-1",
+        ] {
+            assert!(notes.contains(part), "{part} in {notes}");
+        }
+        assert_eq!(failed.len(), 1);
+        assert!(failed[0].contains("pinned anew"), "{failed:?}");
     }
 }

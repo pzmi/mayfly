@@ -609,8 +609,13 @@ where
                 return Answer::failed("query_failed", e.to_string());
             }
         };
-        let mut hosts = status::hosts(&view);
-        let failing = self.listings.failing(self.store.clock().now());
+        let now = self.store.clock().now();
+        let listed = status::Listed {
+            open: self.inventories.open(),
+            vms: self.inventories.vms(),
+        };
+        let mut hosts = status::hosts(&view, &listed, now);
+        let failing = self.listings.failing(now);
         for host in &mut hosts {
             if host.host == self.host.as_str() {
                 host.failing_listing.clone_from(&failing);

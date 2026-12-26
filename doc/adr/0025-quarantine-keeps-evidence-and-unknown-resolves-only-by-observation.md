@@ -83,7 +83,8 @@ handed to the Tart child as its stdin (adapter only, no reaping of orphaned proc
 
 *Note 2026-12-24 (orchestrator, proposed, not accepted):* CP-31 plans to request a failed placement
 again, so the residual above, a `Failed` placement left until a new pin or an operator's command,
-would end by itself. Until CP-31 lands it stands as written.
+would end by itself. Until CP-31 lands it stands as written. CP-26 (2026-12-26) has the new pin: a `Failed`
+placement is requested again once for each, also when a pin went and came back.
 
 *Note 2026-12-25 (orchestrator, proposed, not accepted):* CP-26 builds the second follow-up, the lock on the
 Tart child's stdin (ADR 0087): while such a process runs, the new run issues nothing beside it in that

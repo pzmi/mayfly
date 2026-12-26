@@ -1,7 +1,7 @@
 # The committed regression traces and how each one is regenerated (ver §6.2; ES-06 exports the
 # event store's, VER-01 the lifecycle's; VER-01's `formal-freshness` stage checks them all, and
 # `mayfly-conformance` replays every trace whose model has a driver: the lifecycle's, the
-# breaker's, the quarantine's and the pace's now, the event store's from ES-07).
+# breaker's, the quarantine's, the pace's and the placement's now, the event store's from ES-07).
 #
 # Every trace listed here is regenerated with the locked Quint, from the repository root:
 #
@@ -48,6 +48,7 @@
 # refuses `pace_traces` in `formal/pace.qnt` (CP-30), all with a driver. Two of the pace's are no
 # scripts but seeded runs of its own relations `rowStep` and `launchStep` (`main = "pace"`): they
 # take `firstTryRefused`, which no script has (CP-23F). Their seeds are chosen for that.
+# An image's placement on a host has `placement_traces` in `formal/placement.qnt` (CP-26), with a driver.
 # Every
 # `*.itf.json` here has exactly one entry.
 
@@ -1250,4 +1251,84 @@ init = "init"
 step = "launchStep"
 max_steps = 12
 seed = "0xd"
+invariant = "allInvariants"
+
+[[trace]]
+file = "placement-waitsForRoom.itf.json"
+model = "placement.qnt"
+main = "placement_traces"
+init = "tinit"
+step = "waitsForRoom"
+max_steps = 15
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "placement-waitsByTime.itf.json"
+model = "placement.qnt"
+main = "placement_traces"
+init = "tinit"
+step = "waitsByTime"
+max_steps = 22
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "placement-evictionAfterARefresh.itf.json"
+model = "placement.qnt"
+main = "placement_traces"
+init = "tinit"
+step = "evictionAfterARefresh"
+max_steps = 17
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "placement-unknownOutcomes.itf.json"
+model = "placement.qnt"
+main = "placement_traces"
+init = "tinit"
+step = "unknownOutcomes"
+max_steps = 40
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "placement-orphans.itf.json"
+model = "placement.qnt"
+main = "placement_traces"
+init = "tinit"
+step = "orphans"
+max_steps = 21
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "placement-heldAndPaced.itf.json"
+model = "placement.qnt"
+main = "placement_traces"
+init = "tinit"
+step = "heldAndPaced"
+max_steps = 43
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "placement-twoBases.itf.json"
+model = "placement.qnt"
+main = "placement_traces"
+init = "tinit"
+step = "twoBases"
+max_steps = 22
+seed = "0x5ce1"
+invariant = "allInvariants"
+
+[[trace]]
+file = "placement-failedAndPinned.itf.json"
+model = "placement.qnt"
+main = "placement_traces"
+init = "tinit"
+step = "failedAndPinned"
+max_steps = 22
+seed = "0x5ce1"
 invariant = "allInvariants"

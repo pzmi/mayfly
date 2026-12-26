@@ -10,6 +10,13 @@
       "admission_open": true,
       "drain": "open",
       "host": "<host>",
+      "images": [
+        {
+          "image": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "phase": "failed",
+          "pinned": true
+        }
+      ],
       "leases": 0,
       "unknown_placements": 0
     }
@@ -68,7 +75,7 @@
       "key": "image_disk_gib",
       "reason": null,
       "source": "configured",
-      "value": "50"
+      "value": "1"
     },
     {
       "key": "clone_disk_gib",

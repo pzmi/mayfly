@@ -2,8 +2,8 @@
 //! directive at a time (so one pull per host and digest), an eviction only from `Materialised`
 //! with nothing pending and zero references, at most two distinct bases with a previous only beside a current one,
 //! nothing left after `Evicted`, and an unknown outcome left only on an observation (I10).
-//! `ImagePlacement` is not modelled in `formal/`; these properties are its check over long
-//! histories, the matrix its check over every pair.
+//! `formal/placement.qnt` models how it is asked and settled; these properties are its check over
+//! histories of any command, the matrix its check over every pair.
 
 use mayfly_control_domain::placement::{
     PendingOutcome, PlacementCommand, PlacementEvent, PlacementPhase, PlacementState,
@@ -67,10 +67,21 @@ fn broken(
             | PlacementCommand::RecordMaterialised { .. }
             | PlacementCommand::RecordEvicted { .. }
             | PlacementCommand::RecordRefused { .. }
+            | PlacementCommand::RecordDeclined { .. }
+            | PlacementCommand::RecordLeftBehind { .. }
             | PlacementCommand::RecordNotApplied { .. }
     );
     if was_unknown && after.pending != before.pending && !observation {
         return Some("I10: an unknown outcome left without an observation");
+    }
+    let withdrawn = events
+        .iter()
+        .any(|e| matches!(e, PlacementEvent::PlacementDirectiveWithdrawn(_)));
+    if withdrawn && before.pending.is_some_and(|p| p.sent) {
+        return Some("a directive taken back after it was sent");
+    }
+    if after.pending.is_some() && after.eviction_refused.is_some() {
+        return Some("a refused eviction kept beside another directive");
     }
     None
 }

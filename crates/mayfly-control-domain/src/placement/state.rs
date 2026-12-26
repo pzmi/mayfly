@@ -1,11 +1,14 @@
 //! The placement's folded state, the value types its events carry, its commands and its
 //! refusals.
 
-use mayfly_domain::{Deadline, DirectiveId, Epoch, HostId, ImageDigest, Millis};
+use std::collections::BTreeSet;
+
+use mayfly_domain::{Deadline, DirectiveId, Epoch, HostId, ImageDigest, Millis, PoolName};
 use serde::{Deserialize, Serialize};
 
 use crate::aggregate::{CommandBody, Rejection};
 use crate::attempt::RefusalReason;
+use crate::capacity::Dimension;
 use crate::image::{RunnerVersion, base_name, digest12};
 
 /// The stream instance of the placement of `digest` on `host`: `<host_id>-<digest12>`, so the
@@ -117,6 +120,86 @@ pub struct Pending {
     pub outcome: PendingOutcome,
 }
 
+/// Why the host declined a directive (CP-26): it began nothing, and nothing is wrong with the
+/// image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitReason {
+    /// No room in a dimension.
+    InsufficientResources,
+    /// What is free in a dimension, or what the image needs, is not known.
+    CapacityUnknown,
+    /// The data plane is in safe mode.
+    SafeMode,
+    /// The deadline was over before it began.
+    DeadlineExpired,
+    /// Something else holds the image or the base's name.
+    Busy,
+}
+
+impl WaitReason {
+    /// Its `snake_case` code.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::InsufficientResources => "insufficient_resources",
+            Self::CapacityUnknown => "capacity_unknown",
+            Self::SafeMode => "safe_mode",
+            Self::DeadlineExpired => "deadline_expired",
+            Self::Busy => "busy",
+        }
+    }
+
+    /// Whether a report that shows room ends the wait too, not only its delay.
+    #[must_use]
+    pub const fn is_for_room(self) -> bool {
+        match self {
+            Self::InsufficientResources | Self::CapacityUnknown => true,
+            Self::SafeMode | Self::DeadlineExpired | Self::Busy => false,
+        }
+    }
+}
+
+/// The wait of a placement whose latest answer is a decline. What was due stays due; when it is
+/// issued again is the policy's (`placement::policy::may_try`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Waiting {
+    /// Of the latest decline.
+    pub reason: WaitReason,
+    /// The dimension it was short of, for want of room.
+    pub dimension: Option<Dimension>,
+    /// The first decline in a row.
+    pub since: Millis,
+    /// The latest.
+    pub last: Millis,
+    /// How many in a row.
+    pub declines: u32,
+    /// The run epoch the latest was recorded under.
+    pub epoch: Epoch,
+}
+
+/// A pool that pins the image, with the revision of its stream at which it did.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PinMark {
+    /// The pool.
+    pub pool: PoolName,
+    /// The revision: a pin that goes and comes back has another.
+    pub revision: u64,
+}
+
+/// The pace of the tries that ended with nothing done, and of refused evictions. Only an answer ends
+/// it, so a daemon that dies in each build does not begin it again at every start. Pinned by
+/// `tests/placement/waits.rs::should_count_the_fruitless_tries_when_no_answer_comes_between`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stall {
+    /// How many since the latest answer.
+    pub tries: u32,
+    /// When the latest ended.
+    pub at: Millis,
+    /// The next one waits for its time: false once it was issued.
+    pub resting: bool,
+}
+
 /// Why a placement failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlacementFailure {
@@ -124,6 +207,8 @@ pub enum PlacementFailure {
     Refused(RefusalReason),
     /// The pulled content re-hashed to another digest.
     Drift,
+    /// The build, or the eviction of the only base, left something under this base's name.
+    LeftBehind(RunnerVersion),
 }
 
 /// The state of one placement stream.
@@ -156,6 +241,16 @@ pub struct PlacementState {
     /// The run epoch of the directive that pulled the image or made the latest base: a listing
     /// of a later epoch was taken after it (`BaseLost`).
     pub made_epoch: Option<Epoch>,
+    /// The wait for the host, while the latest answer is a decline.
+    pub waiting: Option<Waiting>,
+    /// The pace of the tries without anything done.
+    pub stall: Option<Stall>,
+    /// The pins the latest directive was issued for; `None` when the issue did not record them.
+    pub issued_for: Option<Vec<PinMark>>,
+    /// The base of the latest directive, when that was an eviction the host refused.
+    pub eviction_refused: Option<RunnerVersion>,
+    /// The bases that were given up with something under their names, until one is built there.
+    pub left_behind: BTreeSet<RunnerVersion>,
 }
 
 impl PlacementState {
@@ -175,6 +270,11 @@ impl PlacementState {
             failure: None,
             disk_bytes: None,
             made_epoch: None,
+            waiting: None,
+            stall: None,
+            issued_for: None,
+            eviction_refused: None,
+            left_behind: BTreeSet::new(),
         }
     }
 
@@ -204,6 +304,10 @@ pub enum PlacementCommand {
         directive_id: DirectiveId,
         /// Its deadline.
         deadline: Deadline,
+        /// The pools that pin the image now; empty for an image no pool pins, and then left out of
+        /// the intent, which digests as before CP-26.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        pins: Vec<PinMark>,
     },
     /// The directive relay put the pending directive on the link (CP-02).
     RecordSent {
@@ -244,6 +348,29 @@ pub enum PlacementCommand {
         directive_id: DirectiveId,
         /// Why.
         reason: RefusalReason,
+    },
+    /// The host declined: it began nothing, and nothing is wrong with the image. Of a directive
+    /// whose outcome is unknown it says that nothing was done.
+    RecordDeclined {
+        /// The directive answered.
+        directive_id: DirectiveId,
+        /// Why.
+        reason: WaitReason,
+        /// The dimension it was short of.
+        dimension: Option<Dimension>,
+    },
+    /// What was issued and not sent is not wanted any more. Without an id, an eviction whose
+    /// directive was not issued yet.
+    Withdraw {
+        /// The directive held.
+        directive_id: Option<DirectiveId>,
+    },
+    /// A listing showed that a build or an eviction whose outcome was unknown is over and left
+    /// something under the base's name. Without an id, that the base whose eviction the host
+    /// refused is there and not `Ready`, so it can never go.
+    RecordLeftBehind {
+        /// The directive.
+        directive_id: Option<DirectiveId>,
     },
     /// The deadline passed without an answer, or (under a later run epoch than the send's) the
     /// run that sent it ended.
@@ -302,6 +429,9 @@ impl CommandBody for PlacementCommand {
         "record_materialised",
         "record_evicted",
         "record_refused",
+        "record_declined",
+        "withdraw",
+        "record_left_behind",
         "record_outcome_unknown",
         "record_not_applied",
         "request_refresh",
@@ -320,6 +450,9 @@ impl CommandBody for PlacementCommand {
             Self::RecordMaterialised { .. } => "record_materialised",
             Self::RecordEvicted { .. } => "record_evicted",
             Self::RecordRefused { .. } => "record_refused",
+            Self::RecordDeclined { .. } => "record_declined",
+            Self::Withdraw { .. } => "withdraw",
+            Self::RecordLeftBehind { .. } => "record_left_behind",
             Self::RecordOutcomeUnknown { .. } => "record_outcome_unknown",
             Self::RecordNotApplied { .. } => "record_not_applied",
             Self::RequestRefresh { .. } => "request_refresh",
@@ -367,6 +500,12 @@ pub enum PlacementRejection {
     NothingLost,
     /// The listing is not of a later run than the one that made what it lacks.
     ListingNotLater,
+    /// A withdrawal of a directive that was sent.
+    AlreadySent,
+    /// A withdrawal without an id while no eviction waits for its directive.
+    NothingToWithdraw,
+    /// A base that can never go, while no eviction of one was refused.
+    NothingLeftBehind,
 }
 
 impl Rejection for PlacementRejection {
@@ -387,6 +526,9 @@ impl Rejection for PlacementRejection {
         "previous_base_held",
         "nothing_lost",
         "listing_not_later",
+        "already_sent",
+        "nothing_to_withdraw",
+        "nothing_left_behind",
     ];
 
     fn code(&self) -> &'static str {
@@ -407,6 +549,9 @@ impl Rejection for PlacementRejection {
             Self::PreviousBaseHeld => "previous_base_held",
             Self::NothingLost => "nothing_lost",
             Self::ListingNotLater => "listing_not_later",
+            Self::AlreadySent => "already_sent",
+            Self::NothingToWithdraw => "nothing_to_withdraw",
+            Self::NothingLeftBehind => "nothing_left_behind",
         }
     }
 }

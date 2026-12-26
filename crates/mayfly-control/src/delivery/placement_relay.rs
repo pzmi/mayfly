@@ -1,7 +1,14 @@
 //! The `placement_relay` consumer (policy P7 for image placements; `doc/event-store.md` §5.2,
 //! §5.3; ADR 0034; CP-07): delivers every committed `PlacementDirectiveIssued`, at least once,
 //! over the link as the protocol's `PullImage`, `MaterialiseImage` or `EvictImage`, stamped with
-//! the host session's epoch, and records `RecordSent` with the deadline its first send fixed.
+//! the host session's epoch, once it recorded `RecordSent` with the deadline its first send fixes.
+//!
+//! **The pins are looked at again right before the first send** (CP-26, `formal/placement.qnt`'s
+//! `sends`): a directive held for long may not be wanted any more, and one that evicts the only base of
+//! an image a pool pins again must not go. `RecordSent` is saved with a read of every pool's stream at
+//! the revision looked at, so a pin that commits in between refuses it, and it is committed before
+//! the frame goes, so a withdrawal and a sending exclude each other on the placement's stream. One not
+//! wanted is not sent (`not_wanted`), and the placement manager takes it back.
 //!
 //! A separate consumer from the attempts' `directive_relay`, with its own checkpoint: a
 //! placement directive is judged against its placement stream, an attempt's against its attempt,
@@ -27,23 +34,25 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use mayfly_control_domain::image::{RunnerVersion, base_name};
+use mayfly_control_domain::placement::policy::{is_wanted, kind_of};
 use mayfly_control_domain::placement::{
-    ImagePlacement, PendingOutcome, PlacementCommand, PlacementDirective, PlacementDirectiveIssued,
-    PlacementEvent,
+    EvictionScope, ImagePlacement, Pending, PendingOutcome, PlacementCommand, PlacementDirective,
+    PlacementDirectiveIssued, PlacementEvent,
 };
 use mayfly_control_domain::{Actor, Command, DomainEvent};
-use mayfly_domain::{Deadline, Millis};
+use mayfly_domain::{Deadline, Epoch, ImageDigest, Millis};
 use mayfly_protocol::{BaseName, Directive, DirectiveKind, DirectiveSink as Link, LinkError, Mode};
 
 use super::worker::within;
 use super::{Consumer, ConsumerError, Delivery, DeliveryConfig, DeliveryTimer, send_deadline};
-use crate::journal::Journal;
+use crate::journal::{ExpectedRevision, Journal, StreamId, StreamRevision};
 use crate::placement::{PendingPlacement, PlacementIndex, PlacementTimeouts};
+use crate::projection::ProjectionStore;
+use crate::projection::views::Pools;
+use crate::queries;
 use crate::saga::sent_of;
 use crate::sessions::HostSessions;
-use crate::store::{
-    AggregateStore, Clock, Rng, SaveError, SaveRequest, StoreNotifier, decode_event,
-};
+use crate::store::{AggregateStore, Clock, Outcome, Rng, SaveRequest, StoreNotifier, decode_event};
 
 /// The relay's name: the delivery ledger's consumer and the actor of its commands.
 pub const PLACEMENT_RELAY: &str = "placement_relay";
@@ -60,7 +69,7 @@ fn version_text(version: RunnerVersion) -> String {
 /// `base_name_malformed` when the base name is not a valid `mfb-*` name (never for a digest and
 /// a runner version, whose name is built from hex digits and numbers).
 pub fn compose_placement(
-    digest: &mayfly_domain::ImageDigest,
+    digest: &ImageDigest,
     directive: PlacementDirective,
 ) -> Result<DirectiveKind, ConsumerError> {
     let base = |version| {
@@ -169,7 +178,7 @@ where
 
 impl<J, C, R, N, L, T> Consumer for PlacementRelay<'_, J, C, R, N, L, T>
 where
-    J: Journal,
+    J: Journal + ProjectionStore,
     C: Clock,
     R: Rng,
     N: StoreNotifier,
@@ -180,9 +189,10 @@ where
 
     /// Sends the event's directive if it is still its placement's pending, in-flight directive;
     /// its first send fixes the deadline (now plus the kind's timeout) and records `RecordSent`
-    /// once the link took the frame, so a directive held unsent never times out. Every other
-    /// event passes. Pinned by
-    /// `tests/store/placement.rs::should_place_the_pin_and_admit_the_pool_when_the_base_is_materialised`.
+    /// before the frame goes, so a directive held unsent never times out, and one whose frame the link
+    /// did not take is given again with the deadline it has. Every other event passes. Pinned by
+    /// `tests/store/placement.rs::should_place_the_pin_and_admit_the_pool_when_the_base_is_materialised`
+    /// and `tests/store/placement/settled.rs::should_never_send_a_held_eviction_when_a_pool_pins_the_image_again`.
     async fn handle(&self, delivery: Delivery<'_>) -> Result<(), ConsumerError> {
         let event = delivery.event;
         if event.kind.event_type != PlacementDirectiveIssued::EVENT_TYPE {
@@ -230,6 +240,20 @@ where
         } else {
             Deadline::after(now, self.timeouts.timeout(pending.directive))
         };
+        if !pending.sent {
+            let wanted = Wanted {
+                instance,
+                pending: &pending,
+                eviction: state.eviction,
+                digest,
+            };
+            if !self
+                .record_sent(wanted, session.epoch, now, deadline)
+                .await?
+            {
+                return Ok(());
+            }
+        }
         self.index.insert(
             pending.directive_id,
             PendingPlacement {
@@ -254,13 +278,55 @@ where
             )) => return Err(ConsumerError::new("link_failed")),
             None => return Err(ConsumerError::new("send_deadline")),
         }
-        if pending.sent {
-            return Ok(());
+        Ok(())
+    }
+}
+
+/// A directive about to be sent for the first time.
+struct Wanted<'a> {
+    instance: &'a str,
+    pending: &'a Pending,
+    eviction: Option<EvictionScope>,
+    digest: &'a ImageDigest,
+}
+
+impl<J, C, R, N, L, T> PlacementRelay<'_, J, C, R, N, L, T>
+where
+    J: Journal + ProjectionStore,
+    C: Clock,
+    R: Rng,
+    N: StoreNotifier,
+{
+    /// Looks at the pins and records the sending under them: a pool that is pinned meanwhile refuses it. Only a
+    /// pool created and pinned within that moment is not among the streams it reads; the base is then evicted
+    /// all the same, and pulled and built again. `false` when the placement refused it: it
+    /// was answered or taken back meanwhile, and nothing is to be sent.
+    async fn record_sent(
+        &self,
+        directive: Wanted<'_>,
+        epoch: Epoch,
+        now: Millis,
+        deadline: Deadline,
+    ) -> Result<bool, ConsumerError> {
+        let Wanted {
+            instance,
+            pending,
+            eviction,
+            digest,
+        } = directive;
+        let pools = queries::all_rows::<Pools, J>(self.store.journal())
+            .await
+            .map_err(|_| ConsumerError::new("pins_unreadable"))?;
+        let pinned = pools
+            .iter()
+            .any(|(_, pool)| pool.image_pin.as_ref() == Some(digest));
+        if !is_wanted(kind_of(pending.directive), eviction, pinned) {
+            return Err(ConsumerError::new("not_wanted"));
         }
         let command = Command::new(
             sent_of(pending.directive_id),
             now,
-            session.epoch,
+            epoch,
             Actor::Automation {
                 policy: PLACEMENT_RELAY,
             },
@@ -269,15 +335,19 @@ where
                 deadline,
             },
         );
-        // accepted, refused (answered first) or recorded before by another worker: the send is
-        // on record; anything else delivers it again, and the data plane dedupes the resend
-        match self
-            .store
-            .execute::<ImagePlacement>(SaveRequest::new(instance, command))
-            .await
-        {
-            Ok(..) | Err(SaveError::CommandIdReused { .. }) => Ok(()),
-            Err(..) => Err(ConsumerError::new("record_sent_failed")),
+        let mut request = SaveRequest::new(instance, command);
+        for (key, pool) in &pools {
+            let stream =
+                StreamId::new(key).map_err(|_| ConsumerError::new("record_sent_failed"))?;
+            let read = ExpectedRevision::Exactly(StreamRevision::new(pool.revision));
+            request = request.with_read(stream, read);
+        }
+        // never retried here, as a retry would look at the same revisions: the event is delivered again,
+        // and by then another worker's sending or a moved pin is read
+        match self.store.save::<ImagePlacement>(request).await {
+            Ok(Outcome::Accepted { .. }) => Ok(true),
+            Ok(Outcome::Refused { .. }) => Ok(false),
+            Err(_) => Err(ConsumerError::new("record_sent_failed")),
         }
     }
 }

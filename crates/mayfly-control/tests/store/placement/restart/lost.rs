@@ -5,7 +5,7 @@
 use mayfly_control::inventories::Inventories;
 use mayfly_control::recovery::enter_safe_mode;
 use mayfly_control_domain::operations::hostrun::SafeModeReason;
-use mayfly_protocol::{DirectiveRef, Hello, ProtocolVersion};
+use mayfly_protocol::{DirectiveRef, Hello, OpenBy, OpenEffect, OpenTarget, ProtocolVersion};
 
 use super::*;
 use crate::recovery_kit::{other_instance, path};
@@ -14,7 +14,7 @@ use mayfly_domain::{AttemptId, ProviderInstanceId};
 
 /// The materialisation `directive` of `first`'s run answered, and the manager's pass that
 /// reads the placement as standing on its base.
-fn built(first: &FirstRun<'_>) {
+pub(in crate::placement) fn built(first: &FirstRun<'_>) {
     let materialise = first.materialise();
     let answered = answer(
         2,
@@ -294,12 +294,12 @@ fn should_record_a_base_lost_when_an_asked_listing_confirms_it() {
         (phase(&store), index.take_wanted())
     };
 
-    // when: a listing nobody asked for, the answer to an ask of that very instant, then the
-    // answer to a later ask
-    let unasked = listed(1, None);
+    // when: a listing nobody asked for, the answer to an ask made before it, then the answer to
+    // an ask made after it
     let asked_then = inventories.ask(T0, EPOCH);
+    let unasked = listed(1, None);
     let too_early = listed(2, Some(asked_then.directive_id));
-    let asked_later = inventories.ask(Millis::new(T0.get() + 1), EPOCH);
+    let asked_later = inventories.ask(T0, EPOCH);
     let confirmed = listed(3, Some(asked_later.directive_id));
 
     // then: each of the first two only asks for another
@@ -326,26 +326,20 @@ fn should_record_a_second_loss_when_the_base_built_again_goes_in_the_same_run() 
     let inbox = Inbox::new(&store, HostId::sample(), EPOCH)
         .with_placements(index.clone())
         .with_inventories(&inventories);
-    let asked = std::cell::Cell::new(T0.get());
     // one listing nobody asked for, then the answer to an ask made after it
     let lose = |n: u128| {
-        asked.set(asked.get() + 1);
-        for (seed, answers) in [
-            (n, None),
-            (
-                n + 1,
-                Some(inventories.ask(Millis::new(asked.get()), EPOCH)),
-            ),
-        ] {
+        let list = |seed, answers: Option<DirectiveId>| {
             let listing = Observation {
-                answers: answers.map(|ask| DirectiveRef {
-                    directive_id: ask.directive_id,
+                answers: answers.map(|directive_id| DirectiveRef {
+                    directive_id,
                     attempt: None,
                 }),
                 ..inventory(seed, &[], without_the_base())
             };
             block_on(inbox.record(&listing)).unwrap_or_else(|e| panic!("{e}"));
-        }
+        };
+        list(n, None);
+        list(n + 1, Some(inventories.ask(T0, EPOCH).directive_id));
         phase(&store)
     };
     assert_eq!(lose(11), PlacementPhase::Wanted);
@@ -419,7 +413,7 @@ fn should_record_no_loss_when_safe_mode_was_entered_since_the_recovery() {
     let _ = block_on(startup.recover(&inventory(0x4f, &[], None), &BTreeMap::new(), &saga))
         .unwrap_or_else(|e| panic!("{e}"));
     let _world = world(&store);
-    let first = first_run_with(&store, &journal, index);
+    let first = first_run_with(&store, &journal, index.clone());
     built(&first);
     let _ = block_on(enter_safe_mode(
         &store,
@@ -431,13 +425,50 @@ fn should_record_no_loss_when_safe_mode_was_entered_since_the_recovery() {
     .unwrap_or_else(|e| panic!("{e}"));
 
     // when: a later run's listing lacks the base
-    block_on(
-        first
-            .inbox
-            .record(&later(inventory(1, &[], without_the_base()))),
-    )
-    .unwrap_or_else(|e| panic!("{e}"));
+    let inbox = Inbox::new(&store, HostId::sample(), NEW_RUN).with_placements(index);
+    block_on(inbox.record(&later(inventory(1, &[], without_the_base()))))
+        .unwrap_or_else(|e| panic!("{e}"));
 
     // then
     assert_eq!(phase(&store), PlacementPhase::Materialised);
+}
+
+#[test]
+fn should_record_no_loss_when_the_listing_names_the_base_as_open() {
+    // given: a run that recovered and built the base
+    let journal = MemoryJournal::new();
+    let clock = FakeClock::at(T0);
+    let store = store(&journal, &clock);
+    let (index, sessions) = (PlacementIndex::default(), HostSessions::new());
+    let (startup, _) = opened(&store, &journal, &index, &sessions, 0);
+    let saga = AttemptSaga::new(&store, sessions.clone(), SagaConfig::default());
+    let _ = block_on(startup.recover(&inventory(0x4f, &[], None), &BTreeMap::new(), &saga))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let _world = world(&store);
+    let first = first_run_with(&store, &journal, index.clone());
+    built(&first);
+    let base = BaseName::new(BASE).unwrap_or_else(|e| panic!("{e}"));
+    let inbox = Inbox::new(&store, HostId::sample(), NEW_RUN).with_placements(index);
+    let list = |n, open: Vec<OpenEffect>| {
+        let mut listing = later(inventory(n, &[], without_the_base()));
+        if let ObservationKind::Inventory { open: named, .. } = &mut listing.kind {
+            *named = open;
+        }
+        block_on(inbox.record(&listing)).unwrap_or_else(|e| panic!("{e}"));
+        phase(&store)
+    };
+
+    // when: a listing lacks the base while a process of the run before is at it, then one after it
+    let while_open = list(
+        0x61,
+        vec![OpenEffect {
+            on: OpenTarget::Base(base),
+            by: OpenBy::Process { pid: Some(4242) },
+        }],
+    );
+    let after = list(0x62, Vec::new());
+
+    // then
+    assert_eq!(while_open, PlacementPhase::Materialised);
+    assert_eq!(after, PlacementPhase::Wanted);
 }

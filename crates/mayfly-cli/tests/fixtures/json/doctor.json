@@ -41,6 +41,11 @@
       "detail": "no listing keeps failing"
     },
     {
+      "name": "images",
+      "verdict": "warn",
+      "detail": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa on host <host>: failed, and tried again once it is pinned anew: see `An image's placement is failed` in doc/runbook.md"
+    },
+    {
       "name": "breakers",
       "verdict": "ok",
       "detail": "no breaker tripped"

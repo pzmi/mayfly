@@ -102,7 +102,9 @@ api_url = "http://127.0.0.1:9"
 [host]
 vm_slots = 2
 macos_guests = 0
-image_disk_gib = 50
+# small enough for any test host: a pull that does not fit waits for the host and never fails
+image_disk_gib = 1
+reserve_disk_gib = 1
 clone_disk_gib = 60
 reserve_memory_mib = 512
 reserve_cpus = 1

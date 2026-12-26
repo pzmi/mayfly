@@ -28,9 +28,10 @@ use mayfly_control_domain::host::{Host, HostCommand, ReserveSlot};
 use mayfly_control_domain::image::{
     Image, ImageCommand, ImageManifest, RunnerVersion, Verification,
 };
-use mayfly_control_domain::placement::policy::PlacementAction;
+use mayfly_control_domain::placement::policy::{PlacementAction, wait_delay};
 use mayfly_control_domain::placement::{
-    ImagePlacement, PendingOutcome, PlacementDirective, PlacementPhase, placement_instance,
+    ImagePlacement, PendingOutcome, PlacementDirective, PlacementFailure, PlacementPhase,
+    placement_instance,
 };
 use mayfly_control_domain::pool::{ConfigurePool, Pool, PoolCommand, TrustTier, terms};
 use mayfly_control_domain::reconcile::PassCommand;
@@ -40,7 +41,7 @@ use mayfly_domain::{
 };
 use mayfly_protocol::{
     BaseName, Directive, DirectiveKind, DirectiveRef, ImageStoreListing, LinkError, ListedBase,
-    Mode, Observation, ObservationKind, OpenBy, OpenEffect, OpenTarget, VmObservation,
+    Mode, Observation, ObservationKind, VmObservation,
 };
 use mayfly_testkit::block_on;
 use mayfly_testkit::clock::{FakeClock, SeededRng};
@@ -52,6 +53,8 @@ use crate::recovery_kit::{kit, stream};
 use crate::scripted::BeforeAppend;
 
 mod restart;
+mod settled;
+mod waits;
 
 const BASE: &str = "mfb-000000000000-r2-330-0";
 
@@ -421,38 +424,17 @@ fn should_resolve_an_unknown_materialisation_only_when_its_base_is_absent() {
     let instance = placement_instance(&HostId::sample(), &ImageDigest::sample());
     let unknown =
         block_on(store.load::<ImagePlacement>(&instance)).unwrap_or_else(|e| panic!("{e}"));
-    let listing = |n: u128, names: &[&str]| Observation {
-        observation_id: ObservationId::from_u128(0x0c00 + n),
-        epoch: EPOCH,
-        answers: None,
-        observed_at_dp: Millis::new(0),
-        kind: ObservationKind::Inventory {
-            vms: names
-                .iter()
-                .map(|name| VmObservation {
-                    name: (*name).to_owned(),
-                    instance_id: None,
-                    running: false,
-                    guest: None,
-                    memory_bytes: None,
-                    disk_bytes: None,
-                })
-                .collect(),
-            image_store: None,
-            left: Vec::new(),
-            open: Vec::new(),
-        },
-    };
 
-    // when: a listing shows the base (half made, perhaps), then one does not
-    block_on(inbox.record(&listing(1, &[BASE]))).unwrap_or_else(|e| panic!("{e}"));
+    // when: a listing without the image store's shows no VM, then one beside it
+    block_on(inbox.record(&later(inventory(1, &[], None)))).unwrap_or_else(|e| panic!("{e}"));
     let still = block_on(store.load::<ImagePlacement>(&instance)).unwrap_or_else(|e| panic!("{e}"));
-    block_on(inbox.record(&listing(2, &[]))).unwrap_or_else(|e| panic!("{e}"));
+    let listed = Some(store_listing(&[ImageDigest::sample()], &[]));
+    block_on(inbox.record(&later(inventory(2, &[], listed)))).unwrap_or_else(|e| panic!("{e}"));
     let resolved =
         block_on(store.load::<ImagePlacement>(&instance)).unwrap_or_else(|e| panic!("{e}"));
 
-    // then: unknown until an observation; a listed base proves nothing (ADR 0025), an absent one
-    // shows the materialisation did not apply, and it is issued again
+    // then: unknown until the store was looked at (ADR 0025); an absent base shows the
+    // materialisation did not apply, and it is issued again once its pace allows it
     assert!(matches!(
         unknown.pending.map(|p| p.outcome),
         Some(PendingOutcome::Unknown { .. })
@@ -460,6 +442,9 @@ fn should_resolve_an_unknown_materialisation_only_when_its_base_is_absent() {
     assert_eq!(still.pending, unknown.pending);
     assert_eq!(resolved.pending, None);
     assert_eq!(resolved.phase, PlacementPhase::Pulled);
+    let at_once = block_on(manager.run_pass()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(at_once.accepted, Vec::new());
+    clock.advance(wait_delay(1));
     let again = block_on(manager.run_pass()).unwrap_or_else(|e| panic!("{e}"));
     assert!(matches!(
         again.accepted.as_slice(),
@@ -650,9 +635,10 @@ fn should_resolve_an_unknown_pull_as_not_applied_when_a_listing_omits_its_image(
 
     // when: a complete listing holds another image only (the pull was cut before its check)
     let listed = Some(store_listing(&[other_image()], &[]));
-    block_on(inbox.record(&inventory(1, &[], listed))).unwrap_or_else(|e| panic!("{e}"));
+    block_on(inbox.record(&later(inventory(1, &[], listed)))).unwrap_or_else(|e| panic!("{e}"));
     let resolved =
         block_on(store.load::<ImagePlacement>(&instance)).unwrap_or_else(|e| panic!("{e}"));
+    clock.advance(wait_delay(1));
     let again = block_on(manager.run_pass()).unwrap_or_else(|e| panic!("{e}"));
     block_on(worker.catch_up(&relay)).unwrap_or_else(|e| panic!("{e:?}"));
     let second = link.take();
@@ -889,7 +875,7 @@ fn should_resolve_an_unknown_materialisation_when_the_listing_shows_its_base_rea
 }
 
 #[test]
-fn should_resolve_nothing_when_the_listed_base_is_not_ready() {
+fn should_fail_the_placement_when_the_listed_base_is_quarantined() {
     // given: a materialisation past its deadline unanswered
     let journal = MemoryJournal::new();
     let clock = FakeClock::at(T0);
@@ -921,22 +907,26 @@ fn should_resolve_nothing_when_the_listed_base_is_not_ready() {
     let unknown =
         block_on(store.load::<ImagePlacement>(&instance)).unwrap_or_else(|e| panic!("{e}"));
 
-    // when: the inventory lists a VM under the base's name that the store's listing does not
-    // show Ready (half made, quarantined or retiring), the image itself listed
+    // when: the inventory lists a VM under the base's name that the store's listing neither shows Ready
+    // nor names as open, which is what a quarantined one looks like
     let listed = Some(store_listing(&[ImageDigest::sample()], &[]));
     block_on(inbox.record(&later(inventory(1, &[BASE], listed)))).unwrap_or_else(|e| panic!("{e}"));
     let after = block_on(store.load::<ImagePlacement>(&instance)).unwrap_or_else(|e| panic!("{e}"));
     let pass = block_on(manager.run_pass()).unwrap_or_else(|e| panic!("{e}"));
     block_on(worker.catch_up(&relay)).unwrap_or_else(|e| panic!("{e:?}"));
 
-    // then: the outcome stays unknown (`materialisedOnlyFromReady`), no directive is issued
-    // (P7) and the pool is not admitted
+    // then: the build is over and left something behind: it failed for all to see, nothing is built
+    // over it and the pool is not admitted (`formal/placement.qnt`, `everyOutcomeIsAnswered`)
     assert!(matches!(
         unknown.pending.map(|p| p.outcome),
         Some(PendingOutcome::Unknown { .. })
     ));
-    assert_eq!(after.pending, unknown.pending);
-    assert_eq!(after.phase, PlacementPhase::Pulled);
+    assert_eq!(after.pending, None);
+    assert_eq!(after.phase, PlacementPhase::Failed);
+    assert_eq!(
+        after.failure,
+        Some(PlacementFailure::LeftBehind(RunnerVersion::new(2, 330, 0)))
+    );
     assert!(
         !pass
             .accepted
@@ -950,8 +940,8 @@ fn should_resolve_nothing_when_the_listed_base_is_not_ready() {
 }
 
 #[test]
-fn should_leave_the_outcome_unknown_when_the_host_answers_busy() {
-    // given: a base's materialisation, sent
+fn should_resolve_nothing_when_the_listed_base_is_still_to_be_settled() {
+    // given: a materialisation past its deadline unanswered
     let journal = MemoryJournal::new();
     let clock = FakeClock::at(T0);
     let store = store(&journal, &clock);
@@ -977,72 +967,35 @@ fn should_leave_the_outcome_unknown_when_the_host_answers_busy() {
     );
     let worker = worker(&journal);
     let inbox = Inbox::new(&store, HostId::sample(), EPOCH).with_placements(index);
-    let sent = || {
-        let _ = block_on(manager.run_pass());
-        block_on(worker.catch_up(&relay)).unwrap_or_else(|e| panic!("{e:?}"));
-        link.take()
-            .first()
-            .map_or(DirectiveId::from_u128(0), |d| d.directive_id)
-    };
-    let _ = block_on(manager.run_pass());
-    let pulled = answer(
-        1,
-        sent(),
-        ObservationKind::ImagePulled {
-            digest: ImageDigest::sample(),
-        },
-    );
-    block_on(inbox.record(&pulled)).unwrap_or_else(|e| panic!("{e}"));
-    let materialise = sent();
-    let state = || {
-        block_on(store.load::<ImagePlacement>(&placement_instance(
-            &HostId::sample(),
-            &ImageDigest::sample(),
-        )))
-        .unwrap_or_else(|e| panic!("{e}"))
-    };
+    let instance =
+        unknown_materialisation(&manager, &relay, &worker, &link, &inbox, &clock, config);
+    let unknown =
+        block_on(store.load::<ImagePlacement>(&instance)).unwrap_or_else(|e| panic!("{e}"));
 
-    // when: an earlier run's clone still has the name, and the deadline passes; a listing says so,
-    // and the next one shows it over with nothing made
-    let busy = answer(
-        2,
-        materialise,
-        ObservationKind::DirectiveRefused {
-            reason: mayfly_protocol::RefusalReason::Busy,
-        },
-    );
-    block_on(inbox.record(&busy)).unwrap_or_else(|e| panic!("{e}"));
-    let refused = state();
-    clock.advance(Millis::new(
-        config.timeouts.materialise.get() + config.reply_grace.get() + 1,
-    ));
-    let _ = block_on(manager.run_pass());
-    let unknown = state();
-    let mut listed = inventory(3, &[], Some(store_listing(&[ImageDigest::sample()], &[])));
+    // when: the inventory lists a VM under the base's name that is half made or half removed: the host can
+    // prove it, so it names it as open until it settled it
+    // (`tests/tart/images/unsettled.rs` of the Tart adapter)
+    let store_listed = Some(store_listing(&[ImageDigest::sample()], &[]));
+    let mut listed = later(inventory(1, &[BASE], store_listed));
     if let ObservationKind::Inventory { open, .. } = &mut listed.kind {
-        open.push(OpenEffect {
-            on: OpenTarget::Base(BaseName::new(BASE).unwrap_or_else(|e| panic!("{e}"))),
-            by: OpenBy::Process { pid: Some(4242) },
+        open.push(mayfly_protocol::OpenEffect {
+            on: mayfly_protocol::OpenTarget::Base(
+                BaseName::new(BASE).unwrap_or_else(|e| panic!("{e}")),
+            ),
+            by: mayfly_protocol::OpenBy::Queue,
         });
     }
     block_on(inbox.record(&listed)).unwrap_or_else(|e| panic!("{e}"));
-    let open = state();
-    let over = inventory(4, &[], Some(store_listing(&[ImageDigest::sample()], &[])));
-    block_on(inbox.record(&over)).unwrap_or_else(|e| panic!("{e}"));
+    let after = block_on(store.load::<ImagePlacement>(&instance)).unwrap_or_else(|e| panic!("{e}"));
+    let pass = block_on(manager.run_pass()).unwrap_or_else(|e| panic!("{e}"));
 
-    // then: it has not failed, and only the listing without it settles it
-    assert_eq!(
-        refused.pending.map(|p| p.outcome),
-        Some(PendingOutcome::InFlight)
-    );
+    // then
     assert!(matches!(
         unknown.pending.map(|p| p.outcome),
         Some(PendingOutcome::Unknown { .. })
     ));
-    assert_eq!(refused.phase, PlacementPhase::Pulled);
-    assert_eq!(open.pending, unknown.pending);
-    assert_eq!(state().pending, None);
-    assert_eq!(state().phase, PlacementPhase::Pulled);
+    assert_eq!(after, unknown);
+    assert_eq!(pass.accepted, []);
 }
 
 #[test]

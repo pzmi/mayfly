@@ -30,7 +30,9 @@ use serde::{Deserialize, Serialize};
 
 use super::client;
 use super::host_checks::{self, Host, Subject};
-use super::wire::{HostStatus, Reaper, Request, Status, TartFolderProblem, Trust, UnreadFolder};
+use super::wire::{
+    HostStatus, Reaper, Request, Status, TartFolderProblem, Trust, UnreadFolder, image_notes,
+};
 use crate::config::{Config, LoadError};
 use crate::manifest::{self, ManifestLoadError};
 use crate::paths::PlatformEnv;
@@ -213,6 +215,7 @@ pub fn run(
         checks.push(check("floor_record", Verdict::Fail, why.clone()));
     }
     checks.push(listing_check(&status.hosts));
+    checks.push(images_check(&status.hosts));
     checks.extend(tart_folders_check(&status.tart_folders));
     checks.extend(drain_check(&status.hosts));
     let tripped: Vec<&str> = status
@@ -424,6 +427,28 @@ fn listing_check(hosts: &[HostStatus]) -> Check {
         check("listing", verdict, "no listing keeps failing")
     } else {
         check("listing", verdict, found.join("; "))
+    }
+}
+
+/// `images`: each image that waits, whose outcome is unknown, that failed or left something behind, or
+/// that a process still holds, with what it is about. Pinned by
+/// `tests::should_name_the_image_and_the_reason_when_one_needs_a_look`.
+fn images_check(hosts: &[HostStatus]) -> Check {
+    let images = hosts.iter().flat_map(|host| {
+        host.images.iter().map(|image| {
+            format!(
+                "{} on host {}: {}",
+                image.image,
+                host.host,
+                image_notes(image).join("; ")
+            )
+        })
+    });
+    let found: Vec<String> = images.collect();
+    if found.is_empty() {
+        check("images", Verdict::Ok, "no image waits or failed")
+    } else {
+        check("images", Verdict::Warn, found.join("; "))
     }
 }
 
@@ -871,7 +896,43 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::operator::wire::FailingListing;
+    use crate::operator::wire::{FailingListing, ImageOnHost};
+
+    #[test]
+    fn should_name_the_image_and_the_reason_when_one_needs_a_look() {
+        // given
+        let host = |images| HostStatus {
+            host: "mac-1".to_owned(),
+            admission_open: true,
+            drain: "open".to_owned(),
+            leases: 0,
+            unknown_placements: 0,
+            failing_listing: None,
+            images,
+        };
+        let left = ImageOnHost {
+            image: "sha256:ab".to_owned(),
+            phase: "failed".to_owned(),
+            pinned: true,
+            waiting_for_host: None,
+            unknown_since: None,
+            fruitless_tries: None,
+            next_try_in_secs: None,
+            left_behind: vec!["mfb-1".to_owned()],
+            held_by: Vec::new(),
+        };
+
+        // when
+        let none = images_check(&[host(Vec::new())]);
+        let found = images_check(&[host(Vec::new()), host(vec![left])]);
+
+        // then
+        assert_eq!(none.verdict, Verdict::Ok);
+        assert_eq!(found.verdict, Verdict::Warn);
+        for part in ["mac-1", "sha256:ab", "mfb-1", "runbook"] {
+            assert!(found.detail.contains(part), "{part}: {}", found.detail);
+        }
+    }
 
     #[test]
     fn should_name_the_folder_when_vms_wait_for_it() {
@@ -907,6 +968,7 @@ mod tests {
             leases: 0,
             unknown_placements: 0,
             failing_listing: None,
+            images: Vec::new(),
         };
 
         // when
@@ -930,6 +992,7 @@ mod tests {
             leases: 0,
             unknown_placements: 0,
             failing_listing,
+            images: Vec::new(),
         };
         let failing = |recovery_waits| {
             Some(FailingListing {

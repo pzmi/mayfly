@@ -225,7 +225,8 @@ where
             );
         }
         if effects.ask || wanted {
-            let ask = self.inventories.ask(now, self.epoch);
+            let unknown = effects.placements.clone();
+            let ask = self.inventories.ask_for(now, self.epoch, unknown);
             if !self.sent(ask, cancel).await {
                 tracing::warn!("inventory_request_not_sent");
             }

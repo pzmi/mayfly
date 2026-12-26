@@ -8,3 +8,4 @@ mod policy;
 mod properties;
 mod rules;
 mod support;
+mod waits;

@@ -12,6 +12,7 @@
 //!   (CP-06).
 //! - [`quarantine`]: `formal/quarantine.qnt` against the quarantine policy, the watch over
 //!   effects of unknown outcome and the operator's resolutions (CP-06).
+//! - [`placement`]: `formal/placement.qnt` against the placement aggregate and its pass (CP-26).
 //! - [`pace`]: `formal/pace.qnt` against the reconciler's pass on a host that refuses (CP-30).
 //! - [`run`]: replays every trace of a manifest with the driver of its model; a model without a
 //!   driver yet (`event_store` until ES-07; the VER-02 models) is decoded and checked, and
@@ -27,6 +28,7 @@ pub mod itf;
 pub mod lifecycle;
 pub mod manifest;
 pub mod pace;
+pub mod placement;
 pub mod quarantine;
 pub mod replay;
 pub mod run;

@@ -1864,7 +1864,7 @@ is not a listed `Ready` base resolves nothing), issuing nothing meanwhile (`mayf
 `tests/store/placement.rs::should_resolve_an_unknown_pull_from_the_listing_when_its_image_is_listed`,
 `should_resolve_an_unknown_pull_as_not_applied_when_a_listing_omits_its_image`,
 `should_resolve_an_unknown_materialisation_when_the_listing_shows_its_base_ready`,
-`should_resolve_nothing_when_the_listed_base_is_not_ready`,
+`should_fail_the_placement_when_the_listed_base_is_quarantined` (since CP-26, which ends such a one),
 `should_resolve_nothing_when_the_listing_is_of_the_sends_own_epoch`,
 `should_resolve_nothing_from_a_listing_when_the_directive_is_in_flight`). One seam takes the
 owner's decision: `inbox::resolvable`, today `Unknown` only.
@@ -2940,6 +2940,14 @@ listing begins**; read afterwards, a clone that ends in between would be in neit
 No new field is needed for that. A listing that is lost, incomplete or without its images settles nothing (a
 `Ready` base would read as left behind), and another is asked for at P19's pace. A listing waits for ever for
 an effect that hangs in the same run, and with it every outcome of the host: `status` names that effect.
+**What is left behind is quarantined, never what mayfly can still prove** (the orchestrator's choice,
+2026-12-26). A base whose build, eviction or recovery stopped half-way because a call to Tart failed stays in
+the data plane's list of bases to settle and is named as open, so no listing gives it up. It is tried again by
+itself, after 5 s and then less and less often, at least every 5 minutes. Before, one refused `tart delete`
+was enough for a placement to fail for good.
+**A failed placement is requested again once for each new pin** (the same day): another pin is new evidence,
+told as below by the pins of the latest issue. A pool that only leaves the image is no new pin. The rest of
+the retries is CP-31's.
 **An answer that comes late**, in the run that sent the directive, settles it when it says what happened:
 done, refused, left behind. A late `deadline_expired`, or another decline of a directive that never began, is
 "not done", never a decline.
@@ -3002,7 +3010,8 @@ Commits:
 1. `formal/placement.qnt`, a model of its own (`image_store` is at the limit of what can be verified and
    two other cards change it): the wait and the unknown outcome, with room for CP-31's half. Apalache found
    nothing in its four relations (17, 16, 12 and 14 steps), and found each of four wrong rules put into it, at
-   7, 5, 5 and 6 steps (`doc/formal-models.md`). Its conformance driver and traces come with commit 4.
+   7, 5, 5 and 6 steps (`doc/formal-models.md`). Its conformance driver and traces come with commit 4, and
+   with them the new request of a failed placement.
 2. Protocol 1.9: `busy`, for a base's name whose shim folder a former Tart folder's VM holds, which today
    is answered as an unknown outcome, and for a name whose lock is held; to a session below 1.9 it is
    written as that, and the listing as above. The listing's optional names of what is still open, the queue
@@ -3016,6 +3025,10 @@ Commits:
    ask's count, the second look before the sending, additive projection columns, `status`, the WARNING, P17
    rewritten; `formal/image_store.qnt`'s rule, DP-08's text and its tests that settle "not applied" from any
    listing; the runbook on a base left behind.
+`status` and `doctor` show an image only for what can still come of it: the count of tries that came to nothing
+and the time of the next one, a leftover only while the last listing has its VM, and of an image no pool pins
+only its eviction and what is on the disk. A report ends a wait for the disk when it shows 1 GiB more, not
+for the drift of a used Mac. A clock that is set back ends no pace and stops no ask.
 Accept: a placement column in `refusals.txt`, walked; P17's failure path rewritten. Tests: the placement
 stays wanted when the host has no disk; no pull is sent while the report lacks room and the delay has not
 passed; one is when a newer report has it, and one after the delay with no report; an image refused for
@@ -3051,6 +3064,12 @@ What a build left behind (CP-26) is a cause too. A base the host can prove is re
 quarantined one is not: each hourly try is refused while it has the name, until the operator removes it or
 IMG-05 gives each build a name of its own. A definite refusal of an eviction leaves the base `Materialised`,
 and the next pass asks again at once today: CP-26 gives it the pace of a try with nothing done.
+**A base half removed does not serve** (found at CP-26's review, 2026-12-26). When the host refused an
+eviction half-way and a pool pins the image again, the placement counts as `Materialised` until a listing
+shows the base gone: attempts start, each clone is refused (`NotReady`), and the pool's breaker can trip. A
+base that the host names as open is to count as not placed (P17). It is a change of what admission reads,
+which today is the journal's facts alone, so the open names go into the journal or the pass's memory, and
+into the model first (commit 1).
 Five commits:
 1. The other half of `formal/placement.qnt` (CP-26): the cause, a bounded failure count, the retries after a
    delay, on a new session, on a listing and by the operator;

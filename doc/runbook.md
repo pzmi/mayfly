@@ -550,8 +550,9 @@ use; the other is the previous one (the older runner version, unless a rollback 
 one current).
 
 **A quarantined base** (`mayflyd` found it changed, or cannot prove what a crash left): nothing
-is cloned from it or deletes it, no command clears it, and `status` does not name it. Look for
-`"state": "quarantined"` under `bases` in `<state_dir>/images/bases.json`; `quarantine` says why.
+is cloned from it or deletes it, and no command clears it. `mayfly status` names it once a build or an
+eviction left it behind. One found later is only in `<state_dir>/images/bases.json`: `"state":
+"quarantined"` under `bases`, and `quarantine` says why.
 By hand:
 
 <!-- Pinned by crates/mayfly-cli/tests/e2e_mayflyd/lost_base.rs
@@ -566,24 +567,65 @@ By hand:
 4. Start `mayflyd`, `mayfly host resume`, and `mayfly pool reset-breaker <pool>` if `doctor` says
    one tripped. The base is recorded lost and built again.
 
-If the image had already failed to be placed (a base quarantined while it was being built), this
-release does not request it again, with the entry gone or not.
+If the image had already failed to be placed (a base quarantined while it was being built), mayfly asks for
+it again only once it is pinned anew: see "An image's placement is `failed`" below.
 
 **Pulled images are never deleted by mayfly** in this release, one per pinned digest and more
 with every new pin. To remove one by hand, only when no pool uses its digest and nothing of yours
 does: `TART_HOME='<tart_home>' tart list --source oci`, then
 `TART_HOME='<tart_home>' tart delete '<repository>@sha256:<digest>'`, the exact reference.
 
+## `status` says that an image waits
+
+The host turned the pull, the build or the eviction down, and nothing is wrong with the image. mayfly tries
+again by itself after 1, then 2, then every 5 minutes, and at once when the host reports more memory or at
+least 1 GiB more disk. The log has `image_placement_waiting` once, when the wait begins.
+
+<!-- Pinned by crates/mayfly-control/tests/store/placement/waits.rs
+     should_build_after_the_delay_when_the_host_declined and
+     should_build_at_once_when_a_newer_report_shows_room; the words by
+     crates/mayfly-composition/src/operator/wire.rs should_say_what_an_image_waits_for_when_it_needs_a_look.
+     The log line has no test. -->
+
+- **Not enough disk or memory:** free some. Less than 1 GiB more disk ends no wait; the next try then comes
+  after the delay.
+- **The host does not know its free disk or memory:** Tart did not say, or, for a first pull, the registry
+  did not give the image's size: it must be reachable from this Mac without a proxy.
+- **Something else holds it**, with a process id: a `tart` that an earlier `mayflyd` started still works on
+  it. Let it finish. One that never does is yours to stop, but the id was noted when it began and may be
+  another program's by now: stop it only if `ps -p <id> -o command` shows a `tart pull`, `clone`, `set` or
+  `delete`. mayfly goes on within some minutes, without a restart. Without an id, look for one with
+  `ps -axo pid,command | grep '[t]art'`.
+
+**The last step came to nothing**, some number of times in a row: `mayflyd` or the host was stopped in the
+middle of it, or the host refused to evict a base. mayfly tries again at the same pace, also over restarts,
+and `status` says when. If the number grows, the log of the host says why (`base_not_made`,
+`image_not_pulled`, below).
+
+**The host has yet to finish its work on a base, and goes on by itself:** a call to Tart failed while
+mayfly removed that base. If a pool pins the image again before the base is gone, jobs may be started on it
+and are refused, until a listing shows it gone and it is built again: `mayfly pool reset-breaker <pool>`
+then, if `doctor` says one tripped (CP-31 is to end this). mayfly tries again after seconds, then less and
+less often, at least every five minutes. If the line stays, run `TART_HOME='<tart_home>' tart list`
+yourself and see whether Tart answers, and whether that VM runs.
+
 ## An image's placement is `failed`
 
 <!-- A base left behind by a build:
-  removed at the next start: crates/mayfly-adapter-tart/tests/tart/images.rs::should_settle_a_retiring_base_when_it_is_observed_gone_or_still_proven
-  the build unanswered until then: crates/mayfly-control/tests/store/placement.rs::should_resolve_nothing_when_the_listed_base_is_not_ready
+  removed by a later look: crates/mayfly-adapter-tart/tests/tart/images/unsettled.rs::should_remove_a_failed_build_when_its_clean_up_failed_once
+  asked for again: crates/mayfly-control-domain/tests/placement/waits.rs::should_ask_for_a_failed_image_once_more_when_it_is_pinned_anew
+  the build failed by then: crates/mayfly-control/tests/store/placement.rs::should_fail_the_placement_when_the_listed_base_is_quarantined
   kept when it is not proven: crates/mayfly-adapter-tart/tests/tart/images.rs::should_preserve_and_quarantine_when_a_crash_left_a_clone_without_its_mac -->
 
-`mayfly status` does not say why yet; the log of the data plane does, in one line for each try
-(`crates/mayfly-adapter-tart/tests/tart/images/hangs.rs`). `timed_out=true` means a time limit ran out
-in that step, `false` that it was refused.
+`mayfly status` and `mayfly doctor` say so, and name the VM when the failed step left one behind: then
+see "A quarantined base" above. For every other cause the log of the data plane says why, in one line for
+each try (`crates/mayfly-adapter-tart/tests/tart/images/hangs.rs`). `timed_out=true` means a time limit ran
+out in that step, `false` that it was refused.
+
+mayfly does not try a failed image again by itself yet (CP-31), nor when what was left behind is gone. It
+tries once more for each new pin. So put the cause right first, then pin another image, and then this one
+again if you want it back: change `image_manifest`, or the manifest, and restart `mayflyd`, once for each.
+An image that no pool uses any more is not shown as `failed`.
 
 - **`image_not_pulled`**: `step` is `manifest` (the registry did not give the pinned manifest;
   mayfly uses no proxy, so it must be reachable without one),
@@ -603,9 +645,9 @@ in that step, `false` that it was refused.
   `TART_HOME='<old>' tart stop <name>`). With `cleanup_step` the half-made
   base could not be shown to be gone either, so it may still be there (with `check`, one that an earlier
   try left), and mayfly
-  keeps its record. In this release only a restart of `mayflyd` removes it: until then the build counts
-  as unanswered, nothing asks for that base again, and no pool gets the image on that host. A restart
-  keeps a base that mayfly cannot prove to be its own: see the quarantined entries, above.
+  keeps its record. The build then counts as unanswered. mayfly tries to remove the base again by itself, and
+  builds a new one once it is gone. A base that it cannot prove to be its own it keeps, and the image is then
+  `failed`: see the quarantined entries, above.
   `cleanup_step` is where that stopped: `list`, `get`, `stop`, `delete` or `list_again` (Tart failed;
   `cleanup_timed_out` says whether it ran out of time), `identity` (the VM is not the one that was
   made), `clones` (a VM made from it is still there), `folder` (Tart's folder, or mayfly's epoch floor

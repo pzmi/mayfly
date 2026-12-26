@@ -39,6 +39,10 @@ pub struct PoolRow {
     pub min_prepared: Option<u32>,
     /// The pinned image.
     pub image_pin: Option<ImageDigest>,
+    /// The stream revision of the latest pin: one that goes and comes back has another. Absent from
+    /// rows written by version 1.
+    #[serde(default)]
+    pub pin_revision: Option<u64>,
     /// The tripped breakers, by image.
     pub tripped: Vec<TrippedBreaker>,
     /// The stream revision this row is the fold of.
@@ -51,14 +55,15 @@ pub struct Pools;
 
 impl ProjectionSpec for Pools {
     const NAME: &'static str = "pools";
-    const VERSION: u32 = 1;
+    /// 2: `pin_revision` (CP-26); a compatible addition.
+    const VERSION: u32 = 2;
     const SUBSCRIBES: &'static [EventKind] = <PoolEvent as EventSet>::KINDS;
     type Source = Pool;
     type Row = PoolRow;
 
     fn apply(
         rows: &Rows<PoolRow>,
-        _event: &PoolEvent,
+        event: &PoolEvent,
         after: &PoolState,
         at: EventMeta,
     ) -> Vec<RowChange<PoolRow>> {
@@ -72,6 +77,10 @@ impl ProjectionSpec for Pools {
             max_running: config.map(|c| c.max_running),
             min_prepared: config.map(|c| c.min_prepared),
             image_pin: after.image_pin.clone(),
+            pin_revision: match event {
+                PoolEvent::ImagePinned(_) => Some(at.revision.get()),
+                _ => rows.values().find_map(|row| row.pin_revision),
+            },
             tripped: after
                 .breakers
                 .iter()

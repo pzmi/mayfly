@@ -471,9 +471,10 @@ fn should_build_the_base_again_when_a_quarantined_entry_and_its_vm_are_removed()
 }
 
 /// CP-26: the run is killed in the middle of the base's `tart clone`, which goes on. A listing without
-/// the base says nothing of how it ends, so the next run waits for it and builds nothing beside it.
+/// the base says nothing of how it ends, so the next run waits for it and builds nothing beside it. The
+/// build that follows waits a minute (`tests/store/placement/waits.rs` of the control plane).
 #[test]
-fn should_build_the_base_only_after_the_clone_has_ended_when_its_run_was_killed() {
+fn should_settle_the_build_only_after_the_clone_has_ended_when_its_run_was_killed() {
     // given: a daemon killed while the first clone, the base's, hangs before it did anything
     let world = World::new(&setup(Flow::Direct, 1, ALLOWED));
     let faults = world.tart_home().join("faults.toml");
@@ -506,21 +507,131 @@ fn should_build_the_base_only_after_the_clone_has_ended_when_its_run_was_killed(
     };
     let beside = clones(&world);
     hung.end();
-    let built = world.await_events(
+    let settled = world.await_events(
         world.budget.waits(),
-        "the base built, in mayfly events",
-        |events| events.payloads("image_materialised").count() == 1,
+        "the build settled, in mayfly events",
+        |events| events.payloads("placement_directive_not_applied").count() == 1,
     );
 
-    // then: the build stayed unknown while the clone was at work, and was made once after it
+    // then: the build stayed unknown while the clone was at work, and is due again after it
     let count = |events: &Events, kind: &str| events.payloads(kind).count();
     assert_eq!(count(&open, "placement_outcome_unknown"), 1);
     assert_eq!(count(&open, "placement_directive_not_applied"), 0);
     assert_eq!(beside, 0);
-    assert_eq!(count(&built, "placement_directive_not_applied"), 1);
-    assert_eq!(count(&built, "placement_failed"), 0);
-    assert_eq!(clones(&world), 1);
+    assert_eq!(count(&settled, "placement_left_behind"), 0);
+    assert_eq!(count(&settled, "placement_failed"), 0);
     let stopped = second.terminate();
+    drop(reaped);
+    assert_eq!(stopped.code, Some(0), "SIGTERM is a clean stop");
+}
+
+/// CP-26: the same, once the clone has made its VM. Nothing proves that VM to be the base, so it is kept,
+/// nothing is built over it, and `status` and `doctor` name it.
+#[test]
+fn should_fail_the_image_and_name_the_vm_when_a_killed_runs_clone_left_one() {
+    // given: a daemon killed while the base's clone hangs, its VM made
+    let world = World::new(&setup(Flow::Direct, 1, ALLOWED));
+    let faults = world.tart_home().join("faults.toml");
+    let rules = std::fs::read_to_string(&faults).expect("fake-tart's rules");
+    write_faults(
+        &world,
+        &format!(
+            "{rules}\n[[rule]]\nid = \"attempt-clone-hangs\"\ncommand = \"clone\"\ntimes = 1\naction = \"hang_after_effect\"\n"
+        ),
+    );
+    let reaped = Reaped(&world);
+    let first = world.start();
+    let (mut hung, argv) = HungClone::landed(&world);
+    let base = argv.get(2).cloned().unwrap_or_default();
+    let _sent = world.await_events(
+        world.budget.waits(),
+        "the build's send recorded, in mayfly events",
+        |events| events.payloads("placement_directive_sent").count() == 2,
+    );
+    first.kill();
+
+    // when: the next run has recovered, and the clone then ends
+    let second = world.start();
+    let open = world.events();
+    hung.end();
+    let settled = world.await_events(
+        world.budget.waits(),
+        "what the clone left, in mayfly events",
+        |events| events.payloads("placement_left_behind").count() == 1,
+    );
+    let status = world.status();
+    let doctor = world.mayfly(&["doctor", "--json"]);
+
+    // then: not before the clone had ended, and the VM is still there
+    let count = |events: &Events, kind: &str| events.payloads(kind).count();
+    assert_eq!(count(&open, "placement_left_behind"), 0);
+    assert_eq!(
+        count(&settled, "placement_directive_issued"),
+        2,
+        "none since"
+    );
+    assert!(world.all_vms().contains(&base));
+    let image = &status["hosts"][0]["images"][0];
+    assert_eq!(image["phase"], "failed", "{status}");
+    assert_eq!(image["left_behind"], serde_json::json!([base]), "{status}");
+    let doctor = String::from_utf8_lossy(&doctor.stdout).into_owned();
+    assert!(doctor.contains(&base), "{doctor}");
+    let stopped = second.terminate();
+    drop(reaped);
+    assert_eq!(stopped.code, Some(0), "SIGTERM is a clean stop");
+}
+
+/// CP-26: an image goes back and forth. Tart refuses to delete its base once, which leaves it half removed:
+/// mayfly removes it by itself, so the image is not lost for the pool that pins it again.
+#[test]
+fn should_build_the_image_again_when_tart_refused_its_eviction_once() {
+    // given: an image placed, and then another one pinned, with a `tart delete` that fails once
+    let world = World::new(&setup(Flow::Direct, 1, ALLOWED));
+    let reaped = Reaped(&world);
+    let built = |world: &World, n: usize| {
+        world.await_events(
+            world.budget.waits(),
+            "the pinned image materialised, in mayfly events",
+            |events| events.payloads("image_materialised").count() == n,
+        )
+    };
+    let first = world.start();
+    let _placed = built(&world, 1);
+    let (base, _) = base_and_image(&world);
+    assert_eq!(first.terminate().code, Some(0));
+    let rules = std::fs::read_to_string(world.tart_home().join("faults.toml"));
+    write_faults(
+        &world,
+        &format!(
+            "{}\n[[rule]]\nid = \"delete-fails\"\ncommand = \"delete\"\ntimes = 1\naction = \"fail_before_effect\"\n",
+            rules.expect("fake-tart's rules")
+        ),
+    );
+    world.swap_the_pin();
+
+    // when: the eviction is refused and the base goes all the same, without a restart; and the first image
+    // is pinned again
+    let second = world.start();
+    let _refused = world.await_events(
+        world.budget.waits(),
+        "the eviction refused, in mayfly events",
+        |events| events.payloads("placement_directive_refused").count() == 1,
+    );
+    poll::wait_until(world.budget.waits(), "the half-removed base gone", || {
+        !world.all_vms().contains(&base)
+    });
+    let _other = built(&world, 2);
+    assert_eq!(second.terminate().code, Some(0));
+    world.swap_the_pin();
+    let third = world.start();
+    let again = built(&world, 3);
+
+    // then: no placement failed over it
+    assert!(world.all_vms().contains(&base));
+    for kind in ["placement_left_behind", "placement_failed"] {
+        assert_eq!(again.payloads(kind).count(), 0, "{kind}");
+    }
+    let stopped = third.terminate();
     drop(reaped);
     assert_eq!(stopped.code, Some(0), "SIGTERM is a clean stop");
 }

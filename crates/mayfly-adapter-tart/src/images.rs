@@ -868,11 +868,27 @@ impl<M: ManifestSource> TartImageStore<M> {
             .get(runner_version)
             .ok_or(VmError::Definite)?
             .clone();
-        let name = base.as_str();
-        let _held = self.bases.hold(name).await;
+        let _held = self.bases.hold(base.as_str()).await;
         let lock = self.take(OpenTarget::Base(base.clone())).await;
         let lock = lock.map_err(Failed::at("lock"))?;
-        self.settle(name, &lock).await?;
+        let made = self
+            .make_under(digest, base, runner_version, pins, &lock)
+            .await;
+        self.waits_if_half(base.as_str());
+        made
+    }
+
+    /// [`TartImageStore::make`] with the base held.
+    async fn make_under(
+        &self,
+        digest: &ImageDigest,
+        base: &BaseName,
+        runner_version: &str,
+        pins: BTreeMap<RunnerPlatform, String>,
+        lock: &Held,
+    ) -> Result<(), Failed> {
+        let name = base.as_str();
+        self.settle(name, lock).await?;
         let record = self.bases.read().map_err(|_| VmError::Definite)?;
         if let Some(entry) = record.bases.get(name) {
             // The twelve digits in the name are only a name: another digest is a collision.
@@ -980,7 +996,7 @@ impl<M: ManifestSource> TartImageStore<M> {
         self.set_state(name, |entry| entry.state = BaseState::Cloning)
             .map_err(|_| VmError::Definite)?;
         let reference = self.reference(digest);
-        if let Err(err) = self.tart.under(&lock).clone(&reference, name).await {
+        if let Err(err) = self.tart.under(lock).clone(&reference, name).await {
             let failed = effect_failed(&err);
             let absent = matches!(self.local_names().await, Ok(names) if !names.contains(name));
             if failed == VmError::Definite && absent {
@@ -989,7 +1005,7 @@ impl<M: ManifestSource> TartImageStore<M> {
             return Err(Failed::at("clone")(failed));
         }
         drop((image, pulled));
-        if let Err(err) = self.prove(name, &lock).await {
+        if let Err(err) = self.prove(name, lock).await {
             // Cloned, but not proven ours: preserved and quarantined, never deleted.
             proof::quarantine(&self.bases, name, "clone_unproven");
             return Err(Failed::at("prove")(err));
@@ -1000,7 +1016,7 @@ impl<M: ManifestSource> TartImageStore<M> {
         {
             Ok(()) => Ok(()),
             // a complete listing no longer names it: that it is gone was seen
-            Err(failed) => Err(match self.retire(name, &lock).await {
+            Err(failed) => Err(match self.retire(name, lock).await {
                 Ok(()) => Failed {
                     err: VmError::Definite,
                     ..failed
@@ -1066,12 +1082,40 @@ impl<M: ManifestSource> TartImageStore<M> {
     }
 
     /// Recovery by observation of the base `name` from whatever state a crash left it in (ADR
-    /// 0087's crash table); the caller holds the base. Whatever came of it, the base waits for it no
-    /// more, and a listing shows it as it is.
+    /// 0087's crash table); the caller holds the base. One that could not be settled waits to be tried
+    /// again and is listed as open until then: mayfly can still prove it, so it is not left behind.
+    /// Pinned by `tests/tart/images/unsettled.rs::should_keep_a_base_open_when_a_look_at_it_fails_at_the_start`.
     async fn settle(&self, name: &str, lock: &Held) -> Result<(), Failed> {
         let settled = self.settle_under(name, lock).await;
-        self.bases.waits(name, false);
+        if settled.is_ok() {
+            self.bases.settled(name);
+        } else {
+            self.bases.failed(name);
+        }
         settled
+    }
+
+    /// After a build or an eviction: a base left half made or half removed waits to be settled. The
+    /// next look at it proves and removes it, or quarantines it. Pinned by
+    /// `tests/tart/images/unsettled.rs::should_finish_an_eviction_when_tart_refused_its_delete_once`
+    /// and `should_remove_a_failed_build_when_its_clean_up_failed_once`.
+    fn waits_if_half(&self, name: &str) {
+        let half = self.bases.read().map_or(true, |record| {
+            record
+                .bases
+                .get(name)
+                .is_some_and(|entry| match entry.state {
+                    BaseState::Cloning
+                    | BaseState::Customizing
+                    | BaseState::Verifying
+                    | BaseState::Retiring => true,
+                    // nothing was made yet
+                    BaseState::Reserved | BaseState::Ready | BaseState::Quarantined => false,
+                })
+        });
+        if half {
+            self.bases.waits(name);
+        }
     }
 
     async fn settle_under(&self, name: &str, lock: &Held) -> Result<(), Failed> {
@@ -1156,12 +1200,14 @@ impl<M: ManifestSource> TartImageStore<M> {
         self.settle_each(names).await
     }
 
-    /// Settles the bases that could not be settled while their lock was taken: composition runs it
-    /// again until none is left, as the process that has it may end without its effect. Pinned by
+    /// Settles the bases that wait for it: their lock was taken, or a call to Tart failed. Composition
+    /// runs it every few seconds, as the process that has the lock may end without its effect. With the lock
+    /// taken it starts nothing; a base that failed is passed over in more and more of these looks
+    /// ([`BaseRecords::due`]). Pinned by
     /// `mayfly-composition`'s
     /// `tests/daemon.rs::should_finish_an_eviction_without_a_restart_when_its_late_delete_was_killed`.
     pub async fn settle_waiting(&self) {
-        let names = self.bases.waiting().into_iter().collect();
+        let names = self.bases.due();
         let _those_not_settled_are_named = self.settle_each(names).await;
     }
 
@@ -1179,7 +1225,7 @@ impl<M: ManifestSource> TartImageStore<M> {
                 Ok(base) => match self.take(OpenTarget::Base(base)).await {
                     Ok(lock) => self.settle(&name, &lock).await.map_err(|failed| failed.err),
                     Err(err) => {
-                        self.bases.waits(&name, true);
+                        self.bases.waits(&name);
                         Err(err)
                     }
                 },
@@ -1190,6 +1236,102 @@ impl<M: ManifestSource> TartImageStore<M> {
             }
         }
         first
+    }
+
+    /// [`ImageStore::evict`] with the base held and no clone admitted meanwhile.
+    async fn evict_under(&self, base: &BaseName, lock: &Held) -> Result<(), VmError> {
+        let name = base.as_str();
+        self.settle(name, lock).await.map_err(|failed| failed.err)?;
+        let record = self.bases.read().map_err(|_| VmError::Definite)?;
+        let names = self.local_names().await?;
+        let Some(entry) = record.bases.get(name) else {
+            // Never ours to delete; absent, it is done.
+            return if names.contains(name) {
+                Err(VmError::Definite)
+            } else {
+                Ok(())
+            };
+        };
+        // A quarantined base is never deleted, nor its entry dropped, automatically, whatever
+        // its identity or presence: only an operator resolves it (CLAUDE.md, ADR 0087
+        // decision 6). Recovery has already settled every other state but Ready.
+        if entry.state != BaseState::Ready {
+            return Err(VmError::Definite);
+        }
+        if !names.contains(name) {
+            if !self.may_forget().await {
+                return Err(VmError::Definite);
+            }
+            self.booter.forget_shim(name);
+            let prune = self.may_prune().await;
+            return self
+                .bases
+                .update(|record| {
+                    record.forget_base(name);
+                    if prune {
+                        record.prune_clone_disks(&names);
+                    }
+                })
+                .map(drop)
+                .map_err(|_| VmError::Definite);
+        }
+        let info = match self.tart.get(name).await {
+            Ok(Some(info)) => info,
+            Ok(None) => return Err(VmError::Definite),
+            Err(_) => return Err(VmError::Definite),
+        };
+        if !identity_holds(entry, &info, self.home(), name) {
+            proof::quarantine(&self.bases, name, "identity_changed");
+            return Err(VmError::Definite);
+        }
+        if info.running {
+            return Err(VmError::Definite);
+        }
+        let live: BTreeSet<String> = entry
+            .clones
+            .keys()
+            .filter(|clone| names.contains(*clone))
+            .cloned()
+            .collect();
+        let prune = self.may_prune().await;
+        let pruned = self.bases.update(|record| {
+            if prune {
+                record.prune_clone_disks(&names);
+            }
+            if let Some(entry) = record.bases.get_mut(name) {
+                let (kept, dropped): (BTreeMap<_, _>, BTreeMap<_, _>) =
+                    std::mem::take(&mut entry.clones)
+                        .into_iter()
+                        .partition(|(clone, _)| live.contains(clone));
+                entry.clones = kept;
+                if prune {
+                    entry.clone_disks.retain(|clone, _| names.contains(clone));
+                } else {
+                    // another folder shares the record: its listing says nothing of them
+                    record.keep_names(dropped);
+                }
+            }
+            if live.is_empty()
+                && let Some(entry) = record.bases.get_mut(name)
+            {
+                entry.state = BaseState::Retiring;
+            }
+        });
+        if !live.is_empty() || pruned.is_err() {
+            return Err(VmError::Definite);
+        }
+        if let Err(err) = self.tart.under(lock).delete(name).await {
+            if !matches!(err, CallError::Refused { .. }) {
+                return Err(effect_failed(&err));
+            }
+            if self.local_names().await?.contains(name) {
+                return Err(VmError::Definite);
+            }
+        }
+        self.booter.forget_shim(name);
+        // The base is gone; an entry left behind is settled by the next observation.
+        let _forgotten = self.bases.update(|record| record.forget_base(name));
+        Ok(())
     }
 }
 
@@ -1315,99 +1457,9 @@ impl<M: ManifestSource> ImageStore for TartImageStore<M> {
         let _held = self.bases.hold(name).await;
         let lock = self.take(OpenTarget::Base(base.clone())).await?;
         let _admitted = self.bases.admit().await;
-        self.settle(name, &lock)
-            .await
-            .map_err(|failed| failed.err)?;
-        let record = self.bases.read().map_err(|_| VmError::Definite)?;
-        let names = self.local_names().await?;
-        let Some(entry) = record.bases.get(name) else {
-            // Never ours to delete; absent, it is done.
-            return if names.contains(name) {
-                Err(VmError::Definite)
-            } else {
-                Ok(())
-            };
-        };
-        // A quarantined base is never deleted, nor its entry dropped, automatically, whatever
-        // its identity or presence: only an operator resolves it (CLAUDE.md, ADR 0087
-        // decision 6). Recovery has already settled every other state but Ready.
-        if entry.state != BaseState::Ready {
-            return Err(VmError::Definite);
-        }
-        if !names.contains(name) {
-            if !self.may_forget().await {
-                return Err(VmError::Definite);
-            }
-            self.booter.forget_shim(name);
-            let prune = self.may_prune().await;
-            return self
-                .bases
-                .update(|record| {
-                    record.forget_base(name);
-                    if prune {
-                        record.prune_clone_disks(&names);
-                    }
-                })
-                .map(drop)
-                .map_err(|_| VmError::Definite);
-        }
-        let info = match self.tart.get(name).await {
-            Ok(Some(info)) => info,
-            Ok(None) => return Err(VmError::Definite),
-            Err(_) => return Err(VmError::Definite),
-        };
-        if !identity_holds(entry, &info, self.home(), name) {
-            proof::quarantine(&self.bases, name, "identity_changed");
-            return Err(VmError::Definite);
-        }
-        if info.running {
-            return Err(VmError::Definite);
-        }
-        let live: BTreeSet<String> = entry
-            .clones
-            .keys()
-            .filter(|clone| names.contains(*clone))
-            .cloned()
-            .collect();
-        let prune = self.may_prune().await;
-        let pruned = self.bases.update(|record| {
-            if prune {
-                record.prune_clone_disks(&names);
-            }
-            if let Some(entry) = record.bases.get_mut(name) {
-                let (kept, dropped): (BTreeMap<_, _>, BTreeMap<_, _>) =
-                    std::mem::take(&mut entry.clones)
-                        .into_iter()
-                        .partition(|(clone, _)| live.contains(clone));
-                entry.clones = kept;
-                if prune {
-                    entry.clone_disks.retain(|clone, _| names.contains(clone));
-                } else {
-                    // another folder shares the record: its listing says nothing of them
-                    record.keep_names(dropped);
-                }
-            }
-            if live.is_empty()
-                && let Some(entry) = record.bases.get_mut(name)
-            {
-                entry.state = BaseState::Retiring;
-            }
-        });
-        if !live.is_empty() || pruned.is_err() {
-            return Err(VmError::Definite);
-        }
-        if let Err(err) = self.tart.under(&lock).delete(name).await {
-            if !matches!(err, CallError::Refused { .. }) {
-                return Err(effect_failed(&err));
-            }
-            if self.local_names().await?.contains(name) {
-                return Err(VmError::Definite);
-            }
-        }
-        self.booter.forget_shim(name);
-        // The base is gone; an entry left behind is settled by the next observation.
-        let _forgotten = self.bases.update(|record| record.forget_base(name));
-        Ok(())
+        let evicted = self.evict_under(base, &lock).await;
+        self.waits_if_half(name);
+        evicted
     }
 }
 

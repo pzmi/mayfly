@@ -9,7 +9,7 @@ use crate::manifest::{Entry, Manifest};
 use crate::replay::{ReplayError, Replayed, check_length};
 
 /// The models with a driver.
-pub const DRIVEN: &[&str] = &["lifecycle", "breaker", "quarantine", "pace"];
+pub const DRIVEN: &[&str] = &["lifecycle", "breaker", "quarantine", "pace", "placement"];
 
 /// What happened to one trace.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +88,10 @@ pub fn trace(manifest: &Manifest, entry: &Entry) -> Verdict {
         },
         "quarantine" => match crate::quarantine::replay::<crate::quarantine::Real>(entry, &decoded)
         {
+            Ok(replayed) => Verdict::Passed(replayed),
+            Err(error) => Verdict::Failed(Box::new(error)),
+        },
+        "placement" => match crate::placement::replay::<crate::placement::Real>(entry, &decoded) {
             Ok(replayed) => Verdict::Passed(replayed),
             Err(error) => Verdict::Failed(Box::new(error)),
         },

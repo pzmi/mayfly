@@ -3,15 +3,20 @@
 
 use mayfly_control::unknown::{UnknownWatch, Watched, ask_again, give_up, limited};
 use mayfly_control::{projection::views::PendingEffectRow, queries};
+use mayfly_control_domain::Actor;
 use mayfly_control_domain::attempt::{
     AttemptCommand, DirectiveKind, DirectiveTag, Fact, Outcome, Phase, QuarantineReason, Reobserve,
     RetireReason,
 };
-use mayfly_domain::{AttemptId, Deadline, DirectiveId, Millis};
+use mayfly_control_domain::image::RunnerVersion;
+use mayfly_control_domain::placement::{ImagePlacement, PlacementCommand, placement_instance};
+use mayfly_domain::{AttemptId, Deadline, DirectiveId, HostId, ImageDigest, Millis, Sample as _};
 use mayfly_testkit::block_on;
+use mayfly_testkit::clock::FakeClock;
 use mayfly_testkit::failing::attempt_stream;
-use mayfly_testkit::fleet::EPOCH;
+use mayfly_testkit::fleet::{self, EPOCH, T0, World};
 use mayfly_testkit::held::HeldAttempts;
+use mayfly_testkit::journal::MemoryJournal;
 
 const MINUTE: u64 = 60_000;
 
@@ -430,4 +435,109 @@ fn should_ask_once_when_several_effects_are_due() {
     assert_eq!(ask.attempt, None);
     let first_report = kit.now().get() + 3 * MINUTE;
     assert_eq!(watched.next_due, Some(Millis::new(first_report)));
+}
+
+/// Records an image's pull whose deadline passed unanswered at [`T0`].
+fn lost_pull(world: &mut World<'_>) -> (String, DirectiveId) {
+    let instance = placement_instance(&HostId::sample(), &ImageDigest::sample());
+    let pull = DirectiveId::from_u128(0xF1);
+    let deadline = Deadline::at(T0);
+    for body in [
+        PlacementCommand::RequestPlacement {
+            host_id: HostId::sample(),
+            digest: ImageDigest::sample(),
+            runner_version: RunnerVersion::new(2, 330, 0),
+        },
+        PlacementCommand::IssueDirective {
+            directive_id: pull,
+            deadline,
+            pins: Vec::new(),
+        },
+        PlacementCommand::RecordSent {
+            directive_id: pull,
+            deadline,
+        },
+        PlacementCommand::RecordOutcomeUnknown { directive_id: pull },
+    ] {
+        let policy = "placement_manager";
+        let recorded =
+            world.command::<ImagePlacement>(&instance, Actor::Automation { policy }, body);
+        assert_eq!(recorded, Ok(()));
+    }
+    (instance, pull)
+}
+
+#[test]
+fn should_ask_on_when_the_clock_was_set_back() {
+    // given: a pull unknown since T0, asked about at the pace, and a clock then set back by six hours, before
+    // T0; and a run that begins with such a clock
+    let journal = MemoryJournal::new();
+    let clock = FakeClock::at(T0);
+    let store = fleet::store(&journal, &clock);
+    let _pull = lost_pull(&mut World::new(&store));
+    let (watch, begun_late) = (
+        UnknownWatch::new(Reobserve::default()),
+        UnknownWatch::new(Reobserve::default()),
+    );
+    let at = |watch: &UnknownWatch, now: u64| {
+        block_on(watch.pass(&journal, Millis::new(now))).unwrap_or_else(|e| panic!("{e}"))
+    };
+    let back = T0.get() - 6 * 60 * MINUTE;
+    let before = [2, 4].map(|minute| at(&watch, T0.get() + minute * MINUTE).ask);
+
+    // when: a pass each minute of the next hour, by that clock
+    let first = at(&watch, back);
+    let asks = |watch| {
+        let minutes = 1..=60_u64;
+        minutes
+            .filter(|minute| at(watch, back + minute * MINUTE).ask)
+            .collect::<Vec<_>>()
+    };
+    let asked = asks(&watch);
+    let late = (at(&begun_late, back).ask, asks(&begun_late));
+
+    // then: at once, and then at the longest gap
+    let longest = Reobserve::default().longest_gap.get();
+    let every: Vec<u64> = (1..=60)
+        .filter(|minute| (minute * MINUTE).is_multiple_of(longest))
+        .collect();
+    assert_eq!(before, [true, true]);
+    assert!(first.ask);
+    assert_eq!(first.next_due, Some(Millis::new(back + longest)));
+    assert!(!every.is_empty());
+    assert_eq!(asked, every);
+    assert_eq!(late, (true, every));
+}
+
+#[test]
+fn should_ask_for_a_placement_when_its_outcome_is_unknown() {
+    // given
+    let journal = MemoryJournal::new();
+    let clock = FakeClock::at(T0);
+    let store = fleet::store(&journal, &clock);
+    let mut world = World::new(&store);
+    let (instance, pull) = lost_pull(&mut world);
+    let watch = UnknownWatch::new(Reobserve::default());
+    let at = |minutes: u64| {
+        let now = Millis::new(T0.get() + minutes * MINUTE);
+        block_on(watch.pass(&journal, now)).unwrap_or_else(|e| panic!("{e}"))
+    };
+
+    // when
+    let asks: Vec<u64> = (0..=16).filter(|minute| at(*minute).ask).collect();
+    let after = at(20);
+    let policy = "observation_inbox";
+    let settled = world.command::<ImagePlacement>(
+        &instance,
+        Actor::Automation { policy },
+        PlacementCommand::RecordNotApplied { directive_id: pull },
+    );
+    assert_eq!(settled, Ok(()));
+    let once_settled = at(60);
+
+    // then: at the pace of an attempt's effect, for that directive, until it is settled
+    assert_eq!(asks, [2, 4, 8, 16]);
+    assert_eq!(after.placements, [pull].into());
+    assert_eq!(after.newly_limited, Vec::new());
+    assert_eq!(once_settled, Watched::default());
 }

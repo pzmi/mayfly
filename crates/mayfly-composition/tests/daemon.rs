@@ -5771,7 +5771,8 @@ mod placement {
         let second_epoch = second.ready();
         let mut last = Value::Null;
         let waited = mayfly_testkit_shared::poll::try_wait_until(
-            BOUND,
+            // the pull settled as not applied is asked again a minute later, in real time
+            BOUND + Duration::from_secs(30),
             "the pool admitted on the host after the restart, in mayfly status",
             || {
                 last = world.pool_on(host.as_str());

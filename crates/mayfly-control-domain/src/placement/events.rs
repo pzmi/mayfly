@@ -5,8 +5,9 @@
 use mayfly_domain::{Deadline, DirectiveId, Epoch, HostId, ImageDigest, Millis};
 use serde::{Deserialize, Serialize};
 
-use super::state::{EvictionScope, PlacementDirective};
+use super::state::{EvictionScope, PinMark, PlacementDirective, WaitReason};
 use crate::attempt::RefusalReason;
+use crate::capacity::Dimension;
 use crate::event::DomainEvent;
 use crate::event_set;
 use crate::image::RunnerVersion;
@@ -52,6 +53,9 @@ pub struct PlacementDirectiveIssued {
     pub directive: PlacementDirective,
     /// By when.
     pub deadline: Deadline,
+    /// The pools that pinned the image then; absent from an issue before CP-26.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pins: Option<Vec<PinMark>>,
 }
 
 impl DomainEvent for PlacementDirectiveIssued {
@@ -125,12 +129,16 @@ impl DomainEvent for PlacementOutcomeUnknown {
 }
 
 /// A complete listing showed that the pending directive, whose outcome was unknown, did not
-/// apply: it may be issued again.
+/// apply, or the host said so late: a pull or a build is due again once its pace allows it, and an
+/// eviction is decided anew, the base serving on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct PlacementDirectiveNotApplied {
     /// The directive.
     pub directive_id: DirectiveId,
+    /// When that was recorded: the pace counts from it. Absent from one before CP-26.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<Millis>,
 }
 
 impl DomainEvent for PlacementDirectiveNotApplied {
@@ -146,10 +154,70 @@ pub struct PlacementDirectiveRefused {
     pub directive_id: DirectiveId,
     /// Why.
     pub reason: RefusalReason,
+    /// When that was recorded: the pace of a refused eviction counts from it. Absent from one
+    /// before CP-26.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<Millis>,
 }
 
 impl DomainEvent for PlacementDirectiveRefused {
     const EVENT_TYPE: &'static str = "placement_directive_refused";
+    const SCHEMA_VERSION: u32 = 1;
+}
+
+/// The host declined the pending directive: it began nothing, and nothing is wrong with the
+/// image. What was due stays due, and waits for the host (CP-26).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct PlacementDirectiveDeclined {
+    /// The directive.
+    pub directive_id: DirectiveId,
+    /// Why.
+    pub reason: WaitReason,
+    /// The dimension it was short of, for want of room.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimension: Option<Dimension>,
+    /// When that was recorded: the delay counts from it.
+    pub at: Millis,
+}
+
+impl DomainEvent for PlacementDirectiveDeclined {
+    const EVENT_TYPE: &'static str = "placement_directive_declined";
+    const SCHEMA_VERSION: u32 = 1;
+}
+
+/// A directive that was issued and never sent was taken back: the pins do not ask for it any more,
+/// or the daemon started anew over an eviction. It did nothing (ADR 0025). Without an id, an
+/// eviction whose directive was not issued yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct PlacementDirectiveWithdrawn {
+    /// The directive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directive_id: Option<DirectiveId>,
+}
+
+impl DomainEvent for PlacementDirectiveWithdrawn {
+    const EVENT_TYPE: &'static str = "placement_directive_withdrawn";
+    const SCHEMA_VERSION: u32 = 1;
+}
+
+/// Something stands under a base's name that is not a base mayfly can use, and the placement
+/// counts it no more: a build or an eviction that is over left it, or, without an id, the host
+/// refuses for good to evict it. Nothing is deleted. The placement goes on with the base that serves,
+/// and has failed without one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct PlacementLeftBehind {
+    /// The directive that left it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directive_id: Option<DirectiveId>,
+    /// The base's runner version, which with the digest is its name.
+    pub runner_version: RunnerVersion,
+}
+
+impl DomainEvent for PlacementLeftBehind {
+    const EVENT_TYPE: &'static str = "placement_left_behind";
     const SCHEMA_VERSION: u32 = 1;
 }
 
@@ -326,6 +394,12 @@ event_set! {
         PlacementDirectiveNotApplied(PlacementDirectiveNotApplied),
         /// See [`PlacementDirectiveRefused`].
         PlacementDirectiveRefused(PlacementDirectiveRefused),
+        /// See [`PlacementDirectiveDeclined`].
+        PlacementDirectiveDeclined(PlacementDirectiveDeclined),
+        /// See [`PlacementDirectiveWithdrawn`].
+        PlacementDirectiveWithdrawn(PlacementDirectiveWithdrawn),
+        /// See [`PlacementLeftBehind`].
+        PlacementLeftBehind(PlacementLeftBehind),
         /// See [`ImagePulled`].
         ImagePulled(ImagePulled),
         /// See [`ImageDriftDetected`].

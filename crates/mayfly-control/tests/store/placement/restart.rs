@@ -1,7 +1,7 @@
 //! DP-08's decision B (owner, 2026-12-21) at component level: a placement directive an older run
 //! sent and left in flight is recorded `Unknown` by the new run's recovery, before its deadline,
 //! and the image listing beside the recovery inventory, of the new run's epoch, resolves it by
-//! observation, with no new directive while it is unknown; a directive issued and never sent
+//! observation, with no new directive while it is unknown; a pull or a build issued and never sent
 //! stays in flight and the relay sends it under the new epoch (`formal/image_store.qnt`'s
 //! `newRun`, `sentAtRestartListedResolvesTest`, `sentAtRestartAbsentNotAppliedTest`,
 //! `heldAtRestartSentUnderNewRunTest`).
@@ -25,15 +25,17 @@ const NEW_RUN: Epoch = Epoch::new(2);
 
 type FleetStartup<'s> = Startup<'s, MemoryJournal, FakeClock, SeededRng, NoNotifier>;
 
-mod lost;
+pub(super) mod lost;
+mod settled;
 
 /// The first run (epoch [`EPOCH`]) and what its placement manager, relay and inbox share.
-struct FirstRun<'s> {
-    manager: PlacementManager<'s, MemoryJournal, FakeClock, SeededRng, NoNotifier, MemoryJournal>,
-    relay: Relay<'s>,
-    worker: Worker,
-    link: Link,
-    inbox: Inbox<'s, MemoryJournal, FakeClock, SeededRng, NoNotifier>,
+pub(super) struct FirstRun<'s> {
+    pub(super) manager:
+        PlacementManager<'s, MemoryJournal, FakeClock, SeededRng, NoNotifier, MemoryJournal>,
+    pub(super) relay: Relay<'s>,
+    pub(super) worker: Worker,
+    pub(super) link: Link,
+    pub(super) inbox: Inbox<'s, MemoryJournal, FakeClock, SeededRng, NoNotifier>,
 }
 
 fn first_run<'s>(store: &'s FleetStore, journal: &'s MemoryJournal) -> FirstRun<'s> {
@@ -41,7 +43,7 @@ fn first_run<'s>(store: &'s FleetStore, journal: &'s MemoryJournal) -> FirstRun<
 }
 
 /// [`first_run`] sharing `index` with the start-up that recovered.
-fn first_run_with<'s>(
+pub(super) fn first_run_with<'s>(
     store: &'s FleetStore,
     journal: &'s MemoryJournal,
     index: PlacementIndex,
@@ -73,7 +75,7 @@ fn first_run_with<'s>(
 impl FirstRun<'_> {
     /// The first run requests the pin's placement and issues its pull; `send` lets the relay
     /// put it on the link (`RecordSent`), or leaves it held unsent.
-    fn pull(&self, send: bool) {
+    pub(super) fn pull(&self, send: bool) {
         let _ = block_on(self.manager.run_pass());
         let _ = block_on(self.manager.run_pass());
         if send {
@@ -83,7 +85,7 @@ impl FirstRun<'_> {
 
     /// The first run's pull is answered and its materialisation issued and sent; returns the
     /// materialisation's id.
-    fn materialise(&self) -> DirectiveId {
+    pub(super) fn materialise(&self) -> DirectiveId {
         self.pull(true);
         let pull = self
             .link
@@ -208,7 +210,7 @@ fn recover_from(
     assert!(matches!(recovery, Recovery::Completed(_)), "{recovery:?}");
 }
 
-fn instance() -> String {
+pub(super) fn instance() -> String {
     placement_instance(&HostId::sample(), &ImageDigest::sample())
 }
 
@@ -338,6 +340,7 @@ fn should_resolve_a_pull_sent_before_the_restart_as_not_applied_when_the_recover
     );
     let resolved =
         block_on(store.load::<ImagePlacement>(&instance())).unwrap_or_else(|e| panic!("{e}"));
+    clock.advance(wait_delay(1));
     let (_, next) = new_run_pass(&store, &journal, &index, &sessions);
 
     // then: Unknown at the new run, then not applied by observation; only then is the image
@@ -422,6 +425,7 @@ fn should_resolve_a_materialisation_sent_before_the_restart_as_not_applied_when_
     );
     let resolved =
         block_on(store.load::<ImagePlacement>(&instance())).unwrap_or_else(|e| panic!("{e}"));
+    clock.advance(wait_delay(1));
     let (_, next) = new_run_pass(&store, &journal, &index, &sessions);
 
     // then: not applied by observation, and only then materialised again under the new epoch

@@ -41,6 +41,7 @@ mod inject;
 mod leftover;
 #[cfg(target_os = "linux")]
 pub mod real;
+mod unsettled;
 mod witness;
 
 /// The pinned checksum of [`RUNNER`]'s linux-arm64 package (synthetic); [`RUNNER_SHA256`] is

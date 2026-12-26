@@ -6,7 +6,8 @@
 //! names it.
 //!
 //! And the bases of the folder in use that a `tart` process of a killed run still worked on when
-//! this one began (CP-26): the start-up recovery left them alone, so they are settled once it has ended.
+//! this one began (CP-26): the start-up recovery left them alone, so they are settled once it has ended. So
+//! are those that a failed call to Tart left half made or half removed, at the start or later.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -21,7 +22,8 @@ use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout_at};
 
-/// How often a base in use elsewhere is looked at again. A look tries a lock and starts nothing.
+/// How often the bases that wait to be settled are looked at again. A look at one whose lock is taken starts
+/// nothing, and one that Tart could not answer for is passed over in more and more of them.
 const LEFT_AGAIN: Duration = Duration::from_secs(5);
 
 /// Makes the image store over a former folder; `None` while it cannot be made.
@@ -147,12 +149,14 @@ pub(crate) async fn settle(former: Vec<FormerBases>) -> (JoinSet<()>, Former) {
     (tasks, found)
 }
 
-/// Settles the bases `store` has waiting for a process of an earlier run, in a task of `tasks`, until
-/// none waits. Until then they are listed as open. Pinned by
-/// `tests/daemon.rs::should_finish_an_eviction_without_a_restart_when_its_late_delete_was_killed`.
+/// Settles the bases `store` has waiting, in a task of `tasks` that ends with it: those a process of an
+/// earlier run still worked on, and those that a failed call to Tart left half made or half removed. Until
+/// then they are listed as open. Pinned by
+/// `tests/daemon.rs::should_finish_an_eviction_without_a_restart_when_its_late_delete_was_killed` and
+/// `mayfly-cli`'s `tests/e2e_mayflyd/lost_base.rs::should_build_the_image_again_when_tart_refused_its_eviction_once`.
 pub(crate) fn settle_left(tasks: &mut JoinSet<()>, store: TartImageStore) {
     tasks.spawn(async move {
-        while store.has_waiting() {
+        loop {
             sleep(LEFT_AGAIN).await;
             store.settle_waiting().await;
         }

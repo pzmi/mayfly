@@ -28,14 +28,16 @@
 //!   unknown only on an observation
 //!   (`tests/placement/rules.rs::should_leave_unknown_only_on_an_observation_when_a_pull_times_out`,
 //!   `should_make_a_sent_directive_unknown_when_a_later_run_records_it`).
+//! - **A host's decline is no failure** (CP-26): what was due stays due and the placement waits
+//!   (`tests/placement/waits.rs::should_keep_what_was_due_when_the_host_declines`); when it is tried
+//!   again is [`policy::may_try`]'s.
 //! - **I18**: an older run epoch is refused (`stale_run`); a newer one is recorded as
 //!   `PlacementEpochAdvanced` ahead of the command's events
 //!   (`tests/placement/rules.rs::should_refuse_an_older_run_epoch_when_a_newer_one_was_accepted`).
 //!
 //! The digest's own pin and the previous digest are the `Pool`'s (`ImagePinned{digest,
-//! previous}`); this stream keeps the base pointer within one digest. Not modelled in
-//! `formal/`: one stream whose effects are single-flight by construction; see
-//! `doc/formal-models.md`, "Not modelled". The cross-stream rules (P17: a pool admissible on a
+//! previous}`); this stream keeps the base pointer within one digest. The model
+//! is `formal/placement.qnt`, with the policy. The cross-stream rules (P17: a pool admissible on a
 //! host only once its pin is materialised there, a base evicted only once nothing references
 //! it) are `formal/scheduling.qnt`'s `placedOn` and `leasesKeepTheirBase` (CP-07); the
 //! placement manager's pure pass is [`policy::plan`].
@@ -49,14 +51,15 @@ mod state;
 pub use decide::{Decision, decide, evolve};
 pub use events::{
     BaseLost, BaseRefreshRequested, BaseRolledBack, EvictionRequested, ImageDriftDetected,
-    ImageEvicted, ImageMaterialised, ImagePulled, PlacementDirectiveIssued,
-    PlacementDirectiveNotApplied, PlacementDirectiveRefused, PlacementDirectiveSent,
-    PlacementEpochAdvanced, PlacementEvent, PlacementFailed, PlacementOutcomeUnknown,
-    PlacementRequested,
+    ImageEvicted, ImageMaterialised, ImagePulled, PlacementDirectiveDeclined,
+    PlacementDirectiveIssued, PlacementDirectiveNotApplied, PlacementDirectiveRefused,
+    PlacementDirectiveSent, PlacementDirectiveWithdrawn, PlacementEpochAdvanced, PlacementEvent,
+    PlacementFailed, PlacementLeftBehind, PlacementOutcomeUnknown, PlacementRequested,
 };
 pub use state::{
-    EvictionScope, LossEvidence, Pending, PendingOutcome, PlacementCommand, PlacementDirective,
-    PlacementFailure, PlacementPhase, PlacementRejection, PlacementState, placement_instance,
+    EvictionScope, LossEvidence, Pending, PendingOutcome, PinMark, PlacementCommand,
+    PlacementDirective, PlacementFailure, PlacementPhase, PlacementRejection, PlacementState,
+    Stall, WaitReason, Waiting, placement_instance,
 };
 
 use crate::aggregate::{Aggregate, DeterminismCase, DeterminismCases};

@@ -1122,7 +1122,7 @@ fn launch_unanswered(row: &AttemptRow) -> bool {
 
 /// What a lease counts against capacity, as `Host` counts it (`Lease::holds`): a VM's slot,
 /// macOS-guest slot and resources, and only its disk once it is a stopped quarantined lease.
-fn holds_of(slot: &SlotRow) -> Footprint {
+pub(crate) fn holds_of(slot: &SlotRow) -> Footprint {
     let vm = Footprint::vm(slot.os, slot.resources);
     if slot.phase == "quarantined" && slot.holds.as_deref() == Some("disk_and_slot") {
         Footprint {

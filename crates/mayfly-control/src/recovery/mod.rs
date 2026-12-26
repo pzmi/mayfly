@@ -104,7 +104,9 @@ use mayfly_control_domain::operations::recovery::{
     Adoption, AttemptRecord, Decision, GithubView, JournalView, NameClass, ObservedVm, Proposal,
     ProviderView, SafeModeCause, Subject, Trust, VmRun, classify,
 };
-use mayfly_control_domain::placement::{ImagePlacement, PendingOutcome, PlacementCommand};
+use mayfly_control_domain::placement::{
+    ImagePlacement, PendingOutcome, PlacementCommand, PlacementDirective,
+};
 use mayfly_control_domain::{Actor, Aggregate, Command, ControlAggregates, Rejection as _};
 use mayfly_domain::{
     AttemptId, CommandId, Epoch, EventId, HostId, ObservationId, Resources, StateDigest,
@@ -834,9 +836,32 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Startup<'s, J, C, R, N>
     /// listing, which then settles nothing of its image or base (CP-26, ADR 0087). One started by a
     /// version without that lock is not seen: a listing can record its directive as not applied while
     /// it still works (DP-08's residual, `doc/tasks.md`).
+    ///
+    /// An eviction held unsent is taken back (CP-26): the pins may have changed since, and the
+    /// manager decides it anew. Pinned by
+    /// `tests/store/placement/restart/settled.rs::should_take_back_a_held_eviction_when_the_daemon_starts_anew`.
     async fn end_older_sends(&self, epoch: Epoch) -> Result<(), StartupError> {
         for (directive_id, pending) in self.placements.on_host(&self.config.host) {
             let state = self.store.load::<ImagePlacement>(&pending.instance).await?;
+            let held_eviction = state.pending.is_some_and(|p| {
+                p.directive_id == directive_id
+                    && !p.sent
+                    && matches!(p.directive, PlacementDirective::EvictImage { .. })
+            });
+            if held_eviction {
+                let command_id = self.id(&[
+                    b"placement_withdrawn",
+                    &directive_id.as_u128().to_be_bytes(),
+                    &epoch.get().to_be_bytes(),
+                ]);
+                let body = PlacementCommand::Withdraw {
+                    directive_id: Some(directive_id),
+                };
+                self.save::<ImagePlacement>(&pending.instance, command_id, epoch, body)
+                    .await?;
+                self.placements.remove(directive_id);
+                continue;
+            }
             let older_send = state.pending.is_some_and(|p| {
                 p.directive_id == directive_id
                     && p.sent

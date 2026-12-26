@@ -85,6 +85,7 @@ fn pool_row(tripped: bool) -> PoolRow {
         max_running: Some(2),
         min_prepared: Some(0),
         image_pin: None,
+        pin_revision: None,
         tripped: if tripped {
             vec![TrippedBreaker {
                 digest: ImageDigest::sample(),

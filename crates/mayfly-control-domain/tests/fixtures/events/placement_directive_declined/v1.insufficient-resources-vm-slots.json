@@ -1,0 +1,6 @@
+{
+  "directive_id": "0000000000000000000000000000d001",
+  "reason": "insufficient_resources",
+  "dimension": "vm_slots",
+  "at": 70000
+}

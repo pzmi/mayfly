@@ -2,10 +2,11 @@
 //! directive of a path has the same id, so one answer stimulus names whatever is pending.
 
 use mayfly_control_domain::attempt::RefusalReason;
+use mayfly_control_domain::capacity::Dimension;
 use mayfly_control_domain::image::RunnerVersion;
 use mayfly_control_domain::placement::{
     EvictionScope, ImagePlacement, LossEvidence, PlacementCommand, PlacementEvent,
-    PlacementRejection, PlacementState,
+    PlacementRejection, PlacementState, WaitReason,
 };
 use mayfly_control_domain::{Actor, Aggregate, Command};
 use mayfly_domain::{CommandId, Deadline, DirectiveId, Epoch, HostId, ImageDigest, Millis, Sample};
@@ -63,6 +64,7 @@ pub const fn issue() -> PlacementCommand {
     PlacementCommand::IssueDirective {
         directive_id: id(),
         deadline: Deadline::at(Millis::new(60_000)),
+        pins: Vec::new(),
     }
 }
 
@@ -101,6 +103,22 @@ pub const fn unknown() -> PlacementCommand {
 
 pub const fn not_applied() -> PlacementCommand {
     PlacementCommand::RecordNotApplied { directive_id: id() }
+}
+
+pub const fn declined() -> PlacementCommand {
+    PlacementCommand::RecordDeclined {
+        directive_id: id(),
+        reason: WaitReason::InsufficientResources,
+        dimension: Some(Dimension::Disk),
+    }
+}
+
+pub const fn withdraw(directive_id: Option<DirectiveId>) -> PlacementCommand {
+    PlacementCommand::Withdraw { directive_id }
+}
+
+pub const fn left_behind(directive_id: Option<DirectiveId>) -> PlacementCommand {
+    PlacementCommand::RecordLeftBehind { directive_id }
 }
 
 pub const fn refresh(minor: u32) -> PlacementCommand {
@@ -165,6 +183,12 @@ pub fn to_refreshed() -> Vec<Step> {
     path
 }
 
+/// `path`, then a directive issued, sent and of unknown outcome.
+pub fn then_unknown(mut path: Vec<Step>) -> Vec<Step> {
+    path.extend([auto(issue()), auto(sent()), at(1, LATE, unknown())]);
+    path
+}
+
 fn path(steps: impl IntoIterator<Item = PlacementCommand>) -> PlacementState {
     reach(steps.into_iter().map(auto))
 }
@@ -216,6 +240,22 @@ pub fn matrix_states() -> Vec<(&'static str, PlacementState)> {
             ),
         ),
         ("failed", path([request(), issue(), refused()])),
+        ("declined", path([request(), issue(), sent(), declined()])),
+        (
+            "build_unknown",
+            reach(then_unknown(vec![
+                auto(request()),
+                auto(issue()),
+                auto(pulled()),
+            ])),
+        ),
+        (
+            "eviction_refused",
+            after(
+                to_materialised(),
+                [evict(EvictionScope::Placement, 0), issue(), refused()],
+            ),
+        ),
     ]
 }
 
@@ -244,6 +284,11 @@ pub fn stimuli() -> Vec<(&'static str, Step)> {
         ("record_materialised", auto(materialised())),
         ("record_evicted", auto(evicted())),
         ("record_refused", auto(refused())),
+        ("record_declined", auto(declined())),
+        ("withdraw_directive", auto(withdraw(Some(id())))),
+        ("withdraw_eviction", auto(withdraw(None))),
+        ("left_behind", auto(left_behind(Some(id())))),
+        ("refused_base_left_behind", auto(left_behind(None))),
         ("unknown_before_deadline", auto(unknown())),
         ("unknown_after_deadline", at(1, LATE, unknown())),
         ("unknown_at_later_run", at(2, EARLY, unknown())),

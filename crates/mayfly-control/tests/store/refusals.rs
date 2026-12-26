@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::fmt::Debug;
 
 use mayfly_control::delivery::Kicks;
-use mayfly_control::inbox;
+use mayfly_control::inbox::{self, PlacementRefusal};
 use mayfly_control::reconciler::{Reconciler, ReconcilerConfig};
 use mayfly_control_domain::attempt::{
     Attempt, AttemptCommand, AttemptEvent, AttemptState, DirectiveTag, Fact, GuestFacts, GuestOs,
@@ -376,7 +376,16 @@ fn walked() -> BTreeMap<String, Vec<String>> {
             .map(|reason| name_of(inbox::refusal(reason)))
             .collect();
         read.dedup();
-        rows.insert(format!("protocol/{name}"), vec![read.join(" or ")]);
+        let mut placement: Vec<&str> = protocol_values(&name)
+            .into_iter()
+            .map(|reason| match inbox::placement_refusal(reason) {
+                PlacementRefusal::Declined(..) => "waits",
+                PlacementRefusal::Refused(_) => "refused",
+            })
+            .collect();
+        placement.dedup();
+        let cells = vec![read.join(" or "), placement.join(" or ")];
+        rows.insert(format!("protocol/{name}"), cells);
     }
     for name in names::<RefusalReason>() {
         let reason = attempt_value(&name);
@@ -412,7 +421,7 @@ fn written(table: &str) -> Result<BTreeMap<String, Vec<String>>, String> {
     let mut section = None;
     for line in table.lines() {
         let Some(row) = cells(line) else { continue };
-        if row == ["protocol's reason", "read as"] {
+        if row == ["protocol's reason", "read as", "a placement"] {
             section = Some("protocol");
         } else if row == attempt_heading {
             section = Some("attempt");

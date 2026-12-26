@@ -38,6 +38,11 @@
 //! base on its host; a start reads the placement stream ([`crate::start`]). Together they make
 //! the eviction's reference check hold at its commit (`formal/scheduling.qnt`'s `evict`).
 //!
+//! **What the host declined waits** (CP-26, `formal/placement.qnt`): the wait and its times are in
+//! the journal, and the report in force at the decline is this manager's memory ([`anchored`]). A
+//! restart forgets it, so a waiting placement is tried once when the new session's report shows room.
+//! Pinned by `tests/store/placement/waits.rs::should_try_once_after_a_restart_when_the_report_shows_room`.
+//!
 //! **Safe mode** ([`PlacementManager::set_safe_mode`]): only timeouts are recorded.
 //!
 //! **A pull or materialisation of `Unknown` outcome** is resolved only by an observation (ADR
@@ -55,13 +60,15 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use mayfly_control_domain::capacity::{Footprint, admissible};
 use mayfly_control_domain::image::{Image, ImageCommand, ImageRejection};
 use mayfly_control_domain::placement::policy::{
-    DueDirective, ImageView, PinView, PlacementAction, PlacementView, PolicyInputs, pinned_by, plan,
+    Anchors, DueDirective, ImageView, PinView, PlacementAction, PlacementView, PolicyInputs, Room,
+    anchored, next_try, pinned_by, plan,
 };
 use mayfly_control_domain::placement::{
-    EvictionScope, ImagePlacement, Pending, PendingOutcome, PlacementCommand, PlacementDirective,
-    PlacementState, placement_instance,
+    ImagePlacement, Pending, PendingOutcome, PlacementCommand, PlacementDirective, PlacementState,
+    placement_instance,
 };
 use mayfly_control_domain::pool::{Pool, PoolCommand, TripReason};
 use mayfly_control_domain::{Actor, Aggregate, Command, Rejection};
@@ -76,6 +83,7 @@ use crate::journal::{ExpectedRevision, Journal, StreamId, StreamRevision};
 use crate::projection::ProjectionStore;
 use crate::projection::views::{self, phase_of};
 use crate::queries::{self, FleetView, QueryError};
+use crate::reconciler::holds_of;
 use crate::store::{
     AggregateStore, Clock, Outcome, Rng, SaveError, SaveRequest, StoreNotifier, stream_of,
 };
@@ -211,8 +219,8 @@ pub struct Standing {
 struct Suspect {
     /// The placement as it stood when first seen missing: any change forgets it.
     state: PlacementState,
-    /// When that was: only the answer to a later ask confirms it.
-    noted_at: Millis,
+    /// How many asks the run had made then: only the answer to a later one confirms it.
+    noted: u64,
     /// When a listing was last wanted for it.
     wanted_at: Millis,
 }
@@ -271,30 +279,34 @@ impl PlacementIndex {
     }
 
     /// Notes that a listing shows `instance`, standing as `state`, lacking what it stands on.
-    /// Returns when that was first seen of this very state. A clock stepped back since then
-    /// notes it anew at `now`, or no ask would ever be later than the note and listings would
-    /// run back to back. Pinned by
-    /// `tests::should_note_a_loss_again_when_the_clock_stepped_back`.
-    pub(crate) fn suspect(&self, instance: &str, state: &PlacementState, now: Millis) -> Millis {
+    /// Returns how many asks the run had made when that was first seen of this very state (`made` now):
+    /// the order of the asks, which no clock says. The next ask is wanted again once the latest had its
+    /// time, or the clock stepped back over it. Pinned by
+    /// `tests::should_want_another_listing_when_the_clock_stepped_back`.
+    pub(crate) fn suspect(
+        &self,
+        instance: &str,
+        state: &PlacementState,
+        now: Millis,
+        made: u64,
+    ) -> u64 {
         let mut index = self.lock();
-        let known = index
-            .suspects
-            .get(instance)
-            .filter(|s| s.state == *state && s.noted_at <= now);
-        let (noted_at, wanted_at) = known.map_or((now, None), |s| (s.noted_at, Some(s.wanted_at)));
+        let known = index.suspects.get(instance).filter(|s| s.state == *state);
+        let (noted, wanted_at) = known.map_or((made, None), |s| (s.noted, Some(s.wanted_at)));
         // an ask that was never answered is made again once its deadline passed
-        let again = wanted_at
-            .is_none_or(|at| now.get() >= at.get().saturating_add(INVENTORY_DEADLINE.get()));
+        let again = wanted_at.is_none_or(|at| {
+            now < at || now.get() >= at.get().saturating_add(INVENTORY_DEADLINE.get())
+        });
         index.wanted |= again;
         index.suspects.insert(
             instance.to_owned(),
             Suspect {
                 state: state.clone(),
-                noted_at,
+                noted,
                 wanted_at: wanted_at.filter(|_| !again).unwrap_or(now),
             },
         );
-        noted_at
+        noted
     }
 
     /// Wants another listing: the one just answered was asked for too early to confirm.
@@ -385,7 +397,12 @@ pub struct PlacementReport {
 /// The plan's inputs from the read side (see [`plan`]). Pure. Pinned by
 /// `tests/store/placement.rs::should_place_the_pin_and_admit_the_pool_when_the_base_is_materialised`.
 #[must_use]
-pub fn inputs_of(view: &FleetView, now: Millis, reply_grace: Millis) -> PolicyInputs {
+pub fn inputs_of(
+    view: &FleetView,
+    now: Millis,
+    config: &PlacementConfig,
+    anchors: Anchors,
+) -> PolicyInputs {
     let hosts = view
         .hosts
         .keys()
@@ -401,6 +418,7 @@ pub fn inputs_of(view: &FleetView, now: Millis, reply_grace: Millis) -> PolicyIn
             Some(PinView {
                 pool,
                 digest,
+                revision: row.pin_revision.unwrap_or(row.revision),
                 tripped,
             })
         })
@@ -426,6 +444,11 @@ pub fn inputs_of(view: &FleetView, now: Millis, reply_grace: Millis) -> PolicyIn
                 phase: phase_of(&row.phase)?,
                 wanted: row.wanted,
                 base: row.base,
+                previous: row.previous,
+                eviction: row.eviction,
+                waiting: row.waiting,
+                stall: row.stall.clone(),
+                issued_for: row.issued_for.clone(),
                 pending: row.pending.map(|p| Pending {
                     directive_id: p.directive_id,
                     directive: p.directive,
@@ -468,15 +491,37 @@ pub fn inputs_of(view: &FleetView, now: Millis, reply_grace: Millis) -> PolicyIn
             }
         }
     }
-    PolicyInputs {
+    let mut inputs = PolicyInputs {
         now,
-        reply_grace,
+        reply_grace: config.reply_grace,
         hosts,
         pins,
         images,
         placements,
         references,
-    }
+        run_epoch: config.run_epoch,
+        rooms: rooms_of(view),
+        anchors,
+    };
+    inputs.anchors = anchored(&inputs);
+    inputs
+}
+
+/// What each host's report in force admits and no lease holds.
+fn rooms_of(view: &FleetView) -> BTreeMap<HostId, Room> {
+    let hosts = view.hosts.iter();
+    hosts
+        .filter_map(|(key, row)| {
+            let host = key.strip_prefix("host-")?.parse().ok()?;
+            let order = (row.report_epoch?, row.report_id?);
+            let leases = view.leases.get(key).into_iter().flatten();
+            let held = leases.fold(Footprint::ZERO, |held, slot| {
+                held.saturating_add(holds_of(slot))
+            });
+            let free = admissible(&row.report?, row.reserves).saturating_sub(held);
+            Some((host, Room { order, free }))
+        })
+        .collect()
 }
 
 /// The materialised bases of `view`, by host and image: the base clones of that image are made
@@ -514,13 +559,21 @@ fn pending_of(view: &FleetView) -> BTreeMap<DirectiveId, PendingPlacement> {
         .collect()
 }
 
-/// When the earliest sent, unanswered directive's deadline plus `grace` falls due.
-fn next_due_of(view: &FleetView, grace: Millis) -> Option<Millis> {
-    view.placements
-        .values()
-        .filter_map(|row| row.pending)
-        .filter(|p| p.sent && p.unknown_since.is_none())
-        .map(|p| Millis::new(p.deadline.instant().get().saturating_add(grace.get())))
+/// When the earliest sent, unanswered directive's deadline plus the reply grace falls due, or the
+/// earliest wait of a placement with nothing pending is over, whichever is first after now.
+fn next_due_of(inputs: &PolicyInputs) -> Option<Millis> {
+    let deadline = |p: &Pending| {
+        (p.sent && p.outcome == PendingOutcome::InFlight).then(|| {
+            let grace = inputs.reply_grace.get();
+            Millis::new(p.deadline.instant().get().saturating_add(grace))
+        })
+    };
+    let placements = inputs.placements.iter();
+    placements
+        .filter_map(|row| match &row.pending {
+            Some(pending) => deadline(pending),
+            None => next_try(row.waiting, row.stall.as_ref()).filter(|at| *at > inputs.now),
+        })
         .min()
 }
 
@@ -539,6 +592,7 @@ struct Timing {
     last_pass: Option<Millis>,
     deadline: Option<Millis>,
     safe_mode: bool,
+    anchors: Anchors,
 }
 
 impl<J, C, R, N, P> std::fmt::Debug for PlacementManager<'_, J, C, R, N, P> {
@@ -629,8 +683,13 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier, P: ProjectionStore>
             .await
             .map_err(PlacementError::Query)?;
         self.index.refill(&view);
-        let safe_mode = self.timing().safe_mode;
-        let actions: Vec<PlacementAction> = plan(&inputs_of(&view, now, self.config.reply_grace))
+        let (safe_mode, anchors) = {
+            let timing = self.timing();
+            (timing.safe_mode, timing.anchors.clone())
+        };
+        let inputs = inputs_of(&view, now, &self.config, anchors);
+        self.timing().anchors.clone_from(&inputs.anchors);
+        let actions: Vec<PlacementAction> = plan(&inputs)
             .into_iter()
             .filter(|action| !safe_mode || decided_in_safe_mode(action))
             .collect();
@@ -640,7 +699,7 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier, P: ProjectionStore>
             refused: Vec::new(),
             failed: Vec::new(),
             bases: bases_of(&view),
-            next_due: next_due_of(&view, self.config.reply_grace),
+            next_due: next_due_of(&inputs),
         };
         for action in actions {
             match self.issue(&action, &view, now).await {
@@ -688,6 +747,7 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier, P: ProjectionStore>
                 host_id,
                 digest,
                 kind,
+                pins,
             } => {
                 let instance = placement_instance(host_id, digest);
                 let id = derive(
@@ -701,6 +761,7 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier, P: ProjectionStore>
                 let body = PlacementCommand::IssueDirective {
                     directive_id,
                     deadline: Deadline::after(now, self.config.timeouts.of(*kind)),
+                    pins: pins.clone(),
                 };
                 let answer = self.save::<ImagePlacement>(&instance, id, body).await;
                 if matches!(answer, Answer::Accepted) {
@@ -727,7 +788,33 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier, P: ProjectionStore>
                 };
                 self.save::<ImagePlacement>(&instance, id, body).await
             }
-            PlacementAction::Evict { host_id, digest } => {
+            PlacementAction::Withdraw {
+                host_id,
+                digest,
+                directive_id,
+            } => {
+                let instance = placement_instance(host_id, digest);
+                let id = derive(
+                    b"withdraw\n",
+                    &[
+                        instance.as_bytes(),
+                        &revision(host_id, digest).to_be_bytes(),
+                    ],
+                );
+                let body = PlacementCommand::Withdraw {
+                    directive_id: *directive_id,
+                };
+                let answer = self.save::<ImagePlacement>(&instance, id, body).await;
+                if let (Answer::Accepted, Some(directive_id)) = (&answer, directive_id) {
+                    self.index.remove(*directive_id);
+                }
+                answer
+            }
+            PlacementAction::Evict {
+                host_id,
+                digest,
+                scope,
+            } => {
                 let instance = placement_instance(host_id, digest);
                 let id = derive(
                     b"evict\n",
@@ -737,7 +824,7 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier, P: ProjectionStore>
                     ],
                 );
                 let body = PlacementCommand::RequestEviction {
-                    scope: EvictionScope::Placement,
+                    scope: *scope,
                     references: 0,
                 };
                 self.evict(&instance, id, body, host_id, view).await
@@ -827,6 +914,7 @@ const fn decided_in_safe_mode(action: &PlacementAction) -> bool {
         PlacementAction::Timeout { .. } => true,
         PlacementAction::Request { .. }
         | PlacementAction::Issue { .. }
+        | PlacementAction::Withdraw { .. }
         | PlacementAction::Evict { .. }
         | PlacementAction::Trip { .. } => false,
     }
@@ -957,6 +1045,8 @@ where
                     pins.push(PinView {
                         pool,
                         digest: pin,
+                        // only who pins it is asked here
+                        revision: 0,
                         tripped: false,
                     });
                 }
@@ -995,20 +1085,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn should_note_a_loss_again_when_the_clock_stepped_back() {
-        // given: a loss noted, its ask taken
+    fn should_want_another_listing_when_the_clock_stepped_back() {
+        // given: a loss noted after two asks, another listing wanted for it
         let index = PlacementIndex::default();
         let state = PlacementState::initial();
-        let first = index.suspect("p", &state, Millis::new(100_000));
+        let first = index.suspect("p", &state, Millis::new(100_000), 2);
         assert!(index.take_wanted());
 
-        // when: the clock steps back
-        let noted = index.suspect("p", &state, Millis::new(40_000));
+        // when: a third was made, and the clock steps back
+        let noted = index.suspect("p", &state, Millis::new(40_000), 3);
 
-        // then: noted at the clock's new time, which a later ask can pass, and asked for once
-        assert_eq!((first, noted), (Millis::new(100_000), Millis::new(40_000)));
+        // then: the third counts as later than the note, and one more is wanted, once
+        assert_eq!((first, noted), (2, 2));
         assert!(index.take_wanted());
-        index.suspect("p", &state, Millis::new(41_000));
+        index.suspect("p", &state, Millis::new(41_000), 3);
         assert!(!index.take_wanted());
     }
 }

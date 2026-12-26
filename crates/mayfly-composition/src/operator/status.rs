@@ -3,24 +3,29 @@
 //! `HostRun` state) and the start-up sizing. Pure functions of what was read, so each mapping
 //! is pinned without a daemon.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use mayfly_control::projection::views::{AttemptRow, PendingEffectRow, QuarantineCaseRow, Removal};
+use mayfly_control::projection::views::{
+    AttemptRow, PendingEffectRow, PlacementRow, QuarantineCaseRow, Removal,
+};
 use mayfly_control::queries::FleetView;
 use mayfly_control::unknown::limited;
 use mayfly_control_domain::Aggregate;
 use mayfly_control_domain::attempt::{QUESTIONS, Reobserve};
 use mayfly_control_domain::host::Host;
+use mayfly_control_domain::image::digest12;
 use mayfly_control_domain::operations::hostrun::{HostRunState, RunPhase, SafeModeReason};
 use mayfly_control_domain::operations::quarantine::Disposition;
+use mayfly_control_domain::placement::policy::next_try;
 use mayfly_control_domain::pool::Pool;
 use mayfly_domain::{AttemptId, Millis};
+use mayfly_protocol::{OpenBy, OpenEffect, OpenTarget};
 
 use super::wire::{
-    AttemptStatus, Desync, FolderVms, HostStatus, OpenCase, PoolOnHost, PoolStatus,
-    ProviderLimited, QuarantinedVm, RunStatus, SilentGuest, SizingValue, Tripped, UnreadFolder, Vm,
-    desync_note,
+    AttemptStatus, Desync, FolderVms, HeldBy, HostStatus, HostWait, ImageOnHost, OpenCase,
+    PoolOnHost, PoolStatus, ProviderLimited, QuarantinedVm, RunStatus, SilentGuest, SizingValue,
+    Tripped, UnreadFolder, Vm, desync_note,
 };
 use crate::sizing::SizingReport;
 use crate::tart_folders::{Folders, waited_for};
@@ -139,10 +144,94 @@ pub fn pools(view: &FleetView) -> Vec<PoolStatus> {
     out
 }
 
-/// Every host of `view`, by id, with its placements of unknown outcome counted. Pinned by
+/// What the host's last listing had.
+#[derive(Debug, Clone, Default)]
+pub struct Listed {
+    /// What was still at work on an image or a base.
+    pub open: Vec<OpenEffect>,
+    /// Its VMs.
+    pub vms: BTreeSet<String>,
+}
+
+/// The part of `row` that needs a look at `now`, with what the last listing has of its image and bases;
+/// `None` when nothing does. What only a pin would bring about is left out of an image that no pool pins,
+/// and a leftover that is gone too, or nothing could end the warning. Pinned by
+/// `tests::should_show_an_image_only_when_it_needs_a_look` and
+/// `tests::should_show_nothing_of_an_image_when_nothing_can_come_of_it`.
+fn image(row: &PlacementRow, pinned: bool, listed: &Listed, now: Millis) -> Option<ImageOnHost> {
+    // every base of an image has its digest in the name
+    let bases = format!("mfb-{}-", digest12(&row.digest));
+    let held_by: Vec<HeldBy> = listed
+        .open
+        .iter()
+        .filter_map(|effect| {
+            let base = match &effect.on {
+                OpenTarget::Image(digest) if *digest == row.digest => None,
+                OpenTarget::Base(name) if name.as_str().starts_with(&bases) => {
+                    Some(name.as_str().to_owned())
+                }
+                OpenTarget::Image(_) | OpenTarget::Base(_) => return None,
+            };
+            let (by, pid) = match effect.by {
+                OpenBy::Queue => ("queue", None),
+                OpenBy::Process { pid } => ("process", pid),
+            };
+            let by = by.to_owned();
+            Some(HeldBy { base, by, pid })
+        })
+        .collect();
+    // what is queued beside a directive is that directive's own work
+    let is_held = held_by
+        .iter()
+        .any(|held| held.by == "process" || row.pending.is_none());
+    // whether another try is to come: a pull or a build needs a pin, and an eviction none
+    let goes_on = match row.phase.as_str() {
+        "evicting" => true,
+        "materialised" => !pinned || row.wanted != row.base,
+        _ => pinned,
+    };
+    let waiting = row.waiting.filter(|_| goes_on);
+    let stall = row.stall.as_ref().filter(|_| goes_on);
+    let waiting_for_host = waiting.map(|wait| HostWait {
+        reason: wait.reason.code().to_owned(),
+        dimension: wait.dimension.map(|d| d.code().to_owned()),
+        since: wait.since.get(),
+        declines: wait.declines,
+    });
+    let next_try_in_secs = next_try(waiting, stall)
+        .filter(|at| row.pending.is_none() && *at > now)
+        .map(|at| at.get().saturating_sub(now.get()).div_ceil(1_000));
+    let left_behind: Vec<String> = row
+        .left_behind
+        .iter()
+        .filter(|name| listed.vms.contains(*name))
+        .cloned()
+        .collect();
+    let unknown_since = row.pending.and_then(|p| p.unknown_since).map(Millis::get);
+    let needs_a_look = waiting_for_host.is_some()
+        || stall.is_some()
+        || unknown_since.is_some()
+        || is_held
+        || !left_behind.is_empty()
+        || (pinned && row.phase == "failed");
+    needs_a_look.then(|| ImageOnHost {
+        image: row.digest.as_str().to_owned(),
+        phase: row.phase.clone(),
+        pinned,
+        waiting_for_host,
+        unknown_since,
+        fruitless_tries: stall.map(|stall| stall.tries),
+        next_try_in_secs,
+        left_behind,
+        held_by,
+    })
+}
+
+/// Every host of `view`, by id, with its placements of unknown outcome counted and its images that
+/// need a look at `now`, by the last listing. Pinned by
 /// `tests::should_count_a_hosts_placements_of_unknown_outcome_when_hosts_are_mapped`.
 #[must_use]
-pub fn hosts(view: &FleetView) -> Vec<HostStatus> {
+pub fn hosts(view: &FleetView, listed: &Listed, now: Millis) -> Vec<HostStatus> {
     let mut out: Vec<HostStatus> = view
         .hosts
         .iter()
@@ -164,6 +253,16 @@ pub fn hosts(view: &FleetView) -> Vec<HostStatus> {
                 leases: u32::try_from(view.leases.get(key).map_or(0, Vec::len)).unwrap_or(u32::MAX),
                 unknown_placements: u32::try_from(unknown).unwrap_or(u32::MAX),
                 failing_listing: None,
+                images: view
+                    .placements
+                    .values()
+                    .filter(|p| p.host_id.as_str() == host)
+                    .filter_map(|p| {
+                        let mut pools = view.pools.values();
+                        let pinned = pools.any(|pool| pool.image_pin.as_ref() == Some(&p.digest));
+                        image(p, pinned, listed, now)
+                    })
+                    .collect(),
             })
         })
         .collect();
@@ -543,6 +642,10 @@ mod tests {
         OwnedVmName, PoolName, ProviderInstanceId, Resources, Sample as _, Slot,
     };
 
+    use mayfly_control_domain::capacity::Dimension;
+    use mayfly_control_domain::placement::{Stall, WaitReason, Waiting};
+    use mayfly_protocol::BaseName;
+
     use super::*;
 
     fn pool_row(pin: Option<ImageDigest>) -> PoolRow {
@@ -555,6 +658,7 @@ mod tests {
             max_running: Some(2),
             min_prepared: Some(1),
             image_pin: pin,
+            pin_revision: None,
             tripped: Vec::new(),
             revision: 3,
         }
@@ -653,6 +757,13 @@ mod tests {
             base_name: None,
             disk_bytes: None,
             pending: None,
+            previous: None,
+            eviction: None,
+            waiting: None,
+            stall: None,
+            issued_for: None,
+            left_behind: Vec::new(),
+            eviction_refused: None,
             revision: 2,
         }
     }
@@ -730,12 +841,131 @@ mod tests {
         }
 
         // when
-        let (unknown, in_flight) = (hosts(&unknown), hosts(&in_flight));
+        let map = |fleet| hosts(fleet, &Listed::default(), Millis::new(10));
+        let (unknown, in_flight) = (map(&unknown), map(&in_flight));
 
         // then
         assert_eq!(unknown.len(), 1);
         assert_eq!(unknown[0].unknown_placements, 1);
         assert_eq!(in_flight[0].unknown_placements, 0);
+    }
+
+    #[test]
+    fn should_show_an_image_only_when_it_needs_a_look() {
+        // given: a base that serves, a build that waits, one that was cut off twice, and one that left a VM
+        // behind
+        let serves = view(true, "materialised", 0);
+        let mut waits = view(true, "pulled", 0);
+        let mut stalled = view(true, "pulled", 0);
+        let mut left = view(true, "failed", 0);
+        for row in stalled.placements.values_mut() {
+            row.stall = Some(Stall {
+                tries: 2,
+                at: Millis::new(2_000),
+                resting: true,
+            });
+        }
+        for row in waits.placements.values_mut() {
+            row.waiting = Some(Waiting {
+                reason: WaitReason::InsufficientResources,
+                dimension: Some(Dimension::Disk),
+                since: Millis::new(1_000),
+                last: Millis::new(2_000),
+                declines: 1,
+                epoch: Epoch::new(1),
+            });
+        }
+        for row in left.placements.values_mut() {
+            row.left_behind = vec!["mfb-1".to_owned()];
+        }
+        let name = format!("mfb-{}-r2-330-0", digest12(&ImageDigest::sample()));
+        let open = |by| Listed {
+            open: vec![OpenEffect {
+                on: OpenTarget::Base(BaseName::new(&name).unwrap_or_else(|e| panic!("{e}"))),
+                by,
+            }],
+            ..Listed::default()
+        };
+        let there = Listed {
+            vms: BTreeSet::from(["mfb-1".to_owned()]),
+            ..Listed::default()
+        };
+
+        // when
+        let images = |fleet, listed: &_| hosts(fleet, listed, Millis::new(3_000)).remove(0).images;
+        let quiet = images(&serves, &Listed::default());
+        let held =
+            [OpenBy::Process { pid: None }, OpenBy::Queue].map(|by| images(&serves, &open(by)));
+        let waits = images(&waits, &Listed::default());
+        let stalled = images(&stalled, &Listed::default());
+        let left = images(&left, &there);
+
+        // then
+        assert_eq!(quiet, []);
+        for held in held {
+            assert_eq!(held[0].held_by[0].base.as_deref(), Some(name.as_str()));
+        }
+        let wait = waits[0].waiting_for_host.as_ref();
+        assert_eq!(
+            wait.map(|w| (w.reason.as_str(), w.dimension.as_deref(),)),
+            Some(("insufficient_resources", Some("disk")))
+        );
+        assert_eq!(waits[0].next_try_in_secs, Some(59));
+        assert_eq!(
+            (stalled[0].fruitless_tries, stalled[0].next_try_in_secs),
+            (Some(2), Some(119))
+        );
+        assert_eq!(left[0].left_behind, ["mfb-1"]);
+    }
+
+    #[test]
+    fn should_show_nothing_of_an_image_when_nothing_can_come_of_it() {
+        // given: an image that failed, one that waits and one whose build was cut off, each once a pool pins
+        // it and once none does; and a base whose eviction was refused before a pool pinned the image again
+        let waiting = Waiting {
+            reason: WaitReason::Busy,
+            dimension: None,
+            since: Millis::new(1_000),
+            last: Millis::new(2_000),
+            declines: 1,
+            epoch: Epoch::new(1),
+        };
+        let stall = Stall {
+            tries: 1,
+            at: Millis::new(2_000),
+            resting: true,
+        };
+        let shown = |phase, pinned: bool, waiting, stall| {
+            let mut fleet = view(true, phase, 0);
+            for row in fleet.placements.values_mut() {
+                row.waiting = waiting;
+                row.stall.clone_from(&stall);
+                // the operator removed it
+                row.left_behind = vec!["mfb-1".to_owned()];
+            }
+            if !pinned {
+                for pool in fleet.pools.values_mut() {
+                    pool.image_pin = None;
+                }
+            }
+            let hosts = hosts(&fleet, &Listed::default(), Millis::new(3_000));
+            hosts[0].images.first().map(|image| image.left_behind.len())
+        };
+
+        // when
+        let of = |pinned| {
+            [
+                shown("failed", pinned, None, None),
+                shown("wanted", pinned, Some(waiting), None),
+                shown("pulled", pinned, None, Some(stall.clone())),
+                shown("materialised", pinned, None, Some(stall.clone())),
+            ]
+        };
+        let (used, unused) = (of(true), of(false));
+
+        // then: a leftover that is gone is named by none; only the eviction goes on without a pin
+        assert_eq!(used, [Some(0), Some(0), Some(0), None]);
+        assert_eq!(unused, [None, None, None, Some(0)]);
     }
 
     #[test]

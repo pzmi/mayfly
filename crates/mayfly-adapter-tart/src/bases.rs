@@ -425,10 +425,21 @@ pub struct BaseRecords {
     locks: Arc<Locks>,
     /// The home this record was set aside for; `None` for the working record, which names its own.
     of_home: Option<String>,
-    /// The bases that could not be settled because their lock was not free.
-    waiting: Mutex<BTreeSet<String>>,
+    /// The bases that could not be settled yet: their lock was not free, or a call to Tart failed.
+    waiting: Mutex<BTreeMap<String, Again>>,
     /// Set once another folder has this record's home id (`Homes::new`).
     keep_clone_disks: AtomicBool,
+}
+
+/// The most looks from one failed try to settle a base to the next: five minutes of the looks that
+/// composition takes.
+const LONGEST_PAUSE: u32 = 60;
+
+/// When a waiting base is tried again, in looks: the pause after its latest failure, and what is left of it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Again {
+    pause: u32,
+    left: u32,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -529,20 +540,41 @@ impl BaseRecords {
         Ok(left)
     }
 
-    /// The bases whose settling waits for their lock.
+    /// The bases that wait to be settled.
     #[must_use]
     pub fn waiting(&self) -> BTreeSet<String> {
-        lock(&self.waiting).clone()
+        lock(&self.waiting).keys().cloned().collect()
     }
 
-    /// Whether `base` waits to be settled, from now on.
-    pub(crate) fn waits(&self, base: &str, waits: bool) {
+    /// `base` waits to be settled, from the next look on.
+    pub(crate) fn waits(&self, base: &str) {
+        lock(&self.waiting).entry(base.to_owned()).or_default();
+    }
+
+    /// `base` could not be settled: it waits, and each time in a row for twice as many looks as before.
+    pub(crate) fn failed(&self, base: &str) {
         let mut waiting = lock(&self.waiting);
-        if waits {
-            waiting.insert(base.to_owned());
-        } else {
-            waiting.remove(base);
+        let again = waiting.entry(base.to_owned()).or_default();
+        again.pause = (again.pause * 2).clamp(1, LONGEST_PAUSE);
+        again.left = again.pause;
+    }
+
+    /// `base` waits no more.
+    pub(crate) fn settled(&self, base: &str) {
+        lock(&self.waiting).remove(base);
+    }
+
+    /// The waiting bases that this look is to try. Counted in looks, so that no clock is needed. Pinned by
+    /// `tests::should_look_less_often_when_a_base_cannot_be_settled`.
+    pub(crate) fn due(&self) -> Vec<String> {
+        let mut due = Vec::new();
+        for (base, again) in lock(&self.waiting).iter_mut() {
+            again.left = again.left.saturating_sub(1);
+            if again.left == 0 {
+                due.push(base.clone());
+            }
         }
+        due
     }
 
     /// Waits until no other effect holds `base`, then holds it until the guard drops.
@@ -821,6 +853,34 @@ mod tests {
     use mayfly_domain::Sample;
 
     use super::*;
+
+    #[test]
+    fn should_look_less_often_when_a_base_cannot_be_settled() {
+        // given: a base that waits for its lock, and one whose settling fails each time
+        let records = BaseRecords::open(PathBuf::from("bases.json"));
+        records.waits("held");
+        records.failed("fails");
+
+        // when: composition looks 200 times
+        let mut looks = BTreeMap::from([("held", Vec::new()), ("fails", Vec::new())]);
+        for look in 1..=200 {
+            for base in records.due() {
+                if base == "fails" {
+                    records.failed(&base);
+                }
+                looks
+                    .entry(if base == "held" { "held" } else { "fails" })
+                    .or_default()
+                    .push(look);
+            }
+        }
+        records.settled("fails");
+
+        // then: twice as long each time, up to 60 looks; and a look at a lock costs nothing
+        assert_eq!(looks["fails"], [1, 3, 7, 15, 31, 63, 123, 183]);
+        assert_eq!(looks["held"].len(), 200);
+        assert_eq!(records.waiting(), BTreeSet::from(["held".to_owned()]));
+    }
 
     fn entry() -> BaseEntry {
         BaseEntry {

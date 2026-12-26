@@ -234,10 +234,10 @@ mod tests {
         let build = BuildId::new("0.1.0").unwrap_or_else(|e| panic!("{e}"));
         let stored = [
             None,
-            Some(meta(1, "0.1.0")),
             Some(meta(2, "0.1.0")),
-            Some(meta(0, "0.1.0")),
-            Some(meta(1, "0.2.0")),
+            Some(meta(3, "0.1.0")),
+            Some(meta(1, "0.1.0")),
+            Some(meta(2, "0.2.0")),
         ];
 
         // when

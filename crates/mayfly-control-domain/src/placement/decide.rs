@@ -6,16 +6,18 @@ use mayfly_domain::{Deadline, DirectiveId, Epoch, HostId, ImageDigest, Millis};
 
 use super::events::{
     BaseLost, BaseRefreshRequested, BaseRolledBack, EvictionRequested, ImageDriftDetected,
-    ImageEvicted, ImageMaterialised, ImagePulled, PlacementDirectiveIssued,
-    PlacementDirectiveNotApplied, PlacementDirectiveRefused, PlacementDirectiveSent,
-    PlacementEpochAdvanced, PlacementEvent, PlacementFailed, PlacementOutcomeUnknown,
-    PlacementRequested,
+    ImageEvicted, ImageMaterialised, ImagePulled, PlacementDirectiveDeclined,
+    PlacementDirectiveIssued, PlacementDirectiveNotApplied, PlacementDirectiveRefused,
+    PlacementDirectiveSent, PlacementDirectiveWithdrawn, PlacementEpochAdvanced, PlacementEvent,
+    PlacementFailed, PlacementLeftBehind, PlacementOutcomeUnknown, PlacementRequested,
 };
 use super::state::{
-    EvictionScope, LossEvidence, Pending, PendingOutcome, PlacementCommand, PlacementDirective,
-    PlacementFailure, PlacementPhase, PlacementRejection, PlacementState,
+    EvictionScope, LossEvidence, Pending, PendingOutcome, PinMark, PlacementCommand,
+    PlacementDirective, PlacementFailure, PlacementPhase, PlacementRejection, PlacementState,
+    Stall, WaitReason, Waiting,
 };
 use crate::attempt::RefusalReason;
+use crate::capacity::Dimension;
 use crate::command::Command;
 use crate::image::RunnerVersion;
 
@@ -46,7 +48,8 @@ pub fn decide(state: &PlacementState, command: Command<PlacementCommand>) -> Dec
         PlacementCommand::IssueDirective {
             directive_id,
             deadline,
-        } => decide_issue(state, directive_id, deadline)?,
+            pins,
+        } => decide_issue(state, directive_id, deadline, pins)?,
         PlacementCommand::RecordSent {
             directive_id,
             deadline,
@@ -64,12 +67,21 @@ pub fn decide(state: &PlacementState, command: Command<PlacementCommand>) -> Dec
         PlacementCommand::RecordRefused {
             directive_id,
             reason,
-        } => decide_refused(state, directive_id, reason)?,
+        } => decide_refused(state, directive_id, reason, issued_at)?,
+        PlacementCommand::RecordDeclined {
+            directive_id,
+            reason,
+            dimension,
+        } => decide_declined(state, directive_id, (reason, dimension), issued_at)?,
+        PlacementCommand::Withdraw { directive_id } => decide_withdrawal(state, directive_id)?,
+        PlacementCommand::RecordLeftBehind { directive_id } => {
+            decide_left_behind(state, directive_id)?
+        }
         PlacementCommand::RecordOutcomeUnknown { directive_id } => {
             decide_unknown(state, directive_id, issued_at, run_epoch)?
         }
         PlacementCommand::RecordNotApplied { directive_id } => {
-            decide_not_applied(state, directive_id)?
+            decide_not_applied(state, directive_id, issued_at)?
         }
         PlacementCommand::RequestRefresh { runner_version } => {
             decide_refresh(state, runner_version)?
@@ -156,7 +168,12 @@ fn due(state: &PlacementState) -> Result<PlacementDirective, PlacementRejection>
 /// One directive at a time: while one is pending, in flight or unknown, nothing else is issued,
 /// so a host pulls a digest at most once at a time. Pinned by
 /// `tests/placement/rules.rs::should_pull_once_when_a_pull_is_pending_or_unknown`.
-fn decide_issue(state: &PlacementState, directive_id: DirectiveId, deadline: Deadline) -> Decision {
+fn decide_issue(
+    state: &PlacementState,
+    directive_id: DirectiveId,
+    deadline: Deadline,
+    pins: Vec<PinMark>,
+) -> Decision {
     if state.phase == PlacementPhase::Unrequested {
         return Err(PlacementRejection::NotRequested);
     }
@@ -169,6 +186,7 @@ fn decide_issue(state: &PlacementState, directive_id: DirectiveId, deadline: Dea
             directive_id,
             directive,
             deadline,
+            pins: Some(pins),
         },
     )])
 }
@@ -290,6 +308,7 @@ fn decide_refused(
     state: &PlacementState,
     directive_id: DirectiveId,
     reason: RefusalReason,
+    now: Millis,
 ) -> Decision {
     let pending = pending_for(state, directive_id)?;
     let fails = match pending.directive {
@@ -301,12 +320,93 @@ fn decide_refused(
         PlacementDirectiveRefused {
             directive_id,
             reason,
+            at: Some(now),
         },
     )];
     if fails {
         events.push(PlacementEvent::PlacementFailed(PlacementFailed {}));
     }
     Ok(events)
+}
+
+/// The host declined: what was due stays due and the placement waits. A decline that comes once the
+/// outcome is unknown says that nothing was done, and is no decline: it would count a silence.
+/// Pinned by `tests/placement/waits.rs::should_keep_what_was_due_when_the_host_declines` and
+/// `should_read_a_late_decline_as_not_applied_when_the_outcome_is_unknown`.
+fn decide_declined(
+    state: &PlacementState,
+    directive_id: DirectiveId,
+    (reason, dimension): (WaitReason, Option<Dimension>),
+    now: Millis,
+) -> Decision {
+    match pending_for(state, directive_id)?.outcome {
+        PendingOutcome::Unknown { .. } => decide_not_applied(state, directive_id, now),
+        PendingOutcome::InFlight => Ok(vec![PlacementEvent::PlacementDirectiveDeclined(
+            PlacementDirectiveDeclined {
+                directive_id,
+                reason,
+                dimension,
+                at: now,
+            },
+        )]),
+    }
+}
+
+/// Only what was never sent is taken back: it did nothing (ADR 0025). The relay records the sending
+/// before it sends, so of the two the stream takes one. Pinned by
+/// `tests/placement/waits.rs::should_take_back_only_what_was_not_sent_when_it_is_withdrawn`.
+fn decide_withdrawal(state: &PlacementState, directive_id: Option<DirectiveId>) -> Decision {
+    let held = match directive_id {
+        Some(directive_id) => {
+            let pending = pending_for(state, directive_id)?;
+            if pending.sent || pending.outcome != PendingOutcome::InFlight {
+                return Err(PlacementRejection::AlreadySent);
+            }
+            true
+        }
+        None => state.phase == PlacementPhase::Evicting && state.pending.is_none(),
+    };
+    if state.phase == PlacementPhase::Unrequested {
+        return Err(PlacementRejection::NotRequested);
+    }
+    if !held {
+        return Err(PlacementRejection::NothingToWithdraw);
+    }
+    Ok(vec![PlacementEvent::PlacementDirectiveWithdrawn(
+        PlacementDirectiveWithdrawn { directive_id },
+    )])
+}
+
+/// Of an unknown build or eviction, or of a base the host refused to evict. Pinned by
+/// `tests/placement/waits.rs::should_fail_only_without_a_base_that_serves_when_something_is_left_behind`
+/// and `should_give_up_the_base_when_its_refused_eviction_can_never_go`.
+fn decide_left_behind(state: &PlacementState, directive_id: Option<DirectiveId>) -> Decision {
+    let runner_version = if let Some(directive_id) = directive_id {
+        let pending = pending_for(state, directive_id)?;
+        let runner_version = match pending.directive {
+            PlacementDirective::PullImage => return Err(PlacementRejection::NotPending),
+            PlacementDirective::MaterialiseImage { runner_version }
+            | PlacementDirective::EvictImage { runner_version } => runner_version,
+        };
+        if pending.outcome == PendingOutcome::InFlight {
+            return Err(PlacementRejection::OutcomeNotUnknown);
+        }
+        runner_version
+    } else {
+        if state.phase == PlacementPhase::Unrequested {
+            return Err(PlacementRejection::NotRequested);
+        }
+        state
+            .eviction_refused
+            .filter(|_| state.pending.is_none() && state.phase == PlacementPhase::Materialised)
+            .ok_or(PlacementRejection::NothingLeftBehind)?
+    };
+    Ok(vec![PlacementEvent::PlacementLeftBehind(
+        PlacementLeftBehind {
+            directive_id,
+            runner_version,
+        },
+    )])
 }
 
 /// I10: only a sent directive has an unknown outcome (one held unsent did nothing, ADR 0025),
@@ -347,10 +447,13 @@ fn decide_unknown(
     }
 }
 
-fn decide_not_applied(state: &PlacementState, directive_id: DirectiveId) -> Decision {
+fn decide_not_applied(state: &PlacementState, directive_id: DirectiveId, now: Millis) -> Decision {
     match pending_for(state, directive_id)?.outcome {
         PendingOutcome::Unknown { .. } => Ok(vec![PlacementEvent::PlacementDirectiveNotApplied(
-            PlacementDirectiveNotApplied { directive_id },
+            PlacementDirectiveNotApplied {
+                directive_id,
+                at: Some(now),
+            },
         )]),
         PendingOutcome::InFlight => Err(PlacementRejection::OutcomeNotUnknown),
     }
@@ -473,8 +576,12 @@ pub fn evolve(mut state: PlacementState, event: &PlacementEvent) -> PlacementSta
             state.digest = Some(e.digest.clone());
             state.wanted = Some(e.runner_version);
             state.failure = None;
+            state.waiting = None;
         }
         PlacementEvent::PlacementDirectiveIssued(e) => {
+            state.issued_for.clone_from(&e.pins);
+            state.eviction_refused = None;
+            state.stall = tried(state.stall);
             state.pending = Some(Pending {
                 directive_id: e.directive_id,
                 directive: e.directive,
@@ -497,25 +604,42 @@ pub fn evolve(mut state: PlacementState, event: &PlacementEvent) -> PlacementSta
                 pending.outcome = PendingOutcome::Unknown { since: e.since };
             }
         }
-        PlacementEvent::PlacementDirectiveNotApplied(_) => {
-            state.pending = None;
-            state.phase = evolve_not_applied_phase(state.phase);
+        PlacementEvent::PlacementDirectiveNotApplied(e) => {
+            state.stall = Some(stalled(state.stall.as_ref(), e.at));
+            state = evolve_undone(state);
         }
-        PlacementEvent::PlacementDirectiveRefused(e) => {
+        PlacementEvent::PlacementDirectiveRefused(e) => state = evolve_refused(state, e),
+        PlacementEvent::PlacementDirectiveDeclined(e) => {
+            let before = state.waiting;
             state.pending = None;
-            state = evolve_refused(state, e.reason);
+            state.phase = evolve_undone_phase(state.phase);
+            state.stall = None;
+            state.waiting = Some(Waiting {
+                reason: e.reason,
+                dimension: e.dimension,
+                since: before.map_or(e.at, |w| w.since),
+                last: e.at,
+                declines: before.map_or(0, |w| w.declines).saturating_add(1),
+                epoch: state.epoch,
+            });
         }
+        PlacementEvent::PlacementDirectiveWithdrawn(_) => state = evolve_undone(state),
+        PlacementEvent::PlacementLeftBehind(e) => state = evolve_left_behind(state, e),
         PlacementEvent::ImagePulled(_) => {
+            state = answered(state);
             state.made_epoch = Some(made_epoch(&state));
             state.pending = None;
             state.phase = PlacementPhase::Pulled;
         }
         PlacementEvent::ImageDriftDetected(_) => {
+            state = answered(state);
             state.pending = None;
             state.failure = Some(PlacementFailure::Drift);
         }
         PlacementEvent::PlacementFailed(_) => state.phase = PlacementPhase::Failed,
         PlacementEvent::ImageMaterialised(e) => {
+            state = answered(state);
+            state.left_behind.remove(&e.runner_version);
             state.made_epoch = Some(made_epoch(&state));
             state.pending = None;
             if state.base != Some(e.runner_version) {
@@ -533,13 +657,20 @@ pub fn evolve(mut state: PlacementState, event: &PlacementEvent) -> PlacementSta
             state.base = Some(e.to);
             state.previous = Some(e.from);
             state.wanted = Some(e.to);
+            state.waiting = None;
+            // it was of the base that serves now
+            state.eviction_refused = None;
         }
         PlacementEvent::EvictionRequested(e) => {
             state.phase = PlacementPhase::Evicting;
             state.eviction = Some(e.scope);
             state.wanted = state.base;
+            state.waiting = None;
+            state.eviction_refused = None;
+            state.stall = tried(state.stall);
         }
         PlacementEvent::ImageEvicted(e) => {
+            state = answered(state);
             state.pending = None;
             state = evolve_evicted(state, e.runner_version);
         }
@@ -550,6 +681,8 @@ pub fn evolve(mut state: PlacementState, event: &PlacementEvent) -> PlacementSta
             state.eviction = None;
             state.pending = None;
             state.made_epoch = None;
+            state.waiting = None;
+            state.eviction_refused = None;
         }
     }
     state
@@ -576,7 +709,73 @@ const fn evolve_issued_phase(
     }
 }
 
-const fn evolve_not_applied_phase(phase: PlacementPhase) -> PlacementPhase {
+/// The placement once the host said what became of its directive: nothing waits any more.
+fn answered(mut state: PlacementState) -> PlacementState {
+    state.waiting = None;
+    state.stall = None;
+    state.eviction_refused = None;
+    state
+}
+
+/// The pace once its next try began: it rests no more, and what it counted stays.
+fn tried(stall: Option<Stall>) -> Option<Stall> {
+    stall.map(|stall| Stall {
+        resting: false,
+        ..stall
+    })
+}
+
+/// The pace after one more try without anything done, which ended `at`; one before CP-26 has no
+/// time, and waits for nothing.
+fn stalled(before: Option<&Stall>, at: Option<Millis>) -> Stall {
+    Stall {
+        tries: before.map_or(0, |s| s.tries).saturating_add(1),
+        at: at.unwrap_or(Millis::new(0)),
+        resting: at.is_some(),
+    }
+}
+
+/// The placement once its directive did nothing: a pull or a build is due again, waiting as before,
+/// and an eviction is decided anew.
+fn evolve_undone(mut state: PlacementState) -> PlacementState {
+    state.pending = None;
+    if state.phase == PlacementPhase::Evicting {
+        state.phase = PlacementPhase::Materialised;
+        state.eviction = None;
+        state.waiting = None;
+    }
+    state.phase = evolve_undone_phase(state.phase);
+    state
+}
+
+/// Something stands under the base's name. The previous base is counted no more; a refresh is
+/// dropped; and without a base that serves the placement has failed.
+fn evolve_left_behind(mut state: PlacementState, e: &PlacementLeftBehind) -> PlacementState {
+    // giving up a refused base is no answer to a try, so the pace goes on
+    let stall = state.stall.clone();
+    state = answered(state);
+    state.pending = None;
+    state.eviction = None;
+    state.left_behind.insert(e.runner_version);
+    if state.previous == Some(e.runner_version) {
+        state.previous = None;
+        if e.directive_id.is_none() {
+            state.stall = tried(stall);
+        }
+    } else if state.base == Some(e.runner_version) {
+        state.base = None;
+    }
+    state.wanted = state.base.or(state.wanted);
+    if state.base.is_some() {
+        state.phase = PlacementPhase::Materialised;
+    } else {
+        state.phase = PlacementPhase::Failed;
+        state.failure = Some(PlacementFailure::LeftBehind(e.runner_version));
+    }
+    state
+}
+
+const fn evolve_undone_phase(phase: PlacementPhase) -> PlacementPhase {
     match phase {
         PlacementPhase::Pulling => PlacementPhase::Wanted,
         PlacementPhase::Unrequested
@@ -590,8 +789,21 @@ const fn evolve_not_applied_phase(phase: PlacementPhase) -> PlacementPhase {
 }
 
 /// A refused pull or first materialisation records its reason (`PlacementFailed` follows); a
-/// refused refresh keeps the base pointer; a refused eviction returns to `Materialised`.
-fn evolve_refused(mut state: PlacementState, reason: RefusalReason) -> PlacementState {
+/// refused refresh keeps the base pointer; a refused eviction returns to `Materialised`, and keeps
+/// the pace of the tries, or the next pass would ask for it again at once.
+fn evolve_refused(mut state: PlacementState, e: &PlacementDirectiveRefused) -> PlacementState {
+    let reason = e.reason;
+    let evicted = state.pending.and_then(|p| match p.directive {
+        PlacementDirective::EvictImage { runner_version } => Some(runner_version),
+        PlacementDirective::PullImage | PlacementDirective::MaterialiseImage { .. } => None,
+    });
+    let stall = stalled(state.stall.as_ref(), e.at);
+    state = answered(state);
+    state.pending = None;
+    if evicted.is_some() {
+        state.stall = Some(stall);
+        state.eviction_refused = evicted;
+    }
     match state.phase {
         PlacementPhase::Pulling | PlacementPhase::Pulled => {
             state.failure = Some(PlacementFailure::Refused(reason));

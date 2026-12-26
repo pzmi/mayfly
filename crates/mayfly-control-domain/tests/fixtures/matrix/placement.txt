@@ -8,6 +8,11 @@ unrequested x record_drift -> refused not_requested
 unrequested x record_materialised -> refused not_requested
 unrequested x record_evicted -> refused not_requested
 unrequested x record_refused -> refused not_requested
+unrequested x record_declined -> refused not_requested
+unrequested x withdraw_directive -> refused not_requested
+unrequested x withdraw_eviction -> refused not_requested
+unrequested x left_behind -> refused not_requested
+unrequested x refused_base_left_behind -> refused not_requested
 unrequested x unknown_before_deadline -> refused not_requested
 unrequested x unknown_after_deadline -> refused not_requested
 unrequested x unknown_at_later_run -> refused not_requested
@@ -31,6 +36,11 @@ wanted x record_drift -> refused not_pending
 wanted x record_materialised -> refused not_pending
 wanted x record_evicted -> refused not_pending
 wanted x record_refused -> refused not_pending
+wanted x record_declined -> refused not_pending
+wanted x withdraw_directive -> refused not_pending
+wanted x withdraw_eviction -> refused nothing_to_withdraw
+wanted x left_behind -> refused not_pending
+wanted x refused_base_left_behind -> refused nothing_left_behind
 wanted x unknown_before_deadline -> refused not_pending
 wanted x unknown_after_deadline -> refused not_pending
 wanted x unknown_at_later_run -> refused not_pending
@@ -54,6 +64,11 @@ pulling x record_drift -> accepted image_drift_detected/v1 placement_failed/v1
 pulling x record_materialised -> refused not_pending
 pulling x record_evicted -> refused not_pending
 pulling x record_refused -> accepted placement_directive_refused/v1 placement_failed/v1
+pulling x record_declined -> accepted placement_directive_declined/v1
+pulling x withdraw_directive -> accepted placement_directive_withdrawn/v1
+pulling x withdraw_eviction -> refused nothing_to_withdraw
+pulling x left_behind -> refused not_pending
+pulling x refused_base_left_behind -> refused nothing_left_behind
 pulling x unknown_before_deadline -> refused not_sent
 pulling x unknown_after_deadline -> refused not_sent
 pulling x unknown_at_later_run -> refused not_sent
@@ -77,6 +92,11 @@ pull_sent x record_drift -> accepted image_drift_detected/v1 placement_failed/v1
 pull_sent x record_materialised -> refused not_pending
 pull_sent x record_evicted -> refused not_pending
 pull_sent x record_refused -> accepted placement_directive_refused/v1 placement_failed/v1
+pull_sent x record_declined -> accepted placement_directive_declined/v1
+pull_sent x withdraw_directive -> refused already_sent
+pull_sent x withdraw_eviction -> refused nothing_to_withdraw
+pull_sent x left_behind -> refused not_pending
+pull_sent x refused_base_left_behind -> refused nothing_left_behind
 pull_sent x unknown_before_deadline -> refused deadline_not_passed
 pull_sent x unknown_after_deadline -> accepted placement_outcome_unknown/v1
 pull_sent x unknown_at_later_run -> accepted placement_epoch_advanced/v1 placement_outcome_unknown/v1
@@ -100,6 +120,11 @@ pull_unknown x record_drift -> accepted image_drift_detected/v1 placement_failed
 pull_unknown x record_materialised -> refused not_pending
 pull_unknown x record_evicted -> refused not_pending
 pull_unknown x record_refused -> accepted placement_directive_refused/v1 placement_failed/v1
+pull_unknown x record_declined -> accepted placement_directive_not_applied/v1
+pull_unknown x withdraw_directive -> refused already_sent
+pull_unknown x withdraw_eviction -> refused nothing_to_withdraw
+pull_unknown x left_behind -> refused not_pending
+pull_unknown x refused_base_left_behind -> refused nothing_left_behind
 pull_unknown x unknown_before_deadline -> accepted, no event
 pull_unknown x unknown_after_deadline -> accepted, no event
 pull_unknown x unknown_at_later_run -> accepted, no event
@@ -123,6 +148,11 @@ pulled x record_drift -> refused not_pending
 pulled x record_materialised -> refused not_pending
 pulled x record_evicted -> refused not_pending
 pulled x record_refused -> refused not_pending
+pulled x record_declined -> refused not_pending
+pulled x withdraw_directive -> refused not_pending
+pulled x withdraw_eviction -> refused nothing_to_withdraw
+pulled x left_behind -> refused not_pending
+pulled x refused_base_left_behind -> refused nothing_left_behind
 pulled x unknown_before_deadline -> refused not_pending
 pulled x unknown_after_deadline -> refused not_pending
 pulled x unknown_at_later_run -> refused not_pending
@@ -146,6 +176,11 @@ materialising x record_drift -> refused not_pending
 materialising x record_materialised -> accepted image_materialised/v2
 materialising x record_evicted -> refused not_pending
 materialising x record_refused -> accepted placement_directive_refused/v1 placement_failed/v1
+materialising x record_declined -> accepted placement_directive_declined/v1
+materialising x withdraw_directive -> accepted placement_directive_withdrawn/v1
+materialising x withdraw_eviction -> refused nothing_to_withdraw
+materialising x left_behind -> refused outcome_not_unknown
+materialising x refused_base_left_behind -> refused nothing_left_behind
 materialising x unknown_before_deadline -> refused not_sent
 materialising x unknown_after_deadline -> refused not_sent
 materialising x unknown_at_later_run -> refused not_sent
@@ -169,6 +204,11 @@ materialised x record_drift -> refused not_pending
 materialised x record_materialised -> refused not_pending
 materialised x record_evicted -> refused not_pending
 materialised x record_refused -> refused not_pending
+materialised x record_declined -> refused not_pending
+materialised x withdraw_directive -> refused not_pending
+materialised x withdraw_eviction -> refused nothing_to_withdraw
+materialised x left_behind -> refused not_pending
+materialised x refused_base_left_behind -> refused nothing_left_behind
 materialised x unknown_before_deadline -> refused not_pending
 materialised x unknown_after_deadline -> refused not_pending
 materialised x unknown_at_later_run -> refused not_pending
@@ -192,6 +232,11 @@ refreshing x record_drift -> refused not_pending
 refreshing x record_materialised -> accepted image_materialised/v2
 refreshing x record_evicted -> refused not_pending
 refreshing x record_refused -> accepted placement_directive_refused/v1
+refreshing x record_declined -> accepted placement_directive_declined/v1
+refreshing x withdraw_directive -> accepted placement_directive_withdrawn/v1
+refreshing x withdraw_eviction -> refused nothing_to_withdraw
+refreshing x left_behind -> refused outcome_not_unknown
+refreshing x refused_base_left_behind -> refused nothing_left_behind
 refreshing x unknown_before_deadline -> refused not_sent
 refreshing x unknown_after_deadline -> refused not_sent
 refreshing x unknown_at_later_run -> refused not_sent
@@ -215,6 +260,11 @@ refreshed x record_drift -> refused not_pending
 refreshed x record_materialised -> refused not_pending
 refreshed x record_evicted -> refused not_pending
 refreshed x record_refused -> refused not_pending
+refreshed x record_declined -> refused not_pending
+refreshed x withdraw_directive -> refused not_pending
+refreshed x withdraw_eviction -> refused nothing_to_withdraw
+refreshed x left_behind -> refused not_pending
+refreshed x refused_base_left_behind -> refused nothing_left_behind
 refreshed x unknown_before_deadline -> refused not_pending
 refreshed x unknown_after_deadline -> refused not_pending
 refreshed x unknown_at_later_run -> refused not_pending
@@ -238,6 +288,11 @@ eviction_requested x record_drift -> refused not_pending
 eviction_requested x record_materialised -> refused not_pending
 eviction_requested x record_evicted -> refused not_pending
 eviction_requested x record_refused -> refused not_pending
+eviction_requested x record_declined -> refused not_pending
+eviction_requested x withdraw_directive -> refused not_pending
+eviction_requested x withdraw_eviction -> accepted placement_directive_withdrawn/v1
+eviction_requested x left_behind -> refused not_pending
+eviction_requested x refused_base_left_behind -> refused nothing_left_behind
 eviction_requested x unknown_before_deadline -> refused not_pending
 eviction_requested x unknown_after_deadline -> refused not_pending
 eviction_requested x unknown_at_later_run -> refused not_pending
@@ -261,6 +316,11 @@ evicting x record_drift -> refused not_pending
 evicting x record_materialised -> refused not_pending
 evicting x record_evicted -> accepted image_evicted/v1
 evicting x record_refused -> accepted placement_directive_refused/v1
+evicting x record_declined -> accepted placement_directive_declined/v1
+evicting x withdraw_directive -> accepted placement_directive_withdrawn/v1
+evicting x withdraw_eviction -> refused nothing_to_withdraw
+evicting x left_behind -> refused outcome_not_unknown
+evicting x refused_base_left_behind -> refused nothing_left_behind
 evicting x unknown_before_deadline -> refused not_sent
 evicting x unknown_after_deadline -> refused not_sent
 evicting x unknown_at_later_run -> refused not_sent
@@ -284,6 +344,11 @@ evicted x record_drift -> refused not_pending
 evicted x record_materialised -> refused not_pending
 evicted x record_evicted -> refused not_pending
 evicted x record_refused -> refused not_pending
+evicted x record_declined -> refused not_pending
+evicted x withdraw_directive -> refused not_pending
+evicted x withdraw_eviction -> refused nothing_to_withdraw
+evicted x left_behind -> refused not_pending
+evicted x refused_base_left_behind -> refused nothing_left_behind
 evicted x unknown_before_deadline -> refused not_pending
 evicted x unknown_after_deadline -> refused not_pending
 evicted x unknown_at_later_run -> refused not_pending
@@ -307,6 +372,11 @@ failed x record_drift -> refused not_pending
 failed x record_materialised -> refused not_pending
 failed x record_evicted -> refused not_pending
 failed x record_refused -> refused not_pending
+failed x record_declined -> refused not_pending
+failed x withdraw_directive -> refused not_pending
+failed x withdraw_eviction -> refused nothing_to_withdraw
+failed x left_behind -> refused not_pending
+failed x refused_base_left_behind -> refused nothing_left_behind
 failed x unknown_before_deadline -> refused not_pending
 failed x unknown_after_deadline -> refused not_pending
 failed x unknown_at_later_run -> refused not_pending
@@ -321,3 +391,87 @@ failed x stale_run -> refused stale_run
 failed x base_lost_in_the_same_run -> refused nothing_lost
 failed x base_lost_at_a_later_run -> refused nothing_lost
 failed x base_lost_confirmed -> refused nothing_lost
+declined x request_same -> accepted, no event
+declined x request_other_digest -> refused placement_differs
+declined x issue -> accepted placement_directive_issued/v1
+declined x record_sent -> refused not_pending
+declined x record_pulled -> refused not_pending
+declined x record_drift -> refused not_pending
+declined x record_materialised -> refused not_pending
+declined x record_evicted -> refused not_pending
+declined x record_refused -> refused not_pending
+declined x record_declined -> refused not_pending
+declined x withdraw_directive -> refused not_pending
+declined x withdraw_eviction -> refused nothing_to_withdraw
+declined x left_behind -> refused not_pending
+declined x refused_base_left_behind -> refused nothing_left_behind
+declined x unknown_before_deadline -> refused not_pending
+declined x unknown_after_deadline -> refused not_pending
+declined x unknown_at_later_run -> refused not_pending
+declined x record_not_applied -> refused not_pending
+declined x refresh_new -> refused not_materialised
+declined x refresh_current -> refused not_materialised
+declined x roll_back -> refused not_materialised
+declined x evict_placement_unreferenced -> refused not_materialised
+declined x evict_placement_referenced -> refused not_materialised
+declined x evict_previous -> refused not_materialised
+declined x stale_run -> refused stale_run
+declined x base_lost_in_the_same_run -> refused nothing_lost
+declined x base_lost_at_a_later_run -> refused nothing_lost
+declined x base_lost_confirmed -> refused nothing_lost
+build_unknown x request_same -> accepted, no event
+build_unknown x request_other_digest -> refused placement_differs
+build_unknown x issue -> refused directive_pending
+build_unknown x record_sent -> accepted, no event
+build_unknown x record_pulled -> refused not_pending
+build_unknown x record_drift -> refused not_pending
+build_unknown x record_materialised -> accepted image_materialised/v2
+build_unknown x record_evicted -> refused not_pending
+build_unknown x record_refused -> accepted placement_directive_refused/v1 placement_failed/v1
+build_unknown x record_declined -> accepted placement_directive_not_applied/v1
+build_unknown x withdraw_directive -> refused already_sent
+build_unknown x withdraw_eviction -> refused nothing_to_withdraw
+build_unknown x left_behind -> accepted placement_left_behind/v1
+build_unknown x refused_base_left_behind -> refused nothing_left_behind
+build_unknown x unknown_before_deadline -> accepted, no event
+build_unknown x unknown_after_deadline -> accepted, no event
+build_unknown x unknown_at_later_run -> accepted, no event
+build_unknown x record_not_applied -> accepted placement_directive_not_applied/v1
+build_unknown x refresh_new -> refused not_materialised
+build_unknown x refresh_current -> refused not_materialised
+build_unknown x roll_back -> refused not_materialised
+build_unknown x evict_placement_unreferenced -> refused not_materialised
+build_unknown x evict_placement_referenced -> refused not_materialised
+build_unknown x evict_previous -> refused not_materialised
+build_unknown x stale_run -> refused stale_run
+build_unknown x base_lost_in_the_same_run -> refused directive_pending
+build_unknown x base_lost_at_a_later_run -> refused directive_pending
+build_unknown x base_lost_confirmed -> refused directive_pending
+eviction_refused x request_same -> accepted, no event
+eviction_refused x request_other_digest -> refused placement_differs
+eviction_refused x issue -> refused nothing_to_issue
+eviction_refused x record_sent -> refused not_pending
+eviction_refused x record_pulled -> refused not_pending
+eviction_refused x record_drift -> refused not_pending
+eviction_refused x record_materialised -> refused not_pending
+eviction_refused x record_evicted -> refused not_pending
+eviction_refused x record_refused -> refused not_pending
+eviction_refused x record_declined -> refused not_pending
+eviction_refused x withdraw_directive -> refused not_pending
+eviction_refused x withdraw_eviction -> refused nothing_to_withdraw
+eviction_refused x left_behind -> refused not_pending
+eviction_refused x refused_base_left_behind -> accepted placement_left_behind/v1
+eviction_refused x unknown_before_deadline -> refused not_pending
+eviction_refused x unknown_after_deadline -> refused not_pending
+eviction_refused x unknown_at_later_run -> refused not_pending
+eviction_refused x record_not_applied -> refused not_pending
+eviction_refused x refresh_new -> accepted base_refresh_requested/v1
+eviction_refused x refresh_current -> accepted, no event
+eviction_refused x roll_back -> refused no_previous_base
+eviction_refused x evict_placement_unreferenced -> accepted eviction_requested/v1
+eviction_refused x evict_placement_referenced -> refused base_referenced
+eviction_refused x evict_previous -> refused no_previous_base
+eviction_refused x stale_run -> refused stale_run
+eviction_refused x base_lost_in_the_same_run -> refused listing_not_later
+eviction_refused x base_lost_at_a_later_run -> accepted placement_epoch_advanced/v1 base_lost/v1
+eviction_refused x base_lost_confirmed -> accepted base_lost/v1

@@ -10,11 +10,11 @@ use std::path::PathBuf;
 
 use mayfly_composition::operator::host_checks::SystemHost;
 use mayfly_composition::operator::wire::{
-    self, Answer, AttemptStatus, Desync, EventLine, FailingListing, Following, HostStatus, Lagged,
-    OpenCase, PoolList, PoolOnHost, PoolStatus, ProviderLimited, QuarantineList,
-    QuarantineResolution, QuarantinedVm, Reaper, Request, Reset, RunStatus, SilentGuest,
-    SizingValue, Status, Sweep, Tripped, Trust, UnreadFolder, UnrecognisedRunner, Value, Vm,
-    VmList,
+    self, Answer, AttemptStatus, Desync, EventLine, FailingListing, Following, HostStatus,
+    ImageOnHost, Lagged, OpenCase, PoolList, PoolOnHost, PoolStatus, ProviderLimited,
+    QuarantineList, QuarantineResolution, QuarantinedVm, Reaper, Request, Reset, RunStatus,
+    SilentGuest, SizingValue, Status, Sweep, Tripped, Trust, UnreadFolder, UnrecognisedRunner,
+    Value, Vm, VmList,
 };
 use mayfly_composition::paths::PlatformEnv;
 
@@ -147,6 +147,17 @@ fn status() -> Status {
                 failing_for_secs: 90,
                 recovery_waits: true,
             }),
+            images: vec![ImageOnHost {
+                image: "sha256:ef".to_owned(),
+                phase: "failed".to_owned(),
+                pinned: true,
+                waiting_for_host: None,
+                unknown_since: None,
+                fruitless_tries: None,
+                next_try_in_secs: None,
+                left_behind: vec!["mfb-1".to_owned()],
+                held_by: Vec::new(),
+            }],
         }],
         attempts: AttemptStatus {
             by_phase: BTreeMap::new(),
@@ -290,6 +301,7 @@ fn should_print_each_answer_for_a_person_when_the_daemon_serves_it() {
         "  on host h1: terms closed, placement none, leases 0\n",
         "host h1: admission closed, drain draining, leases 1, unknown placements 1\n",
         "host h1: images listing failing for 90 s; recovery waits for it: see `mayfly doctor`\n",
+        "host h1: image sha256:ef: the VM mfb-1 is there and is no base mayfly can use",
         "attempts: none; unknown effects 1\n",
         "desync: attempt a1 (pool mac, vm mf-1): vanished\n",
         "no answer: attempt a4 (pool mac, vm mf-4): asked 2 times\n",
@@ -506,6 +518,9 @@ fn should_report_each_check_when_doctor_meets_a_daemon_in_trouble() {
          recovery waits for it, so no job starts: check that `tart list --source oci` and \
          `tart get <base>` answer for mayflyd's user with [provider] tart_home as TART_HOME, within \
          30 s, that <state_dir>/images/bases.json reads, and that its disk is mounted\n\
+         warn images: sha256:ef on host h1: the VM mfb-1 is there and is no base mayfly can use; \
+         mayfly keeps it: see `A quarantined base` in doc/runbook.md; failed, and tried again once it \
+         is pinned anew: see `An image's placement is failed` in doc/runbook.md\n\
          warn drain: h1 is draining: no new job runs until `mayfly host resume`\n\
          warn breakers: tripped in mac: `mayfly pool reset-breaker <pool>` once fixed\n\
          warn desync: 1 VM(s) vanished outside mayfly: a desync; send the diagnostics bundle\n\

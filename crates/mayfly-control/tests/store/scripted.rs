@@ -10,6 +10,7 @@ use mayfly_control::journal::{
     InboxKey, Journal, NewEvent, Payload, ProjectionName, RecordedEvent, StorageError, StoredKind,
     StreamHead, StreamId, StreamRevision, SupportedEpochs, UnitOfWork,
 };
+use mayfly_control::projection::{ProjectionMeta, ProjectionStore, StreamRows};
 use mayfly_domain::{CommandId, EventId, Millis};
 use mayfly_testkit::journal::MemoryJournal;
 
@@ -277,5 +278,33 @@ impl Journal for ScriptedJournal {
         key: &str,
     ) -> Result<Option<Payload>, StorageError> {
         self.inner.projection(projection, key).await
+    }
+}
+
+/// As the store it wraps: only the journal misbehaves.
+impl ProjectionStore for ScriptedJournal {
+    async fn meta(&self) -> Result<Vec<ProjectionMeta>, StorageError> {
+        self.inner.meta().await
+    }
+
+    async fn stream_rows(
+        &self,
+        spec: &ProjectionName,
+        stream: &StreamId,
+    ) -> Result<StreamRows, StorageError> {
+        self.inner.stream_rows(spec, stream).await
+    }
+
+    async fn row(&self, spec: &ProjectionName, key: &str) -> Result<Option<Payload>, StorageError> {
+        self.inner.row(spec, key).await
+    }
+
+    async fn rows(
+        &self,
+        spec: &ProjectionName,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<(String, Payload)>, StorageError> {
+        self.inner.rows(spec, after, limit).await
     }
 }

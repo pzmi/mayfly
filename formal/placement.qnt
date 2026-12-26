@@ -108,21 +108,21 @@ module placement {
   pure val NO_WAIT: Wait = { on: false, byRoom: false, declines: 0 }
 
   /// `on`: the next try waits for its time; `tries`: those that ended without anything done since the
-  /// latest answer; `moved`: the pins of the image are not those that the latest try was issued for, also
-  /// when one went and came back; `bare`: that try was issued with none.
-  type Stall = { on: bool, tries: int, moved: bool, bare: bool }
-  pure val NO_STALL: Stall = { on: false, tries: 0, moved: false, bare: false }
+  /// latest answer.
+  type Stall = { on: bool, tries: int }
+  pure val NO_STALL: Stall = { on: false, tries: 0 }
 
   /// `previous`: another base is there beside the serving one. `scope`: what an eviction is of.
   /// `pending`: the outcome of the directive `asked`, or `NONE`. `evictionRefused`: the latest directive was
-  /// an eviction, and the host refused it.
+  /// an eviction, and the host refused it. `moved`: the pins of the image are not those that the latest
+  /// directive was issued for, also when one went and came back; `bare`: it was issued with none.
   type Placement = {
     phase: str, refresh: bool, previous: bool, scope: str, asked: str, pending: str, wait: Wait,
-    stall: Stall, evictionRefused: bool,
+    stall: Stall, evictionRefused: bool, moved: bool, bare: bool,
   }
   pure val EMPTY: Placement = {
     phase: NOTHING, refresh: false, previous: false, scope: NONE, asked: NONE, pending: NONE,
-    wait: NO_WAIT, stall: NO_STALL, evictionRefused: false,
+    wait: NO_WAIT, stall: NO_STALL, evictionRefused: false, moved: false, bare: false,
   }
 
   /// A listing on its way. `after`: it answers an ask made after the outcome became unknown. `shown`: how
@@ -139,12 +139,13 @@ module placement {
   /// whether nothing speaks for another yet; `surprised`: a process nobody knew of did its work since the
   /// latest try; `byRoom` and `report`: of the latest, its reason and the report then in
   /// force; `triedOn`: the report whose room was the reason of the latest try, 0 for none; `blocked`: a base
-  /// that can never go was shown and still counted; `forgotten`: one that can go was given up.
+  /// that can never go was shown and still counted; `forgotten`: one that can go was given up; `newPin`: a
+  /// pool pinned the image since the latest issue; `inVain`: a failed placement was asked for again without.
   type Ghost = {
     last: str, asked: str, declines: int, byRoom: bool, report: int, triedOn: int,
     early: bool, twice: bool, beside: bool, unpinned: bool, pinnedGone: bool, misread: bool,
     adopted: bool, hurried: bool, unheard: bool, fruitless: int, resting: bool, tooSoon: bool,
-    surprised: bool, blocked: bool, forgotten: bool,
+    surprised: bool, blocked: bool, forgotten: bool, newPin: bool, inVain: bool,
   }
   pure val DECLINED = "declined"
   pure val REFUSED = "refused"
@@ -230,6 +231,11 @@ module placement {
   /// An eviction waits for the room that the refresh before it was declined for.
   pure val WAIT_KEPT = "waitKept"
 
+  /// A failed placement is never asked for again: the code before CP-26.
+  pure val FAILED_FOR_EVER = "failedForEver"
+  /// A failed placement is asked for again by the next pass.
+  pure val FAILED_AGAIN = "failedAgain"
+
   /// The directive due, were none pending.
   pure def dueOf(x: Placement): str =
     if (x.phase == WANTED) PULL
@@ -244,7 +250,7 @@ module placement {
     else and { p.wait.byRoom, report.room, report.id > anchor or rule == SAME_REPORT }
 
   /// The pace of the tries that ended without anything done allows another.
-  def isRestedBy(rule: str): bool = or { not(p.stall.on), p.stall.moved, rested, rule == STALL_IGNORED }
+  def isRestedBy(rule: str): bool = or { not(p.stall.on), p.moved, rested, rule == STALL_IGNORED }
 
   def mayTryBy(rule: str): bool = and {
     isRestedBy(rule),
@@ -294,7 +300,7 @@ module placement {
       last: NONE, asked: NONE, declines: 0, byRoom: false, report: 0, triedOn: 0,
       early: false, twice: false, beside: false, unpinned: false, pinnedGone: false, misread: false,
       adopted: false, hurried: false, unheard: false, fruitless: 0, resting: false, tooSoon: false,
-      surprised: false, blocked: false, forgotten: false,
+      surprised: false, blocked: false, forgotten: false, newPin: false, inVain: false,
     },
   }
 
@@ -320,11 +326,23 @@ module placement {
     }
   }
 
-  /// A pass asks for a pinned image the host does not have.
-  action requests = all {
-    p.phase == NOTHING, pinned,
-    moves({ ...p, phase: WANTED }, NONE),
+  /// A pass asks for a pinned image the host does not have. One that failed is asked for again once for each
+  /// new pin, which is new evidence: what made it fail may be over, or the operator has seen to it.
+  def canRequestBy(rule: str): bool = and {
+    pinned,
+    or {
+      p.phase == NOTHING,
+      p.phase == FAILED and (p.moved or rule == FAILED_AGAIN) and rule != FAILED_FOR_EVER,
+    },
   }
+  action requestsBy(rule: str): bool = all {
+    canRequestBy(rule),
+    p' = { ...p, phase: WANTED, wait: NO_WAIT },
+    g' = { ...g, last: NONE, asked: NONE, declines: 0, triedOn: 0,
+      inVain: g.inVain or (p.phase == FAILED and not(g.newPin)) },
+    outcomeOver, anchor' = 0, delayed' = false, rested' = rested, world,
+  }
+  action requests = requestsBy(RULE)
 
   /// A pass issues the directive that is due. It is sent at once or held (`now`).
   action issuesBy(rule: str, now: bool): bool = {
@@ -336,14 +354,14 @@ module placement {
     all {
       canIssueBy(rule),
       p' = { ...p, phase: if (due == PULL) PULLING else p.phase, asked: due,
-        pending: if (now) IN_FLIGHT else HELD, stall: { ...p.stall, on: false, moved: false, bare: not(pinned) },
-        evictionRefused: false },
+        pending: if (now) IN_FLIGHT else HELD, stall: { ...p.stall, on: false }, moved: false,
+        bare: not(pinned), evictionRefused: false },
       g' = { ...g,
         early: g.early or (waits and not(delayed) and not(newer)),
         twice: g.twice or (onReport and g.triedOn == report.id),
         triedOn: if (onReport) report.id else g.triedOn,
         beside: g.beside or p.pending != NONE,
-        tooSoon: g.tooSoon or g.resting, surprised: false,
+        tooSoon: g.tooSoon or g.resting, surprised: false, newPin: false,
         unpinned: g.unpinned or (now and not(pinned) and due != EVICT),
         pinnedGone: g.pinnedGone or (now and pinned and due == EVICT and p.scope == WHOLE),
       },
@@ -469,7 +487,7 @@ module placement {
       p' = { ...stalled(refused), wait: NO_WAIT, evictionRefused: true,
         previous: p.previous and rule != DROPS_REFUSED },
       g' = { ...g, last: REFUSED, asked: EVICT, declines: 0, triedOn: 0,
-        fruitless: oneMore(g.fruitless), resting: not(p.stall.moved),
+        fruitless: oneMore(g.fruitless), resting: not(p.moved),
         forgotten: g.forgotten or (p.previous and rule == DROPS_REFUSED and not(broken or unproven)) },
       late' = late, taken' = taken, broken' = (broken or unproven),
       outcomeOver, anchor' = 0, delayed' = false, rested' = false, poolsStay,
@@ -538,13 +556,13 @@ module placement {
       broken' = (broken and (p.asked != EVICT or shown == NOTHING_DONE)),
       if (shown == NOTHING_DONE and p.asked != EVICT) all {
         p' = stalled(undone),
-        g' = { ...seen, triedOn: 0, fruitless: oneMore(g.fruitless), resting: not(p.stall.moved) },
+        g' = { ...seen, triedOn: 0, fruitless: oneMore(g.fruitless), resting: not(p.moved) },
         anchor' = anchor, delayed' = delayed, rested' = false,
       }
       else if (shown == NOTHING_DONE) all {
         p' = { ...stalled(undone), phase: READY, scope: NONE, wait: NO_WAIT },
         g' = { ...seen, last: NONE, asked: NONE, declines: 0, triedOn: 0,
-          fruitless: oneMore(g.fruitless), resting: not(p.stall.moved) },
+          fruitless: oneMore(g.fruitless), resting: not(p.moved) },
         anchor' = 0, delayed' = false, rested' = false,
       }
       else all {
@@ -671,13 +689,14 @@ module placement {
     p' = p, outcomeStays, g' = { ...g, resting: false },
   }
 
-  /// Another pin is new evidence, so it skips the pace. It counts from the issue of the latest try: the
-  /// pins it was issued for are in the journal beside it, and compared with those of now.
+  /// Another pin is new evidence, so it skips the pace, and asks again for what had failed. It counts from the
+  /// issue of the latest try: the pins it was issued for are in the journal beside it, and compared with those
+  /// of now.
   action pinChanges = all {
     pinned' = not(pinned),
     // no pin at all is the same list each time
-    p' = { ...p, stall: { ...p.stall, moved: not(pinned) or not(p.stall.bare) } },
-    g' = { ...g, resting: false }, outcomeStays,
+    p' = { ...p, moved: not(pinned) or not(p.bare) },
+    g' = { ...g, resting: false, newPin: g.newPin or not(pinned) }, outcomeStays,
     room' = room, report' = report, timeStays, orphanStays,
   }
 
@@ -763,14 +782,15 @@ module placement {
     outcomeOver, anchor' = 0, delayed' = false, rested' = false, world,
   }
 
-  /// Another: from an image that is served already, its refresh, its evictions and restarts among them,
+  /// Another: from an image that is served already, its refresh, its evictions, what follows a failed one and
+  /// restarts among them,
   /// which `step` reaches too late.
   action servedStep = {
     nondet end = ENDS.oneOf()
     nondet flag = Set(true, false).oneOf()
     nondet scope = Set(WHOLE, PREVIOUS).oneOf()
     any {
-      isServed, issues, holds, sends, withdrawsHeld, ordersRefresh, requestsEviction(scope),
+      isServed, requests, issues, holds, sends, withdrawsHeld, ordersRefresh, requestsEviction(scope),
       withdrawsEviction, declines(flag), refuses, refusesForGood, completes,
       losesTheAnswer(end), effectEnds(end), asks, looks, reads, listingIsLost, askIsDue,
       answersLateWith(flag, end == QUARANTINED), losesTheBase, delayPasses, restPasses, pinChanges,
@@ -874,13 +894,20 @@ module placement {
   /// noBaseIsGivenUp: a base that can still be proven is never given up for a refusal.
   val noBaseIsGivenUp = not(g.forgotten)
 
+  /// aNewPinIsTriedAgain: a placement that failed is asked for again once a pool pins the image anew, or its
+  /// host would stay without the image for ever.
+  val aNewPinIsTriedAgain = (p.phase == FAILED and pinned and g.newPin) implies canRequestBy(RULE)
+
+  /// aFailureIsNotTriedInVain: without a new pin it is not.
+  val aFailureIsNotTriedInVain = not(g.inVain)
+
   val allInvariants = and {
     declineNeverFails, aDeclineLeavesItDue, noTryWithoutEvidence, oneTryPerReport,
     theDelayAlwaysEndsAWait, aWaitIsForWhatWasDeclined, unknownCountsNothing, noDirectiveBesideAnother,
     nothingForAnUnpinnedImage, nothingEvictedWhilePinned, aPreviousBaseCanGo, noOutcomeMisread,
     everyOutcomeIsAnswered, aStallIsPaced, everyStallCounts,
     aListingIsAskedAgain, asksArePaced, nothingUnprovenIsAdopted, aBaseThatCannotGoHoldsNothingUp,
-    noBaseIsGivenUp,
+    noBaseIsGivenUp, aNewPinIsTriedAgain, aFailureIsNotTriedInVain,
   }
 
   // ---- scenarios ----------------------------------------------------------------------------
@@ -1240,7 +1267,30 @@ module placement {
       .expect(and { p.phase == READY, p.stall.on, allInvariants })
   }
 
+  // a new pin is new evidence, once: the same one asks for nothing. The base that could not go is still there
+  // and fails the build; once an operator removed it, the next pin serves
+  run aNewPinAsksForAFailedImageAgainTest = {
+    pulling.then(refuses).expect(and { p.phase == FAILED, not(canRequestBy(RULE)) })
+      .then(pinChanges).expect(not(canRequestBy(RULE))).then(pinChanges).then(requests).then(issues)
+      .then(refuses).expect(and { p.phase == FAILED, not(canRequestBy(RULE)), allInvariants })
+      .then(served).then(pinChanges).then(requestsEviction(WHOLE)).then(issues).then(refusesForGood).then(tells)
+      .expect(and { p.phase == FAILED, not(canRequestBy(RULE)) }).then(pinChanges).then(requests)
+      .then(issues).then(completes).then(issues).expect(not(canComplete)).then(refuses)
+      .expect(and { p.phase == FAILED, not(canRequestBy(RULE)) }).then(operatorRemovesIt)
+      .then(pinChanges).then(pinChanges).then(requests).then(issues).then(completes).then(issues)
+      .then(completes).expect(and { p.phase == READY, allInvariants })
+  }
+
   // the negative controls
+  // the invariant speaks of the policy's own admission, so this control asks it of the other rule's
+  run leavingAFailedImageForEverIsCaughtTest = {
+    pulling.then(refuses).then(pinChanges).then(pinChanges)
+      .expect(and { p.phase == FAILED, g.newPin, not(canRequestBy(FAILED_FOR_EVER)), canRequestBy(RULE) })
+  }
+
+  run askingForAFailedImageAtOnceIsCaughtTest =
+    pulling.then(refuses).then(requestsBy(FAILED_AGAIN)).expect(not(aFailureIsNotTriedInVain))
+
   run askingForABaseThatCannotGoIsCaughtTest = {
     served.then(pinChanges).then(requestsEviction(WHOLE)).then(issues).then(refusesForGood).then(looks)
       .then(readsBy(REFUSED_FOR_EVER)).expect(not(aBaseThatCannotGoHoldsNothingUp))
@@ -1457,6 +1507,13 @@ module placement_traces {
     s("withdrawsHeld"), s("pinChanges"), evicts(P::WHOLE), s("issues"), s("completes"),
   ])
 
+  // the only base can never go; another pin asks for the image again, and once more after the build failed
+  pure val FAILED_AND_PINNED = SERVED.concat([
+    s("pinChanges"), evicts(P::WHOLE), s("issues"), s("refusesForGood"), s("looks"), s("reads"),
+    s("pinChanges"), s("requests"), s("issues"), s("completes"), s("issues"), s("refuses"),
+    s("pinChanges"), s("pinChanges"), s("requests"), s("issues"), s("refuses"),
+  ])
+
   action tinit = all { P::init, pc' = 0 }
 
   action recorded(st: Stim): bool = {
@@ -1504,6 +1561,7 @@ module placement_traces {
   action orphans = script(ORPHANS)
   action heldAndPaced = script(HELD_AND_PACED)
   action twoBases = script(TWO_BASES)
+  action failedAndPinned = script(FAILED_AND_PINNED)
 
   run everyScriptRunsToItsEndTest = {
     tinit.then(WAITS_FOR_ROOM.length().reps(_ => waitsForRoom)).expect(P::p.phase == P::READY)
@@ -1518,5 +1576,7 @@ module placement_traces {
       .expect(and { P::p.phase == P::FAILED, allInvariants })
       .then(tinit).then(TWO_BASES.length().reps(_ => twoBases))
       .expect(and { P::p.phase == P::NOTHING, allInvariants })
+      .then(tinit).then(FAILED_AND_PINNED.length().reps(_ => failedAndPinned))
+      .expect(and { P::p.phase == P::FAILED, allInvariants })
   }
 }

@@ -128,7 +128,8 @@ impl Footprint {
 }
 
 /// A dimension of admission, named in a refusal and an explanation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Dimension {
     /// VM slots.
     VmSlots,
@@ -138,6 +139,32 @@ pub enum Dimension {
     Memory,
     /// Disk.
     Disk,
+}
+
+impl Dimension {
+    /// Its `snake_case` code.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::VmSlots => "vm_slots",
+            Self::MacosGuests => "macos_guests",
+            Self::Memory => "memory",
+            Self::Disk => "disk",
+        }
+    }
+}
+
+impl Footprint {
+    /// Its amount in `dimension`.
+    #[must_use]
+    pub const fn of(self, dimension: Dimension) -> u64 {
+        match dimension {
+            Dimension::VmSlots => self.vms as u64,
+            Dimension::MacosGuests => self.macos_guests as u64,
+            Dimension::Memory => self.resources.memory_bytes,
+            Dimension::Disk => self.resources.disk_bytes,
+        }
+    }
 }
 
 /// The first dimension (in [`Dimension`] order) on which `amount` exceeds `limit`.

@@ -209,6 +209,7 @@ fn materialise_on(memory: &MemoryJournal, first: u128, image: &ImageDigest) {
         PlacementCommand::IssueDirective {
             directive_id: pull,
             deadline,
+            pins: Vec::new(),
         },
         PlacementCommand::RecordSent {
             directive_id: pull,
@@ -218,6 +219,7 @@ fn materialise_on(memory: &MemoryJournal, first: u128, image: &ImageDigest) {
         PlacementCommand::IssueDirective {
             directive_id: make,
             deadline,
+            pins: Vec::new(),
         },
         PlacementCommand::RecordSent {
             directive_id: make,

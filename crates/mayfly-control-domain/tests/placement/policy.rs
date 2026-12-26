@@ -7,25 +7,34 @@ use mayfly_control_domain::placement::policy::{
     DueDirective, ImageView, PinView, PlacementAction, PlacementView, PolicyInputs, pinned_by, plan,
 };
 use mayfly_control_domain::placement::{
-    Pending, PendingOutcome, PlacementDirective, PlacementPhase,
+    EvictionScope, Pending, PendingOutcome, PinMark, PlacementDirective, PlacementPhase,
 };
-use mayfly_domain::{Deadline, DirectiveId, HostId, ImageDigest, Millis, PoolName};
+use mayfly_domain::{Deadline, DirectiveId, Epoch, HostId, ImageDigest, Millis, PoolName};
 
 use super::support::{digest, other_digest, runner};
 
-fn host(name: &str) -> HostId {
+pub fn host(name: &str) -> HostId {
     HostId::new(name).unwrap_or_else(|e| panic!("{e}"))
 }
 
-fn pool(name: &str) -> PoolName {
+pub fn pool(name: &str) -> PoolName {
     PoolName::new(name).unwrap_or_else(|e| panic!("{e}"))
 }
 
-fn pin(name: &str, image: ImageDigest) -> PinView {
+pub fn pin(name: &str, image: ImageDigest) -> PinView {
     PinView {
         pool: pool(name),
         digest: image,
+        revision: 1,
         tripped: false,
+    }
+}
+
+/// [`pin`] of the pool `name`, as an issue records it.
+pub fn mark(name: &str) -> PinMark {
+    PinMark {
+        pool: pool(name),
+        revision: 1,
     }
 }
 
@@ -37,7 +46,7 @@ fn image(image: ImageDigest) -> ImageView {
     }
 }
 
-fn placement(on: &str, image: ImageDigest, phase: PlacementPhase) -> PlacementView {
+pub fn placement(on: &str, image: ImageDigest, phase: PlacementPhase) -> PlacementView {
     let materialised = matches!(phase, PlacementPhase::Materialised);
     PlacementView {
         host_id: host(on),
@@ -45,11 +54,16 @@ fn placement(on: &str, image: ImageDigest, phase: PlacementPhase) -> PlacementVi
         phase,
         wanted: Some(runner(330)),
         base: materialised.then_some(runner(330)),
+        previous: None,
+        eviction: None,
         pending: None,
+        waiting: None,
+        stall: None,
+        issued_for: None,
     }
 }
 
-fn inputs(pins: Vec<PinView>, placements: Vec<PlacementView>) -> PolicyInputs {
+pub fn inputs(pins: Vec<PinView>, placements: Vec<PlacementView>) -> PolicyInputs {
     PolicyInputs {
         now: Millis::new(100_000),
         reply_grace: Millis::new(5_000),
@@ -58,6 +72,9 @@ fn inputs(pins: Vec<PinView>, placements: Vec<PlacementView>) -> PolicyInputs {
         images: vec![image(digest()), image(other_digest())],
         placements,
         references: BTreeMap::new(),
+        run_epoch: Epoch::new(1),
+        rooms: BTreeMap::new(),
+        anchors: BTreeMap::new(),
     }
 }
 
@@ -110,6 +127,7 @@ fn should_issue_the_directive_due_when_nothing_is_pending() {
             host_id: host("h1"),
             digest: digest(),
             kind: DueDirective::Pull,
+            pins: vec![mark("mac")],
         }]
     );
 }
@@ -175,6 +193,7 @@ fn should_fetch_and_build_nothing_when_no_pool_pins_the_digest() {
         host_id: host(on),
         digest: digest(),
         kind,
+        pins: vec![mark("linux")],
     };
     assert_eq!(
         pinned_again,
@@ -209,6 +228,7 @@ fn should_evict_an_unpinned_base_only_when_no_clone_references_it() {
         vec![PlacementAction::Evict {
             host_id: host("h2"),
             digest: digest(),
+            scope: EvictionScope::Placement,
         }]
     );
 }

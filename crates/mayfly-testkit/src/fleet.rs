@@ -288,6 +288,7 @@ impl<'s> World<'s> {
                         PlacementCommand::IssueDirective {
                             directive_id,
                             deadline,
+                            pins: Vec::new(),
                         },
                     )
                     .is_err()

@@ -366,7 +366,10 @@ Telling a move from a restart is planned with IMG-05. A lock whose folder is not
 counts for every folder.
 
 Recovery leaves a base alone while its lock is held, and settles it once the process has ended, without
-waiting for a restart. Until then the listing names it as open.
+waiting for a restart. Until then the listing names it as open. The same goes for a base that a failed call
+to Tart left half made or half removed, at the start or later: it is named as open and tried again, after 5 s
+and then less and less often, at least every five minutes. A base mayfly can still prove is so never read as
+left behind; a quarantined one is.
 
 A run lets go of a lock only when the call it gave it to was seen to end. When a call is dropped, its process
 group is killed and the file closed, so a process that left the group keeps the lock.

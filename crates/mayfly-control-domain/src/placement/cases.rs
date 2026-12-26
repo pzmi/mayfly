@@ -8,11 +8,12 @@ use mayfly_domain::{CommandId, Deadline, DirectiveId, Epoch, HostId, ImageDigest
 
 use super::events::PlacementEvent;
 use super::state::{
-    EvictionScope, LossEvidence, PlacementCommand, PlacementRejection, PlacementState,
+    EvictionScope, LossEvidence, PlacementCommand, PlacementRejection, PlacementState, WaitReason,
 };
 use super::{ImagePlacement, decide, evolve};
 use crate::aggregate::{DeterminismCase, Expect};
 use crate::attempt::RefusalReason;
+use crate::capacity::Dimension;
 use crate::command::{Actor, Command};
 use crate::image::RunnerVersion;
 
@@ -65,6 +66,7 @@ const fn issue(n: u128) -> PlacementCommand {
     PlacementCommand::IssueDirective {
         directive_id: id(n),
         deadline: Deadline::at(Millis::new(60_000)),
+        pins: Vec::new(),
     }
 }
 
@@ -192,6 +194,48 @@ fn materialise_sent() -> Vec<Step> {
     then(materialising(), [sent(2)])
 }
 
+const fn declined(n: u128) -> PlacementCommand {
+    PlacementCommand::RecordDeclined {
+        directive_id: id(n),
+        reason: WaitReason::InsufficientResources,
+        dimension: Some(Dimension::Disk),
+    }
+}
+
+const fn withdraw(directive_id: Option<DirectiveId>) -> PlacementCommand {
+    PlacementCommand::Withdraw { directive_id }
+}
+
+const fn left_behind(directive_id: Option<DirectiveId>) -> PlacementCommand {
+    PlacementCommand::RecordLeftBehind { directive_id }
+}
+
+fn pull_declined() -> Vec<Step> {
+    then(pull_sent(), [declined(1)])
+}
+
+fn materialise_unknown() -> Vec<Step> {
+    let mut path = materialise_sent();
+    path.push(at(
+        1,
+        LATE,
+        PlacementCommand::RecordOutcomeUnknown {
+            directive_id: id(2),
+        },
+    ));
+    path
+}
+
+fn eviction_refused() -> Vec<Step> {
+    then(
+        evicting(),
+        [PlacementCommand::RecordRefused {
+            directive_id: id(4),
+            reason: RefusalReason::ProofMismatch,
+        }],
+    )
+}
+
 fn at_epoch_two() -> Vec<Step> {
     let mut path = requested();
     path.push(at(2, EARLY, issue(1)));
@@ -264,6 +308,9 @@ fn paths() -> Vec<Vec<Step>> {
         eviction_requested(),
         evicting(),
         evicted(),
+        pull_declined(),
+        materialise_unknown(),
+        eviction_refused(),
         at_epoch_two(),
     ]
 }
@@ -271,6 +318,7 @@ fn paths() -> Vec<Vec<Step>> {
 pub(super) fn cases() -> Vec<DeterminismCase<ImagePlacement>> {
     let mut cases = pull_cases();
     cases.extend(base_cases());
+    cases.extend(wait_cases());
     cases.extend(refused_cases());
     cases
 }
@@ -485,6 +533,33 @@ fn base_cases() -> Vec<DeterminismCase<ImagePlacement>> {
     ]
 }
 
+/// Accepted: what the host declined, what is taken back, what is left behind.
+fn wait_cases() -> Vec<DeterminismCase<ImagePlacement>> {
+    vec![
+        accepted("pull_declined_waits", pull_sent(), declined(1)),
+        accepted("issue_after_a_decline", pull_declined(), issue(5)),
+        accepted(
+            "declined_again",
+            then(pull_declined(), [issue(5), sent(5)]),
+            declined(5),
+        ),
+        accepted("late_decline_is_not_applied", pull_unknown(), declined(1)),
+        accepted("withdraw_held_pull", pulling(), withdraw(Some(id(1)))),
+        accepted("withdraw_held_eviction", evicting(), withdraw(Some(id(4)))),
+        accepted("withdraw_eviction", eviction_requested(), withdraw(None)),
+        accepted(
+            "build_left_something_behind",
+            materialise_unknown(),
+            left_behind(Some(id(2))),
+        ),
+        accepted(
+            "refused_eviction_can_never_go",
+            eviction_refused(),
+            left_behind(None),
+        ),
+    ]
+}
+
 /// Refused, one per code.
 fn refused_cases() -> Vec<DeterminismCase<ImagePlacement>> {
     vec![
@@ -571,6 +646,9 @@ fn refused_cases() -> Vec<DeterminismCase<ImagePlacement>> {
                 directive_id: id(1),
             },
         ),
+        refused("already_sent", pull_sent(), withdraw(Some(id(1)))),
+        refused("nothing_to_withdraw", materialised(), withdraw(None)),
+        refused("nothing_left_behind", materialised(), left_behind(None)),
         refused("not_materialised", pulled(), PlacementCommand::RollBackBase),
         refused(
             "base_referenced",
