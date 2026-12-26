@@ -115,6 +115,18 @@ jobs:
           - model: pace
             step: launchStep
             timeout: 240
+          - model: placement
+            step: step
+            timeout: 60
+          - model: placement
+            step: waitStep
+            timeout: 20
+          - model: placement
+            step: servedStep
+            timeout: 20
+          - model: placement
+            step: orphanStep
+            timeout: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

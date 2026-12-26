@@ -266,12 +266,12 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | CP-23F | A VM that boots does not end the pace of a launch refused, model first | CP-23, CP-30 | opus | |
 | CP-24 | A VM found gone after its job is no failure of the image, model first | CP-18 | opus | |
 | CP-25 | A cleanup the host declines waits instead of quarantining, model first | CP-18, CP-20 | opus | |
-| CP-26 | An image placement the host declines waits for room, model first; before the first tag | CP-18, CP-20, CP-23 | opus | |
+| CP-26 | An image placement the host declines waits for room, and an unknown one is always settled, model first; before the first tag (release blocker) | CP-18, CP-20, CP-23 | opus | |
 | CP-27 | Preparing a base takes its memory and macOS guest on both planes, model first | CP-18, CP-26 | opus | |
 | CP-28 | A table of what the data plane makes of each provider, image, guest and launch error | CP-18 | opus | |
-| CP-29 | An image that was pulled or made ready, its answer lost, is settled by any later listing, model first | CP-20, DP-08 | opus | |
+| CP-29 | An image that was pulled or made ready, its answer lost, is settled by any later listing, model first: goes into CP-26 | CP-20, DP-08 | opus | |
 | CP-30 | A host that keeps refusing a pool is tried ever less often, model first | CP-18, CP-20 | opus | |
-| CP-31 | A failed image placement is requested again, model first; before the first tag | CP-26, OPS-01C (commit 4) | opus | |
+| CP-31 | A failed image placement is requested again, model first; before the first tag (release blocker) | CP-26, OPS-01C (commit 4) | opus | |
 | CP-32 | The reconciler measures time with a clock that is never set back | CP-30 | opus | |
 | CP-33 | A scale set is not told of prepared VMs that cannot be granted, model first; before HW-03 | CP-09 | opus | |
 | CP-34 | A stop leaves no stream leased: every delivery loop ends the event in hand and releases it | CP-06 | opus | |
@@ -2886,40 +2886,172 @@ and in a new session; a proof that does not match still quarantines.
 
 #### CP-26 An image placement the host declines waits for room
 Open; from CP-18's review; before HW-03. Cites: P17; ADR 0024; `placement::decide`, `placement::policy`.
-The orchestrator's decision with an advisor (2026-12-24). Any refusal of a pull or first materialisation
-fails the placement, and a failed one is never requested again: with the disk low for a moment when an
-image is pinned, the pool gets nothing on that host, also once there is room.
-A refusal by the host (`insufficient_resources`, `capacity_unknown`, `safe_mode`, `deadline_expired`)
-leaves the placement wanted. It is issued again only after a newer capacity report that shows the short
-dimension free, one try for each report. Any other refusal fails it as today, so a bad image is never
-retried in a loop. The operator sees the state `waiting_for_host` with the dimension, one WARNING when it
-begins, and the same reason in CP-21's status.
+The orchestrator's decision with an advisor (2026-12-24; the design settled 2026-12-25). Any refusal of a
+pull or first materialisation fails the placement, and a failed one is never requested again: with the
+disk low for a moment when an image is pinned, the pool gets nothing on that host, also once there is
+room. A declined eviction is worse off in another way: the next pass, which the refusal itself kicks,
+requests it again, with no pause.
+A refusal by the host is a **decline**: `insufficient_resources` and `capacity_unknown` for want of room;
+`safe_mode`, `deadline_expired` and `busy` (new) of the moment. It leaves what was due due, and the
+placement waits:
+- For room: until a capacity report newer than the decline shows the short dimension free, one try for
+  each report, or until the delay passed. The delay is there because an idle host sends no newer report,
+  and because a registry that is down at the first pull reads as `capacity_unknown{disk}`.
+- For the moment: until the delay passed.
+- The delay counts from the latest decline: 1, 2, then every 5 minutes, the first rows of CP-31's table.
+- An answer, a lost base, a new request, a rollback and an eviction request end the wait. An unknown
+  outcome neither counts nor ends it.
+- The declines, their times and the reason are in the journal; the report at the decline is in memory, so
+  a restart gives one try if the report of the new session shows room.
+Any other refusal fails the placement as today, so a bad image is not retried here (CP-31 does that). The
+operator sees the state `waiting_for_host` with the dimension, since when and the next try, one WARNING
+when it begins, and the same reason in CP-21's status.
 **Must land before the first tag**, for ADR 0066's reason: "No release has been cut, so no journal holds
-the old shape; after the first release such a change ships as prepare then activate."
-Model: `formal/image_store.qnt`.
+the old shape; after the first release such a change ships as prepare then activate." Three events are new:
+`PlacementDirectiveDeclined`; `PlacementDirectiveWithdrawn { directive_id }`, for one that was issued and
+never sent, because the pin asks for it no more or, for an eviction, because `mayflyd` starts anew; and
+`PlacementLeftBehind`, for a build or an eviction that is over and left something under the name, or a base
+whose eviction the host refuses for good. An eviction that was requested and not yet issued has no directive
+to name; it ends with the same event, whose id is then absent. The stored
+"not applied" also changes its meaning for an eviction: today the placement stays `Evicting`, then it is
+`Materialised` and decided again. That is fine only while no released journal holds one. A build that does
+not know an event starts **the whole host in safe mode** (`doc/event-store.md` §6.3 rule 2; pinned by
+`tests/store/save.rs::should_start_in_safe_mode_when_a_stored_kind_is_unknown`), not only that placement: no
+new VM and no pull, and stops and deletes are held too, so finished VMs stay and keep their memory and disk
+until mayfly is rolled forward.
+**An outcome that is unknown always gets settled** (the orchestrator's choice, 2026-12-25; takes in CP-29).
+Two defects of today, read in `mayfly_control::inbox`'s `resolution`:
+- A build whose base is there but not `Ready` (quarantined after a crash in the clone, or half made and not
+  removed) stays unknown for as long as it is there, and that host never gets the image.
+- An unknown eviction that did nothing stays `Evicting`, so a pool that pins the image again gets none there.
+The rule: a listing taken once the effect was over settles it. That is the first of a later run, or the
+answer to an ask sent after the outcome became unknown: a count of the asks gives the order, never a clock,
+and the answer already names its directive (`Observation::answers`). The ask's id is made of the host, the
+epoch and that count: made of the time, as today, a clock set back gives a new ask the id of an old one, and
+the host answers it with the old listing. `record_losses` compares two times of the control plane's clock for
+the same purpose and takes the count too. The host lists only while none of its effects runs, and names what
+is still open: a directive in its queue, or a process whose lock is held. **It reads the locks before the
+listing begins**; read afterwards, a clone that ends in between would be in neither. Such a listing says:
+- done;
+- not done: a pull or build is due again, and an eviction is decided again;
+- with the VM in the inventory and no `Ready` base of that name, left behind: the build or the eviction of
+  the only base failed. When the previous base was to go, the one that serves is not touched by it.
+No new field is needed for that. A listing that is lost, incomplete or without its images settles nothing (a
+`Ready` base would read as left behind), and another is asked for at P19's pace. A listing waits for ever for
+an effect that hangs in the same run, and with it every outcome of the host: `status` names that effect.
+**An answer that comes late**, in the run that sent the directive, settles it when it says what happened:
+done, refused, left behind. A late `deadline_expired`, or another decline of a directive that never began, is
+"not done", never a decline.
+**A try that ended with nothing done has a pace of its own**: 1, 2, then every 5 minutes, or a `mayflyd` that
+dies in each build would begin it again at every start. Its count and time are in the journal, so a restart
+does not end it. An answer clears it (done, declined, refused); another pin or `mayfly image retry` (CP-31)
+skips the wait. Another pin is told by the journal: the issue of each try names the pools that pinned the image
+then, each with the revision of its pin, and a list that differs from today's is another pin, also when one
+went and came back between two passes or over a restart. No positions are compared: the journal has no order
+across streams (ES-I17). An image that no pool pinned at the try, that one pinned since and none pins now has
+the same empty list again and counts as unchanged. That is on purpose: the eviction is wanted as it was, and
+nothing speaks for a better outcome, so it waits its time (`aPinThatCameAndWentIsNoOtherOneTest`). A refused
+eviction keeps the same pace, where today the next pass requests it again at once.
+**An eviction looks at the pin again right before it is sent.** One of the only base is withdrawn when a
+pool pins the image; one of the previous base is not, since that goes while the image is pinned
+(`EvictionScope`). Every eviction that was held unsent is dropped at a start and decided again. A pull or a
+build that was held is withdrawn too when no pool pins the image any more. `PlacementDirectiveSent` is
+recorded before the frame is sent, so a withdrawal and a sending exclude each other on the stream's version.
+**An eviction is of one base.** While a previous base is there the policy asks for `EvictionScope::Previous`
+alone, also for an image no pool pins, and for `Placement` once it is gone (`PlacementView` gets `previous`).
+Today one eviction with the scope `Placement` takes both in turn, and something left behind by the first
+would fail a placement whose serving base is fine.
+**A base that can never go holds nothing up.** The host refuses to evict one that nobody can prove any more,
+every time, and today that keeps the serving base of an unpinned image, and every refresh of a pinned one,
+waiting for ever. When a listing shows the base of a refused eviction present and not `Ready`, it counts as
+left behind: the placement gives the previous one up, or has failed with its only one. `status` names it;
+nothing is deleted.
+**A `tart` process that outlives a killed `mayflyd`** can still work after the next run's listing. Every call
+that changes something (`pull`, `clone`, `set`, `delete`) gets, as its stdin, an open file with a lock of its
+image or base; the lock lasts as long as the process. Only those calls: never a `tart run`, whose shim has a
+lock of its own, nor a guest `exec`, which needs its stdin. The lock files are in mayfly's own folder
+(`<state_dir>/images/`), never in the Tart folder, and hold the process id, written once the process runs. A
+run that finds one held leaves that entry alone, answers `busy` to a directive for it, and says in the listing
+that it is still open. A process that never ends keeps its base `busy`: `status` and `doctor` say so with the
+process id, or that it is not known, and the listings are asked for at P19's pace as before. A process without
+the lock (an older release started it): its late clone is a base no record proves, so it is quarantined, the
+build is refused and the placement fails visibly. Its late delete is a lost base, and if one was built again
+under that name by then, the delete takes that one: only the lock prevents it. Tart's source (2.41.1, read
+2026-12-25; to confirm in HW-01) checks the clone's name again under a lock of the whole folder and lets the
+pulls of one registry host wait for each other.
+**A link below 1.9** has no word for what is open. `busy` is written there as an unknown outcome, and a
+listing with an open effect as an incomplete one: without its images it would read as "not applied" or
+"evicted" to an older control plane. The price: an incomplete listing covers the whole host, so one process
+that never ends holds up what every listing settles there, not only its base. That is accepted (the
+orchestrator's choice, 2026-12-25), since both planes are one binary today and the split into roles is
+experimental; `status` names the process. Only a held lock and the queue count as open. A shim folder that a
+former Tart folder's VM holds (`shim_held`) never does: that VM may live for days. Its base is then `busy`, or
+unknown and not done below 1.9, and tried again at the pace. An older data plane names nothing open: its
+process that outlives a run is the one without a lock, above.
+**The limit until IMG-05:** a build of one runner version has the same name each time, so a quarantined base
+refuses every later try, CP-31's too, until the operator removes it. IMG-05 gives each build a name of its own
+and comes before the first release (IMG-07 depends on it and blocks it). What is known of a name, and the
+wait, are then per base, no longer per placement. Until then the placement's text in `status` names the
+quarantined base and points to the runbook's section, which has the exact steps.
+Commits:
+1. `formal/placement.qnt`, a model of its own (`image_store` is at the limit of what can be verified and
+   two other cards change it): the wait and the unknown outcome, with room for CP-31's half. Apalache found
+   nothing in its four relations (17, 16, 12 and 14 steps), and found each of four wrong rules put into it, at
+   7, 5, 5 and 6 steps (`doc/formal-models.md`). Its conformance driver and traces come with commit 4.
+2. Protocol 1.9: `busy`, for a base's name whose shim folder a former Tart folder's VM holds, which today
+   is answered as an unknown outcome, and for a name whose lock is held; to a session below 1.9 it is
+   written as that, and the listing as above. The listing's optional names of what is still open, the queue
+   among them. Until commit 4 the control plane reads `busy` as an unknown outcome, since a refusal still
+   fails a placement, and settles nothing for a name that is listed as open, or a build whose lock is held
+   would read as not applied and be issued again.
+3. The Tart adapter: the lock, in `formal/image_store.qnt` first. It comes before the rule that settles,
+   because only the lock keeps a late delete from a base that was built again.
+4. Control plane. First the two defects as failing tests. Then the three events and their commands, the wait
+   and the pace in the state, the policy's gate and delay table, the inbox's table and the rule above, the
+   ask's count, the second look before the sending, additive projection columns, `status`, the WARNING, P17
+   rewritten; `formal/image_store.qnt`'s rule, DP-08's text and its tests that settle "not applied" from any
+   listing; the runbook on a base left behind.
 Accept: a placement column in `refusals.txt`, walked; P17's failure path rewritten. Tests: the placement
-stays wanted when the host has no disk; no pull is sent while the report lacks room, and one is when a
-newer report has it; an image refused for itself fails; a pass over its own result still plans nothing
-new.
+stays wanted when the host has no disk; no pull is sent while the report lacks room and the delay has not
+passed; one is when a newer report has it, and one after the delay with no report; an image refused for
+itself fails; a pass over its own result still plans nothing new; both defects are gone, within the run; an
+ask sent before the outcome became unknown settles nothing, whatever the clock says, and with the clock set
+back the next ask has an id of its own; a listing without its images settles nothing; a daemon that dies in
+each build begins it no faster than the pace; an eviction held while a pool pins the image is never sent,
+and one of two bases that leaves something behind does not fail the placement; a pin that went and came back
+over a restart skips the pace; a previous base that nobody can prove is given up after one refusal and one
+listing, and a refresh follows; one that was refused for another reason is not.
+With fake-tart: the daemon is killed, the clone goes on, the new run answers `busy` and lists it as open, the
+clone ends and the next look settles it; one without a lock is never adopted. The lock file passes
+`awkward-tests`.
 
 Commit 3 also turns 6b's `Unknown` for a held shim folder (`base_not_made`, step `shim_held`) into `busy`.
 
 #### CP-31 A failed image placement is requested again
-Open; after CP-26 and OPS-01C commit 4; before the first tag (release blocker). Cites: P17; ADR 0025
+Open; after CP-26 and OPS-01C commit 4; before the first tag (**release blocker**, with CP-26: what CP-26
+fails as "left behind" is asked for again only here). Cites: P17; ADR 0025
 (the 2026-12-21 amendment), 0087. Decided by the orchestrator with an advisor (2026-12-24). Today any
 definite refusal of a pull or first materialisation fails the placement for good: a registry outage, an
 unreadable Tart folder or a taken name leaves a pool with nothing and no command to recover.
 A failed placement is requested again on evidence that the cause passed (a new session, a newer image
 listing for `store_unavailable`, a changed manifest), otherwise after 1, 2, 5, 15, 30 and then every 60
-minutes. `mayfly image retry <pool> [--host H]` asks at once. Only content that did not verify
-(`content_rejected`) and an unsupported guest (`unsupported`) stop until the manifest changes or the
-operator asks. The cause is an optional field of the refusal observation (next protocol minor), of
-`PlacementDirectiveRefused` and of `PlacementFailed`; it is set where mayfly itself judges, never from
-Tart's stderr, and an absent one is retried. CP-26 is unchanged: a host refusal stays `Wanted`.
+minutes. A new session or listing counts as evidence once a minute has passed since the failure, or a daemon
+that restarts in a loop would pull in a loop. `base_quarantined` goes straight to the hourly try: nothing
+clears it yet but the operator's hand. `mayfly image retry <pool> [--host H]` asks at once. Only content
+that did not verify (`content_rejected`) and an unsupported guest (`unsupported`) stop until the manifest
+changes or the operator asks. The cause is an optional field of the refusal observation (next protocol
+minor), of `PlacementDirectiveRefused` and of `PlacementFailed`; it is set where mayfly itself judges, never
+from Tart's stderr, and an absent one is retried. CP-26 is unchanged: a host refusal stays `Wanted`.
+What a build left behind (CP-26) is a cause too. A base the host can prove is removed by the next build. A
+quarantined one is not: each hourly try is refused while it has the name, until the operator removes it or
+IMG-05 gives each build a name of its own. A definite refusal of an eviction leaves the base `Materialised`,
+and the next pass asks again at once today: CP-26 gives it the pace of a try with nothing done.
 Five commits:
-1. `formal/image_store.qnt`: the cause, a bounded failure count, the retries after a delay, on a new
-   session, on a listing and by the operator; `rejectedContentLeavesFailedOnlyByOperatorOrManifest`,
-   `oneAutomaticRequestPerFailure`, `readyOnlyAfterThisTrysVerification`.
+1. The other half of `formal/placement.qnt` (CP-26): the cause, a bounded failure count, the retries after a
+   delay, on a new session, on a listing and by the operator;
+   `rejectedContentLeavesFailedOnlyByOperatorOrManifest`, `oneAutomaticRequestPerFailure`,
+   `noRequestBeforeDelayOrEvidence`. In `formal/image_store.qnt` a failed placement asked for again, a
+   `busy` answer and `readyOnlyAfterThisTrysVerification`.
 2. Control domain: the optional cause, `failures`, a pure `retry_delay(failures, floor)` table and the
    policy's rules; P17's text and CP-07's notes rewritten.
 3. Additive projection columns; `status`, a `doctor` check `image_placements`, one WARNING for each
@@ -2934,13 +3066,25 @@ base keeps serving. ADR 0025 gets a note on the residual risk it describes.
 being settled removes the shim folder when no shim holds it, also between the new build making it
 and its shim locking it; that build then fails.
 
-**A way out for a quarantined base** (to build with this card or right after it): nothing in the product
-clears a `quarantined` entry of the base registry. No clone is made from the base, eviction refuses
-it, materialise refuses it (so a failure of this card retries for ever), and neither `status` nor
-`doctor` names it. Missing: the base and its reason in `status` and `doctor`, and an operator command
-that releases it (delete on proof, or forget the entry and leave the VM), a destructive step for
-the owner to ask for. Until then the runbook removes the VM and the entry by hand with `mayflyd`
-stopped.
+**A way out for a quarantined base** (a sixth commit; the orchestrator's choice, 2026-12-25). Nothing in the
+product clears a `quarantined` entry of the base registry: no clone is made from the base, eviction and
+materialise refuse it, and neither `status` nor `doctor` names it. `status` and `doctor` are to name it with
+its reason, and an operator command removes it:
+- Without the confirming flag it deletes nothing. It shows the VM's exact name, its folder and size, what
+  mayfly's record says of it, and which part of the proof is missing. With the flag, which takes that exact
+  name, it looks at everything again and only then deletes.
+- Only a base whose entry in mayfly's own record is `quarantined`. A VM that only bears a name of mayfly's
+  pattern is shown with the way to remove it by hand, never deleted: the ownership rule (plan §8.4, G4) knows
+  no delete by name, and to loosen it is the owner's decision (open).
+- Never while a clone, a running VM or an open intent needs it, nor a base that is not quarantined, a foreign
+  VM or a pulled image. A folder that cannot be listed completely stops it.
+- What it can prove: the entry is mayfly's, the name is the recorded one, and nothing uses it. What it cannot:
+  that the VM is the one mayfly made (`clone_unproven`: its MAC was never recorded; `identity_changed`: it
+  differs from the record). The command says so, and the operator's confirmation stands for it.
+- The case of the entry is closed as the operator's delete, and the placement is asked for again, also when it
+  is already `Failed`.
+The runbook then no longer edits `bases.json` by hand. Running the command is a destructive step on a real
+host: an agent never does.
 
 #### CP-27 Preparing a base takes its room
 Open; from CP-18's review; before HW-03. Cites: I33; ADR 0024; CP-18. The orchestrator's decision with an
@@ -2971,7 +3115,9 @@ transport and the launch to its answer (a refusal and its reason, or unknown), w
 functions; a new error fails it until it has a row, and a wrong row fails it.
 
 #### CP-29 A later listing settles an image that succeeded unheard
-Open; from CP-20's review. Cites: ADR 0025, ADR 0087; DP-08; P7, P17; `mayfly_control::inbox`'s module docs.
+**Goes into CP-26** (2026-12-25), which settles every unknown outcome this way, a failed one included.
+Nothing is left of it: it is done with CP-26's commit 4, and has no commit of its own. From CP-20's review.
+Cites: ADR 0025, ADR 0087; DP-08; P7, P17; `mayfly_control::inbox`'s module docs.
 A pull or a materialisation that succeeded, but whose answer was lost, stays of unknown outcome until a
 listing of a **later session** shows it, so the image stays unusable on that host until mayfly or its data
 plane restarts. The rule is there because a listing carries no order: one of the send's own session may
@@ -6619,6 +6765,8 @@ where it is answered ("planned": no part does it yet):
 | E2E-02 | what one `status` costs at 5, 2 and 1 s with two VMs | `linux` |
 | DP-08 | two pulls of one image at once | `linux` |
 | CP-17 | what a running `tart exec` prints and exits with when `tart stop` ends its VM: mayfly reads a non-zero exit as a guest that failed its check, and quarantines | planned |
+| CP-26 | that a pull waits for another of the same registry host | planned |
+| CP-26 | that `tart clone` checks the new name again under a lock of the Tart folder: of two clones to one name, one is refused and the other's VM stays as it is | planned |
 | CP-27 | that a clone that only booted, as a base does, counts against the two macOS guests, and Tart's words then | `macos` |
 
 In detail:

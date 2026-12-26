@@ -60,13 +60,13 @@ regression traces. `formal.yml`'s weekly `conformance` job runs `cargo xtask con
 only on its schedule and by hand (owner, 2026-11-10: "We want to run it on a weekly ci only"),
 never on a push or a pull request: a change to a model is verified by dispatching the workflow, or
 by running its model locally. The workflow runs one job per model of `MODELS`, in parallel, each
-`cargo xtask formal-verify --model <name>`, and for `pace` one per step relation
-(`--model pace --step <relation>`), whose three do not fit one job. A job's timeout is about three
+`cargo xtask formal-verify --model <name>`, and for `pace` and
+`placement` one per step relation (`--model pace --step <relation>`), whose three or four do not fit one job. A job's timeout is about three
 times the model's measured time below (20 min for `smoke`; 45 for `link` and `scaleset`; 120 for `lifecycle` and
 `registration`, which GH-12 brings to about 36 and 39 min in all, measured in the sandbox beside
 other runs; 210 for `scheduling`; 330 and 240 for `recovery`, at twice its measured runs; 300 for `event_store`, whose `storeOnlyStep`
 alone took about 78 min). `pace`'s 240 min per job rest on no measurement of a quiet machine, as there
-is none; the first weekly run sets them. An xtask test keeps each registered relation in exactly one
+is none; the first weekly run sets them. `placement` has 60 min for `step` and 20 for each of the others. An xtask test keeps each registered relation in exactly one
 row of the matrix and the triggers to the schedule and dispatch. Its logs, Apalache's run directories (a counterexample as ITF and TLA+) and
 the ITF trace of a failing simulation are kept in `target/formal-verify/` and uploaded when a run
 fails.
@@ -135,6 +135,7 @@ records of places there made two invariants about ten times as slow.
 | breaker | `formal/breaker.qnt` | the breaker policy (P15): what of an attempt's history is a pool failure, the consumer that counts it once whatever is delivered again or out of order, the pool's window and threshold per digest, and the operator's reset (dm §7) | `countedAtMostOnce`, `onlyPoolFailuresCount`, `noOldFailureCounts`, `tripsOnlyInsideOneWindow`, `everyWindowTrips`, `breakerBounded` | `step`, `exitStep` | 5 steps for `step`, 8 for `exitStep` | 762 s for `step`, 1547 s for `exitStep` (Apalache, run two at a time beside the `quarantine` run; 4-CPU sandbox), no violation, simulation clean; state 6 of `step` alone took over 30 min without finishing; with the owner's counting rules of 2026-12-23, the unknown launch included, 3625 s and 3569 s (two at a time beside builds and tests), no violation, simulation clean, about 88 s and 22 s per seed; with the hung guests and the unanswered launches (CP-17, 2026-12-25) `step` 7585 s and `exitStep` 8389 s (one at a time, niced, beside a landing and tests, load about 6), no violation | CP-06a, CP-17 |
 | quarantine | `formal/quarantine.qnt` | the case a quarantined attempt opens, its escalation and an operator's resolution (P16), and the re-observation of unknown outcomes (P19), with the listings both rest on, complete or not, asked for or not, and restarts that forget them (dm §7, ADR 0025) | `quarantinedVmIsKept`, `resolvedOnlyByTheOperator`, `unknownLeavesOnObservation`, `releasedOnlyWhenAbsent`, `goneOnlyWhenAbsent`, `oneCasePerQuarantine`, `escalatesOnTime`, `asksBounded` | `step` | 10 steps | 407 s (Apalache, beside the `breaker` run; 4-CPU sandbox), no violation, simulation clean (about 83 s per seed) | CP-06b |
 | pace | `formal/pace.qnt` | how often a pool is tried again on a host that keeps refusing it (P5, CP-30): the host's hold for a newer report, each pool's wait by time, what lengthens and what ends it, a restart that forgets it (ADR 0024) | `triesArePaced`, `oneVmATry`, `triesAreFew`, `waitIsBounded`, `waitIsEarned` (and `othersGoOn`, which follows from it) | `step`, `rowStep`, `launchStep` | 6 steps for `step`, 8 for `rowStep` and `launchStep` | 59 min for `step`, 159 for `rowStep`, 104 for `launchStep`; of CPU time 46, 142 and 87 (Apalache, two at a time, niced, 4-CPU sandbox under a load of 9 to 11), no violation, simulation clean | CP-30, CP-23F |
+| placement | `formal/placement.qnt` | how the control plane asks one host for one image (P17, CP-26, planned): which directive is due, a decline of the host, for want of room or for the moment, the wait it begins and what ends it (a newer report that shows room, or the delay), an outcome unknown, a refusal, the listing that settles it, a `tart` process that outlives its run, a try with nothing done and its pace, what was held unsent, a restart that forgets the report of the decline, a refresh, the eviction of the only or the previous base, and the pin (ADR 0024) | `declineNeverFails`, `aDeclineLeavesItDue`, `noTryWithoutEvidence`, `oneTryPerReport`, `theDelayAlwaysEndsAWait`, `aWaitIsForWhatWasDeclined`, `unknownCountsNothing`, `noDirectiveBesideAnother`, `nothingForAnUnpinnedImage`, `nothingEvictedWhilePinned`, `aPreviousBaseCanGo`, `noOutcomeMisread`, `everyOutcomeIsAnswered`, `aStallIsPaced`, `everyStallCounts`, `aListingIsAskedAgain`, `asksArePaced`, `nothingUnprovenIsAdopted`, `aBaseThatCannotGoHoldsNothingUp`, `noBaseIsGivenUp` | `step`, `waitStep`, `servedStep`, `orphanStep` | 17 steps for `step`, 16 for `waitStep`, 12 for `servedStep`, 14 for `orphanStep` | 793 s for `step`, 111 for `waitStep`, 199 for `servedStep`, 107 for `orphanStep` (Apalache, one at a time, niced, 3 GB of heap, 4-CPU sandbox beside builds), no violation, simulation clean | CP-26 |
 
 **The breaker policy** (CP-06a, P15) is `formal/breaker.qnt`: three attempts over two digests, a window
 of two ticks and a threshold of two. The world records why each attempt ended and keeps its own account
@@ -180,6 +181,126 @@ what it asked, a release on an incomplete listing, on one asked for before the c
 that lists the VM, an incomplete listing believed, a case opened without its receipt, and an
 escalation before its time. The `mayfly-conformance` driver runs the real policies, commands and
 listings.
+
+**An image a host declines** (CP-26, P17) is `formal/placement.qnt`: one image on one host, as the
+control plane sees it. No code exists yet: the invariants bind CP-26's next commits. What a base goes
+through on the host stays `image_store`'s. The rules it holds:
+- A decline begins nothing and says nothing of the image: the placement keeps what is due and waits. Only
+  a refusal fails it (`declineNeverFails`, `aDeclineLeavesItDue`).
+- A wait for room ends on a report that is newer than the decline and shows room, one try each, or once
+  the delay passed, whatever the report says. An idle host sends no newer report, so a wait for one alone
+  can last for ever (`theDelayAlwaysEndsAWait`, `waitingForAReportAloneIsCaughtTest`). Any other wait ends
+  by the delay alone.
+- The wait belongs to the directive that was declined: the eviction of the image ends that of a refresh, or
+  the eviction would wait for the disk it is to free.
+- An unknown outcome is no decline. The try that was never answered is made again on the same evidence, once
+  its pace allows it.
+- A try that ended with nothing done, and a refused eviction, begin a pace of their own that only an answer
+  clears: not a restart, or a daemon that dies in each build begins it again at every start
+  (`aBuildThatNeverEndsIsPacedTest`). Another pin or the operator skips the wait. Another pin
+  is a list of pins that is not the one the latest try was issued for, also when one went and came back.
+- An unknown outcome is settled by a listing taken once the effect was over, never by an earlier one: the
+  first of a later run, or one asked for after the outcome became unknown. What it finds under the base's
+  name and cannot use is a failure, not a reason to wait (`everyOutcomeIsAnswered`). An eviction that did
+  nothing is decided again. A listing that is lost or incomplete is followed by another, paced. A listing
+  carries what the host saw and which ask it answers, and arrives later than it was taken; the policy
+  compares only the asks. What really happened is a ghost.
+- An answer that comes late in the same run settles it too, when it says what happened
+  (`aLateAnswerSettlesTest`). A late decline is a try with nothing done.
+- The pin is looked at again right before a directive is sent, and a start drops an eviction that was held
+  (`aHeldEvictionLooksAtThePinAgainTest`). The previous base goes while the image is pinned
+  (`aPreviousBaseGoesWhileTheImageIsPinnedTest`), and of an unpinned image it goes first, on its own
+  (`twoBasesOfAnUnpinnedImageGoOneByOneTest`).
+- A base whose eviction was refused and that a listing shows there and not `Ready` can never go: the
+  placement gives it up (`aPreviousBaseThatCannotGoIsGivenUpTest`), or has failed with its only one.
+- What was left half made is removed by the next build. A quarantined base keeps the name until an operator
+  removes it (`onlyAQuarantinedBaseKeepsTheNameTest`).
+- A `tart` process that outlives its run is waited for when its lock tells of it
+  (`aCloneThatOutlivesItsRunIsWaitedForTest`). One that nobody knows of may still act after the listing: its
+  clone is never adopted and the build is refused (`aCloneThatAppearsAfterTheListingIsNotAdoptedTest`), its
+  delete is a lost base (`aDeleteThatAppearsAfterTheListingIsALostBaseTest`). Only the lock keeps that
+  delete from a base that was built again by then.
+- A restart forgets the report of the decline: the report with which the new session begins is good for
+  one try if it shows room.
+
+Three relations start later or leave steps out, so that a bounded run gets far enough: `waitStep` (a host
+that keeps declining), `servedStep` (a base that serves, its refresh, its evictions, and restarts and
+processes that outlive their run among them) and `orphanStep` (a pulled image, its build and restarts in the
+middle of it). A test holds each start equal to its steps.
+
+Not modelled: the amounts of room, the length of the delay and a clock set back (the policy's own tests),
+several images or hosts, which do not touch each other, going back to the previous base
+(IMG-05's model), the clones that need a base (`image_store` and the
+data plane's proof), and two pulls at once, which rest on Tart's own lock (HW-01). A failed placement
+stays so until CP-31 adds its half to this model.
+
+Every invariant has a negative control:
+
+| Invariant | Control |
+|:--|:--|
+| `declineNeverFails` | `aDeclineThatFailsThePlacementIsCaughtTest` (the code before CP-26) |
+| `aDeclineLeavesItDue` | `aDeclineThatDropsTheEvictionIsCaughtTest` (the code before CP-26) |
+| `noTryWithoutEvidence` | `ignoringTheWaitIsCaughtTest`, `aReportWithoutRoomThatEndsTheWaitIsCaughtTest` |
+| `oneTryPerReport` | `tryingAgainOnTheSameReportIsCaughtTest` |
+| `theDelayAlwaysEndsAWait` | `waitingForAReportAloneIsCaughtTest` |
+| `aWaitIsForWhatWasDeclined` | `anEvictionThatWaitsForTheRefreshIsCaughtTest` |
+| `unknownCountsNothing` | `countingAnUnknownOutcomeIsCaughtTest` |
+| `noDirectiveBesideAnother` | `issuingBesideAnUnknownOutcomeIsCaughtTest` |
+| `nothingForAnUnpinnedImage` | `askingForAnUnpinnedImageIsCaughtTest` |
+| `nothingEvictedWhilePinned` | `evictingAPinnedImageIsCaughtTest`, `sendingWhatWasHeldIsCaughtTest` (both the code before CP-26) |
+| `aPreviousBaseCanGo` | `keepingThePreviousBaseIsCaughtTest` |
+| `noOutcomeMisread` | `believingAnyListingIsCaughtTest`, `readingTheLocksLastIsCaughtTest` |
+| `everyOutcomeIsAnswered` | `ignoringWhatIsLeftIsCaughtTest` (the code before CP-26) |
+| `aStallIsPaced` | `ignoringTheStallIsCaughtTest` (the code before CP-26), `forgettingTheStallAtAStartIsCaughtTest` |
+| `everyStallCounts` | `countingNoStallIsCaughtTest` |
+| `aListingIsAskedAgain` | `askingOnceIsCaughtTest` |
+| `asksArePaced` | `askingAtOnceIsCaughtTest` |
+| `nothingUnprovenIsAdopted` | `adoptingWhatHasTheNameIsCaughtTest` |
+| `aBaseThatCannotGoHoldsNothingUp` | `askingForABaseThatCannotGoIsCaughtTest` (the code before CP-26) |
+| `noBaseIsGivenUp` | `givingABaseUpForARefusalIsCaughtTest` |
+
+`theDelayAlwaysEndsAWait`, `aPreviousBaseCanGo` and `aListingIsAskedAgain` say that the policy's own rule lets
+something happen, so no step of the real rules can break them: their controls ask another rule instead. They
+guard the rule against a later change and are no evidence for the rest.
+
+Each wrong rule put in place of the right one is found by at least one relation within its verified depth.
+The table has the least number of steps at which 10,000 random walks (Quint's simulator) broke an invariant;
+walks that found nothing prove nothing:
+
+| Wrong rule | `step` | `waitStep` | `servedStep` | `orphanStep` |
+|:--|--:|--:|--:|--:|
+| `DECLINE_FAILS` | 3 | 3 | 4 | not in 12 |
+| `DECLINE_DROPS` | not in 12 | not in 12 | 5 | not in 12 |
+| `WAIT_IGNORED` | 4 | 4 | 5 | not in 12 |
+| `SAME_REPORT` | 4 | 4 | 5 | not in 12 |
+| `ANY_REPORT` | 5 | 5 | 7 | not in 12 |
+| `REPORT_ONLY` | 4 | 4 | 5 | not in 12 |
+| `SILENCE_COUNTS` | 3 | 3 | 4 | 3 |
+| `UNKNOWN_IGNORED` | 6 | not in 12 | 5 | 4 |
+| `PIN_IGNORED` | 3 | not in 12 | 4 | not in 12 |
+| `NAME_ADOPTED` | 9 | not in 12 | 9 | 5 |
+| `ASKS_AT_ONCE` | 7 | not in 12 | 7 | 5 |
+| `ASKS_ONCE` | 5 | not in 12 | 6 | 5 |
+| `ANY_LISTING` | 5 | not in 12 | 6 | 5 |
+| `LOCKS_LAST` | 6 | not in 12 | 6 | 5 |
+| `LEFT_IGNORED` | not in 12 | not in 12 | 6 | 5 |
+| `EVICTS_PINNED` | not in 12 | not in 12 | 5 | not in 12 |
+| `SENDS_HELD` | 4 | not in 12 | 5 | not in 12 |
+| `PREVIOUS_KEPT` | not in 12 | not in 12 | 5 | not in 12 |
+| `STALL_IGNORED` | 6 | 5 | 6 | 5 |
+| `STALL_FORGOTTEN` | not in 12 | 6 | not in 12 | 6 |
+| `WAIT_KEPT` | not in 12 | not in 12 | 7 | not in 12 |
+| `REFUSED_FOR_EVER` | not in 12 | not in 12 | 7 (400,000 walks; 9 in 10,000) | not in 12 |
+| `DROPS_REFUSED` | not in 12 | not in 12 | 7 | not in 12 |
+
+Simulation of the right rules, 5,000 walks of 60 steps for each relation and each of three seeds, and
+60,000 of 40 steps for each: no violation.
+
+Apalache ran on a frozen copy of the model (SHA-256
+`12405830e64441bb070fa324d1622ecc6905aad7f8bbd852424c00334963941d`), to the depths in the table of models. The
+run of `step` was stopped there on purpose, once every invariant held at step 17. That such a run is not
+empty was tried with four wrong rules, each found: `REFUSED_FOR_EVER` in `servedStep` at 7 steps,
+`LEFT_IGNORED` in `orphanStep` at 5, `LOCKS_LAST` in `step` at 5 and `STALL_FORGOTTEN` in `waitStep` at 6.
 
 **A host that keeps refusing** (CP-30, P5) is `formal/pace.qnt`: six attempts of two pools on one host, a
 tick of 30 s. Time only moves forward: a clock set back is not modelled, and
@@ -255,11 +376,10 @@ stopping run's in-memory drain is its `startDrain` as the reconciler's pass sees
 release of an unstarted lease without its start grace on a draining host is a timing choice the
 model's `releaseUnstarted` already allows at any time.
 
-**Not modelled: the image catalog** (`Image`, `ImagePlacement`, KER-11). Each is one stream with
-no rule over another stream's state: `Image`'s rules are a monotonic status and immutable fields,
-and `ImagePlacement`'s single pull is its one-directive `pending` overlay, the same mechanism the
-lifecycle model already checks for an attempt. Both are pinned instead by their Phase × Command
-matrices, their properties over random command sequences
+**Not modelled: the image catalog's `Image`** (KER-11). It is one stream with no rule over another
+stream's state: its rules are a monotonic status and immutable fields. `ImagePlacement` has a model of its
+own since CP-26 (`formal/placement.qnt`, above). Both are pinned by their Phase × Command matrices too, and
+by their properties over random command sequences
 (`tests/image/properties.rs`, `tests/placement/properties.rs` in `mayfly-control-domain`) and
 their determinism cases. The cross-stream rules belong to CP-07: admission on a host only once
 the pin's base is materialised there and eviction only of a base no live lease references are

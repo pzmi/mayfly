@@ -209,6 +209,26 @@ pub const BOUNDED: &[Bound] = &[
         step: "launchStep",
         steps: 8,
     },
+    Bound {
+        file: "placement.qnt",
+        step: "step",
+        steps: 17,
+    },
+    Bound {
+        file: "placement.qnt",
+        step: "waitStep",
+        steps: 16,
+    },
+    Bound {
+        file: "placement.qnt",
+        step: "servedStep",
+        steps: 12,
+    },
+    Bound {
+        file: "placement.qnt",
+        step: "orphanStep",
+        steps: 14,
+    },
 ];
 
 /// Invariants verified apart from the rest of their model's, under every step relation of the

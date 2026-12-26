@@ -104,6 +104,10 @@ pub const MODELS: &[Model] = &[
         file: "pace.qnt",
         steps: &["step", "rowStep", "launchStep"],
     },
+    Model {
+        file: "placement.qnt",
+        steps: &["step", "waitStep", "servedStep", "orphanStep"],
+    },
 ];
 
 /// The models whose scenarios (`run` definitions) are in a file of their own, each with that
