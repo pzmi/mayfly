@@ -52,9 +52,7 @@ use mayfly_composition::daemon::{
 };
 use mayfly_composition::manifest::{Manifest, resolve};
 use mayfly_composition::paths::{self, Places, PlatformEnv, Whereabouts};
-use mayfly_composition::service::launchctl::{LaunchctlError, Launchd};
 use mayfly_composition::service::places;
-use mayfly_composition::service::{self, Request};
 use mayfly_composition::supervise::{Seams, SessionCut, Shutdown, Stops, UnsavedObservations};
 use mayfly_composition::trusted_file::effective_uid;
 use mayfly_control::journal::Journal as _;
@@ -4173,6 +4171,8 @@ mod roles {
 #[cfg(target_os = "linux")]
 mod placement {
     use mayfly_adapter_tart::shim::{self, RunRecord};
+    use mayfly_composition::service::launchctl::{LaunchctlError, Launchd};
+    use mayfly_composition::service::{self, Request};
     use mayfly_composition::state_dir::StateDirLock;
     use mayfly_control::store::{Outcome, SaveRequest};
     use mayfly_control_domain::attempt::{
