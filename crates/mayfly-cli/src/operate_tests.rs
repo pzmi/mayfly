@@ -529,10 +529,12 @@ fn should_report_each_check_when_doctor_meets_a_daemon_in_trouble() {
          warn provider: 1 effect(s) whose outcome the provider cannot tell: each keeps its slot, \
          but a VM whose guest does not answer is given up in the end; \
          see `mayfly status`\n\
-         warn waiting_vms: mayfly could not read 1 VM(s) through Tart in /vms/tart, so it did \
-         nothing to them: the disk may not be mounted, mayflyd's user may not read it, or `tart` \
-         itself fails; try `tart list`. Each keeps its slot until Tart answers; mayfly goes on by \
-         itself then\n\
+         warn waiting_vms: mayfly has not begun the next step for 1 VM(s). Either it cannot read them \
+         through Tart in /vms/tart: the disk may not be mounted, mayflyd's user may not read it, or \
+         `tart` itself fails; try `tart list`. Or, if that answers and the VM is new, its base is in \
+         use: a `tart` that an earlier mayflyd started still works on it (`mayfly status` names it at \
+         the image), or mayfly's lock file cannot be used (`image_lock_unusable` in the log). Each \
+         keeps its slot until then; mayfly goes on by itself\n\
          ok   metrics: served at http://127.0.0.1:9464/metrics (loopback only)\n\
          warn reaper: 1 runner(s) of mayfly's name shape that no registration recorded: \
          mf-h0123456789abcde-lin-1 (id 41); mayfly never removes them: check each and remove it \

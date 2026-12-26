@@ -582,7 +582,7 @@ pub struct AttemptStatus {
     pub unread_folders: Vec<UnreadFolder>,
 }
 
-/// A VM mayfly could not read through Tart, so that it did nothing to it.
+/// A VM whose next step mayfly has not begun: it could not read it through Tart, or its base is in use.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnreadFolder {
     /// The attempt.

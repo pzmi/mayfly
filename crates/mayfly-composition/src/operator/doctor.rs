@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use super::client;
 use super::host_checks::{self, Host, Subject};
+use super::status::BASE_IN_USE;
 use super::wire::{
     HostStatus, Reaper, Request, Status, TartFolderProblem, Trust, UnreadFolder, image_notes,
 };
@@ -307,9 +308,9 @@ fn unread_folder_check(waiting: &[UnreadFolder]) -> Option<Check> {
             "waiting_vms",
             Verdict::Warn,
             format!(
-                "mayfly could not read {} VM(s) through Tart in {}, so it did nothing to them: the disk \
-                 may not be mounted, mayflyd's user may not read it, or `tart` itself fails; try \
-                 `tart list`. Each keeps its slot until Tart answers; mayfly goes on by itself then",
+                "mayfly has not begun the next step for {} VM(s). Either it cannot read them through Tart in \
+                 {}: the disk may not be mounted, mayflyd's user may not read it, or `tart` itself fails; \
+                 try `tart list`. {BASE_IN_USE} Each keeps its slot until then; mayfly goes on by itself",
                 waiting.len(),
                 folders.into_iter().collect::<Vec<_>>().join(", ")
             ),
@@ -953,7 +954,9 @@ mod tests {
         assert_eq!(unread_folder_check(&[]), None);
         assert!(found.is_some_and(|c| {
             c.verdict == Verdict::Warn
-                && c.detail.contains("2 VM(s) through Tart in /vms/tart,")
+                && c.detail.contains("the next step for 2 VM(s).")
+                && c.detail.contains("through Tart in /vms/tart:")
+                && c.detail.contains("still works on it")
                 && c.detail.contains("try `tart list`")
         }));
     }

@@ -801,7 +801,8 @@ restart, not the image, run `mayfly pool reset-breaker <pool>`.
     crates/mayfly-control-domain/tests/attempt/not_begun.rs::should_thin_out_the_retries_when_nothing_ever_begins
 -->
 
-mayfly wanted to clone, start, check, stop or delete this VM, could not read it through Tart first, and did nothing.
+mayfly wanted to clone, start, check, stop or delete this VM, and has not begun: it could not read it through Tart
+first, or the base of a new VM is in use (below).
 The disk hangs or is not mounted, mayflyd's user may not read the folder, or `tart` itself fails: the program is gone, a
 new version answers in another shape, or some VM in the folder does not read, since a listing needs all of them. The VM
 is not in quarantine and its image is not blamed. `mayfly status`,
@@ -813,6 +814,13 @@ read, so a VM may wait for a folder that is not its own.
 they fail, their message says why; when they answer and the VM is missing, look at the disk. The daemon's log has a
 `tart_read_failed` warning when a read just before an effect failed, with the folder and the reason, each reason once a
 run.
+
+**When Tart answers and a new VM still waits**, it waits for its base, not for the folder. Either a `tart`
+that an earlier `mayflyd` started still works on the base: `mayfly status` then names it, with its process
+id, at the image, and "Something else holds it" in "`status` says that an image waits" says what to do. Or
+mayfly cannot use its lock file for the base: the log has `image_lock_unusable` with the file, in `locks`
+beside the record of the bases; make it a plain file that mayflyd's user may write, or remove it while
+`mayflyd` is stopped and no `tart` runs.
 
 **Mend it.** mayfly tries again by itself: at once after the first time, then after 2, 4, 8 and 16 minutes, and
 every 15 minutes from then on. Until Tart answers, the VM keeps its slot, however long that is.

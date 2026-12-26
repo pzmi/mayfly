@@ -61,8 +61,8 @@ pub enum VmError {
     /// It may or may not have happened. Answered `Unknown`, never success and never a refusal
     /// (I10, ADR 0025).
     Ambiguous(Ambiguity),
-    /// Nothing was done: the home of the target could not be seen before the effect was tried (CP-35), or
-    /// two looks at the homes disagreed; never one that ran and whose result could not be read. Answered `Unknown{listing_incomplete}`,
+    /// Nothing was done: the home of the target could not be seen before the effect was tried (CP-35),
+    /// two looks at the homes disagreed, or a clone's base is still used by a process of an earlier run (CP-26); never one that ran and whose result could not be read. Answered `Unknown{listing_incomplete}`,
     /// `not_begun` when the directive was issued in this session; a launch, an export and the image
     /// store answer it as [`VmError::Definite`]. Pinned by
     /// `tests/executor/main.rs::should_answer_not_begun_when_an_effect_saw_no_home_and_refuse_when_it_failed`.

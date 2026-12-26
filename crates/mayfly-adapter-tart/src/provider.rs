@@ -47,14 +47,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use mayfly_data::{
-    Ambiguity, BaseName, GuestOs, Inventory, InventoryGap, OwnershipProof, RunOptions, Shim,
-    VmError, VmObservation, VmProvider,
+    Ambiguity, BaseName, GuestOs, Inventory, InventoryGap, OpenTarget, OwnershipProof, RunOptions,
+    Shim, VmError, VmObservation, VmProvider,
 };
 use mayfly_domain::{Millis, OwnedVmName, ProviderInstanceId};
 use tokio::time::Instant;
 
 use crate::bases::{BaseRecords, CloneDisk};
 use crate::config::TartConfig;
+use crate::locks::NotTaken;
 use crate::parse::{self, VmInfo};
 use crate::process::launch::Shims;
 use crate::process::vm_shim::{ShimArgs, ShimTarget};
@@ -560,6 +561,12 @@ impl VmProvider for TartProvider {
     ) -> Result<ProviderInstanceId, VmError> {
         let name = name.to_string();
         let _held = self.bases.hold(base.as_str()).await;
+        // A clone of an earlier run may still be made from it: nothing is begun beside it, and the
+        // directive is issued again.
+        let on = OpenTarget::Base(base.clone());
+        let lock = self.bases.lock(&on).await.map_err(|why| match why {
+            NotTaken::Busy | NotTaken::Unusable => VmError::Unseen,
+        })?;
         let _admitted = self.bases.admit().await;
         let entry = self
             .bases
@@ -595,6 +602,7 @@ impl VmProvider for TartProvider {
             })
             .map_err(|_| VmError::Definite)?;
         self.tart
+            .under(&lock)
             .clone(base.as_str(), &name)
             .await
             .map_err(|err| clone_failed(&err))?;

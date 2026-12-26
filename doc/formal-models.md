@@ -495,7 +495,8 @@ as open until it was settled once more after its process. A move of `tart_home` 
 process, in the home both are of: in the new one the name is free, the outcome is settled as not applied and the
 base is built again (`aMoveLeavesTheLockBehindTest`). `leftStep` starts from a materialised base and builds in one step.
 Negative controls: `aListingWithoutLocksIsFlaggedTest` and `aBuildBesideALateDeleteIsFlaggedTest`, both the
-code before CP-26. Not modelled: a pull or a `tart set` that goes on, and a process that has no lock.
+code before CP-26. Not modelled: a pull, a `tart set` or the clone of a job's VM that goes on (its base has
+the lock then: `tests/tart/images/leftover.rs` of `mayfly-adapter-tart`), and a process that has no lock.
 
 ### Simulation budget
 

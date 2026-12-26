@@ -271,12 +271,13 @@ tags `checkpoint-<ID>` locally and reports to the owner. Checkpoints: **FND-04**
 | CP-28 | A table of what the data plane makes of each provider, image, guest and launch error | CP-18 | opus | |
 | CP-29 | An image that was pulled or made ready, its answer lost, is settled by any later listing, model first: goes into CP-26 | CP-20, DP-08 | opus | |
 | CP-30 | A host that keeps refusing a pool is tried ever less often, model first | CP-18, CP-20 | opus | |
-| CP-31 | A failed image placement is requested again, model first; before the first tag (release blocker) | CP-26, OPS-01C (commit 4) | opus | |
+| CP-31 | A failed image placement is requested again, model first; before the first tag (release blocker) | CP-26, CP-38, OPS-01C (commit 4) | opus | |
 | CP-32 | The reconciler measures time with a clock that is never set back | CP-30 | opus | |
 | CP-33 | A scale set is not told of prepared VMs that cannot be granted, model first; before HW-03 | CP-09 | opus | |
 | CP-34 | A stop leaves no stream leased: every delivery loop ends the event in hand and releases it | CP-06 | opus | |
 | CP-35 | An effect that did not begin costs no try, model first; with OPS-01C's commits 6 to 8 | CP-17, OPS-01C (5c) | opus | |
 | CP-36 | An unread VM says why | CP-35 | sonnet | |
+| CP-38 | A hanging clone holds up no other clone of its base; before CP-31's rule for open bases | CP-26 | opus | |
 | DP-08 | Image listing on the link: resolve `Unknown` placements after a restart | CP-07, VER-09 | opus | |
 | DP-09 | Observe a runner's exit: `RunnerExited` from the guest's runner status | DP-05, LNK-02, RT-07 | opus | |
 | DP-10 | A VM gone between `tart list` and `tart get` is observed absent; the listing stays complete, model first | DP-04, TART-01, DEC-07 | opus | |
@@ -3046,7 +3047,7 @@ clone ends and the next look settles it; one without a lock is never adopted. Th
 Commit 3 also turns 6b's `Unknown` for a held shim folder (`base_not_made`, step `shim_held`) into `busy`.
 
 #### CP-31 A failed image placement is requested again
-Open; after CP-26 and OPS-01C commit 4; before the first tag (**release blocker**, with CP-26: what CP-26
+Open; after CP-26, CP-38 and OPS-01C commit 4; before the first tag (**release blocker**, with CP-26: what CP-26
 fails as "left behind" is asked for again only here). Cites: P17; ADR 0025
 (the 2026-12-21 amendment), 0087. Decided by the orchestrator with an advisor (2026-12-24). Today any
 definite refusal of a pull or first materialisation fails the placement for good: a registry outage, an
@@ -3428,7 +3429,8 @@ an answer without the field, as an older data plane sends it.
 CP-35 lets the data plane say that a read before an effect failed (`not_begun`), and every text then lists what may be
 the reason. The data plane knows it and logs it (`tart_read_failed`); the operator should not have to look there.
 - Protocol: an optional `not_begun_because` on `OutcomeUnknown`, only beside `not_begun`: `folder_unread`,
-  `tart_missing`, `tart_refused`, `tart_unparseable`, `tart_timed_out`, `other_vm_unread`. A code, never Tart's own
+  `tart_missing`, `tart_refused`, `tart_unparseable`, `tart_timed_out`, `other_vm_unread`, and for a clone
+  `base_in_use` and `lock_unusable` (CP-26). A code, never Tart's own
   words. A value an older control plane does not know leaves the answer readable: it is read as "no reason given". The
   next free protocol minor (1.8 is CP-35's, 1.9 CP-26's).
 - Journal: an optional field of `DirectiveOutcomeUnknown`, which decides nothing: no retry, count or give-up reads it.
@@ -3437,6 +3439,32 @@ the reason. The data plane knows it and logs it (`tart_read_failed`); the operat
 - `VmError::Unseen` carries the reason from the adapter; the contract case VP-20 checks it for each.
 Accept: each reason from the fake `tart` to the text of `status`; an answer without the field, and one with an unknown
 value, give today's text; the golden rows of 1.8 unchanged.
+
+#### CP-38 A hanging clone holds up no other clone of its base
+Open; before or together with CP-31's rule that a base named as open is not placed. The orchestrator's
+card, from the review of CP-26's clone lock (2026-12-26). Cites: CP-26, ADR 0087 (the lock's amendment),
+CP-04D. CP-26 gives the `tart clone` of a job's VM the exclusive lock of its base, so one that outlived its
+run and hangs stops every new clone from that base, although a clone only reads it. With CP-31 the pool
+stops altogether.
+- A clone takes the lock shared (`LOCK_SH`), and keeps the base's `hold` and the run's turn, so within a run
+  clones still go one after another and an eviction is not starved. A pull, a build, an eviction and recovery
+  take it exclusive. An eviction answers `busy` until the last clone has ended.
+- `Locks::left` does not name a base whose lock is only shared: what a listing shows of it is true. The check
+  of lock files that name no folder tries shared too.
+- `settle_each`: a start locks every base exclusively, `Ready` ones as well. When that is refused, it tries
+  shared: if that works and the base is `Ready` or `Quarantined`, there is nothing to settle and the base must
+  not wait as open.
+- The same VM name: after a restart a clone is settled as not applied and issued again under the same name,
+  beside its own leftover. When the exclusive lock is not free and the base's `clones` holds this name without
+  an instance id, the answer is `Unseen` (not begun). Clones under other names go on.
+- A shared holder clears the process id in the file and notes none, as several may share it. `status` says "a
+  clone that an earlier mayflyd started". The runbook: `lsof <the base's .lock file>`, as mayflyd's user, names
+  the process exactly.
+- Limit, by our reading of Tart and for HW-01 to confirm: a clone checks names under a lock of the whole
+  folder, so one that is stuck there stops every clone, whatever mayfly does.
+Accept: two leftover clones at once: a new clone goes through, an eviction answers `busy`, and runs once the
+last has ended; `left` names an exclusive holder and not a shared one; the start's case through `recover()`;
+the same name answered `Unseen` and another cloned; `status`' words.
 
 #### CP-17 A launch nobody answers does not hold its slot for good
 Built: the launch (17A), and a verification or an export of diagnostics, asked again and, for a

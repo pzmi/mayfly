@@ -110,6 +110,79 @@ fn should_do_nothing_to_a_base_when_a_process_of_an_earlier_run_works_on_it() {
 }
 
 #[test]
+fn should_keep_a_base_when_a_jobs_clone_of_it_outlived_its_run() {
+    // given: a killed run left the `tart clone` of a job's VM at work, which Tart does not list yet
+    let world = ImageTartWorld::new();
+    let runtime = ImageTartWorld::runtime();
+    let base = world.ready_base(&runtime, b"cloned");
+    let on = OpenTarget::Base(base.clone());
+    let left = Leftover::new(&world, &on, &["clone", base.as_str(), &vm(1).to_string()]);
+    let before = world.invocations().len();
+
+    // when
+    let evicted = runtime.block_on(world.store.evict(&base));
+    let cloned = runtime.block_on(world.provider.clone_vm(&base, &vm(2)));
+
+    // then: nothing is done beside it
+    assert_eq!(world.store.left_open(), Ok(vec![left.named(on)]));
+    assert_eq!(
+        (evicted, cloned),
+        (Err(VmError::Busy), Err(VmError::Unseen))
+    );
+    assert_eq!(world.invocations().len(), before, "no call of tart");
+    assert!(world.exists(base.as_str()).is_some());
+
+    // and once it has ended, the base serves again
+    drop(left);
+    assert_eq!(
+        runtime
+            .block_on(world.provider.clone_vm(&base, &vm(2)))
+            .map(drop),
+        Ok(())
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn should_hold_the_bases_lock_when_a_jobs_vm_is_cloned() {
+    // given
+    let world = ImageTartWorld::new();
+    let base = world.ready_base(&ImageTartWorld::runtime(), b"cloned");
+    world
+        .fake
+        .faults("[[rule]]\nid = \"held\"\ncommand = \"clone\"\ntimes = 1\naction = \"hang\"\n");
+
+    // when: the clone of a job's VM hangs
+    let stdin = std::thread::scope(|threads| {
+        let clone = threads.spawn(|| {
+            ImageTartWorld::runtime()
+                .block_on(world.provider.clone_vm(&base, &vm(1)))
+                .map(drop)
+        });
+        wait_until(SOON, "the call hangs", || {
+            !world.fake.events("fault").is_empty()
+        });
+        let calls = world.fake.events("invoke");
+        let hung = calls.iter().rfind(|call| argv(call)[0] == "clone");
+        let pid = hung.and_then(|call| call["pid"].as_i64()).expect("its pid");
+        let stdin = std::fs::read_link(format!("/proc/{pid}/fd/0")).expect("its stdin");
+        // killed, so that nobody waits for its deadline
+        let pid = i32::try_from(pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw);
+        let kill = rustix::process::Signal::KILL;
+        rustix::process::kill_process(pid.expect("a pid"), kill).expect("killed");
+        let cloned = clone.join().expect("the clone");
+        assert!(cloned.is_err(), "{cloned:?}");
+        stdin
+    });
+
+    // then
+    let path = lock_file(&world.fake, &OpenTarget::Base(base));
+    assert_eq!(stdin, std::fs::canonicalize(path).expect("the lock file"));
+}
+
+#[test]
 fn should_leave_a_base_to_the_late_delete_when_recovery_finds_it_open() {
     // given: a killed run left the `tart delete` of an eviction at work
     let world = ImageTartWorld::new();

@@ -13,7 +13,12 @@
 //! names it as open ([`Locks::left`]), so what is listed of it settles nothing
 //! (`formal/image_store.qnt`, `noReadyBaseIsDeleted` and `notAppliedOnlyWhenOver`).
 //!
-//! **What has no lock.** The clone, `set` and delete of a job's VM: "nothing is open" says nothing of
+//! **A job's clone** has the lock of the base it is made from. One left running is not in Tart's list
+//! until it is done: without the lock an eviction would find no clone of the base, delete it and forget
+//! the clone's name. Pinned by
+//! `tests/tart/images/leftover.rs::should_keep_a_base_when_a_jobs_clone_of_it_outlived_its_run`.
+//!
+//! **What has no lock.** The `set` and delete of a job's VM: "nothing is open" says nothing of
 //! those, which the VM's own proof settles. A guest's `exec`, whose stdin Tart reads. And
 //! `tart run`, which lives as long as its VM, under a shim with a directory of its own
 //! ([`crate::shim`]). Pinned by

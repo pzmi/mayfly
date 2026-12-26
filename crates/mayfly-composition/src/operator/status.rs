@@ -514,16 +514,23 @@ const NO_PROOF_NOTE: &str = "no instance id was recorded, so nothing proves this
 const LIMITED_NOTE: &str = "the VM provider cannot say whether this took effect: mayfly keeps \
      asking and keeps the slot, and assumes neither outcome";
 
-/// What a VM waits for that mayfly could not read through Tart in `folders` (CP-35): "not begun" says that
-/// a read before the effect failed, whatever the reason, so the note names no single one.
+/// Why a new VM waits although Tart answers (CP-26). Pinned by
+/// `tests::should_say_that_a_vm_waits_for_its_tart_folder_when_the_folder_cannot_be_read`.
+pub(super) const BASE_IN_USE: &str = "Or, if that answers and the VM is new, its base is in use: a \
+     `tart` that an earlier mayflyd started still works on it (`mayfly status` names it at the image), \
+     or mayfly's lock file cannot be used (`image_lock_unusable` in the log).";
+
+/// What a VM waits for that mayfly could not read through Tart in `folders` (CP-35), or whose base it may
+/// not use yet: "not begun" does not say which, so the note names no single reason.
 fn unread_note(folders: &[&Path]) -> String {
     let named: Vec<String> = folders.iter().map(|f| f.display().to_string()).collect();
     format!(
-        "mayfly could not read this VM through Tart in {}, so it did nothing to it: the disk may not \
-         be mounted, mayflyd's user may not read it, or `tart` itself fails; try `tart list`. \
-         mayfly tries again by itself; until Tart answers, the VM keeps its slot and a job it was \
-         started for waits",
-        named.join(" and ")
+        "mayfly has not begun the next step for this VM. Either it cannot read the VM through Tart in \
+         {}: the disk may not be mounted, mayflyd's user may not read it, or `tart` itself fails; try \
+         `tart list`. {} mayfly tries again by itself; until it can go on, the VM keeps its slot and a \
+         job it was started for waits",
+        named.join(" and "),
+        BASE_IN_USE
     )
 }
 
@@ -1109,7 +1116,14 @@ mod tests {
         };
         assert_eq!(waiting.attempt, AttemptId::from_u128(1).to_string());
         assert_eq!(waiting.folders, ["/vms/tart"]);
-        assert!(waiting.note.contains("through Tart in /vms/tart,"));
+        assert!(waiting.note.contains("through Tart in /vms/tart:"));
+        for cause in [
+            "has not begun the next step",
+            "still works on it",
+            "`image_lock_unusable`",
+        ] {
+            assert!(waiting.note.contains(cause), "{cause}");
+        }
         assert_eq!((waiting.since, waiting.note.as_str()), (7, note().as_str()));
         assert_eq!(notes, [Some(note()), None]);
     }

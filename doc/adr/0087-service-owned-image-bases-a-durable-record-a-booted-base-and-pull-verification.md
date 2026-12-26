@@ -375,8 +375,11 @@ A run lets go of a lock only when the call it gave it to was seen to end. When a
 group is killed and the file closed, so a process that left the group keeps the lock.
 
 A guest's `tart exec` needs its stdin, and `tart run` lives as long as its VM under its shim (ADR 0037):
-neither has the lock. The clone and the delete of an attempt's VM do not either; those are settled by
-the VM's own proof.
+neither has the lock. The delete of an attempt's VM does not either; it is settled by the VM's own proof.
+The clone of an attempt's VM has the lock of its base: Tart lists it only once it is done, so an eviction
+would find no clone, delete the base and forget the clone's name. While such a clone goes on after its run,
+the base is named as open and is not evicted, and another clone from it is answered as not begun and issued
+again.
 
 Limits. A process that never ends keeps its image or base busy for ever: nothing kills it, as it cannot
 be told from another run's work; it is named with its process id. A process started by a version without
