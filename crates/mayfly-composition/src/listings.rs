@@ -140,6 +140,7 @@ mod tests {
             vms: Vec::new(),
             image_store,
             left: Vec::new(),
+            open: Vec::new(),
         }
     }
 

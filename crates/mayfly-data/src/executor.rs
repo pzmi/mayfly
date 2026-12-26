@@ -64,7 +64,7 @@ use mayfly_protocol::{
     BaseName, CapacityReport, DiagnosticsLoss, Directive, DirectiveKind, DirectiveRef,
     DirectiveSource, DirectiveTag, GuestOs, HandshakeInitiator, Hello, ImageStoreListing,
     InventoryGap, LeftVm, LinkError, ListedBase, Observation, ObservationKind, ObservationSink,
-    ProtocolVersion, ResourceDimension, SUPPORTED, UnknownReason,
+    OpenBy, OpenEffect, OpenTarget, ProtocolVersion, ResourceDimension, SUPPORTED, UnknownReason,
 };
 
 use crate::gate::{ListingGate, Ticket};
@@ -484,6 +484,7 @@ fn outcome<T>(result: Result<T, VmError>, applied: impl FnOnce(T) -> Observation
         Err(VmError::Definite) => Stimulus::Failed,
         Err(VmError::HypervisorLimit) => Stimulus::HypervisorRefused,
         Err(VmError::Unseen) => Stimulus::Unseen,
+        Err(VmError::Busy) => Stimulus::Busy,
         Err(VmError::Ambiguous(cause)) => Stimulus::Ambiguous(cause.reason()),
     }
 }
@@ -899,15 +900,36 @@ fn beside(
     observed: ObservationKind,
     listing: Option<&ImageListing>,
     left: Vec<LeftVm>,
+    open: Vec<OpenEffect>,
 ) -> ObservationKind {
     match observed {
         ObservationKind::Inventory { vms, .. } => ObservationKind::Inventory {
             vms,
             image_store: listing.map(store_listing),
             left,
+            open,
         },
         other => other,
     }
+}
+
+/// The images' and bases' directives in the queue: what a listing shows of those is not how they
+/// end. Pinned by
+/// `tests/executor/effects.rs::should_name_a_pull_that_waits_for_the_listing_when_the_listing_is_sent`.
+fn queued(queue: &VecDeque<Queued>) -> Vec<OpenEffect> {
+    queue
+        .iter()
+        .filter_map(|queued| match &queued.kind {
+            DirectiveKind::PullImage { digest } => Some(OpenTarget::Image(digest.clone())),
+            DirectiveKind::MaterialiseImage { base_name, .. }
+            | DirectiveKind::EvictImage { base_name } => Some(OpenTarget::Base(base_name.clone())),
+            _ => None,
+        })
+        .map(|on| OpenEffect {
+            on,
+            by: OpenBy::Queue,
+        })
+        .collect()
 }
 
 /// Runs the effect of `kind`, answering what was observed and, for a `MaterialiseImage` that
@@ -1528,6 +1550,7 @@ impl Core {
             pass.inventory.observation(),
             pass.images.as_ref(),
             pass.left,
+            queued(&run.queue),
         );
         run.unsolicited(observed.clone());
         let (missed, answered): (Vec<Waiter>, Vec<Waiter>) = std::mem::take(&mut run.waiters)

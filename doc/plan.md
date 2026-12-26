@@ -194,6 +194,10 @@ Versioned, transport-agnostic, serde-encoded messages. Every message carries
   the target, so it did nothing, and the try is given back once a listing settles the outcome. It says so
   only of a directive whose frame carries `issued_in` equal to the session's epoch: no earlier session can
   have begun it. Absent, nothing is proven and the try stays spent, as with an older peer.
+- **Protocol 1.9 (CP-26).** `DirectiveRefused` gains the reason `busy`, for an image's directive only:
+  something else holds the image or the base's name, and nothing was done. A complete inventory gains
+  `open`, what is still to be done to images and bases: directives in the queue and processes that
+  outlived their run. A 1.8 or older session is written an unknown outcome and an incomplete inventory.
 - **Secrets cross the link only as `SecretHandle`**, resolved by the link adapter at send time from
   the control plane's in-memory broker. The `DirectiveIssued` event stores a handle id, never a
   JIT config. A crash loses the secret; the attempt is retired and a new one minted (a possibly

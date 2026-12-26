@@ -125,8 +125,8 @@ use mayfly_domain::{
     OwnedVmName,
 };
 use mayfly_protocol::{
-    CapacityConstraint, CapacityReport, ImageStoreListing, Observation, ObservationKind,
-    ResourceDimension, VmObservation,
+    BaseName, CapacityConstraint, CapacityReport, ImageStoreListing, Observation, ObservationKind,
+    OpenEffect, OpenTarget, ResourceDimension, VmObservation,
 };
 
 use crate::ids::derive;
@@ -294,7 +294,10 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Inbox<'s, J, C, R, N> {
                 recorded.add(saved)?;
             }
             ObservationKind::Inventory {
-                vms, image_store, ..
+                vms,
+                image_store,
+                open,
+                ..
             } => {
                 let mut spoiled = Spoiled::default();
                 let read = read_attempts(self.store, &self.host).await?;
@@ -326,8 +329,13 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Inbox<'s, J, C, R, N> {
                         }
                     }
                 }
-                let resolved =
-                    self.resolve_placements(observation, vms, image_store.as_ref(), &mut recorded);
+                let resolved = self.resolve_placements(
+                    observation,
+                    vms,
+                    image_store.as_ref(),
+                    open,
+                    &mut recorded,
+                );
                 spoiled.keep(resolved.await)?;
                 // after what was recorded as sent is resolved: a loss is never recorded over it
                 let lost =
@@ -421,13 +429,20 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Inbox<'s, J, C, R, N> {
             ObservationKind::ImageEvicted { .. } => {
                 PlacementCommand::RecordEvicted { directive_id }
             }
+            // A refusal fails a placement for good, and nothing is wrong with a busy image. Until a
+            // placement can wait for its host (CP-26) it is an outcome not known: at its deadline the
+            // directive becomes unknown, and a listing settles it. Pinned by
+            // `tests/store/placement.rs::should_leave_the_outcome_unknown_when_the_host_answers_busy`.
+            ObservationKind::DirectiveRefused {
+                reason: mayfly_protocol::RefusalReason::Busy,
+            }
+            | ObservationKind::OutcomeUnknown { .. } => {
+                PlacementCommand::RecordOutcomeUnknown { directive_id }
+            }
             ObservationKind::DirectiveRefused { reason } => PlacementCommand::RecordRefused {
                 directive_id,
                 reason: refusal(*reason),
             },
-            ObservationKind::OutcomeUnknown { .. } => {
-                PlacementCommand::RecordOutcomeUnknown { directive_id }
-            }
             _ => {
                 recorded.not_routed = Some(kind_name(&observation.kind));
                 return Ok(());
@@ -456,6 +471,7 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Inbox<'s, J, C, R, N> {
         observation: &Observation,
         vms: &[VmObservation],
         image_store: Option<&ImageStoreListing>,
+        still_open: &[OpenEffect],
         recorded: &mut Recorded,
     ) -> Result<(), NotRecorded> {
         let mut spoiled = Spoiled::default();
@@ -480,6 +496,7 @@ impl<'s, J: Journal, C: Clock, R: Rng, N: StoreNotifier> Inbox<'s, J, C, R, N> {
                 Listed {
                     vms,
                     image_store,
+                    open: still_open,
                     after_send,
                 },
             ) else {
@@ -940,7 +957,7 @@ const fn diagnostics_loss(reason: mayfly_protocol::DiagnosticsLoss) -> Diagnosti
 /// `insufficient_resources` (the reconciler holds the host until a newer report, CP-03);
 /// and `protected_target` is a target that is not ours to touch, a proof mismatch. `target_absent`
 /// (ADR 0066), `deadline_expired` (a stage that never started) and `launch_config_absent` (CP-23)
-/// are the attempt's own reasons. What follows from each reason
+/// are the attempt's own reasons. `busy` answers an image's directive only. What follows from each reason
 /// for an attempt is the table `tests/fixtures/refusals.txt` (CP-18); an image placement reads a
 /// refusal by a rule of its own, which the table leaves out (CP-26). Pinned by
 /// `tests/store/refusals.rs::should_do_what_the_table_says_when_each_reason_is_walked_through_the_code`.
@@ -957,7 +974,9 @@ pub const fn refusal(reason: mayfly_protocol::RefusalReason) -> RefusalReason {
         mayfly_protocol::RefusalReason::SafeMode => RefusalReason::SafeMode,
         mayfly_protocol::RefusalReason::DeadlineExpired => RefusalReason::DeadlineExpired,
         mayfly_protocol::RefusalReason::LaunchConfigAbsent => RefusalReason::LaunchConfigAbsent,
-        mayfly_protocol::RefusalReason::EffectFailed => RefusalReason::EffectFailed,
+        mayfly_protocol::RefusalReason::EffectFailed | mayfly_protocol::RefusalReason::Busy => {
+            RefusalReason::EffectFailed
+        }
     }
 }
 
@@ -1003,11 +1022,13 @@ const fn resolvable(outcome: PendingOutcome) -> bool {
 }
 
 /// What one complete inventory shows: its VMs, the image store's listing beside it when there
-/// is one, and whether it was taken in a later run epoch than the directive's send.
+/// is one, what was still open when it began, and whether it was taken in a later run epoch than
+/// the directive's send.
 #[derive(Clone, Copy)]
 struct Listed<'a> {
     vms: &'a [VmObservation],
     image_store: Option<&'a ImageStoreListing>,
+    open: &'a [OpenEffect],
     after_send: bool,
 }
 
@@ -1024,8 +1045,20 @@ fn resolution(
     let Listed {
         vms,
         image_store,
+        open,
         after_send,
     } = listed;
+    // what is still under way shows as not done
+    let on = match directive {
+        PlacementDirective::PullImage => OpenTarget::Image(digest.clone()),
+        PlacementDirective::MaterialiseImage { runner_version }
+        | PlacementDirective::EvictImage { runner_version } => {
+            OpenTarget::Base(BaseName::new(&base_name(digest, runner_version)).ok()?)
+        }
+    };
+    if open.iter().any(|effect| effect.on == on) {
+        return None;
+    }
     let named = |version| {
         let name = base_name(digest, version);
         vms.iter().any(|vm| vm.name == name)

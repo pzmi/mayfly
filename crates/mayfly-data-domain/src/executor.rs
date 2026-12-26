@@ -250,6 +250,9 @@ pub enum Stimulus {
     /// A launch for which no JIT config is held (CP-23): nothing was delivered, and the refusal
     /// is `launch_config_absent`.
     ConfigAbsent,
+    /// Something else holds the image or the name the directive is for (`VmError::Busy`, CP-26):
+    /// nothing happened, and the refusal is `busy`.
+    Busy,
     /// The hypervisor refused to run another macOS guest (`VmError::HypervisorLimit`): nothing
     /// happened, and it is the host that turned the start down, not the image that failed, so
     /// the refusal is `insufficient_resources{macos_guests}`. Only [`DataPlane::hypervisor_refused`]
@@ -301,6 +304,7 @@ pub fn step(phase: &Phase, stimulus: Stimulus) -> Result<Phase, Misfit> {
             | Stimulus::Failed
             | Stimulus::IdentityRefused
             | Stimulus::ConfigAbsent
+            | Stimulus::Busy
             | Stimulus::HypervisorRefused
             | Stimulus::Unseen
             | Stimulus::Ambiguous(_)
@@ -320,6 +324,7 @@ pub fn step(phase: &Phase, stimulus: Stimulus) -> Result<Phase, Misfit> {
             | Stimulus::Failed
             | Stimulus::IdentityRefused
             | Stimulus::ConfigAbsent
+            | Stimulus::Busy
             | Stimulus::HypervisorRefused
             | Stimulus::Unseen
             | Stimulus::Ambiguous(_) => Err(Misfit::NotRunning),
@@ -329,6 +334,7 @@ pub fn step(phase: &Phase, stimulus: Stimulus) -> Result<Phase, Misfit> {
             Stimulus::Failed => Ok(Phase::Refused(RefusalReason::EffectFailed)),
             Stimulus::IdentityRefused => Ok(Phase::Refused(RefusalReason::ProofMismatch)),
             Stimulus::ConfigAbsent => Ok(Phase::Refused(RefusalReason::LaunchConfigAbsent)),
+            Stimulus::Busy => Ok(Phase::Refused(RefusalReason::Busy)),
             Stimulus::HypervisorRefused => {
                 Ok(Phase::Refused(RefusalReason::InsufficientResources {
                     dimension: ResourceDimension::MacosGuests,
@@ -713,6 +719,7 @@ impl DataPlane {
             | Stimulus::Failed
             | Stimulus::IdentityRefused
             | Stimulus::ConfigAbsent
+            | Stimulus::Busy
             | Stimulus::HypervisorRefused
             | Stimulus::Unseen
             | Stimulus::Ambiguous(_)

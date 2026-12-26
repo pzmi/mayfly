@@ -1,0 +1,48 @@
+{
+  "protocol_version": {
+    "major": 1,
+    "minor": 9
+  },
+  "message": {
+    "observation": {
+      "observation_id": "000000000000000000000000000000ba",
+      "epoch": 7,
+      "answers": {
+        "directive_id": "000000000000000000000000000000d1",
+        "attempt": null
+      },
+      "observed_at_dp": 1700000001000,
+      "kind": {
+        "inventory": {
+          "vms": [],
+          "open": [
+            {
+              "on": {
+                "image": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+              },
+              "by": "queue"
+            },
+            {
+              "on": {
+                "base": "mfb-0123456789ab-r2-330-0"
+              },
+              "by": {
+                "process": {
+                  "pid": 4242
+                }
+              }
+            },
+            {
+              "on": {
+                "base": "mfb-0123456789ab-r2-330-0"
+              },
+              "by": {
+                "process": {}
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

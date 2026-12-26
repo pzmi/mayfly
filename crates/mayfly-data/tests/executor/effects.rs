@@ -9,8 +9,8 @@ use mayfly_data::{
 use mayfly_domain::{ImageDigest, Millis, ProviderInstanceId, SecretHandleId};
 use mayfly_protocol::{
     BaseName, DiagnosticsLoss, DirectiveKind, GuestFacts, GuestOs, GuestRejection,
-    ImageStoreListing, ListedBase, Nonce, ObservationKind, RefusalReason, ResourceDimension,
-    SecretHandle,
+    ImageStoreListing, ListedBase, Nonce, ObservationKind, OpenBy, OpenEffect, OpenTarget,
+    RefusalReason, ResourceDimension, SecretHandle,
 };
 use mayfly_testkit_data::{FakeImageStore, GuestScript, Op};
 
@@ -587,6 +587,41 @@ fn should_send_the_image_listing_beside_the_inventory_when_a_pass_is_clean() {
                     disk_bytes: Some(20 * GIB),
                 }],
             })
+        );
+    });
+}
+
+#[test]
+fn should_name_a_pull_that_waits_for_the_listing_when_the_listing_is_sent() {
+    run(async {
+        // given: a listing under way
+        let fakes = Fakes::new(probe(4));
+        let mut exec = fakes.open(2).await;
+        let held = fakes.provider.hold_next(Op::Inventory);
+
+        // when: a pull arrives, which starts only after it (the report proves that it was taken in)
+        let (_, seen) = session(&mut exec, |feed, mut tap| async move {
+            feed.send(directive(1, DirectiveKind::ReportInventory))
+                .await;
+            held.started().await;
+            feed.send(directive(2, DirectiveKind::PullImage { digest: digest() }))
+                .await;
+            feed.send(directive(3, DirectiveKind::ReportCapacity)).await;
+            tap.wait_for(answers(3)).await;
+            held.release();
+            tap.wait_for(answers(1)).await;
+            tap
+        })
+        .await;
+
+        // then: the image it does not show is not read as one that was not pulled
+        assert!(
+            matches!(
+                answers_to(&seen, 1).as_slice(),
+                [ObservationKind::Inventory { open, .. }]
+                    if *open == [OpenEffect { on: OpenTarget::Image(digest()), by: OpenBy::Queue }]
+            ),
+            "{seen:?}"
         );
     });
 }

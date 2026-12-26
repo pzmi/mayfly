@@ -18,6 +18,7 @@ received x identity_refused -> misfit not_running
 received x config_absent -> misfit not_running
 received x hypervisor_refused -> misfit not_running
 received x unseen -> misfit not_running
+received x busy -> misfit not_running
 received x ambiguous_deadline -> misfit not_running
 received x ambiguous_process_lost -> misfit not_running
 received x ambiguous_host_slept -> misfit not_running
@@ -42,6 +43,7 @@ reobserving x identity_refused -> misfit not_running
 reobserving x config_absent -> misfit not_running
 reobserving x hypervisor_refused -> misfit not_running
 reobserving x unseen -> misfit not_running
+reobserving x busy -> misfit not_running
 reobserving x ambiguous_deadline -> misfit not_running
 reobserving x ambiguous_process_lost -> misfit not_running
 reobserving x ambiguous_host_slept -> misfit not_running
@@ -66,6 +68,7 @@ executing x identity_refused -> refused proof_mismatch
 executing x config_absent -> refused launch_config_absent
 executing x hypervisor_refused -> refused insufficient_resources(macos_guests)
 executing x unseen -> not begun
+executing x busy -> refused busy
 executing x ambiguous_deadline -> unknown deadline
 executing x ambiguous_process_lost -> unknown process_lost
 executing x ambiguous_host_slept -> unknown host_slept
@@ -90,6 +93,7 @@ done x identity_refused -> misfit settled
 done x config_absent -> misfit settled
 done x hypervisor_refused -> misfit settled
 done x unseen -> misfit settled
+done x busy -> misfit settled
 done x ambiguous_deadline -> misfit settled
 done x ambiguous_process_lost -> misfit settled
 done x ambiguous_host_slept -> misfit settled
@@ -114,6 +118,7 @@ refused x identity_refused -> misfit settled
 refused x config_absent -> misfit settled
 refused x hypervisor_refused -> misfit settled
 refused x unseen -> misfit settled
+refused x busy -> misfit settled
 refused x ambiguous_deadline -> misfit settled
 refused x ambiguous_process_lost -> misfit settled
 refused x ambiguous_host_slept -> misfit settled
@@ -138,6 +143,7 @@ unknown x identity_refused -> misfit settled
 unknown x config_absent -> misfit settled
 unknown x hypervisor_refused -> misfit settled
 unknown x unseen -> misfit settled
+unknown x busy -> misfit settled
 unknown x ambiguous_deadline -> misfit settled
 unknown x ambiguous_process_lost -> misfit settled
 unknown x ambiguous_host_slept -> misfit settled
@@ -162,6 +168,7 @@ not_begun x identity_refused -> misfit settled
 not_begun x config_absent -> misfit settled
 not_begun x hypervisor_refused -> misfit settled
 not_begun x unseen -> misfit settled
+not_begun x busy -> misfit settled
 not_begun x ambiguous_deadline -> misfit settled
 not_begun x ambiguous_process_lost -> misfit settled
 not_begun x ambiguous_host_slept -> misfit settled

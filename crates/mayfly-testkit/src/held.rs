@@ -325,6 +325,7 @@ impl HeldAttempts {
                     vms: vms.collect(),
                     image_store: None,
                     left: Vec::new(),
+                    open: Vec::new(),
                 }
             } else {
                 ObservationKind::InventoryIncomplete {

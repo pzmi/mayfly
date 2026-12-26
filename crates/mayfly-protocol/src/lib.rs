@@ -34,11 +34,11 @@ pub use link::{
 pub use observation::{
     Capacity, CapacityConstraint, CapacityReport, DiagnosticsLoss, DirectiveOutcome, DirectiveRef,
     GuestFacts, GuestOs, GuestRejection, HostFacts, ImageStoreListing, InventoryGap, LeftVm,
-    ListedBase, Observation, ObservationKind, RefusalReason, ResourceDimension, UnknownCapacity,
-    UnknownCause, UnknownReason, VmObservation,
+    ListedBase, Observation, ObservationKind, OpenBy, OpenEffect, OpenTarget, RefusalReason,
+    ResourceDimension, UnknownCapacity, UnknownCause, UnknownReason, VmObservation,
 };
 pub use version::{
     CURRENT, GUEST_IDENTITY, IMAGE_LISTING, LAUNCH_CONFIG, LAUNCH_CONFIG_ABSENT, LEFT_BEHIND,
-    MEASURED_BASE_DISK, NOT_BEGUN, ProtocolVersion, SUPPORTED, UNKNOWN_FACTS, VersionRefusal,
-    admit_frame, handshake_version, negotiate,
+    MEASURED_BASE_DISK, NOT_BEGUN, OPEN_EFFECTS, ProtocolVersion, SUPPORTED, UNKNOWN_FACTS,
+    VersionRefusal, admit_frame, handshake_version, negotiate,
 };

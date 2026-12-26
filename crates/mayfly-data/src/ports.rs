@@ -74,6 +74,9 @@ pub enum VmError {
     /// sent: the report says it. Pinned by
     /// `tests/executor/main.rs::should_try_a_macos_start_again_when_the_hypervisors_refusal_lapsed`.
     HypervisorLimit,
+    /// Nothing happened: something else holds the image or the base's name (an image store only,
+    /// CP-26). Definite, and nothing is wrong with the image: refused `busy`.
+    Busy,
 }
 
 /// The VM provider (plan §8.1; Tart in DP-04).

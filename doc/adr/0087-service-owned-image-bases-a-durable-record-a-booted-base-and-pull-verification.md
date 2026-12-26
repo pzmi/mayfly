@@ -10,7 +10,8 @@ the way to `TART_HOME` is followed when trusted; see the amendment below. Amendm
 2026-12-24 (planner, IMG-01): the launcher is installed into the base. Amendment proposed
 2026-12-24 (planner, OPS-01C): a Ready base whose VM is gone is built again. Amendment proposed
 2026-12-25 (planner, IMG-01): the registry's client uses no proxy, and `image init` follows one redirect. Amendment proposed
-2026-12-25 (orchestrator, OPS-01C): the registry is one record per Tart home.
+2026-12-25 (orchestrator, OPS-01C): the registry is one record per Tart home. Amendment proposed
+2026-12-25 (orchestrator, CP-26): a listing names what is still open.
 
 ## Context
 
@@ -317,6 +318,24 @@ holds in a run that has completed recovery: after a restart with a home unread n
 until it reads or is given up. A limit: if a VM is deleted while another of the service's folders
 cannot be read, a hand-made copy of it there is deleted too once that folder reads again, by the
 retried delete or at the next start.
+
+## Amended 2026-12-25 (orchestrator, CP-26): a listing names what is still open (proposed)
+
+The orchestrator's choice, not the owner's. From protocol 1.9 an image directive that finds its image or
+base held by something else answers `busy`: nothing was done. A complete inventory names what is still open:
+the image and base directives in the queue, and the `tart` processes that outlived their run, once those can
+be seen. What it shows of an open image or base settles no outcome.
+
+A name whose shim folder a former Tart folder's VM still holds (step `shim_held` above) is `busy` too, no
+longer an unknown outcome, but it is never open and never makes an inventory incomplete: that VM may live
+for days, and nothing is at work on the base.
+
+A session below 1.9 has no word for either. `busy` is written there as an unknown outcome and an inventory
+with something open as an incomplete one, since read without `open` it would settle as "not applied" or
+"evicted" what is still being done. The price: an incomplete inventory covers the whole host, so one process
+that never ends holds up everything a listing settles there, not only its base. That is accepted, as both
+planes are one binary today and the split into roles is experimental. Naming that process in `status` is
+planned with CP-26's last commit.
 
 ## Upstream Tart proposals (listed, not filed)
 

@@ -16,6 +16,7 @@ It covers an attempt's directives. Image placements read a refusal by a rule of 
 | safe_mode | safe_mode |
 | deadline_expired | deadline_expired |
 | launch_config_absent | launch_config_absent |
+| busy | effect_failed |
 | effect_failed | effect_failed |
 
 No protocol's reason is read as stale_epoch: a directive of an older session is answered with an
@@ -23,7 +24,8 @@ unknown outcome, not with a refusal. The data plane itself answers effect_failed
 failure of the provider or the guest. The hypervisor's refusal of another macOS guest is the host's:
 insufficient_resources. deadline_expired is a directive whose time ran out before it started, and
 launch_config_absent a launch whose one-time config the data plane does not hold; it says so from
-protocol 1.7, and effect_failed before (CP-23).
+protocol 1.7, and effect_failed before (CP-23). busy answers the directive of an image or a base,
+never an attempt's.
 
 2. What the attempt, the breaker and the reconciler make of it, when every try is refused for the
 same reason. The first columns name the refused directive.

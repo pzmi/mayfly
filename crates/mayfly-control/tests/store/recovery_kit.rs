@@ -593,6 +593,7 @@ pub fn inventory(id: u128, epoch: Epoch, vms: Vec<VmObservation>) -> Observation
             vms,
             image_store: None,
             left: Vec::new(),
+            open: Vec::new(),
         },
     }
 }

@@ -26,7 +26,7 @@ use mayfly_adapter_tart::{
     BaseRecords, ConfigError, FetchError, GuestLauncher, Home, Homes, ImageConfig, ImageDeadlines,
     ManifestSource, RunnerPlatform, TartConfig, TartImageStore, TartProvider,
 };
-use mayfly_data::{Ambiguity, BaseName, GuestOs, ImageStore, VmError, VmProvider};
+use mayfly_data::{BaseName, GuestOs, ImageStore, VmError, VmProvider};
 use mayfly_domain::{ImageDigest, OwnedVmName};
 use mayfly_testkit_data::image_contract::{ImageCase, ImageWorld, check_case};
 use mayfly_testkit_data::images::{REPOSITORY, RUNNER, RUNNER_SHA256};
@@ -1115,7 +1115,7 @@ fn should_make_nothing_yet_when_another_folders_vm_holds_the_bases_shim() {
     let made = make();
 
     // then
-    assert_eq!(held, Err(VmError::Ambiguous(Ambiguity::ProcessLost)));
+    assert_eq!(held, Err(VmError::Busy));
     assert_eq!(left, (None, None), "nothing was made");
     assert_eq!(made, Ok(()));
 }

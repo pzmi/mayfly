@@ -28,7 +28,7 @@ impl ProtocolVersion {
 }
 
 /// The version this build writes when the session allows it.
-pub const CURRENT: ProtocolVersion = ProtocolVersion::new(1, 8);
+pub const CURRENT: ProtocolVersion = ProtocolVersion::new(1, 9);
 
 /// The minor that added what the data plane cannot determine (ADR 0052: the refusal
 /// `capacity_unknown`, a capacity report's `unknown` dimensions, a listed VM's facts) and
@@ -98,6 +98,13 @@ pub const NOT_BEGUN: ProtocolVersion = ProtocolVersion::new(1, 8);
 /// written incomplete ([`crate::ObservationKind::written_in`]): an older control plane must
 /// never read those VMs as absent.
 pub const LEFT_BEHIND: ProtocolVersion = NOT_BEGUN;
+
+/// The minor that added the refusal `busy` and the effects still open beside a complete inventory
+/// (`ObservationKind::Inventory::open`, CP-26). A session below it is told an unknown outcome for
+/// `busy`, and an inventory with open effects is written incomplete
+/// ([`crate::ObservationKind::written_in`]): an older control plane would read what they work on
+/// as not done.
+pub const OPEN_EFFECTS: ProtocolVersion = ProtocolVersion::new(1, 9);
 
 /// What this build speaks: the highest minor of each major, one entry per major.
 pub const SUPPORTED: &[ProtocolVersion] = &[CURRENT];

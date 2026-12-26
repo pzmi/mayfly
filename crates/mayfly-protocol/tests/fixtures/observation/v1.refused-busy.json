@@ -1,0 +1,22 @@
+{
+  "protocol_version": {
+    "major": 1,
+    "minor": 9
+  },
+  "message": {
+    "observation": {
+      "observation_id": "000000000000000000000000000000b9",
+      "epoch": 7,
+      "answers": {
+        "directive_id": "000000000000000000000000000000d1",
+        "attempt": null
+      },
+      "observed_at_dp": 1700000001000,
+      "kind": {
+        "directive_refused": {
+          "reason": "busy"
+        }
+      }
+    }
+  }
+}

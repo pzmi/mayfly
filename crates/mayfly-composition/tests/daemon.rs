@@ -3855,6 +3855,7 @@ mod roles {
                     bases: bases.clone(),
                 }),
                 left: Vec::new(),
+                open: Vec::new(),
             }),
             DirectiveKind::PullImage { digest } => Some(ObservationKind::ImagePulled {
                 digest: digest.clone(),

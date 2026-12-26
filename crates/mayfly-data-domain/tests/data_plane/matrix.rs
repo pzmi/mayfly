@@ -73,6 +73,7 @@ fn should_define_every_pair_when_each_session_state_meets_each_stimulus() {
         ("welcome_e6_v1.7", LinkStimulus::Welcome(welcome(6, 1, 7))),
         ("welcome_e6_v1.8", LinkStimulus::Welcome(welcome(6, 1, 8))),
         ("welcome_e6_v1.9", LinkStimulus::Welcome(welcome(6, 1, 9))),
+        ("welcome_e6_v1.10", LinkStimulus::Welcome(welcome(6, 1, 10))),
         ("welcome_e6_v2.0", LinkStimulus::Welcome(welcome(6, 2, 0))),
         ("floor_raised_e5", LinkStimulus::FloorRaised(Epoch::new(5))),
         ("floor_raised_e6", LinkStimulus::FloorRaised(Epoch::new(6))),
@@ -168,6 +169,7 @@ fn should_define_every_pair_when_each_directive_phase_meets_each_stimulus() {
         ("config_absent", Stimulus::ConfigAbsent),
         ("hypervisor_refused", Stimulus::HypervisorRefused),
         ("unseen", Stimulus::Unseen),
+        ("busy", Stimulus::Busy),
         (
             "ambiguous_deadline",
             Stimulus::Ambiguous(UnknownReason::Deadline),
@@ -239,6 +241,7 @@ fn should_fence_every_frame_when_it_meets_each_session_state_and_table_entry() {
                 vms: Vec::new(),
                 image_store: None,
                 left: Vec::new(),
+                open: Vec::new(),
             })),
         ),
         ("refused", Some(Phase::Refused(RefusalReason::SafeMode))),

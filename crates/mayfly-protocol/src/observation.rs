@@ -111,6 +111,11 @@ pub enum ObservationKind {
         /// plane reads none of them as absent. From protocol 1.8 ([`crate::LEFT_BEHIND`]).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         left: Vec<LeftVm>,
+        /// What was still to be done to images and bases when the listing began: directives in the
+        /// queue, and processes of an earlier run that still work. What it shows of those images
+        /// and bases settles nothing. From protocol 1.9 ([`crate::OPEN_EFFECTS`]).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        open: Vec<OpenEffect>,
     },
     /// The inventory could not be read completely; never read as the absence of a VM (I25).
     InventoryIncomplete {
@@ -260,12 +265,22 @@ impl ObservationKind {
     /// Below [`crate::LEFT_BEHIND`] (1.8) an `Inventory` with VMs left behind is written
     /// incomplete (pinned by
     /// `should_write_an_incomplete_inventory_when_the_session_cannot_be_told_of_vms_left`).
+    /// Below [`crate::OPEN_EFFECTS`] (1.9) a `busy` refusal is written as an unknown outcome,
+    /// `process_lost`: a refusal of another reason would fail an image's placement for good. An
+    /// `Inventory` with open effects is written incomplete (pinned by
+    /// `should_write_an_unknown_outcome_when_the_session_does_not_know_busy` and
+    /// `should_write_an_incomplete_inventory_when_the_session_cannot_be_told_of_open_effects`).
     #[must_use]
     pub fn written_in(self, version: ProtocolVersion) -> Self {
-        let this = if version < crate::NOT_BEGUN {
-            self.without_not_begun()
+        let this = if version < crate::OPEN_EFFECTS {
+            self.without_open()
         } else {
             self
+        };
+        let this = if version < crate::NOT_BEGUN {
+            this.without_not_begun()
+        } else {
+            this
         };
         let this = if version < crate::LEFT_BEHIND {
             this.without_left()
@@ -319,9 +334,11 @@ impl ObservationKind {
                 vms,
                 image_store,
                 left,
+                open,
             } if before_facts => Self::Inventory {
                 image_store,
                 left,
+                open,
                 vms: vms
                     .into_iter()
                     .map(|vm| VmObservation {
@@ -423,6 +440,44 @@ impl ObservationKind {
         }
     }
 
+    /// A `busy` refusal and an inventory with open effects, as a version that knows neither reads them.
+    fn without_open(self) -> Self {
+        match self {
+            Self::Inventory { ref open, .. } if !open.is_empty() => Self::InventoryIncomplete {
+                reason: InventoryGap::ListFailed,
+            },
+            Self::DirectiveRefused {
+                reason: RefusalReason::Busy,
+            } => Self::OutcomeUnknown {
+                reason: UnknownReason::ProcessLost,
+                // the process that holds it may be this directive's own, from an earlier run
+                not_begun: false,
+            },
+            other @ (Self::VmCloned { .. }
+            | Self::Inventory { .. }
+            | Self::VmBooted
+            | Self::GuestVerified { .. }
+            | Self::GuestRejected { .. }
+            | Self::RunnerLaunched
+            | Self::RunnerLaunchUnknown
+            | Self::RunnerExited { .. }
+            | Self::DiagnosticsExported { .. }
+            | Self::DiagnosticsLost { .. }
+            | Self::VmStopped
+            | Self::VmDeleted
+            | Self::VmObservedStopped { .. }
+            | Self::InventoryIncomplete { .. }
+            | Self::HostFacts(..)
+            | Self::HypervisorLimitHit
+            | Self::ImagePulled { .. }
+            | Self::ImageMaterialised { .. }
+            | Self::ImageEvicted { .. }
+            | Self::DirectiveRefused { .. }
+            | Self::OutcomeUnknown { .. }
+            | Self::CapacityReported(..)) => other,
+        }
+    }
+
     /// An inventory with VMs left behind, as a version that cannot be told of them reads it.
     fn without_left(self) -> Self {
         match self {
@@ -457,10 +512,13 @@ impl ObservationKind {
     /// The kind as protocol 1.4 carries it: an `Inventory` without its image-store listing.
     fn without_image_listing(self) -> Self {
         match self {
-            Self::Inventory { vms, left, .. } => Self::Inventory {
+            Self::Inventory {
+                vms, left, open, ..
+            } => Self::Inventory {
                 vms,
                 image_store: None,
                 left,
+                open,
             },
             other @ (Self::VmCloned { .. }
             | Self::VmBooted
@@ -599,6 +657,11 @@ pub enum RefusalReason {
     /// emptied the store, or the one held is for another VM. Nothing was delivered. Written from
     /// protocol 1.7 ([`crate::LAUNCH_CONFIG_ABSENT`]), `effect_failed` before.
     LaunchConfigAbsent,
+    /// Something that is not this directive holds the name or the image it is for: a process of an
+    /// earlier run that still works on it, or a VM of a former Tart folder that holds the name's shim.
+    /// Nothing was done. For an image or a base only. Written from protocol 1.9
+    /// ([`crate::OPEN_EFFECTS`]), an unknown outcome before.
+    Busy,
     /// The effect failed definitely (the provider refused the clone, the guest was not ready).
     EffectFailed,
 }
@@ -650,6 +713,39 @@ pub struct LeftVm {
     pub home: String,
     /// Whether that folder showed it in this pass.
     pub seen: bool,
+}
+
+/// What is still to be done to an image or to a base.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenEffect {
+    /// What it is done to.
+    pub on: OpenTarget,
+    /// Who does it.
+    pub by: OpenBy,
+}
+
+/// What an effect that is still open is done to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenTarget {
+    /// The image that is pulled.
+    Image(ImageDigest),
+    /// The base that is made or evicted.
+    Base(BaseName),
+}
+
+/// Who does what is still open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenBy {
+    /// A directive of this run that waits in the data plane's queue.
+    Queue,
+    /// A process that outlived the run which started it.
+    Process {
+        /// Its id, when the process wrote it down.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<u32>,
+    },
 }
 
 /// One VM the provider lists.
@@ -972,6 +1068,7 @@ mod tests {
                 }],
             }),
             left: Vec::new(),
+            open: Vec::new(),
         };
 
         // when
@@ -985,6 +1082,7 @@ mod tests {
                 vms: vec![vm],
                 image_store: None,
                 left: Vec::new(),
+                open: Vec::new(),
             }
         );
         let text = serde_json::to_string(&older).expect("encodes");
@@ -1004,6 +1102,7 @@ mod tests {
             vms: Vec::new(),
             image_store: None,
             left,
+            open: Vec::new(),
         };
 
         // when
@@ -1020,6 +1119,59 @@ mod tests {
         );
         assert_eq!(older_without, listed(Vec::new()));
         assert_eq!(current, listed(vec![left]));
+    }
+
+    #[test]
+    fn should_write_an_unknown_outcome_when_the_session_does_not_know_busy() {
+        // given
+        let busy = ObservationKind::DirectiveRefused {
+            reason: RefusalReason::Busy,
+        };
+
+        // when
+        let older = busy.clone().written_in(crate::LEFT_BEHIND);
+        let oldest = busy.clone().written_in(ProtocolVersion::new(1, 0));
+        let current = busy.clone().written_in(crate::OPEN_EFFECTS);
+
+        // then
+        let unknown = ObservationKind::OutcomeUnknown {
+            reason: UnknownReason::ProcessLost,
+            not_begun: false,
+        };
+        assert_eq!((older, oldest), (unknown.clone(), unknown));
+        assert_eq!(current, busy);
+    }
+
+    #[test]
+    fn should_write_an_incomplete_inventory_when_the_session_cannot_be_told_of_open_effects() {
+        use mayfly_domain::Sample as _;
+
+        // given
+        let listed = |open: Vec<OpenEffect>| ObservationKind::Inventory {
+            vms: Vec::new(),
+            image_store: None,
+            left: Vec::new(),
+            open,
+        };
+        let pull = OpenEffect {
+            on: OpenTarget::Image(ImageDigest::sample()),
+            by: OpenBy::Process { pid: Some(4242) },
+        };
+
+        // when
+        let older = listed(vec![pull.clone()]).written_in(crate::LEFT_BEHIND);
+        let older_without = listed(Vec::new()).written_in(crate::LEFT_BEHIND);
+        let current = listed(vec![pull.clone()]).written_in(crate::OPEN_EFFECTS);
+
+        // then: never a listing that shows as not done what is still under way
+        assert_eq!(
+            older,
+            ObservationKind::InventoryIncomplete {
+                reason: InventoryGap::ListFailed,
+            }
+        );
+        assert_eq!(older_without, listed(Vec::new()));
+        assert_eq!(current, listed(vec![pull]));
     }
 
     fn report_with_unknown_memory() -> CapacityReport {
@@ -1066,6 +1218,7 @@ mod tests {
                 vms: vec![described.clone()],
                 image_store: None,
                 left: Vec::new(),
+                open: Vec::new(),
             },
             ObservationKind::VmDeleted,
         ];
@@ -1101,6 +1254,7 @@ mod tests {
                     }],
                     image_store: None,
                     left: Vec::new(),
+                    open: Vec::new(),
                 },
                 ObservationKind::VmDeleted,
             ]

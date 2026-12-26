@@ -890,14 +890,10 @@ impl<M: ManifestSource> TartImageStore<M> {
             return Err(VmError::Definite.into());
         }
         // A VM of this name run from a former Tart folder holds the one shim directory the name
-        // has: nothing could be booted under it. Nothing has begun, but no answer says so
-        // without failing the placement for good (CP-26). Unknown therefore: the next listing,
-        // which names no former folder's base, reads it as not applied and it is issued again.
+        // has: nothing could be booted under it, and nothing has begun.
         // Pinned by `tests/tart/images.rs::should_make_nothing_yet_when_another_folders_vm_holds_the_bases_shim`.
         if self.booter.shim(name).shim == Shim::Alive {
-            return Err(Failed::at("shim_held")(VmError::Ambiguous(
-                Ambiguity::ProcessLost,
-            )));
+            return Err(Failed::at("shim_held")(VmError::Busy));
         }
         let listed = self.may_prune().await.then_some(names);
         // The image's guest selects the runner package: nothing is created without its pin.

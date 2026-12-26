@@ -31,6 +31,7 @@ impl Inventory {
                 vms: vms.clone(),
                 image_store: None,
                 left: Vec::new(),
+                open: Vec::new(),
             },
             Self::Incomplete { reason } => ObservationKind::InventoryIncomplete { reason: *reason },
         }

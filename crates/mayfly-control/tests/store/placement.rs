@@ -40,7 +40,7 @@ use mayfly_domain::{
 };
 use mayfly_protocol::{
     BaseName, Directive, DirectiveKind, DirectiveRef, ImageStoreListing, LinkError, ListedBase,
-    Mode, Observation, ObservationKind, VmObservation,
+    Mode, Observation, ObservationKind, OpenBy, OpenEffect, OpenTarget, VmObservation,
 };
 use mayfly_testkit::block_on;
 use mayfly_testkit::clock::{FakeClock, SeededRng};
@@ -440,6 +440,7 @@ fn should_resolve_an_unknown_materialisation_only_when_its_base_is_absent() {
                 .collect(),
             image_store: None,
             left: Vec::new(),
+            open: Vec::new(),
         },
     };
 
@@ -512,6 +513,7 @@ fn inventory(n: u128, names: &[&str], image_store: Option<ImageStoreListing>) ->
                 .collect(),
             image_store,
             left: Vec::new(),
+            open: Vec::new(),
         },
     }
 }
@@ -945,6 +947,102 @@ fn should_resolve_nothing_when_the_listed_base_is_not_ready() {
     );
     assert!(link.take().is_empty());
     assert_eq!(reservations(&store, &journal), 0);
+}
+
+#[test]
+fn should_leave_the_outcome_unknown_when_the_host_answers_busy() {
+    // given: a base's materialisation, sent
+    let journal = MemoryJournal::new();
+    let clock = FakeClock::at(T0);
+    let store = store(&journal, &clock);
+    let _world = world(&store);
+    let index = PlacementIndex::default();
+    let config = PlacementConfig::new(EPOCH);
+    let manager = PlacementManager::new(
+        &store,
+        &journal,
+        config,
+        mayfly_control::delivery::Kicks::new(8),
+        index.clone(),
+    );
+    let link = Link::default();
+    let relay: Relay<'_> = PlacementRelay::new(
+        &store,
+        link.clone(),
+        FakeClock::at(Millis::new(0)),
+        sessions(),
+        PlacementRelayConfig::default(),
+        &DeliveryConfig::default(),
+        index.clone(),
+    );
+    let worker = worker(&journal);
+    let inbox = Inbox::new(&store, HostId::sample(), EPOCH).with_placements(index);
+    let sent = || {
+        let _ = block_on(manager.run_pass());
+        block_on(worker.catch_up(&relay)).unwrap_or_else(|e| panic!("{e:?}"));
+        link.take()
+            .first()
+            .map_or(DirectiveId::from_u128(0), |d| d.directive_id)
+    };
+    let _ = block_on(manager.run_pass());
+    let pulled = answer(
+        1,
+        sent(),
+        ObservationKind::ImagePulled {
+            digest: ImageDigest::sample(),
+        },
+    );
+    block_on(inbox.record(&pulled)).unwrap_or_else(|e| panic!("{e}"));
+    let materialise = sent();
+    let state = || {
+        block_on(store.load::<ImagePlacement>(&placement_instance(
+            &HostId::sample(),
+            &ImageDigest::sample(),
+        )))
+        .unwrap_or_else(|e| panic!("{e}"))
+    };
+
+    // when: an earlier run's clone still has the name, and the deadline passes; a listing says so,
+    // and the next one shows it over with nothing made
+    let busy = answer(
+        2,
+        materialise,
+        ObservationKind::DirectiveRefused {
+            reason: mayfly_protocol::RefusalReason::Busy,
+        },
+    );
+    block_on(inbox.record(&busy)).unwrap_or_else(|e| panic!("{e}"));
+    let refused = state();
+    clock.advance(Millis::new(
+        config.timeouts.materialise.get() + config.reply_grace.get() + 1,
+    ));
+    let _ = block_on(manager.run_pass());
+    let unknown = state();
+    let mut listed = inventory(3, &[], Some(store_listing(&[ImageDigest::sample()], &[])));
+    if let ObservationKind::Inventory { open, .. } = &mut listed.kind {
+        open.push(OpenEffect {
+            on: OpenTarget::Base(BaseName::new(BASE).unwrap_or_else(|e| panic!("{e}"))),
+            by: OpenBy::Process { pid: Some(4242) },
+        });
+    }
+    block_on(inbox.record(&listed)).unwrap_or_else(|e| panic!("{e}"));
+    let open = state();
+    let over = inventory(4, &[], Some(store_listing(&[ImageDigest::sample()], &[])));
+    block_on(inbox.record(&over)).unwrap_or_else(|e| panic!("{e}"));
+
+    // then: it has not failed, and only the listing without it settles it
+    assert_eq!(
+        refused.pending.map(|p| p.outcome),
+        Some(PendingOutcome::InFlight)
+    );
+    assert!(matches!(
+        unknown.pending.map(|p| p.outcome),
+        Some(PendingOutcome::Unknown { .. })
+    ));
+    assert_eq!(refused.phase, PlacementPhase::Pulled);
+    assert_eq!(open.pending, unknown.pending);
+    assert_eq!(state().pending, None);
+    assert_eq!(state().phase, PlacementPhase::Pulled);
 }
 
 #[test]
