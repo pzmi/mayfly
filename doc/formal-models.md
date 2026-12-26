@@ -99,6 +99,13 @@ then, a model's task records the one it tried.
 
 ## Models
 
+**Scenarios of their own file.** `quint verify` sends Apalache the whole module, scenarios
+included, and Apalache takes 20 MB at most. `recovery`'s scenarios are therefore in
+`formal/recovery_scenarios.qnt`, which imports the model and which `formal-test` runs (`SCENARIOS`
+in `tools/xtask/src/formal.rs`); the model compiles to about 14 MB without them and 24 MB with.
+`formal-typecheck` compiles every verified model and fails above 18 MB. That needs no Java: whether
+Apalache accepts what it is sent only `formal-verify` shows.
+
 | Model | File | Governs | Invariants (`allInvariants`) | Step relations | Bounded depth | Duration | Task |
 |:--|:--|:--|:--|:--|:--|:--|:--|
 | smoke | `formal/smoke.qnt` | nothing in mayfly: a bounded counter that exercises every stage of the toolchain | `withinLimit` | `step` | 6 steps | about 5 s (Apalache; 4-CPU sandbox, measured at FND-06) | FND-06 |

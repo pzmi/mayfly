@@ -106,6 +106,77 @@ pub const MODELS: &[Model] = &[
     },
 ];
 
+/// The models whose scenarios (`run` definitions) are in a file of their own, each with that
+/// file: `formal-test` runs the file in place of the model. A model is split when what Apalache
+/// is sent for it nears [`MESSAGE_LIMIT`]. Pinned by
+/// `should_register_every_model_file_when_formal_is_read`.
+pub const SCENARIOS: &[(&str, &str)] = &[("recovery.qnt", "recovery_scenarios.qnt")];
+
+/// The file `quint test` runs for the model in `file`.
+fn tested_file(file: &'static str) -> &'static str {
+    SCENARIOS
+        .iter()
+        .find(|(model, _)| *model == file)
+        .map_or(file, |(_, scenarios)| scenarios)
+}
+
+/// The largest message Apalache's server takes from Quint.
+const MESSAGE_LIMIT: u64 = 20_000_000;
+
+/// The size a verified model may compile to: nine tenths of [`MESSAGE_LIMIT`], so that a model
+/// fails here while there is room left to split it.
+const MODEL_LIMIT: u64 = MESSAGE_LIMIT / 10 * 9;
+
+/// Refuses a verified model that compiles to `bytes`. Pinned by
+/// `should_refuse_a_model_when_it_nears_what_apalache_takes`.
+fn check_size(file: &str, bytes: u64) -> Result<(), String> {
+    if bytes <= MODEL_LIMIT {
+        return Ok(());
+    }
+    Err(format!(
+        "formal/{file} compiles to {bytes} bytes; Apalache takes {MESSAGE_LIMIT} at most and \
+         formal-verify would fail. Keep a verified model under {MODEL_LIMIT}: move its scenarios \
+         to a file of their own (SCENARIOS in tools/xtask/src/formal.rs)"
+    ))
+}
+
+/// Compiles each model Apalache verifies, as `formal-verify` will send it, and checks its
+/// size. It needs no Java; whether Apalache takes what it is sent only `formal-verify` shows.
+fn sizes(formal: &Path) -> Vec<String> {
+    let out = crate::repo::root().join("target").join("formal-size");
+    if let Err(err) = std::fs::create_dir_all(&out) {
+        return vec![format!("cannot create {}: {err}", out.display())];
+    }
+    let files: std::collections::BTreeSet<&str> = crate::formal_verify::BOUNDED
+        .iter()
+        .map(|bound| bound.file)
+        .collect();
+    let files: Vec<&str> = files.into_iter().collect();
+    in_parallel(&files, |file| {
+        let compiled = out.join(format!("{file}.json"));
+        let mut command = quint(formal);
+        // to a file: Quint cuts a long output short when its stdout is a pipe
+        command
+            .args(["compile", "--target=json", "--out"])
+            .arg(&compiled)
+            .arg(file);
+        if let Some(main) = crate::formal_verify::verify_main(file) {
+            command.args(["--main", main]);
+        }
+        let output = output_of(command, "quint compile");
+        if !output.is_some_and(|o| o.status.success() || echo(&o)) {
+            return Err(format!("quint compile failed: formal/{file}"));
+        }
+        let bytes = std::fs::metadata(&compiled)
+            .map_err(|e| format!("cannot read {}: {e}", compiled.display()))?
+            .len();
+        check_size(file, bytes)
+    })
+    .into_iter()
+    .filter_map(Result::err)
+    .collect()
+}
+
 /// The backend flags of every `quint run` and `quint test`: the TypeScript evaluator in
 /// `formal/node_modules`, never the Rust one that Quint downloads at first use.
 pub(crate) const BACKEND: [&str; 2] = ["--backend", "typescript"];
@@ -245,13 +316,17 @@ fn qnt_files(dir: &Path) -> Result<Vec<String>, String> {
 /// The problems of `files` (the `.qnt` files on disk) against `models`: an empty `formal/`, a
 /// file no model registers (its tests and invariants would never run), a registered file that
 /// is not there. Pinned by `should_name_unregistered_and_missing_files_when_the_registry_differs`.
-fn registry_problems(files: &[String], models: &[Model]) -> Vec<String> {
+fn registry_problems(
+    files: &[String],
+    models: &[Model],
+    scenarios: &[(&str, &str)],
+) -> Vec<String> {
     let mut problems = Vec::new();
     if files.is_empty() {
         problems.push("no .qnt file in formal/".to_owned());
     }
     for file in files {
-        if !models.iter().any(|m| m.file == file) {
+        if !models.iter().any(|m| m.file == file) && !scenarios.iter().any(|s| s.1 == file) {
             problems.push(format!(
                 "formal/{file} is not in MODELS (tools/xtask/src/formal.rs): register it, so \
                  that formal-test and formal-verify cover it"
@@ -263,6 +338,13 @@ fn registry_problems(files: &[String], models: &[Model]) -> Vec<String> {
             problems.push(format!(
                 "MODELS names formal/{}, which does not exist",
                 model.file
+            ));
+        }
+    }
+    for (_, file) in scenarios {
+        if !files.iter().any(|f| f == file) {
+            problems.push(format!(
+                "SCENARIOS names formal/{file}, which does not exist"
             ));
         }
     }
@@ -278,7 +360,7 @@ fn typecheck() -> i32 {
         Ok(files) => files,
         Err(err) => return fail(&err),
     };
-    let problems = registry_problems(&files, MODELS);
+    let problems = registry_problems(&files, MODELS, SCENARIOS);
     if !problems.is_empty() {
         return fail(&problems.join("\nxtask: "));
     }
@@ -295,10 +377,14 @@ fn typecheck() -> i32 {
             failed.push(file.as_str());
         }
     }
-    if failed.is_empty() {
+    if !failed.is_empty() {
+        return fail(&format!("quint typecheck failed: {}", failed.join(", ")));
+    }
+    let too_large = sizes(&formal);
+    if too_large.is_empty() {
         0
     } else {
-        fail(&format!("quint typecheck failed: {}", failed.join(", ")))
+        fail(&too_large.join("\nxtask: "))
     }
 }
 
@@ -325,13 +411,16 @@ fn test() -> i32 {
         Ok(files) => files,
         Err(err) => return fail(&err),
     };
-    let problems = registry_problems(&files, MODELS);
+    let problems = registry_problems(&files, MODELS, SCENARIOS);
     if !problems.is_empty() {
         return fail(&problems.join("\nxtask: "));
     }
     let outputs = in_parallel(MODELS, |model| {
         let mut command = quint(&formal);
-        command.arg("test").args(BACKEND).arg(model.file);
+        command
+            .arg("test")
+            .args(BACKEND)
+            .arg(tested_file(model.file));
         output_of(command, "quint test")
     });
     let mut failed = Vec::new();
@@ -503,9 +592,10 @@ mod tests {
         }];
 
         // when
-        let unregistered = registry_problems(&["a.qnt".into(), "b.qnt".into()], &models);
-        let missing = registry_problems(&[], &models);
-        let fine = registry_problems(&["a.qnt".into()], &models);
+        let found = |files: &[String]| registry_problems(files, &models, &[]);
+        let unregistered = found(&["a.qnt".into(), "b.qnt".into()]);
+        let missing = found(&[]);
+        let fine = found(&["a.qnt".into()]);
 
         // then
         assert_eq!(unregistered.len(), 1, "{unregistered:?}");
@@ -525,10 +615,24 @@ mod tests {
         let files = qnt_files(&formal_dir()).unwrap();
 
         // when
-        let problems = registry_problems(&files, MODELS);
+        let problems = registry_problems(&files, MODELS, SCENARIOS);
 
         // then
         assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    #[test]
+    fn should_refuse_a_model_when_it_nears_what_apalache_takes() {
+        // given
+        let (fits, too_large) = (MODEL_LIMIT, MODEL_LIMIT + 1);
+
+        // when
+        let found = [fits, too_large].map(|bytes| check_size("a.qnt", bytes));
+
+        // then
+        assert_eq!(found[0], Ok(()));
+        let said = found[1].clone().unwrap_err();
+        assert!(said.contains(&too_large.to_string()), "{said}");
     }
 
     #[test]

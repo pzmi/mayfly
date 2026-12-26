@@ -474,7 +474,7 @@ fn free_port() -> u16 {
 pub const VERIFY_MAIN: &[(&str, &str)] = &[("scheduling.qnt", "scheduling_machine")];
 
 /// The module `quint verify` checks for `file`, if not its main module.
-fn verify_main(file: &str) -> Option<&'static str> {
+pub(crate) fn verify_main(file: &str) -> Option<&'static str> {
     VERIFY_MAIN
         .iter()
         .find(|(listed, _)| *listed == file)
