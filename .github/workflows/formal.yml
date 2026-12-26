@@ -32,10 +32,12 @@ jobs:
   # (doc/formal-models.md): event_store's storeOnlyStep alone took about 78 minutes at depth 4
   # in the sandbox. Pace's 240 minutes rest on no such measurement, as none was made on a quiet
   # machine: rowStep took 142 minutes of CPU time, 159 in all, in the loaded sandbox. The first
-  # weekly run sets the number. Recovery's relations, at depth 11 in the loaded sandbox: step
-  # 11952 s, repairStep 8070 s, restartStep 5074 s. A job adds its setup and its simulation, so
-  # 240 minutes would leave step little room on a runner of unknown speed: 330 there, until a
-  # weekly run measures it. Breaker's step took 7585 s and its exitStep 8389 s (one at a time, in
+  # weekly run sets the number. Recovery's relations, to depth 10 beside three other runs in
+  # the sandbox: step 6943 s, restartStep 4985 s, repairStep 4427 s, so each job has at least
+  # twice its run and the setup (330 for step, 240 for the others); a job on GitHub ends at 360
+  # minutes at the latest, and depth 11 does not fit that, so it is checked by hand before a
+  # release (doc/formal-models.md). Its apart runs, to depth 9: step 5423 s, 330.
+  # Breaker's step took 7585 s and its exitStep 8389 s (one at a time, in
   # the loaded sandbox), so 300 minutes: twice the longer one and its setup.
   # A row with `apart` runs the invariants of the model that are verified apart from the rest
   # (APART in formal_verify.rs), under every relation, to their own depth.

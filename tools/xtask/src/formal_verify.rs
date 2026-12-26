@@ -55,6 +55,8 @@ pub struct Bound {
 /// explores every enabled action at every step, so the cost grows with the number of actions
 /// in the relation and the size of the state: a model's depth is the one that finishes in a few
 /// minutes on a hosted runner, recorded with its duration in `doc/formal-models.md`.
+/// `recovery`'s is 10, so that a weekly job ends; the deeper runs are made by hand before a
+/// release (doc/formal-models.md).
 /// Pinned by `should_bound_every_step_relation_when_models_are_registered`.
 pub const BOUNDED: &[Bound] = &[
     Bound {
@@ -105,17 +107,17 @@ pub const BOUNDED: &[Bound] = &[
     Bound {
         file: "recovery.qnt",
         step: "step",
-        steps: 11,
+        steps: 10,
     },
     Bound {
         file: "recovery.qnt",
         step: "restartStep",
-        steps: 11,
+        steps: 10,
     },
     Bound {
         file: "recovery.qnt",
         step: "repairStep",
-        steps: 11,
+        steps: 10,
     },
     Bound {
         file: "registration.qnt",

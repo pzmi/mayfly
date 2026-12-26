@@ -5897,6 +5897,18 @@ Intake findings (read at 95fc8fb, for the commit named):
   any still run). State it where I10 is: "no longer managed" claims nothing about the VM. In safe
   mode a recovery plan must propose `abandon` too, not `lost` (item 8).
 
+Verified for item 8, on `formal/recovery.qnt` with SHA-256 64065436 and `formal/lifecycle.qnt`
+with 0c271721 (times in `doc/formal-models.md`). Apalache on `recovery`, no violation: every
+invariant but the four forgotten-folder ones to depth 10 in `step`, `restartStep` and
+`repairStep`, `repairStep` to depth 11; the four to depth 9 in `step` and to depth 8 in the other
+two; all 37 from a start with a forgotten folder to depth 6. An earlier run found `noRecordReadsAGivenUpVmAbsent` violated at state 10: the model
+noted a clone's name at the issue only, not where the data plane notes it, before `tart clone`; no
+code was wrong, and a test now pins that order.
+
+**Open:** no first release before the runs to depth 11 of the first set in `step` and
+`restartStep`, and to depth 9 of the four in `restartStep` and `repairStep`, are through and clean
+on the text being released.
+
 (owner, on the Mac; with HW-01) still to confirm, none of it checkable here: `tart` calls against
 two homes, `tart stop` and `tart exec` on a VM whose shim runs with the old `TART_HOME` included;
 what `tart list` does with a missing home; that a renamed home still lists its running VM and keeps
